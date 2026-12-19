@@ -170,7 +170,7 @@ try:
     ok("a submitted environment file remains locked for later steps", queue()[ws.key_of(wf, 2)]["spec"]["env"] == e
        and len(locked) == 1)
     with taskq.Lock():
-        taskq.write_tasks([])
+        taskq.ST().remove_tasks(taskq.ST().keys())
     why = refused(workspace("proj/wenv_missing", ENVP, files=(("a.py", ""),)))
     ok(f"load refuses: an env file not in the workspace ({why})", why is not None and "environment.yml: no such file inside the workspace" in why)
     rc, why = submit(workspace("proj/wenv_lock", ENVP, files=(("a.py", ""), ("environment.yml", 'python: "3.12"\npip: [nosuch]\n'))))
@@ -239,7 +239,7 @@ text = taskq.queue_text(q)
 ok(f"queue text: each step's line names it ({text.splitlines()[2:3]})", "; demo, step 2/3 (infer)" in text)
 
 with taskq.Lock():
-    taskq.write_tasks([])
+    taskq.ST().remove_tasks(taskq.ST().keys())
 os.remove(os.path.join(DATA, P.WS_FILE))
 a = workspace("cycle/a", 'after = ["../b"]\n' + SMALL)
 b = workspace("cycle/b", 'after = ["../a"]\n' + SMALL)
@@ -259,7 +259,7 @@ mark(path, 2)
 assert submit(path)[0] == P.EXIT["ws_done"] and submit(other)[0] == 0
 assert ws.key_of(other, 1) in queue()
 with taskq.Lock():
-    taskq.write_tasks([])
+    taskq.ST().remove_tasks(taskq.ST().keys())
 
 old = workspace("proj/inflight", SMALL + SMALL)
 old1, old2 = (ws.key_of(old, i) for i in (1, 2))

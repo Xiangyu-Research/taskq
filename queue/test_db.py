@@ -268,8 +268,8 @@ n2 = EV.snapshot(db, [dict(key="k1", state="running", progress=0.1, site="s"), d
 n3 = EV.snapshot(db, [dict(key="k1", state="running", progress=0.2, site="s"), dict(key="k2", state="queued", progress=None)], t=t0 + 2)
 ok("progress: a row only when state, progress or site changed", (n1, n2, n3) == (2, 0, 1)
    and [r["progress"] for r in EV.progress_rows(db, key="k1")] == [0.1, 0.2])
-w1 = EV.snapshot(db, [dict(key="k1", state="claimed", progress=0.2, site="s", data=dict(word="being sent"))], t=t0 + 3)
-w2 = EV.snapshot(db, [dict(key="k1", state="claimed", progress=0.2, site="s", data=dict(word="being sent", epochs=3))], t=t0 + 4)
+w1 = EV.snapshot(db, [dict(key="k1", state="claimed", progress=0.2, site="s", data=dict(word="sending"))], t=t0 + 3)
+w2 = EV.snapshot(db, [dict(key="k1", state="claimed", progress=0.2, site="s", data=dict(word="sending", epochs=3))], t=t0 + 4)
 w3 = EV.snapshot(db, [dict(key="k1", state="claimed", progress=0.2, site="s", data=dict(word="running"))], t=t0 + 5)
 ok("progress: a change of word alone (taskstate: being sent -> running) is a row too; other data alone is not", (w1, w2, w3) == (1, 0, 1))
 
@@ -283,12 +283,11 @@ EV.snapshot(db, [dict(key="b", state="failed")], t=t1 + 2)
 EV.add("relay", "x failed on site-a", kind=proto.EV_FAILED, key="x", site="site-a", db=db, t=t1 + 3)
 ok("failed_since: hub queue failures and failures released by an executor, oldest first",
    [(r["key"], r["site"]) for r in EV.failed_since(db, t1)] == [("b", None), ("x", "site-a")])
-W = proto.TASK_WORDS
 t2 = t1 + 1000
 
 
 def snap(t, **words):
-    EV.snapshot(db, [dict(key=k, state="claimed", site="s", data=dict(word=W[w])) for k, w in words.items()], t=t2 + t)
+    EV.snapshot(db, [dict(key=k, state="claimed", site="s", data=dict(word=w)) for k, w in words.items()], t=t2 + t)
 
 
 snap(0, r1="running", r2="running", r3="ready")
@@ -301,12 +300,6 @@ ok("runs: each stretch running or overdue, oldest first; done when it went on to
    R == [("r1", 0, 10, True, True), ("r2", 0, 20, True, True), ("r3", 10, 20, False, False), ("r3", 30, None, False, False)], R)
 ok("runs: rows before since are left out, and none for no database", [r["key"] for r in EV.runs(db, t2 + 25)] == ["r3"]
    and EV.runs(None, 0) == [])
-ok("stored is empty before the first pass, then holds exactly the last set", EV.stored(db) == set()
-   and (EV.set_stored(db, {"a", "b"}), EV.set_stored(db, {"b", "c"}), EV.stored(db))[-1] == {"b", "c"})
-
-changes = db.total_changes
-EV.set_stored(db, {"b", "c"})
-ok("unchanged store inventory writes no rows", db.total_changes == changes)
 
 # compaction: only when most of the file is free pages
 _cp = os.path.join(T, "compact.db")
@@ -419,11 +412,13 @@ D._DRY.clear()
 os.environ["TASKQ_DB"] = live_db
 
 # Schema 10 had timestamps on every mark and stored key, plus a separate table of skip lines.
+import frozen  # noqa: E402
 import migrate  # noqa: E402
 import qstore  # noqa: E402
 
 path = os.path.join(T, "queue-v10.db")
 old = D.connect(create=True, p=path)
+fixture.schema14(old)
 old.executescript("""
 ALTER TABLE stored ADD COLUMN t REAL NOT NULL;
 ALTER TABLE mark ADD COLUMN t REAL NOT NULL;
@@ -432,18 +427,20 @@ CREATE INDEX line_name ON line(kind, name);
 INSERT INTO stored VALUES('a', 1);
 INSERT INTO mark VALUES('released', 'a', 'released before upgrade', 2);
 INSERT INTO line VALUES(3,'skips','a','second',4), (1,'skips','a','first',3), (2,'skips','b','other',3);
-INSERT INTO claim VALUES('run__1','{"assigned":"s","token":"original"}',123);
+INSERT INTO claim VALUES('run__1','{"assigned":"s","token":"original","since":123}',123);
 PRAGMA user_version=10;
 """)
 params = dict(cmd="echo hello", res=dict(gpus=1, wait_gpu=1))
-for i, key in enumerate(("queued", "run/1")):
-    sp = dict(key=key, exp=None, recipe="command", params=params, **params)
-    old.execute("INSERT INTO task VALUES(?,?,0,NULL,'command',?,?,1)", (key, i, json.dumps(params), json.dumps(sp)))
+for i, key in enumerate(("queued", "a", "b", "run/1")):
+    sp = dict(key=key, exp=None, recipe="ws", params=params, **params)
+    old.execute("INSERT INTO task VALUES(?,?,0,NULL,'ws',?,?,1)", (key, i, json.dumps(params), json.dumps(sp)))
 old.execute("INSERT INTO meta VALUES(?,?)", ("ws:/fixture", "broken"))
 
 
 def busy():
-    return (old.execute("SELECT * FROM task WHERE key='run/1'").fetchone(), old.execute("SELECT * FROM claim").fetchone())
+    task = old.execute("SELECT key,ord,nice,params,spec,added FROM task WHERE key='run/1'").fetchone()
+    claim, made = old.execute("SELECT info,t FROM claim").fetchone()
+    return task, json.loads(claim), made
 
 
 before = busy()
@@ -458,11 +455,12 @@ old.execute("UPDATE meta SET v=? WHERE k=?", (json.dumps(plan), "ws:/fixture"))
 migrate.upgrade_db(old, print)
 n = old.total_changes
 migrate.upgrade_db(old, print)
-ok("upgrade is idempotent and leaves the active task and claim byte-identical", busy() == before and old.total_changes == n)
-ok("result keys and marks survive without their write times or a second table",
-   EV.stored(old) == {"a"} and old.execute("SELECT * FROM mark WHERE kind='released'").fetchone() == ("released", "a", "released before upgrade")
-   and not list(old.execute("SELECT name FROM sqlite_master WHERE name IN ('line','line_name')"))
-   and list(old.execute("SELECT * FROM stored")) == [("a",)] and old.execute("PRAGMA integrity_check").fetchone() == ("ok",))
+ok("upgrade is idempotent and preserves the active task, lease and creation time",
+   busy() == before and old.total_changes == n and old.execute("SELECT key FROM claim").fetchone() == ("run/1",))
+ok("marks survive without timestamps, obsolete inventory or separate skip lines",
+   old.execute("SELECT * FROM mark WHERE kind='released'").fetchone() == ("released", "a", "released before upgrade")
+   and not old.execute("SELECT name FROM sqlite_master WHERE name IN ('line','line_name','stored')").fetchall()
+   and old.execute("PRAGMA integrity_check").fetchone() == ("ok",))
 store = qstore.DbStore(path)
 row = store.read_tasks(keys=["queued"])[0][0]
 ok("unclaimed task and independent plan restore all but obsolete execution hints",
@@ -481,16 +479,18 @@ old.close()
 import ws  # noqa: E402
 c = sqlite3.connect(":memory:", isolation_level=None)
 c.executescript(D.SCHEMA)
+fixture.schema14(c)
 c.execute("PRAGMA user_version=11")
 cmd = 'bash -c "$(printf %s ZWNobyB7ZGF0YX0= | base64 -d)" && mkdir -p .taskq/done && : > .taskq/done/1.part && mv -f .taskq/done/1.part .taskq/done/1'
-sp = dict(key="a@1", cmd=cmd, params=dict(step=1, cmd=cmd, ws="/a", n=1), plan_id="v1", place=["cpu"], names=dict(cmd=cmd, n="1"))
+sp = dict(key="a@1", recipe="ws", exp=None, cmd=cmd, params=dict(step=1, cmd=cmd, ws="/a", n=1), plan_id="v1", place=["cpu"], names=dict(cmd=cmd, n="1"))
 D.set_meta(c, ws.plan_key("/a"), dict(steps=[sp], needs={}))
 D.set_meta(c, ws.plan_key("/b"), dict(steps=[dict(sp, key="b@1", cmd="?", plan_id="v2")], needs={"/a": 1}))
-c.execute("INSERT INTO task(key,ord,nice,params,spec) VALUES('a@1',2,3,?,?)", (json.dumps(sp["params"]), json.dumps(sp)))
-c.execute("INSERT INTO claim VALUES('a','token',1)")
+c.execute("INSERT INTO task(key,ord,nice,recipe,params,spec) VALUES('a@1',2,3,'ws',?,?)", (json.dumps(sp["params"]), json.dumps(sp)))
+lease = dict(assigned="site", token="token", since=1)
+c.execute("INSERT INTO claim VALUES('a@1',?,1)", (json.dumps(lease),))
 private = ws.mounted_copy("a@1")
-frozen = dict(store=dict(sp, out=private), version=1)
-placed = dict(frozen=frozen, outs=[private], cleanup=[private], files="id", views=["mounted/input-directory"],
+legacy_frozen = dict(store=dict(sp, out=private), version=1)
+placed = dict(frozen=legacy_frozen, outs=[private], cleanup=[private], files="id", views=["mounted/input-directory"],
               placed=[private + "/data", "mounted/input-file"], claim_token="token", staged=10, fetch_status="pending")
 c.execute("CREATE TABLE linkset(id TEXT PRIMARY KEY, links TEXT NOT NULL)")
 c.execute("INSERT INTO placed VALUES('site','a@1',?)", (json.dumps(placed),))
@@ -502,15 +502,17 @@ ok("an unknown launcher rolls back the whole conversion", D.user_version(c) == 1
 D.set_meta(c, ws.plan_key("/b"), dict(steps=[dict(sp, key="b@1", plan_id="v2")], needs={"/a": 1}))
 migrate.upgrade_db(c, print)
 migrate.upgrade_db(c, print)
+params, spec = c.execute("SELECT params,spec FROM task").fetchone()
+submitted = frozen.unpack_task(dict(sp, params=json.loads(params)), json.loads(spec))
+key, raw, made = c.execute("SELECT * FROM claim").fetchone()
 ok("bind the precise upstream plan, recover literal commands and retain submitted restrictions",
    D.get_meta(c, ws.plan_key("/b"))["needs"] == {"/a": "v1"}
    and D.get_meta(c, ws.plan_key("/a"))["steps"][0]["cmd"] == "echo {data}"
    and "names" not in D.get_meta(c, ws.plan_key("/a"))["steps"][0]
-   and "names" not in json.loads(c.execute("SELECT spec FROM task").fetchone()[0])
-   and json.loads(c.execute("SELECT spec FROM task").fetchone()[0])["place"] == ["cpu"]
-   and c.execute("SELECT * FROM claim").fetchone() == ("a", "token", 1)
+   and "names" not in submitted and submitted["place"] == ["cpu"]
+   and (key, json.loads(raw), made) == ("a@1", lease, 1)
    and json.loads(c.execute("SELECT body FROM placed").fetchone()[0]) == dict(
-       private=private, shared=["mounted/input-directory", "mounted/input-file"], frozen=frozen,
+       private=private, shared=["mounted/input-directory", "mounted/input-file"], frozen=legacy_frozen,
        claim_token="token", staged=10, fetch_status="pending")
    and not c.execute("SELECT name FROM sqlite_master WHERE name='linkset'").fetchall())
 c.close()

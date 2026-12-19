@@ -504,6 +504,7 @@ def add_sheets(path):
     import db
     with taskq.ST().tx():
         tasks = taskq.read_tasks()
+        first = len(tasks)
         for x in json.load(open(path)):
             root = ws.parse_key(x["key"])[0]
             doc = dict(mounts=x["mounts"], step=[dict(command=x["cmd"], env="toy", resources=dict(gpu=True))])
@@ -512,7 +513,7 @@ def add_sheets(path):
             sp.update(progress="progress_json", resume=["out/ckpt_*.json"], log="out/train.log", out_gb=.01, place=x["place"])
             db.set_meta(taskq.ST().conn(), ws.plan_key(root), plan)
             tasks.append(dict(key=sp["key"], order=len(tasks)+1, nice=50, recipe=proto.WS_RECIPE, exp=None, params=sp["params"], spec=sp))
-        taskq.write_tasks(tasks)
+        taskq.ST().put_tasks(tasks[first:])
     return [r["key"] for r in tasks]
 
 
@@ -548,8 +549,8 @@ def step_env_gate():
     check()
     bt, rs = hub_tasks(), relay.remote_status(NAME)
     step("no .ok: nothing is claimed or sent, the remote queue is empty, no worker is started",
-         all(t["state"] == "free" and not t["worker"] for t in bt.values()) and rs["taskq"]["tasks"] == [] and worker_jobs(RROOT) == [],
-         [(t["key"], t["state"], t["worker"]) for t in bt.values()])
+         all(t["state"] == "free" and not t["assigned"] and not t["worker"] for t in bt.values()) and rs["taskq"]["tasks"] == [] and worker_jobs(RROOT) == [],
+         [(t["key"], t["state"], t["assigned"]) for t in bt.values()])
     p = ENV_PROBLEMS.get(NAME) or {}
     step("no .ok: one problem for the machine lists toy as not built and names taskq site env; the pass starts no build",
          "toy (not built)" in p.get("msg", "") and p["msg"].endswith(f"taskq site env {NAME}") and p["data"]["envs"] == {"toy": "not built"}
@@ -570,7 +571,7 @@ def step_stage():
     check()
     bt, rs = hub_tasks(), relay.remote_status(NAME)
     step("with .ok: all 5 are claimed for site-res, sent over and added to the remote queue",
-         all(t["state"] == "claimed" and t["worker"] == NAME for t in bt.values())
+         all(t["state"] == "claimed" and t["assigned"] == NAME and t["claim_token"] and not t["worker"] for t in bt.values())
          and sorted(t["state"] for t in rs["taskq"]["tasks"]) == ["free"] * 5,
          lambda: ([(t["key"], t["state"]) for t in rs["taskq"]["tasks"]], LOG[n0:][-20:]))
     pushes = [o for o in ops() if o[1] == "push"]
@@ -612,7 +613,7 @@ def step_stop():
 
     def released():
         t = hub_tasks()[SLOW]
-        return t["state"] == "stopped" and not t["worker"]
+        return t["state"] == "stopped" and not t["assigned"] and not t["worker"]
     wait(released, 90, "after t1 is stopped in the hub queue, it stops over there and the hub releases it", every=2, act=check)
     rs = relay.remote_status(NAME)
     a = next(t for t in rs["taskq"]["tasks"] if t["key"] == SLOW)
@@ -743,11 +744,11 @@ def step_stop_in_transfer():
     t = hub_tasks()[K8]
     step("the next pass sends only the file not there yet; stopped in the hub queue while it was moving: it arrived, nothing was placed or added over there",
          stages(n0) == [(K8, 2, 1)] and there() == list(ins) and absent() and (NAME, "place") not in ops()[nops:]
-         and t["state"] == "stopped" and t["worker"] == NAME and any(f"{K8} is stopped" in x and "not sending it" in x for x in LOG[n0:]),
+         and t["state"] == "stopped" and t["assigned"] == NAME and any(f"{K8} is stopped" in x and "not sending it" in x for x in LOG[n0:]),
          lambda: (t, stages(n0), there(), keys().get(K8), LOG[n0:][-10:]))
     check()
     t = hub_tasks()[K8]
-    step("next pass: the hub releases it, still nothing over there", t["state"] == "stopped" and not t["worker"] and absent(), t)
+    step("next pass: the hub releases it, still nothing over there", t["state"] == "stopped" and not t["assigned"] and not t["worker"] and absent(), t)
     central(f"resume {K8}")
     n0 = len(LOG)
     wait(lambda: hub_tasks()[K8]["state"] == "done", 300, "after resume t8 is sent, runs and is fetched back", every=2, act=check)
@@ -817,7 +818,7 @@ def step_local():
     t7 = hub_tasks()[K7]
     fs = input_files(HUB)
     step("the local executor claimed t7, its cached inputs have separate inodes on the same disk",
-         t7["worker"] == HUB and K7 in keys(HUB) and sorted(fs) == ["guest/e2e/code/toy.py", "guest/e2e/d2/a.txt"]
+         t7["assigned"] == HUB and K7 in keys(HUB) and sorted(fs) == ["guest/e2e/code/toy.py", "guest/e2e/d2/a.txt"]
          and all(v is not None and v[2] != os.stat(os.path.join(HD, p)).st_ino for p, v in fs.items())
          and {m for m, o in ops()[n0:] if o == "push"} == {HUB} and not any("tunnel transfer" in x for x in LOG[nlog:]), (t7, fs, LOG[nlog:][-8:]))
     wait(lambda: hub_tasks()[K7]["state"] == "done", 300, "local executor finishes t7 and fetches it back", every=2, act=check)

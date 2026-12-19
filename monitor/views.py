@@ -14,7 +14,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import proto as P  # noqa: E402
 
 ACTIVE = ("running", "overdue")  # TASK_WORDS keys of a task that is running
-LEFT = ("sending", "ready", "pending")  # TASK_WORDS keys of a task not started yet
 
 
 def when(ts, now):
@@ -37,8 +36,6 @@ def label(doc, n):
 
 
 def word(doc, w):
-    if w == "not_queued" and not doc.get("queue_ok", True):
-        return "queue state unconfirmed"
     return dict(doc["words"]).get(w, w)
 
 
@@ -84,16 +81,11 @@ def machine_head(doc, m):
     c = m["count"].get
     run = sum(c(w, 0) for w in ACTIVE)
     bits = [f"running {run}"]
-    if m["slots"] is not None and not m.get("stale"):
+    if m["slots"] is not None and not (m.get("stale") or c("unobserved") or c("stopping")):
         bits.append(f"free {max(0, m['slots'] - run)}/{m['slots']}")
     if m["jobs"] is not None:
         bits.append(f"jobs {m['jobs']['running']} running, {m['jobs']['queued']} queued")
-    if c("ready"):
-        bits.append(f"ready {c('ready')}")
-    if c("sending"):
-        bits.append(f"being sent {c('sending')}")
-    if c("back"):
-        bits.append(f"coming back {c('back')}")
+    bits += [f"{word(doc, w)} {c(w)}" for w in ("ready", "sending", "back", "stopping", "unobserved") if c(w)]
     if m["paused"]:
         bits.append(f"paused: {m['paused']}")
     return f"  {m['label']:<6} " + ", ".join(bits)
@@ -158,12 +150,12 @@ def finish_line(doc):
 
 
 def lone_steps(rows):
-    """Progress rows -> the same, with the steps of one task that is done or not queued yet in one "other steps" row at the end
+    """Progress rows -> the same, with the steps of one completed task in one "other steps" row at the end
     (when there are several); rows of workspace dirs (ending in "/") stay."""
     rest, counts, n = [], Counter(), 0
     for row in rows:
         name, count, total = row
-        if total == 1 and not name.endswith("/") and set(count) <= {"done", "not_queued"}:
+        if total == 1 and not name.endswith("/") and count.get("done") == 1:
             n += 1
             counts.update(count)
         else:
@@ -186,8 +178,7 @@ def totals(doc, tasks):
     """API_TASKs -> one line: how many, done, running, failed, then any other word with tasks."""
     c = Counter(t["word"] for t in tasks)
     bits = [f"{c['done']} done", f"{sum(c[x] for x in ACTIVE)} running", f"{c['failed']} failed"]
-    bits += [f"{c[x]} {word(doc, x)}" for x in LEFT if c[x]]
-    bits += [f"{c[x]} {word(doc, x)}" for x in ("back", "missing", "stopped", "bad", "not_queued") if c[x]]
+    bits += [f"{c[x]} {name}" for x, name in doc["words"] if c[x] and x not in (*ACTIVE, "done", "failed")]
     return f"{len(tasks)} task{'' if len(tasks) == 1 else 's'}: " + ", ".join(bits)
 
 

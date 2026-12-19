@@ -125,8 +125,8 @@ ok("taskq log --json", p.returncode == 0 and len(j.get("attempts", [])) == 8 and
 import hubstate  # noqa: E402
 claim_token = "synthetic-current-log-fixture"
 with taskq.Lock():
-    taskq.write_tasks([dict(key=KEY, order=1, nice=0, added="fixture", recipe="toy", params={})])
-    taskq.ST().claim_new(KEY, dict(assigned="site-res", worker="site-res", since=time.time(), token=claim_token))
+    taskq.ST().put_tasks([dict(key=KEY, order=1, nice=0, added=time.time(), recipe=proto.WS_RECIPE, params={})])
+    taskq.ST().claim_new(KEY, dict(assigned="site-res", since=time.time(), token=claim_token))
 captured = time.time()
 active = dict(time=captured, tasks={KEY: dict(state=proto.S_CLAIMED, claim_token=claim_token)},
               tails={KEY: {"job.log": ["live step 9"]}, "another": {"b": ["private"]}})
@@ -151,7 +151,7 @@ ok("verified live ownership distinguishes a trimmed snapshot from a task with no
 ok("a tokenless site observation is not trusted for a modern claim", not list(L.active_tails(KEY, {"site-res":
    dict(active, tasks={KEY: dict(state=proto.S_CLAIMED)})})))
 with patch.object(taskq, "claim_info", return_value={"assigned": "site-res", "since": captured}):
-    ok("an old task and executor both without a token still match", bool(list(L.active_tails(KEY, {"site-res":
+    ok("two missing tokens cannot establish log ownership", not bool(list(L.active_tails(KEY, {"site-res":
        dict(active, tasks={KEY: dict(state=proto.S_CLAIMED)})}))))
     ok("a modern site observation is not trusted for an old tokenless claim", not list(L.active_tails(KEY, {"site-res": active})))
 with patch.object(taskq, "claim_info", return_value=None):

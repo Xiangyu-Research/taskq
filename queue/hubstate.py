@@ -111,11 +111,6 @@ def site_views(records, errors=None):
     return views, opened
 
 
-def site_claim_views(views, errors):
-    """Mark only unavailable task snapshots, not incomplete job/log extras."""
-    return {**{n: {"unavailable": True} for n in errors if n not in views}, **views}
-
-
 def nodes_restricted(name):
     """Remember a Slurm access denial across passes and bundle changes for this executor."""
     with _db() as db:

@@ -8,7 +8,7 @@ local sshd on 127.0.0.1 (CI's ssh job starts one). Set but unusable (unreachable
                    timeout ends a stuck command over there by itself
   health.run_on    a script on stdin through bash -s
   relay_remote     rsh; op (site_ops.py of a hand-built bundle under a temp root: have; an operation it lacks -> its usage line);
-                   rtq (taskq.py add --spec-stdin and status --json in that bundle, the way the hub sends tasks)
+                   rtq (taskq.py add --frozen-stdin and status --json in that bundle, the way the hub sends tasks)
   tunnel.listing   the size and mtime of files there through one ssh command (names with spaces and quotes)
 
 Uses the production ssh command line (common.ssh_argv; TASKQ_SSH unset), not test options. Writes only
@@ -124,10 +124,10 @@ open(os.path.join(ROOT, proto.ROOT["queue"], "tasks.jsonl"), "w").close()
 from testdata.sample import step  # noqa: E402
 sp = S.sendable(step(dict(key="ssh/a", cmd="echo 'hi there' > out.txt", env="base", out="out/ssh", done="out.txt",
                                           device="cpu")))
-r1 = RM.rtq(NAME, "add --nice 0 --spec-stdin", input=json.dumps(sp))
+r1 = RM.rtq(NAME, "add --nice 0 --frozen-stdin", input=json.dumps(sp))
 r2 = RM.rtq(NAME, "status --json")
 st = S.json_in(r2[1]) if r2 else None
-ok("relay_remote.rtq: taskq.py add --spec-stdin over ssh (spec on stdin), status --json reads it back",
+ok("relay_remote.rtq: taskq.py add --frozen-stdin over ssh (spec on stdin), status --json reads it back",
    r1 and r1[0] == 0 and r2 and r2[0] == 0 and st and [t["key"] for t in st["tasks"]] == ["ssh/a"]
    and st["tasks"][0]["spec"]["cmd"] == sp["cmd"])
 

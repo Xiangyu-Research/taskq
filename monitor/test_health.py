@@ -1061,6 +1061,17 @@ try:
        _snapshot["repo"] == os.path.realpath(fixture.FIX)
        and _snapshot["tasks"]["now"] == _snapshot["summary"]["now"]
        and len(_snapshot["tasks"]["tasks"]) == sum(x["total"] for x in _snapshot["summary"]["steps"]))
+    _row = dict(key=MEN0, state="done", assigned=PH, since=10, claim_token="web-test")
+    _fetch = dict(id=1, key=MEN0, step="relay_fetch", to=PH, started=11, ended=12, state="failed", claim_token="web-test")
+    _queue = dict(tasks=[_row])
+    with patch.object(JB, "jobs", side_effect=AssertionError("repeated Hub jobs scan")), \
+            patch.object(H.taskq, "local_status", return_value=_queue):
+        H.web_snapshot(snap(taskq={"hub": _queue}, jobs={"hub": [_fetch]}))
+    with open(os.path.join(_TU.srv_dir(), H.proto.UI_SNAPSHOT)) as f:
+        _snapshot = json.load(f)
+    ok("a pass reuses Hub jobs to keep an unconfirmed result out of both completion counts",
+       [t["word"] for t in _snapshot["tasks"]["tasks"]] == ["unobserved"]
+       and _snapshot["summary"]["steps"][0]["count"] == {"unobserved": 1})
     _hubm["ui_proxy"] = "172.18.255.10"
     ok("web_front: one address given as a string is one address", H.web_front() is None and _WEB.read_front(_TU.srv_dir()) == ["172.18.255.10"])
     _hubm.pop("ui_proxy")

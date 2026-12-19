@@ -3,6 +3,7 @@
 import os
 import sqlite3
 import sys
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduling code
@@ -16,39 +17,41 @@ sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import common as C  # noqa: E402
 import relay_store as ST  # noqa: E402
+from relay_flow import FETCH  # noqa: E402
+import taskstate as TS  # noqa: E402
 import ws  # noqa: E402
-
-
-def fetching(s, tasks):
-    """Publication failures protect their dependents and upstream scratch data."""
-    placed = ST.load_state("keys") if any(t.get("assigned") or t.get("worker") for t in tasks) else {}
-    return ST.uncertain_results(tasks, (s.get("jobs") or {}).get(M.hub()), placed)
 
 
 def plan(s):
     queue = (s.get("taskq") or {}).get(M.hub())
-    if not queue or queue.get("unreadable_rows"):
+    if not TS.queue_readable(queue):
         return [], {}
     tasks = queue["tasks"]
-    try:
-        moving = fetching(s, tasks)
-    except (RuntimeError, OSError, sqlite3.DatabaseError, ValueError) as e:
-        return [], {alert_id("advance", "store"): f"cannot verify published results ({e})"}
+    jobs = (s.get("jobs") or {}).get(M.hub()) or ()
     keys = {t["key"] for t in tasks}
+    # A fetch for a task no longer queued can still be writing the successor's files.
+    keys.update(j.get("key") for j in jobs if j.get("step") == FETCH.step and j.get("state") == "running")
     busy, candidates = set(), []
+    now = datetime.now()
     for t in tasks:
         w = ws.of_task(t)
         if not w:
             continue
-        if t["state"] != proto.S_DONE or t["key"] in moving:
+        if TS.effective_state(t, now) != proto.S_DONE:
             busy.add(w["ws"])
         elif w["step"] < w["n"]:
             path, i = ws.parse_key(t["key"])
             key = ws.key_of(path, i+1)
-            if key not in keys and key not in moving:
+            if key not in keys:
                 candidates.append((w["ws"], key, t))
-    if candidates:
-        busy.update(ws.staged_dirs(ws.relay_keys()))
+    if not candidates:
+        return [], {}
+    try:
+        placed = ST.load_state("keys")
+        pending = ST.pending_publications(tasks, jobs, placements=placed)
+        busy.update(ws.staged_dirs(ws.relay_keys(placed) | pending))
+    except (RuntimeError, OSError, sqlite3.DatabaseError, ValueError) as e:
+        return [], {alert_id("advance", "store"): f"cannot verify published results ({e})"}
     todo, stuck = [], {}
     for root, key, prev in candidates:
         if root in busy:

@@ -11,6 +11,7 @@ unreadable or stopped (a task stopped by a `taskq move` under way has not settle
 0 every task reached, 1 some settled in another word, 4 a key not known or removed from the queue without results, 5 cannot read, 124 timed out.
 """
 import argparse
+from contextlib import nullcontext
 import json
 import signal
 import subprocess
@@ -33,31 +34,18 @@ class WaitUsage(ValueError):
 TIMER_CHUNK = 24 * 3600
 
 
-def words():
-    """-> ({key: word name}, keys in the hub queue)."""
+def words(keys=None):
+    """The same Hub status words as the task list, restricted to requested keys."""
     import taskq
     import taskstate as TS
-    import hubstate as HS
-    import problems as PR
-    import events
-    # As with other Hub views, a split Store is observed by relay. Use those
-    # saved facts instead of a remote full-queue read on every poll.
     status = taskq.display_status(full=set())
     if not TS.queue_readable(status):
         raise OSError("cannot read hub queue")
     q = status["tasks"]
-    db = PR.open_db(write=False)
-    w = TS.compute(q, HS.sites(), events.stored(db) if db else set(), datetime.now())
-    words = {k: TS.WORD_NAME.get(t["word"], t["word"]) for k, t in w.items()}
-    awaiting = [row for row in q if words.get(row["key"]) == "done" and (row.get("assigned") or row.get("worker"))]
-    if awaiting:
-        import cfg
-        import jobs
-        import relay_store as ST
-        for key in ST.uncertain_results(awaiting, jobs.jobs(cfg.state(P.JOBS)), ST.load_state("keys")):
-            if words.get(key) == "done":
-                words[key] = "unobserved"
-    return words, {t["key"] for t in q}
+    if keys is not None:
+        q = [row for row in q if row["key"] in keys]
+    rows = TS.observe(q, datetime.now())
+    return {k: t["word"] for k, t in rows.items()}
 
 
 def moving(db=None):
@@ -66,26 +54,20 @@ def moving(db=None):
     return set(I.only(db, resuming=True))
 
 
-def snapshot():
+def snapshot(keys=None):
     """Read queue, stop ownership and move generation in the same SQLite snapshot."""
     import taskq
     if taskq.off_hub("wait"):
         raise WaitUsage()
     store = taskq.ST()
-    db = store.conn() if store.db and store.exists() else None
-    if db is not None:
-        db.execute("BEGIN")
-    try:
-        cur, queued = words()
-        return cur, list(queued), list(moving(db))
-    finally:
-        if db is not None:
-            db.rollback()
+    has_db = store.db and store.exists()
+    with store.read_snapshot() if has_db else nullcontext():
+        return words(keys), list(moving(store.conn() if has_db else None))
 
 
-def poll(end):
+def poll(end, keys):
     """Bound the whole read, including a blocked filesystem or a subprocess on the store."""
-    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--snapshot"], start_new_session=True,
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--snapshot", *keys], start_new_session=True,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         while True:
@@ -112,10 +94,10 @@ def poll(end):
     return json.loads(output)
 
 
-def verdict(want, w, seen, moved=False):
+def verdict(want, w, moved=False):
     if w == "stopped" and moved:
         return None
-    if w is None or (w == "not_queued" and seen):
+    if w is None:
         return "gone"
     if w in P.WAIT_UNTIL[want]:
         return "reached"
@@ -137,10 +119,10 @@ def main(argv):
         return P.WAIT_EXIT["usage"] if e.code else 0
     # Start the deadline before the first project/plugin import in the child.
     # Zero means one immediate bounded check, not an unlimited wait.
-    end, step, last, seen, out = time.monotonic() + (a.timeout or P.SITE_STATUS_TIMEOUT), a.every, {}, set(), {}
+    end, step, last, out = time.monotonic() + (a.timeout or P.SITE_STATUS_TIMEOUT), a.every, {}, {}
     while time.monotonic() < end:
         try:
-            cur, queued, mv = poll(end)
+            cur, mv = poll(end, a.keys)
         except subprocess.TimeoutExpired:
             break
         except (OSError, ValueError) as e:
@@ -151,7 +133,6 @@ def main(argv):
             return P.WAIT_EXIT["usage" if isinstance(e, WaitUsage) else "unreadable"]
         if time.monotonic() >= end:
             break
-        seen |= set(queued) & set(a.keys)
         for k in a.keys:
             if k in out:
                 continue
@@ -159,7 +140,7 @@ def main(argv):
             if w != last.get(k, ""):
                 print(f"{datetime.now():%H:%M} {k}: {P.TASK_WORDS.get(w, w) if w else 'not known'}", flush=True)
                 last[k] = w
-            v = verdict(a.until, w, k in seen, k in mv)
+            v = verdict(a.until, w, k in mv)
             if v:
                 out[k] = v
         if len(out) == len(a.keys):
@@ -180,9 +161,9 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--snapshot"]:
+    if sys.argv[1:2] == ["--snapshot"]:
         try:
-            print(json.dumps(snapshot()))
+            print(json.dumps(snapshot(set(sys.argv[2:]))))
         except WaitUsage:
             sys.exit(P.WAIT_EXIT["usage"])
     else:

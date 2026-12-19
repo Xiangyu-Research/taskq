@@ -388,11 +388,17 @@ def hours(sec):
     return f"{h:g} hour{'' if h == 1 else 's'}"
 
 
+def known_local_claim(info):
+    """An incomplete lease blocks a takeover but is not evidence of a running worker."""
+    beat = (info or {}).get("beat")
+    return bool((info or {}).get("worker") and type(beat) in (int, float) and 0 < beat < float("inf"))
+
+
 def worker_holds(a, now):
-    """A task entry of taskq status (local_status) is still held by a worker there: it names a worker whose heartbeat or task
-    log is fresh (the claim_alive rule on what status reports). A done marker under a held task means results are still being written."""
-    return bool(a.get("worker")) and (now - (a.get("beat") or 0) < STALE_BEAT
-                                      or (a.get("task_log_age") is not None and a["task_log_age"] < FRESH_LOG))
+    """Use the executor's decision, including an incomplete claim protecting a finished copy."""
+    if "worker_held" in a:
+        return a["worker_held"]
+    return bool(a.get("worker")) and claim_alive(a, None, now, a.get("task_log_age"))
 
 
 # ---------------- done rule (the only one: executors, the store, the hub and every tool use it) ----------------
@@ -433,6 +439,8 @@ STATES = dict(
     done="done",
 )
 S_FREE, S_CLAIMED, S_BUSY, S_STALE = "free", "claimed", "busy", "stale"
+# Derived display states, excluded from the executor queue protocol.
+S_STOPPING, S_UNOBSERVED = "stopping", "unobserved"
 S_FAILED, S_INPUT, S_STOPPED, S_BAD, S_DONE = "failed", "input", "stopped", "bad", "done"
 assert {S_FREE, S_CLAIMED, S_BUSY, S_STALE, S_FAILED, S_INPUT, S_STOPPED, S_BAD, S_DONE} == set(STATES)
 UNCLAIMED = (S_FREE, S_STALE)  # unclaimed and claimable
@@ -443,7 +451,7 @@ EXIT = dict(
     next_ok=0, nothing=10, wait=11, paused=12, lost=13,  # next / beat --strict; 12 also: data dir unreadable, or on-disk format not this code's
     refused=3, gone=4,                                   # remove; gone also: show, set, stop, nice, add --exp, dag found no such key, experiment or instance
     no_queue=2,                                          # not on the hub and no local queue
-    spec_refused=2,                                      # add: a spec it cannot read (add --update-only: lines REPLACE_REFUSED); submit: a workspace it cannot queue
+    spec_refused=2,                                      # add: a spec it cannot read (add --verify-only: lines VERIFY_REFUSED); submit: a workspace it cannot queue
     ws_done=6,                                           # submit: every step of the workspace is done (refused: one of its steps is in the hub queue)
     # run_task.sh
     run_done=0, run_failed=1, run_bad=2, run_not_done=3, run_missing=4, run_unreadable=5, run_term=143,
@@ -461,7 +469,7 @@ EXIT = dict(
     job_failed=1, job_busy=3, job_none=4,
 )
 
-REPLACE_REFUSED = "cannot replace: "  # add --update-only: this line prefix, then "<key>: <why>", for each spec it cannot read
+VERIFY_REFUSED = "cannot verify: "  # add --verify-only: followed by "<key>: <why>" for each unconfirmed step
 
 # ---------------- field tables ----------------
 # third item of released/<key>: why it was released (taskq.py records it from release's arguments; worker calls do not change)
@@ -481,8 +489,8 @@ STATUS_DOC = (
         order="position it was added in", nice="priority, lower runs first", key="task id", exp="optional task metadata",
         recipe="recipe name", params="recipe parameters", spec="the resolved spec (null when it cannot be resolved)",
         added="when it entered this queue (seconds)",
-        state="free | claimed | stale (claim expired) | busy (its part log moves outside the queue) | input (missing inputs) | stopped | failed | done | bad (spec unreadable)",
-        note="state in words: who holds it, why it stopped, what is missing", worker="claiming job or executor", host="host of that job",
+        state="free | claimed | stale (claim expired) | busy (its part log moves outside the queue) | input (missing inputs) | stopped | failed | done | bad (spec or control unreadable)",
+        note="state in words: who holds it, why it stopped, what is missing", worker="claiming job (null for a Hub assignment)", host="host of that job",
         since="claimed at (seconds)", assigned="executor it is assigned to (claimed by the hub for an executor)",
         input_since="missing inputs recorded at (seconds)", beat="last heartbeat (seconds)", log_age="seconds since its part log changed",
         task_log_age="seconds since the claiming job's own log changed", out_age="seconds since its output dir changed (claimed tasks)",
@@ -550,11 +558,10 @@ SUMMARY_OVERDUE = 3600  # a running task this far past its estimated finish is l
 SUMMARY_RUNS = 30 * 24 * 3600  # finish estimate (taskq status, the overview): a step's typical run time is the median of its runs that ended done within this
 SUMMARY_PACE = 7 * 24 * 3600  # finish estimate: the pace is the running task-hours per day within this
 SUMMARY_DIRS = 12  # most rows workspace steps take in taskq status's Progress (queue/taskstate.py dir_rows: the biggest is split first)
-# where a task is, in plain words (queue/taskstate.py, the one rule; taskq status, taskq status --all --json word, the progress
-# snapshot); in this order on the screen
+# Task status codes in display order. Text output and overview v2 render their labels.
 TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", ready="ready",
-                  back="done, coming back", failed="failed", missing="missing inputs", stopped="stopped", bad="spec unreadable",
-                  pending="pending", not_queued="not queued yet", done="done", unobserved="last observation expired")
+                  back="done, coming back", failed="failed", missing="missing inputs", stopping="stopping", stopped="stopped", bad="spec unreadable",
+                  pending="pending", done="done", unobserved="current state unavailable")
 TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have no total; overview total, progress, eta)
 
 # ---------------- alerts (problem ids in health.py; plain.py explains them by kind) ----------------
@@ -987,7 +994,7 @@ INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", 
 INTENT_KEEP = 24 * 3600  # rm and move give up after this long (a stop they made is undone)
 RETRY_WORKER = "worker:"  # key prefix of a resident worker's retry events (then its id)
 PROGRESS_TOP = ("version", "rows")  # taskq progress --json
-PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data")  # a row whenever state, progress or machine changes
+PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data", "added")  # a row whenever state, progress or machine changes
 PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM
 
 
@@ -1038,11 +1045,11 @@ API_DOC = ("name", "needs", "takes", "text")
 # finish: API_FINISH; running: [API_TASK] including work running on the hub without an executor
 API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "machines", "steps", "soon",
                "window", "done", "failed", "finish", "running", "recent", "completions")
-# when every task left is expected done (monitor/summary.py finish). tasks: those counted (running, being sent, ready, pending,
-# not queued yet); work: seconds of running they need (a running one until its estimated finish, any other its step's typical
-# run time, SUMMARY_RUNS); pace: running seconds per day within SUMMARY_PACE; eta: now + work / pace (null: nothing counted,
-# or no pace); unknown: tasks left out, their step has no run that ended done; stuck: tasks left out, failed, missing inputs,
-# stopped or spec unreadable
+# Queue forecast (monitor/summary.py finish). eta schedules tasks on compatible worker slots with serial transfers.
+# tasks counts the steps in that schedule and work sums their remaining runtime in seconds.
+# pace reports historical running seconds per day within SUMMARY_PACE.
+# unknown counts stopping or unobserved tasks and steps without a duration or eligible executor.
+# stuck counts failed, missing-input, stopped and unreadable tasks.
 API_FINISH = ("eta", "work", "pace", "over", "tasks", "unknown", "stuck")  # over: SUMMARY_PACE
 # what needs someone: a problem (id as in taskq problems; more: ids of further problems with the same cause), an overdue task
 # (overdue:<key>) or an executor without news (stale:<machine>)

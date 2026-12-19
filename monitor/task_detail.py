@@ -41,20 +41,20 @@ def actors(db):
         "WHERE source='taskq' AND kind IN ('submitted','advanced') AND json_valid(l.data)") if isinstance(actor, str)}
 
 
-def progress(db, key, since):
+def progress(db, key, added):
     """One line per transition. Never show a previous task's runs after key reuse."""
-    if not db or not since:
+    if not db or added is None:
         return []
     rows = db.execute("""
         SELECT t, site, word FROM (
           SELECT t, site, word, lag(word) OVER (ORDER BY t) AS prev, lag(site) OVER (ORDER BY t) AS old_site
           FROM (SELECT t,site,json_extract(data,'$.word') AS word FROM progress
-                WHERE key=? AND t>=? AND json_valid(data)))
-        WHERE word IS NOT prev OR site IS NOT old_site ORDER BY t DESC LIMIT 32""", (key, since))
+                WHERE key=? AND added=? AND json_valid(data)))
+        WHERE word IS NOT prev OR site IS NOT old_site ORDER BY t DESC LIMIT 32""", (key, added))
     return [dict(at=int(t), site=site, word=word) for t, site, word in rows if word]
 
 
-def detail(db, key, queue, rows, stored):
+def detail(db, key, queue, row_for):
     """Only the selected pipeline and its direct workspace boundaries. Never read mutable TOML."""
     nodes = {}
     for k, node in workspace_nodes(db):
@@ -71,12 +71,10 @@ def detail(db, key, queue, rows, stored):
     result = []
     for k in dict.fromkeys(upstream + steps + downstream):
         node = nodes.get(k, {})
-        row = rows.get(k, {})
+        row = row_for(k) or {}
         added = queue.get(k, {}).get("added")
         origin, actor = origins.get((k, added), (None, None))
-        word = row.get("word")
-        if not word or word == "not_queued":
-            word = "done" if k in stored else "planned" if node else "unknown"
+        word = row.get("word") or ("planned" if node else "unknown")
         result.append(dict(key=k, own=k in steps, known=k in nodes or k in queue, step=node.get("rule"),
                            title=row.get("stage_title") or stage_title(node.get("spec")),
                            word=word, where=row.get("where"), frac=row.get("frac"), last_site=row.get("last_site"),

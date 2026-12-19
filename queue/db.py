@@ -28,23 +28,22 @@ CREATE INDEX log_key ON log(key, t);
 CREATE INDEX log_source ON log(source, t);
 CREATE TABLE problem(id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
-CREATE TABLE progress(t REAL NOT NULL, key TEXT NOT NULL, state TEXT, progress REAL, site TEXT, data TEXT, PRIMARY KEY(key, t));
+CREATE TABLE progress(t REAL NOT NULL, key TEXT NOT NULL, state TEXT, progress REAL, site TEXT, data TEXT, added REAL, PRIMARY KEY(key, t));
 CREATE INDEX progress_t ON progress(t);
-CREATE TABLE stored(key TEXT PRIMARY KEY);
 CREATE TABLE site(name TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE placed(site TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(site, key));
 CREATE TABLE relay(name TEXT PRIMARY KEY, body TEXT NOT NULL);
-CREATE TABLE task(key TEXT PRIMARY KEY, ord INTEGER NOT NULL, nice INTEGER NOT NULL, exp TEXT, recipe TEXT, params TEXT NOT NULL,
+CREATE TABLE task(key TEXT PRIMARY KEY, ord INTEGER NOT NULL, nice INTEGER NOT NULL, params TEXT NOT NULL,
                   spec TEXT, added REAL);
-CREATE TABLE claim(name TEXT PRIMARY KEY, info TEXT, t REAL NOT NULL);
-CREATE TABLE mark(kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind, name));
+CREATE TABLE claim(key TEXT PRIMARY KEY, info TEXT, t REAL NOT NULL);
+CREATE TABLE mark(kind TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind, key));
 CREATE TABLE switch(name TEXT NOT NULL, target TEXT NOT NULL, value TEXT NOT NULL, t REAL NOT NULL, until REAL, why TEXT, by TEXT,
                     PRIMARY KEY(name, target));
 CREATE TABLE intent(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT, args TEXT NOT NULL, state TEXT NOT NULL, t REAL NOT NULL,
                     deadline REAL, note TEXT, by TEXT);
 CREATE INDEX intent_state ON intent(state);
 """
-VERSION = 14
+VERSION = 15
 
 
 def path():
@@ -107,7 +106,7 @@ def _upgraded_copy(p, q, v):
         src.backup(dst)
         migrate.upgrade_db(dst, lambda x: None)
         return True
-    except sqlite3.Error:
+    except (sqlite3.Error, migrate.Stop, ValueError):
         return False
     finally:
         src.close()

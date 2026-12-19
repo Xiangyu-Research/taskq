@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Tests for repath.py (taskq self repath OLD NEW): a workspace under OLD with a done step 1 and a queued step 2, an absolute link to
-a file under OLD, a relative one, a link record, progress, stored, a mark, an intent and an event of its step 1.
+a file under OLD, a relative one, a link record, progress, a mark, an intent and an event of its step 1.
   1. a dry run lists the changes and changes nothing; arguments that are not two different absolute dirs, and --apply before NEW
      exists, are refused;
   2. after the tree moved, --apply while a pass holds the pass lock, while step 2 is claimed or placed on an executor: refused, nothing changed;
-  3. --apply rewrites the keys (task, mark, progress, stored, intent), params and the link record, re-points
+  3. --apply rewrites the keys (task, mark, progress, intent), params and the link record, re-points
      the absolute link and leaves the relative one and the event log; the moved step 1 reads as done and taskq show finds it,
      advance queues nothing twice; run again it changes nothing;
   4. every table of the hub database is read by repath's plan (rewritten, or checked for a refusal) or is in LEFT, the tables it
@@ -83,8 +83,7 @@ advance.run(snap())
 d = db()
 with D.tx(d):
     d.execute("INSERT INTO progress(t, key, state) VALUES(?, ?, 'done')", (time.time(), K1))
-    d.execute("INSERT INTO stored(key) VALUES(?)", (K1,))
-    d.execute("INSERT INTO mark(kind, name, body) VALUES('released', ?, 'x')", (P.safe(K1),))
+    d.execute("INSERT INTO mark(kind, key, body) VALUES('released', ?, 'x')", (K1,))
     d.execute("INSERT INTO intent(kind, key, args, state, t) VALUES('move', ?, ?, 'active', ?)",
               (K1, json.dumps({"from": os.path.join(W, "sub")}), time.time()))
 events.add("test", "step 1 ran", key=K1)
@@ -114,11 +113,11 @@ lock = MG.pass_lock()
 rc, out = run(OLD, NEW, "--apply")
 ok(f"--apply while a pass runs: refused ({rc} {out.strip()})", rc == P.EXIT["pass_busy"] and keys("task") == before[0])
 lock.close()
-for table, row in (("claim", "INSERT INTO claim(name, info, t) VALUES(?, '{\"assigned\": \"s1\"}', 0)"),
+for table, row in (("claim", "INSERT INTO claim(key, info, t) VALUES(?, '{\"assigned\": \"s1\"}', 0)"),
                    ("placed", "INSERT INTO placed(site, key, body) VALUES('s1', ?, '{}')")):
     d = db()
     with D.tx(d):
-        d.execute(row, (P.safe(K2) if table == "claim" else K2,))
+        d.execute(row, (K2,))
     rc, out = run(OLD, NEW, "--apply")
     ok(f"--apply while step 2 has a {table} row: refused, naming it, nothing changed ({rc} {out.strip()})",
        rc == P.EXIT["refused"] and K2 in out and keys("task") == before[0]
@@ -132,7 +131,7 @@ alias = P.safe(N2)
 assert alias != N2
 d = db()
 with D.tx(d):
-    d.execute("INSERT INTO task(key, ord, nice, exp, recipe, params, spec, added) VALUES(?, 99, 5, NULL, 'toy', '{}', NULL, 1)", (alias,))
+    d.execute("INSERT INTO task(key, ord, nice, params, added) VALUES(?, 99, 5, '{}', 1)", (alias,))
 for opts in ((), ("--apply",)):
     rc, out = run(OLD, NEW, *opts)
     ok("preview and apply both refuse a distinct queued key with the destination marker name",
@@ -140,16 +139,16 @@ for opts in ((), ("--apply",)):
        before[1] == os.readlink(os.path.join(W2, "sub", "abs.txt")))
 with D.tx(d):
     d.execute("DELETE FROM task WHERE key=?", (alias,))
-    d.execute("INSERT INTO mark(kind, name, body) VALUES('stopped', ?, 'isolated old target mark')", (alias,))
+    d.execute("INSERT INTO mark(kind, key, body) VALUES('stopped', ?, 'isolated old target mark')", (N2,))
 rc, out = run(OLD, NEW, "--apply")
 ok("an occupied destination marker refuses changes even when there is no queued owner", rc == P.EXIT["refused"]
    and "already occupied" in out and K2 in keys("task") and N2 not in keys("task"))
 with D.tx(d):
-    d.execute("DELETE FROM mark WHERE kind='stopped' AND name=?", (alias,))
+    d.execute("DELETE FROM mark WHERE kind='stopped' AND key=?", (N2,))
 
-ordinary = OLD.lstrip("/") + "/same-shape@9"
+ordinary = ws.key_of(OLD + "-sibling/same-shape", 9)
 with D.tx(d):
-    d.execute("INSERT INTO task(key, ord, nice, exp, recipe, params, spec, added) VALUES(?, 99, 5, NULL, 'toy', ?, NULL, 1)",
+    d.execute("INSERT INTO task(key, ord, nice, params, added) VALUES(?, 99, 5, ?, 1)",
               (ordinary, json.dumps({"label": OLD + "/same-shape", "cmd": [OLD], "vars": {"LITERAL": OLD}})))
     D.set_meta(d, ws.plan_key(W), dict(ws.saved(W), needs={OLD + "/dependency": 1, NEW + "/dependency": 2}))
 rc, out = run(OLD, NEW, "--apply")
@@ -189,7 +188,7 @@ os.symlink(saved_target, abs_link)
 rc, out = run(OLD, NEW, "--apply")
 ok("the same migration replays pending file edits and clears its journal", rc == 0 and D.get_meta(db(), P.REPATH_PENDING) is None, out)
 ordinary_params = json.loads(db().execute("SELECT params FROM task WHERE key=?", (ordinary,)).fetchone()[0])
-ok("a non-workspace key and arbitrary parameter strings do not move with similarly shaped workspace paths",
+ok("a sibling key and arbitrary parameter strings do not move with similarly shaped workspace paths",
    ordinary_params == {"label": OLD + "/same-shape", "cmd": [OLD], "vars": {"LITERAL": OLD}})
 ok("the real dependency follows its workspace path without changing its step requirement",
    ws.saved(W2)["needs"] == {NEW + "/dependency": 2})
@@ -201,8 +200,8 @@ ok(f"--apply: the steps' keys and params name NEW ({rc} {out} {sorted(q)})",
    rc == 0 and sorted(q) == [N1, N2] and q[N1]["params"]["ws"] == W2 and q[N1]["spec"]["out"] == ws.mounted_copy(N1))
 ok("the frozen plan follows the workspace", ws.saved(W) is None and ws.saved(W2)["steps"][1]["key"] == N2
    and ws.saved(W2)["steps"][1]["params"]["ws"] == W2)
-ok("--apply: progress, stored, mark and intent follow the key; the intent's path too",
-   keys("progress") == [N1] and keys("stored") == [N1] and keys("mark", "name") == [P.safe(N1)]
+ok("--apply: progress, mark and intent follow the key; the intent's path too",
+   keys("progress") == [N1] and keys("mark") == [N1]
    and [tuple(x) for x in db().execute("SELECT key, args FROM intent")] == [(N1, json.dumps({"from": os.path.join(W2, "sub")}))])
 ok("--apply: the event log keeps the old key", [e.get("key") for e in events.query(db()) if e.get("source") == "test"] == [K1])
 ok("--apply: the absolute link points under NEW, the relative one is untouched",

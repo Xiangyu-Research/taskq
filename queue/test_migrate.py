@@ -145,6 +145,7 @@ dbv(0)
 rc, out, err = run("--apply")
 ok("an unversioned database with tables is refused", rc == 1 and "tables with no schema version" in out + err and dbv() == 0)
 c9 = sqlite3.connect(DBP, isolation_level=None)
+fixture.schema14(c9)
 c9.executescript("""
 ALTER TABLE stored ADD COLUMN t REAL NOT NULL;
 ALTER TABLE mark ADD COLUMN t REAL NOT NULL;
@@ -211,6 +212,56 @@ rc, out, err = run("--apply")
 ok("second migration changes nothing", rc == 0 and "nothing to do" in out and before == (Path(DBP).read_bytes(), os.listdir(SNAPS)))
 ok("no rewriting of executor claims", claim.read_text() == '{"token":"held"}')
 
+# A filename containing "__" does not say which occurrences encode slashes.
+c = sqlite3.connect(":memory:", isolation_level=None)
+c.executescript(D.SCHEMA)
+fixture.schema14(c)
+c.executescript("""
+INSERT INTO task VALUES('x__/a',3,1,NULL,'ws','{}',NULL,10);
+INSERT INTO claim VALUES('x____a','{"assigned":"s","token":"lease","since":11,"beat":12,"worker":"s","host":"s"}',11);
+INSERT INTO placed VALUES('s','x__/a','{"claim_token":"lease","staged":12}');
+INSERT INTO mark VALUES('stopped','x____a','reason'),('failed','plan__only','failure'),
+                       ('released','past__only','old'),('released','unowned','expired');
+INSERT INTO progress(t,key,state) VALUES(9,'x__/a','done'),(11,'x__/a','running'),(10,'past/only','done');
+UPDATE progress SET data='{"word":"done, coming back","epochs":4}' WHERE t=11;
+INSERT INTO stored VALUES('x__/a');
+""")
+D.set_meta(c, "ws:/plan", {"steps": [{"key": "plan/only"}]})
+before = list(c.iterdump())
+MG.db_15(c, print, True)
+ok("schema 15 preview checks ownership without writing", list(c.iterdump()) == before)
+for sql, reason in [
+        ("UPDATE task SET recipe='toy'", "not a workspace task"),
+        ("UPDATE task SET exp='other'", "not a workspace task"),
+        ("UPDATE meta SET v='{}'", "cannot recover task identities"),
+        ("UPDATE claim SET info='{\"assigned\":\"s\"}'", "missing its token"),
+        ("UPDATE claim SET name='lost__key'", "no recorded task key"),
+        ("INSERT INTO mark VALUES('stopped','lost__key','reason')", "no recorded task key"),
+        ("INSERT INTO task VALUES('x/__a',4,1,NULL,'ws','{}',NULL,12)", "ambiguous task keys")]:
+    c.execute("SAVEPOINT malformed")
+    c.execute(sql)
+    error = ""
+    try:
+        MG.upgrade_db(c, print)
+    except MG.Stop as exc:
+        error = str(exc)
+    ok(f"refuse unsafe migration ({sql})", reason in error and D.user_version(c) == 14, error)
+    c.execute("ROLLBACK TO malformed")
+    c.execute("RELEASE malformed")
+MG.upgrade_db(c, print)
+key, raw, at = c.execute("SELECT key,info,t FROM claim").fetchone()
+ok("restore raw keys without changing a running assignment or its placement",
+   (key, json.loads(raw), at) == ("x__/a", dict(assigned="s", token="lease", since=11), 11)
+   and c.execute("SELECT body FROM placed").fetchone()[0] == '{"claim_token":"lease","staged":12}')
+ok("bind marks using queue, plan or historical identity and retire only unowned releases",
+   set(c.execute("SELECT * FROM mark")) == {("stopped", "x__/a", "reason"), ("failed", "plan/only", "failure"),
+                                           ("released", "past/only", "old")})
+ok("progress history uses stable codes and retains other metrics",
+   json.loads(c.execute("SELECT data FROM progress WHERE t=11").fetchone()[0]) == dict(word="back", epochs=4))
+ok("only snapshots of the current submission inherit its added time",
+   list(c.execute("SELECT t,added FROM progress ORDER BY t")) == [(9, None), (10, None), (11, 10)])
+c.close()
+
 ENVX = {k: v for k, v in os.environ.items() if k not in ("TASKQ_DIR", "TASKQ_STATE", "TASKQ_DATA", "TASKQ_ROOT", "TASKQ_MACHINE")}
 ENVX["TASKQ_FORMAT_ANY"] = "0"
 WR = os.path.join(T, "wroot")  # an executor root as a worker of this code sees it
@@ -242,7 +293,7 @@ OHDB = os.path.join(OH, proto.DB)
 os.makedirs(OH)
 con = sqlite3.connect(OHDB)
 con.executescript(D.SCHEMA)
-con.execute(f"PRAGMA user_version={D.VERSION - 1}")
+fixture.schema14(con)
 con.commit()
 con.close()
 with open(OHDB, "rb") as f:

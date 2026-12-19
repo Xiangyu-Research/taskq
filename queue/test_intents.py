@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for intents.py: taskq rm of a task in use, rm --exp, move and taskq intents, advanced pass by pass, on a temp hub database
+"""Tests for intents.py: taskq rm of a task in use, move and taskq intents, advanced pass by pass, on a temp hub database
 with the fixture config; no executor is contacted (the pass carries stops there).
   1. rm: unclaimed removed at once; in use stopped in the hub queue only, removed once released; resumed meanwhile: dropped;
   2. move: stop, release, resume, sent only to the target (only()), done once assigned there; refusals; drop undoes the stop;
-  3. dry passes change nothing; a move past its deadline expires, alerting only while its task is still held or stopped; rm --exp: -n
-     lists, --only (a malformed one refused).
+  3. dry passes change nothing; a move past its deadline expires, alerting only while its task is still held or stopped.
+  4. task replacement, concurrent edits and transaction rollback.
     python3 queue/test_intents.py
 """
 import os
@@ -40,6 +40,8 @@ ok = fixture.ok
 
 
 def tq(*a):
+    if a[0] in ("take", "release"):
+        a += ("--token", "fixture")
     rc, out, err = taskq.run(list(a))
     return rc, out + err
 
@@ -115,7 +117,7 @@ ok("move while one is under way: refused", cli("move", k, "--to", "site-slurm2")
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
 import wait as W  # noqa: E402
 ok("wait: a task stopped by a move under way has not settled; another stopped task has", k in W.moving()
-   and W.verdict("running", "stopped", True, k in W.moving()) is None and W.verdict("running", "stopped", True) == "other")
+   and W.verdict("running", "stopped", k in W.moving()) is None and W.verdict("running", "stopped") == "other")
 I.run()
 ok("pass while still claimed: still stopped, waiting", taskq.stopped_info(k) and it_of(k, "move")["state"] == I.ACTIVE)
 tq("release", "--worker", "site-res", k)
@@ -151,7 +153,7 @@ ok("a stale move cannot stop the new task", it_of(kpin, "move")["state"] == "dro
 tq("release", "--worker", "site-res", kpin)
 tq("rm", kpin)
 
-# ---- 3. dry passes, deadline, rm --exp ----
+# ---- 3. dry passes, deadline ----
 kd = K[4]
 tq("take", "--worker", "site-res", kd)
 cli("move", kd, "--to", "site-slurm")
@@ -242,6 +244,62 @@ for mode in ("resume", "restop", "replace", "drop", "expiry", "concurrent-drop")
 
 from unittest.mock import patch  # noqa: E402
 
+
+def replace_task(k, claimed=False):
+    if claimed:
+        assert not tq("release", "--worker", "site-res", k)[0]
+    assert not tq("rm", k)[0]
+    sample.enqueue(k)
+    if claimed:
+        assert not tq("take", "--worker", "site-res", k)[0]
+
+
+for claimed in (False, True):
+    k = f"safe/recycled-{int(claimed)}"
+    sample.enqueue(k)
+    if claimed:
+        assert not tq("take", "--worker", "site-res", k)[0]
+    selected = I._hub([k])
+    replace_task(k, claimed)
+    with patch.object(I, "_hub", side_effect=[selected, I._hub([k])]):
+        rc = cli("rm", k)
+    ok(f"rm cannot delete or stop a replacement selected earlier (claimed={claimed})",
+       rc == taskq.REFUSED and k in keys() and not taskq.stopped_info(k) and not I.rows(key=k))
+
+k = "safe/move-selection"
+sample.enqueue(k)
+with patch.object(I, "_target", side_effect=lambda *_: replace_task(k)):
+    rc = cli("move", k, "--to", "site-slurm")
+ok("move cannot pin a replacement while checking the target", rc == taskq.REFUSED and k in keys() and not I.rows(key=k))
+
+k = "safe/undo"
+sample.enqueue(k)
+tq("take", "--worker", "site-res", k)
+tq("stop", "--why", "manual", k)
+previous = taskq.ST().get("stopped", k)
+cli("rm", k)
+cli("intents", "--drop", str(it_of(k, "rm")["id"]))
+ok("dropping rm preserves a previous manual stop", taskq.ST().get("stopped", k) == previous)
+with patch.object(taskq.time, "strftime", return_value="2026-01-01 00:00:00"):
+    cli("rm", k)
+    tq("stop", "--why", "taskq rm", k)
+    cli("intents", "--drop", str(it_of(k, "rm")["id"]))
+ok("a manual stop with the same time and reason has distinct ownership", taskq.stopped_info(k) == "2026-01-01 00:00:00 taskq rm")
+
+k = "safe/atomic"
+sample.enqueue(k)
+taskq.ST().add_line("skips", k, "2026-01-01 00:00:00\tsite-slurm\told task")
+it = pending_rm(k)
+tq("release", "--worker", "site-res", k)
+with patch.object(I.events, "record", side_effect=RuntimeError("event failure")):
+    _, _, stuck = I.run()
+ok("a failed completion rolls back both deletion and intent", k in keys() and I._owns_stop(it)
+   and I.rows(key=k) and proto.alert_id("intent", it["id"]) in stuck)
+I.run()
+ok("the next pass can finish the rolled-back removal", k not in keys() and it_of(k, "rm")["state"] == "done")
+sample.enqueue(k)
+ok("a new task under the same key does not inherit skips on the Hub", not taskq.ST().lines("skips", k))
+
 key = "fixture/hub-role"
 sample.enqueue(key, 0, done="OK")
 machines = taskq.cfg.mtab()
@@ -253,5 +311,15 @@ for roles, me, expected in [((), "hub", "none"), (("hub", "site-res"), "hub", "e
         rc = cli("rm", key)
     ok("ambiguous or unrecognized Hub refuses to select Hub removal semantics", rc != 0 and expected in err.getvalue() and key in keys())
 ok("a uniquely confirmed Hub still handles deletion normally", cli("rm", key) == 0 and key not in keys())
+
+pending = I.rows()
+with patch.object(taskq, "_DB", None), patch.object(taskq, "TQ", fixture.tmpdir()):
+    sample.enqueue(key)
+    ok("file queues cannot change Hub intents", cli("move", key, "--to", "site-slurm") == proto.EXIT["no_queue"]
+       and cli("intents", "--drop", str(pending[0]["id"])) == proto.EXIT["no_queue"]
+       and I.run() == ([], False, {}) and not I.only() and I.rows() == pending)
+    ok("local file queues still support stop, resume and removal",
+       not tq("stop", key)[0] and taskq.stopped_info(key) and not tq("resume", key)[0] and not taskq.stopped_info(key)
+       and not cli("rm", key) and key not in keys())
 
 fixture.finish()

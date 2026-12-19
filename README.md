@@ -178,7 +178,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 |---|---|
 | `taskq site status` | that machine's queue, disk, code and jobs |
 | `taskq site bundle` | build, push and switch current |
-| `taskq site resend` | resend the stored task definitions to an executor |
+| `taskq site resend` | verify frozen definitions on an executor and recover missing acknowledgements without changing its queue |
 | `taskq site env` | build envs on that machine as one hub job and return (<machine> [<env>...]; none named: every spec env not ready, base envs first; --wait: build here; -n: the commands only; <machine> -n: each env's state) |
 | `taskq site agent` | resident agent on that machine: install, start, status (the hub reaches machines with `agent=True` through it instead of ssh) |
 | `taskq site eta` | Slurm executors: when each gets its next GPU, simulated from one snapshot of the whole partition; keeps snapshots and predictions in the state dir and compares them with the actual starts (`--backtest`, `--replay`) |

@@ -558,7 +558,7 @@ class Project(unittest.TestCase):
         os.makedirs(os.path.dirname(p))
         c = sqlite3.connect(p, isolation_level=None)
         c.executescript(D.SCHEMA)
-        c.execute(f"PRAGMA user_version={D.VERSION - 1}")
+        fixture.schema14(c)
         c.close()
         env = dict(ENV, TASKQ_DB=p)
         v = lambda: sqlite3.connect(p).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731

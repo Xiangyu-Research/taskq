@@ -15,6 +15,8 @@ cfg.use_config()
 import common as C  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
 import hubstate as HS  # noqa: E402
+import proto  # noqa: E402
+from relay_flow import FETCH, History, failed  # noqa: E402
 
 DIR = cfg.state("relay")  # on the hub: bundles and stage locks
 
@@ -58,36 +60,37 @@ def orphan_receipt(name, key, placement, proof=None):
     update_state(update, "keys")
 
 
-def uncertain_results(tasks, jobs, placements):
-    """A visible Store marker is not a confirmed result when this placement's fetch is pending."""
-    queue = {t["key"]: t for t in tasks}
-    latest, running_orphans, held = {}, set(), set()
-    for j in jobs or ():
-        if j.get("step") != "relay_fetch" or not (key := j.get("key")):
-            continue
-        t = queue.get(key)
-        if t is None:
-            if j.get("state") == "running":
-                running_orphans.add(key)
-            continue
-        site = t.get("assigned") or t.get("worker")
-        if not site or j.get("placement") or j.get("to") != site or j.get("claim_token") != t.get("claim_token"):
-            continue
-        if (t.get("since") or t.get("added") or 0) > (j.get("started") or 0):
-            continue
-        order = (j.get("started") or 0, j.get("id") or 0)
-        if key not in latest or order >= latest[key][0]:
-            latest[key] = order, j.get("state")
-    for key, t in queue.items():
-        site = t.get("assigned") or t.get("worker")
-        token = t.get("claim_token")
-        rec = keys_of(placements, site).get(key) if site else None
-        receipt = rec.get("fetch_status") if token and rec and rec.get("claim_token") == token else None
-        state = latest.get(key, (None, None))[1]
-        if (state == "running" or receipt == "pending" or
-                receipt != "confirmed" and key in latest and state != "done"):
-            held.add(key)
-    return held | running_orphans
+def publication_pending(task, placement, fetch):
+    """A visible Store marker can precede the exact placement's committed receipt."""
+    token = task.get("claim_token")
+    if not token or fetch and fetch["state"] == "running":
+        return True
+    receipt = placement.get("fetch_status") if placement and placement.get("claim_token") == token else None
+    return receipt == "pending" or (receipt != "confirmed" and failed(fetch))
+
+
+def pending_publications(queue, hub_jobs=None, *, placements=None):
+    """Check only done assignments, sharing one snapshot of Hub jobs and placement receipts per view."""
+    tasks = {t["key"]: t for t in queue if t.get("state") == proto.S_DONE and t.get("assigned")}
+    if not tasks:
+        return set()
+    if hub_jobs is None:
+        import jobs
+        hub_jobs = jobs.jobs(cfg.state(proto.JOBS))
+    history = History(hub_jobs, tasks)
+    if placements is None:
+        placements = load_state("keys")
+    pending = set()
+    for key, t in tasks.items():
+        try:
+            fetch = history.last(FETCH, key, t.get("since") or t.get("added") or 0)
+            held = publication_pending(t, keys_of(placements, t["assigned"]).get(key), fetch)
+        except (KeyError, TypeError):
+            # Relay diagnoses malformed transfer records. Only this key is uncertain.
+            held = True
+        if held:
+            pending.add(key)
+    return pending
 
 
 def cold_of(st, name):

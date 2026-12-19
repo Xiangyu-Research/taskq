@@ -81,6 +81,20 @@ def use_hub():
 fails = 0
 
 
+def schema14(db):
+    """Restore the old queue layout in an empty database initialized with db.SCHEMA."""
+    db.executescript("""
+        CREATE TABLE stored(key TEXT PRIMARY KEY);
+        ALTER TABLE mark RENAME COLUMN key TO name;
+        ALTER TABLE claim RENAME COLUMN key TO name;
+        ALTER TABLE progress DROP COLUMN added;
+        DROP TABLE task;
+        CREATE TABLE task(key TEXT PRIMARY KEY, ord INTEGER NOT NULL, nice INTEGER NOT NULL, exp TEXT, recipe TEXT,
+                          params TEXT NOT NULL, spec TEXT, added REAL);
+        PRAGMA user_version=14;
+    """)
+
+
 def ok(what, cond, detail=None):
     """One check: print "PASS:what", or "FAIL:what" with detail (when given) and count the failure (run_tests.py counts the PASS: lines)."""
     global fails

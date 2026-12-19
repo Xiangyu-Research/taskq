@@ -222,8 +222,8 @@ def test_slurm_topup_ready():
     ok("Slurm executor: pure CPU tasks submit no jobs; a machine whose jobs gpu entry has no qos submits nothing")
 
 
-def mtask(key, state="claimed", worker=NAME, nice=5, since=1000.0, order=1, inputs=None, **kw):
-    return dict(dict(key=key, state=state, worker=worker, nice=nice, order=order, since=since, note="",
+def mtask(key, state="claimed", assigned=NAME, nice=5, since=1000.0, order=1, inputs=None, **kw):
+    return dict(dict(key=key, state=state, assigned=assigned, nice=nice, order=order, since=since, note="",
                      spec=dict(env="base", plan_id="plan", device="gpu", place=None),
                      skipped_by=[]), **kw)
 
@@ -272,10 +272,28 @@ def test_plan():
 
     for state, worker in (("claimed", "123"), ("free", None)):
         acts, stuck = probe(state, worker)
-        assert ops(acts) == [("beat", K)] and not stuck, (state, acts, stuck)
-    ok("queued and running over there → only beat")
+        assert ops(acts) == [] and not stuck, (state, acts, stuck)
+    ok("queued and running over there → no actions")
+    for status in ("bad", "stopped", "done"):
+        held = dict(rtask(K, status), worker_held=True)
+        for hub in ([], [mtask(K)], [mtask(K, "done")], [mtask(K, "stopped")]):
+            assert not relay.plan(S0(hub), NAME, RS(held), st)[0]
+        observed = relay.site_view(NAME, RS(held), st)[K]
+        assert observed["worker_held"]
+        if status == "done":
+            assert observed["claim_confirmed"] is False
+    unreadable = dict(rtask(K, "bad"), control_error=True)
+    for hub in ([], [mtask(K)], [mtask(K, "done")], [mtask(K, "stopped")]):
+        assert not relay.plan(S0(hub), NAME, RS(unreadable), st)[0]
+    assert relay.site_view(NAME, RS(unreadable), st)[K]["control_error"]
+    for remote in (RS(), RS(rtask(K, "done")), RS(rtask(K, "free"))):
+        assert not relay.plan(S0([mtask(K, "bad", control_error=True)]), NAME, remote, st)[0]
+    assert ops(probe("bad", worker_held=False)[0]) == [("drop", K), ("release", K)]
+    acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(K, "free")), {})
+    assert not acts and f"site:{NAME}:orphan:{K}" in stuck, (acts, stuck)
+    ok("unreadable controls and held terminal copies stay untouched; missing placement cannot trigger a second stage")
     acts, _ = relay.plan(S0([mtask(K, nice=-101)]), NAME, RS(rtask(A, "free")), st)
-    assert ops(acts) == [("beat", K), ("rnice", K)] and [a for a in acts if a["op"] == "rnice"][0]["nice"] == -101, acts
+    assert ops(acts) == [("rnice", K)] and [a for a in acts if a["op"] == "rnice"][0]["nice"] == -101, acts
     acts, _ = relay.plan(S0([mtask(K, nice=-101)]), NAME, RS(rtask(A, "done")), st)
     assert "rnice" not in [a["op"] for a in acts], acts
     calls = []
@@ -302,7 +320,7 @@ def test_plan():
             ([job("stopped")], False, True),
         ]:
             acts, stuck = relay.plan(S0([mtask(K)], history), NAME, remote, st if op != "stage" else {})
-            assert ops(acts) == [("beat", K)] + ([(op, K)] if retry else []), (op, history, acts)
+            assert ops(acts) == ([(op, K)] if retry else []), (op, history, acts)
             assert set(stuck) == ({err} if alert else set()), (history, stuck)
             if alert:
                 msg = stuck[err]["msg"]
@@ -314,7 +332,7 @@ def test_plan():
     for jobs, state in (([sj("failed", started=1300) for _ in range(3)], st),
                         ([sj("failed") for _ in range(3)], dict(st, bundle_since=3000))):
         acts, stuck = relay.plan(S0([mtask(K)], jobs), NAME, RS(dict(rtask(K, "input"), input_since=1500)), state)
-        assert ops(acts) == [("beat", K), ("restage", K)] and not stuck, (acts, stuck)
+        assert ops(acts) == [("restage", K)] and not stuck, (acts, stuck)
     ok("ignore errors before the missing-input marker or the latest bundle switch")
 
     now = time.time()
@@ -327,32 +345,37 @@ def test_plan():
         ("123", dict(beat=now - 3600, task_log_age=30), False),
     ]:
         acts, _ = probe("done", worker, **fields)
-        assert ops(acts) == [("beat", K)] + ([("fetch", K)] if fetch else []), (worker, fields, acts)
-    ok("done marker exists and the worker still claims it (the command is still writing results) → only beat, no fetch")
+        assert ops(acts) == ([("fetch", K)] if fetch else []), (worker, fields, acts)
+    ok("done marker exists and the worker still claims it (the command is still writing results) → wait without a fetch")
     ok("done marker with an expired claim (worker died without releasing) → fetch as usual; old heartbeat but the log is still being written → still claimed")
+    state = dict(keys={NAME: {K: dict(claim_token="current", staged=1000)}})
     for fetch, moves, error in [
         (None, "drop release", False),
         ("done", "drop release", False),
-        ("running", "beat", False),
-        ("failed", "beat", True),
+        ("running", "", False),
+        ("failed", "", True),
     ]:
-        jobs = [fj(fetch)] if fetch else []
-        done = mtask(K, "done", spec=dict(archive=True))
-        acts, stuck = relay.plan(S0([done], jobs), NAME, RS(rtask(A, "done")), st)
+        jobs = [dict(fj(fetch), claim_token="current")] if fetch else []
+        if fetch == "failed":
+            jobs *= len(proto.XFER_WAITS) + 1
+        done = mtask(K, "done", claim_token="current")
+        acts, stuck = relay.plan(S0([done], jobs), NAME, RS(rtask(A, "done")), state)
         assert ops(acts) == [(op, K) for op in moves.split()], (fetch, acts)
         assert set(stuck) == ({f"relayfetch:{K}"} if error else set()), stuck
-    ok("legacy task flags cannot trigger a backup or bypass an active or failed fetch")
+    assert not relay.plan(S0([mtask(K, "done")]), NAME, RS(rtask(A, "done")), st)[0]
+    assert not relay.plan(S0([done]), NAME, RS(rtask(A, "claimed")), state)[0]
+    assert not relay.plan(S0([dict(done, assigned="other")]), NAME, RS(rtask(A, "done")), state)[0]
+    ok("active, failed, or unverifiable fetches protect local and remote results")
 
-    state = dict(keys={NAME: {K: dict(claim_token="current", staged=1000)}})
     t = mtask(K, "done", claim_token="current", spec=dict(ws="/fixture/workspace"))
     failed_fetch = hjob("relay_fetch", K, "failed", ended=time.time() - proto.XFER_WAITS[0] - 5)
     failed_fetch["claim_token"] = "current"
     acts, _ = relay.plan(S0([t], [failed_fetch]), NAME, RS(), state)
-    assert ops(acts) == [("beat", K), ("fetch", K)], acts
+    assert ops(acts) == [("fetch", K)], acts
     failed_fetch["ended"] = time.time()
     with patched(proto, XFER_WAITS=(60, 60)):
         acts, _ = relay.plan(S0([t], [failed_fetch]), NAME, RS(), state)
-    assert ops(acts) == [("beat", K)], acts
+    assert ops(acts) == [], acts
     ok("a done workspace's failed fetch can replay its receipt only after the normal retry delay")
     from contextlib import nullcontext
     local = dict(key=K, out="fixture-data", done=["done"])
@@ -360,7 +383,7 @@ def test_plan():
     consume = iter(({}, {"files": 1, "links": 0, "deleted": []}, {"files": 1, "links": 0, "deleted": [],
                     "receipt": proto.result_receipt("current", NAME, local, [], [], [])}))
     with (patched(RT.ST, load_state=lambda *fields: receipt, update_state=lambda fn, *fields, **kw: fn(receipt)),
-          patched(RT.taskq, claim_info=lambda _: dict(token="current", worker=NAME), Lock=nullcontext),
+          patched(RT.taskq, claim_info=lambda _: dict(token="current", assigned=NAME), Lock=nullcontext),
           patched(RT, saved_definition=lambda *a, **kw: local, pipeline_mounts=lambda _: dict(mounts=[])),
           patched(RT.RM, op=lambda *a, **kw: dict(done=True, items=[], links=[], mounted_dirs=[]),
                   store_op=lambda *a, **kw: next(consume))):
@@ -402,7 +425,7 @@ def test_plan():
     with patched(relay.events, **quiet):
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "failed")), st)
         al = stuck.get(f"site:{NAME}:fail:{K}") or {}
-        assert ops(acts) == [("beat", K)] and al["data"]["cls"] == "error" and f"taskq retry {K}" in al["msg"] and f"taskq move {K} --to" in al["msg"], (acts, stuck)
+        assert ops(acts) == [] and al["data"]["cls"] == "error" and f"taskq retry {K}" in al["msg"] and f"taskq move {K} --to" in al["msg"], (acts, stuck)
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "bad")), st)
         rel = [a for a in acts if a["op"] == "release"]
         assert ops(acts) == [("drop", K), ("release", K)] and not rel[0].get("skip") and not rel[0].get("failed") and not stuck, (acts, stuck)
@@ -426,18 +449,18 @@ def test_plan():
     remote = failed_at(first + 60)
     with patched(relay.events, **quiet):
         acts, _ = relay.plan(S0([hub]), NAME, RS(remote), mounted)
-        assert nf(acts) == [("beat", K), ("fetch", K)], acts
+        assert nf(acts) == [("fetch", K)], acts
         sync = acts[-1]["partial"]
         job = dict(fj("running"), placement=sync, claim_token="leased")
         acts, _ = relay.plan(S0([hub], [job]), NAME, RS(remote), mounted)
-        assert nf(acts) == [("beat", K)], acts
+        assert nf(acts) == [], acts
         rec["synced_failure"] = sync
         acts, _ = relay.plan(S0([hub]), NAME, RS(remote), mounted)
-        assert nf(acts) == [("beat", K), ("forget", K)], acts
+        assert nf(acts) == [("forget", K)], acts
         acts, _ = relay.plan(S0([hub], [dict(job, state="done")]), NAME, RS(rtask(K, "done")), mounted)
-        assert nf(acts) == [("beat", K), ("fetch", K)] and not acts[-1].get("partial"), acts
+        assert nf(acts) == [("fetch", K)] and not acts[-1].get("partial"), acts
         acts, _ = relay.plan(S0([dict(hub, state="stopped")]), NAME, RS(rtask(K, "stopped")), mounted)
-        assert nf(acts) == [("beat", K), ("fetch", K)] and acts[-1]["partial"], acts
+        assert nf(acts) == [("fetch", K)] and acts[-1]["partial"], acts
     ok("failed or stopped mounted tasks sync before release or retry; a partial receipt never completes a step")
     with patched(relay.events, **quiet):
         for task, retry, error in (
@@ -447,17 +470,17 @@ def test_plan():
             (failed_at(first + 60, (), why="killed by SIGTERM (exit code 143)"), ("(killed)",), None),
         ):
             acts, stuck = probe("failed", fail_tail=task["fail_tail"])
-            assert nf(acts) == [("beat", K)] + ([("forget", K)] if retry else []), (task, acts)
+            assert nf(acts) == ([("forget", K)] if retry else []), (task, acts)
             assert (stuck[f"site:{NAME}:fail:{K}"]["data"]["cls"] == error if error else not stuck), stuck
             assert all(msg in acts[-1]["why"] for msg in retry), acts
     with patched(relay.events, retries=lambda k, site, now=None, **kwargs: [time.time() - 600], failures=lambda site, since: {}):
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(10 * 3600)), st)
-    assert nf(acts) == [("beat", K)] and not stuck, (acts, stuck)
+    assert nf(acts) == [] and not stuck, (acts, stuck)
     t3 = [time.time() - 9 * 3600, time.time() - 6 * 3600, time.time() - 3 * 3600]
     with patched(relay.events, retries=lambda k, site, now=None, **kwargs: t3, failures=lambda site, since: {}):
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60)), st)
     al = stuck.get(f"site:{NAME}:fail:{K}") or {}
-    assert nf(acts) == [("beat", K)] and "after 3 automatic retries" in al.get("msg", "") and al["data"]["cls"] == "oom" \
+    assert nf(acts) == [] and "after 3 automatic retries" in al.get("msg", "") and al["data"]["cls"] == "oom" \
         and f"taskq retry {K}" in al["msg"], (acts, stuck)
     sent, logged, dropped = [], [], []
     fg = [dict(op="forget", key=K, why="w")]
@@ -482,21 +505,21 @@ def test_plan():
     def clear(site, ago):
         events.add("taskq", f"taskq retry {K9}", kind=proto.EV_RETRY_CLEAR, key=K9, site=site, t=time.time() - ago)
     acts, stuck = plan9(600, oom)
-    assert ops(acts) == [("beat", K9), ("failtail", K9)] and not stuck, (acts, stuck)
+    assert ops(acts) == [("failtail", K9)] and not stuck, (acts, stuck)
     clear("site-res", 300)
     acts, stuck = plan9(600, oom)
-    assert ops(acts) == [("beat", K9), ("failtail", K9)] and not stuck, (acts, stuck)
+    assert ops(acts) == [("failtail", K9)] and not stuck, (acts, stuck)
     clear(None, 300)
     acts, stuck = plan9(600, oom)
     fg = [a for a in acts if a["op"] == "forget"]
-    assert ops(acts) == [("beat", K9), ("forget", K9)] and fg[0]["asked"] and fg[0]["why"] == "taskq retry" and not stuck, (acts, stuck)
+    assert ops(acts) == [("forget", K9)] and fg[0]["asked"] and fg[0]["why"] == "taskq retry" and not stuck, (acts, stuck)
     acts, stuck = plan9(600, err)
-    assert ops(acts) == [("beat", K9), ("forget", K9)] and not stuck, (acts, stuck)
+    assert ops(acts) == [("forget", K9)] and not stuck, (acts, stuck)
     acts, stuck = plan9(60, err)
-    assert ops(acts) == [("beat", K9), ("failtail", K9)] and f"site:{NAME}:fail:{K9}" in stuck, (acts, stuck)
+    assert ops(acts) == [("failtail", K9)] and f"site:{NAME}:fail:{K9}" in stuck, (acts, stuck)
     clear(NAME, 30)
     acts, stuck = plan9(60, err)
-    assert ops(acts) == [("beat", K9), ("forget", K9)] and not stuck, (acts, stuck)
+    assert ops(acts) == [("forget", K9)] and not stuck, (acts, stuck)
     sent = []
     with patched(relay.RM, rtq=lambda n, args, **kw: sent.append(args) or (0, "")):
         msgs = relay.execute(NAME, fg, S0([]))
@@ -515,13 +538,13 @@ def test_plan():
     with patched(relay.events, **quiet):
         acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
         ft = [a for a in acts if a["op"] == "failtail"]
-        assert ops(acts) == [("beat", K), ("failtail", K), ("forget", K)] and ft[0]["tail"]["machine"] == NAME and ft[0]["tail"]["lines"] == tail["lines"], acts
+        assert ops(acts) == [("failtail", K), ("forget", K)] and ft[0]["tail"]["machine"] == NAME and ft[0]["tail"]["lines"] == tail["lines"], acts
         acts, _ = relay.plan(S0([dict(mtask(K), fail_tail=dict(tail, machine=NAME))]), NAME, RS(rf), st)
         assert "failtail" not in [a["op"] for a in acts], acts
     with patched(relay.events, retries=lambda k, site, now=None, **kwargs: [time.time() - 3600 * 9] * 3, failures=lambda site, since: {}):
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
     al = stuck[f"site:{NAME}:fail:{K}"]
-    assert ops(acts) == [("beat", K), ("failtail", K)] and why in al["msg"] and f"taskq show {K}" in al["msg"] and al["data"]["why"] == why, (acts, al)
+    assert ops(acts) == [("failtail", K)] and why in al["msg"] and f"taskq show {K}" in al["msg"] and al["data"]["why"] == why, (acts, al)
     import plain
     assert f"({why})" in plain.problem(f"site:{NAME}:fail:{K}", al), plain.problem(f"site:{NAME}:fail:{K}", al)
     wrote, logged = [], []
@@ -621,11 +644,11 @@ def test_plan():
     ok("failing to queue staging or fetch on the hub → alert relayadd (retried next pass) and keep running later actions")
 
     for hub, remote, expected in [
-        (mtask(K, "stopped"), rtask(A, "claimed", "123"), ["beat", "rstop"]),
-        (mtask(K, "stopped"), rtask(A, "stopped", "123"), ["beat"]),
+        (mtask(K, "stopped"), rtask(A, "claimed", "123"), ["rstop"]),
+        (mtask(K, "stopped"), dict(rtask(A, "stopped", "123"), worker_held=True), []),
         (mtask(K, "stopped"), rtask(A, "stopped"), ["release"]),
         (mtask(K, "stopped", None), rtask(A, "stopped"), []),
-        (mtask(K), rtask(A, "stopped"), ["beat", "rresume"]),
+        (mtask(K), rtask(A, "stopped"), ["rresume"]),
         (mtask(K, "free", None), rtask(A, "free"), ["rstop"]),
         (mtask(K, "done", None), rtask(A, "stopped"), ["drop"]),
         (mtask(K, "free", None), rtask(A, "stopped"), ["drop"]),
@@ -635,9 +658,9 @@ def test_plan():
     ok("stop and resume reconcile claimed, unassigned, running and already stopped tasks")
     for state in (None, "running", "done", "failed", "stopped", "lost"):
         acts, stuck = relay.plan(S0([mtask(K, "stopped")], [sj(state)] if state else []), NAME, RS(), {})
-        assert ops(acts) == [("beat" if state == "running" else "release", K)] and not stuck, (state, acts, stuck)
+        assert ops(acts) == ([] if state == "running" else [("release", K)]) and not stuck, (state, acts, stuck)
     acts, _ = relay.plan(S0([mtask(K, "stopped")], [sj("running")]), NAME, RS(rtask(A, "free")), st)
-    assert ops(acts) == [("beat", K), ("rstop", K)], acts
+    assert ops(acts) == [("rstop", K)], acts
     ok("a stopped staging claim survives until staging ends and any remote copy is stopped")
 
     stopped = S0([mtask(K, "stopped", claim_token="cancelled")])
@@ -649,7 +672,7 @@ def test_plan():
     active, _ = relay.plan(S0([], [dict(sj("running"), claim_token="cancelled")]), NAME, RS(), pending)
     assert not active
     acts, _ = relay.plan(stopped, NAME, RS(), pending)
-    assert [a["op"] for a in acts] == ["beat", "abandon", "release"], acts
+    assert [a["op"] for a in acts] == ["abandon", "release"], acts
     with patched(ST, update_state=lambda fn, *args: fn(pending), load_state=lambda *args: pending), patched(RM, op=lambda *a: {}):
         # Even a done task must keep exclusive ownership of output paths until its store fetch retires the record.
         assert not ST.droppable(ST.keys_of(pending, NAME), "other", [rec["private"] + "/child"])
@@ -662,7 +685,7 @@ def test_plan():
         assert not ST.keys_of(pending, NAME) and rec["shared"][0] in ST.cold_of(pending, NAME)
     ok("only the cancelled unqueued generation is retired; tracked outputs stay protected until then")
 
-    acts, _ = relay.plan(S0([mtask(K, "free", worker=None)]), NAME, RS(rtask(A, "stopped"), tasks={A: dict(final=False, resumable=True)}), st)
+    acts, _ = relay.plan(S0([mtask(K, "free", assigned=None)]), NAME, RS(rtask(A, "stopped"), tasks={A: dict(final=False, resumable=True)}), st)
     assert ops(acts) == [], acts
     acts, stuck = relay.plan(S0([]), NAME, RS(rtask("D999_zz/tr/0", "free")), st)
     assert ops(acts) == [] and list(stuck) == [f"site:{NAME}:orphan:D999_zz/tr/0"], stuck
@@ -683,7 +706,7 @@ def test_plan():
 
     sst = dict(keys={NAME: {K: dict(st["keys"][NAME][K], staged=1500.0)}})
     placed_id = ST.placement_id(NAME, K, sst["keys"][NAME][K])
-    for mt in ([mtask(K, "claimed", "other")], [mtask(K, "free", worker=None)], [mtask(K, "stopped", worker=None)], []):
+    for mt in ([mtask(K, "claimed", "other")], [mtask(K, "free", assigned=None)], [mtask(K, "stopped", assigned=None)], []):
         for jobs, expected in [
             ([], [("fetch", K)]),
             ([dict(fj("running", id=9), placement=placed_id)], []),
@@ -717,10 +740,10 @@ def test_plan():
        "a worker still holding it is left to finish writing")
 
     acts, stuck = relay.plan(S0([mtask(K)]), NAME, None, dict(st, last_ok={NAME: time.time() - 3 * 3600}))
-    assert ops(acts) == [("beat", K)] and f"site:{NAME}:down" in stuck, stuck
+    assert ops(acts) == [] and f"site:{NAME}:down" in stuck, stuck
     acts, stuck = relay.plan(S0([mtask(K)]), NAME, None, dict(st, last_ok={NAME: time.time() - 600}))
-    assert ops(acts) == [("beat", K)] and not stuck
-    ok("unreachable: only renew hub claims; alert after 2 hours")
+    assert ops(acts) == [] and not stuck
+    ok("unreachable: keep hub assignments; alert after 2 hours")
     for rc, diagnostic, cause in [(1, "ModuleNotFoundError: private detail", "ModuleNotFoundError"),
                                   (255, "private detail", "transport"), (124, "private detail", "timed out"),
                                   (0, "private detail", "invalid executor reply")]:
@@ -757,8 +780,8 @@ def test_assign():
         out, _ = relay.assign(S0(cands), {NAME: ctx}, placed=stopped)
         assert ops(out[NAME]) == [("take", K3)] and K2 in stopped["waits"], (out, stopped)
         ok("a window drain rules out a site even before it is persisted; pending cleanup holds that key back")
-        for state in ("claimed", "busy", "done"):
-            old_remote = dict(rtask(K2, state, "worker"), beat=time.time())
+        for state in ("claimed", "busy", "done", "stopped", "bad"):
+            old_remote = dict(rtask(K2, state, "worker"), beat=time.time()) if state != "bad" else dict(rtask(K2, state), control_error=True)
             out, _, _ = run(cands, {NAME: (RS(old_remote), keymap(K2)), "site-slurm": (RS(), {})})
             assert [op for acts in out.values() for op in acts] == [("take", K3)], (state, out)
         other = {"site-slurm": dict(rs=RS(), st={}), NAME: dict(rs=RS(rtask(K2, "done")), st={})}
@@ -940,19 +963,21 @@ def test_drop_refused():
     queue; a task dropped last time without its results is cleaned as usual."""
     K = "D1_x/tr/0"
     seen, central = [], []
+    snapshot = S0([mtask(K, claim_token="current")])
     acts = [dict(op="drop", key=K), dict(op="release", key=K, why="test")]
     rop = lambda name, what, data=None, **kw: (seen.append((what, data)), 1)[1]  # noqa: E731
-    with patched(RM, op=rop), patched(relay.taskq, run=lambda args, timeout=300: (central.append(args), (0, "", ""))[1]):
+    with (patched(RM, op=rop), patched(relay.taskq, run=lambda args, timeout=300: (central.append(args), (0, "", ""))[1],
+                                      claim_info=lambda k: dict(assigned=NAME, token="current"))):
         try:
             for r in [(relay.taskq.REFUSED, f"not dropping: {K}: claimed, someone is working on it"), (1, f"not in the queue: {K}"), (1, "Traceback"), None]:
                 seen.clear()
                 central.clear()
                 with patched(RM, rtq=lambda name, cmd, r=r: r):
-                    msgs = relay.execute(NAME, acts, S0([]))
+                    msgs = relay.execute(NAME, acts, snapshot)
                 assert not seen, (r, seen)
                 assert not central, (r, central, msgs)
             with patched(RM, rtq=lambda name, cmd: (relay.taskq.GONE, "")):
-                msgs = relay.execute(NAME, acts, S0([]))
+                msgs = relay.execute(NAME, acts, snapshot)
             assert seen and central, (seen, central, msgs)
             central.clear()
             ST.update_state(lambda st: st.setdefault("keys", {}).setdefault(NAME, {}).__setitem__(K, record(K)))
@@ -960,7 +985,7 @@ def test_drop_refused():
             def broken(name, what, data=None, **kw):
                 raise RuntimeError("ssh down")
             with patched(RM, rtq=lambda name, cmd: (0, ""), op=broken):
-                msgs = relay.execute(NAME, acts, S0([]))
+                msgs = relay.execute(NAME, acts, snapshot)
             assert central and any("will retry next pass" in m for m in msgs), (central, msgs)
             st = ST.load_state()
             assert st["keys"][NAME][K].get("dropped"), st
@@ -995,7 +1020,7 @@ def test_drop_after_lost_receipt():
         assert RT.drop_remote(NAME, key) and not touch
     assert stored["keys"][NAME][key]["drop_pending"] == token
     acts, _ = relay.plan(snapshot, NAME, RS(), stored)
-    assert ops(acts) == [("beat", key), ("drop", key), ("release", key)], acts
+    assert ops(acts) == [("drop", key), ("release", key)], acts
     changed = S0([mtask(key, claim_token="successor")])
     later, _ = relay.plan(changed, NAME, RS(), stored)
     assert not any(a["op"] in ("drop", "release") for a in later), later
@@ -1013,13 +1038,15 @@ def test_pending_placement_not_resumed():
     snap = S0([mtask(key, claim_token="new")])
     rs = RS(rtask(key, "stopped"))
     acts, _ = relay.plan(snap, NAME, rs, state)
-    assert ops(acts) == [("beat", key), ("stage", key)], acts
+    assert ops(acts) == [("stage", key)], acts
     old.update(claim_token="new", accepted=False)
+    assert "claim_token" not in relay.site_view(NAME, rs, state)[key]
     acts, _ = relay.plan(snap, NAME, rs, state)
-    assert ops(acts) == [("beat", key), ("stage", key)], acts
+    assert ops(acts) == [("stage", key)], acts
     old.update(accepted=True)
+    assert relay.site_view(NAME, rs, state)[key]["claim_token"] == "new"
     acts, _ = relay.plan(snap, NAME, rs, state)
-    assert ops(acts) == [("beat", key), ("rresume", key)], acts
+    assert ops(acts) == [("rresume", key)], acts
     old.update(staged=1001)
     calls = []
     with patched(ST, load_state=lambda *args: state), patched(RM, rtq=lambda *_: calls.append(True)):
@@ -1030,13 +1057,13 @@ def test_pending_placement_not_resumed():
 
 def test_plan_task_error():
     """One task raising while planning (a plugin, a bad record) only affects that task: its actions are rolled back, it keeps
-    its claim (beat) and gets its own alert; the other tasks are planned as usual."""
+    its claim and gets its own alert; the other tasks are planned as usual."""
     K, K2 = "D1_x/tr/0", "D2_y/tr/0"
     damaged = hjob("relay_stage", K, "running", started=None)
     acts, stuck = relay.plan(S0([mtask(K), mtask(K2)], [damaged]), NAME, RS(), {})
-    assert ops(acts) == [("beat", K), ("beat", K2), ("stage", K2)], acts
+    assert ops(acts) == [("stage", K2)], acts
     assert "TypeError" in stuck[proto.alert_id("site", NAME, "error", K)]["msg"], stuck
-    ok("plan: a task raising keeps its claim (beat only) with its own alert site:<machine>:error:<key>; the others are planned as usual")
+    ok("plan: a task raising keeps its claim with its own alert site:<machine>:error:<key>; the others are planned as usual")
 
 
 def test_hub_jobs():
@@ -1056,11 +1083,11 @@ def test_hub_jobs():
     j1 = ended(relay.refill.add("relay_fetch", K, "echo pulled; exit 1", NAME, f"fetch of {K}"))
     assert j1["state"] == "failed" and j1["rc"] == 1 and (j1["step"], j1["key"], j1["to"]) == ("relay_fetch", K, NAME), j1
     acts, stuck = relay.plan(s(), NAME, rs, st)
-    assert ops(acts) == [("beat", K), ("fetch", K)] and not stuck, (acts, stuck)
+    assert ops(acts) == [("fetch", K)] and not stuck, (acts, stuck)
     j2 = relay.refill.add("relay_fetch", K, "sleep 30", NAME, f"fetch of {K}")
     try:
         acts, stuck = relay.plan(s(), NAME, rs, st)
-        assert ops(acts) == [("beat", K)] and not stuck, (acts, stuck)
+        assert ops(acts) == [] and not stuck, (acts, stuck)
         msgs = relay.execute(NAME, [dict(op="fetch", key=K)], S0([mtask(K)]))
         assert "it was running already" in msgs[0], msgs
     finally:
@@ -1075,12 +1102,12 @@ def test_hub_jobs():
         time.sleep(0.05)
     assert J.get(d, j2)["state"] == "lost", J.get(d, j2)
     acts, stuck = relay.plan(s(), NAME, rs, st)
-    assert ops(acts) == [("beat", K), ("fetch", K)] and not stuck, (acts, stuck)
+    assert ops(acts) == [("fetch", K)] and not stuck, (acts, stuck)
     j3 = relay.refill.add("relay_fetch", K, "sleep 30", NAME, f"fetch of {K}")
     assert J.stop(d, j3)
     assert ended(j3)["state"] == "stopped", J.get(d, j3)
     acts, stuck = relay.plan(s(), NAME, rs, st)
-    assert ops(acts) == [("beat", K)] and "stopped by hand" in stuck[f"relayfetch:{K}"]["msg"], (acts, stuck)
+    assert ops(acts) == [] and "stopped by hand" in stuck[f"relayfetch:{K}"]["msg"], (acts, stuck)
     ok("real hub jobs: a failed fetch → start again; running → wait, starting it again says it was running already; "
        "lost (killed with its wrapper) → left out, start again; stopped by hand → alert, no retry")
 
@@ -1145,7 +1172,7 @@ def test_refused():
     acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(bundle="b1"), dict(refused=rf))
     assert ops(acts) == [("release", K)], acts
     acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(bundle="b2"), st)
-    assert ops(acts) == [("beat", K), ("stage", K)], acts
+    assert ops(acts) == [("stage", K)], acts
     ok("plan: refused by the bundle it runs now → drop what was staged and release with no failure; it runs another bundle now → stage again")
 
     site = relay.site_for(NAME, RS(bundle="b1"), st, dict(tasks=[]))
@@ -1173,7 +1200,7 @@ def test_refusal_bundle_evidence():
         return proto.EXIT["spec_refused"], f"@@BUNDLE {old}\n", "unsupported shape"
 
     with patched(RM, rsh=rejected):
-        rc, err, actual = RM.rtq(NAME, "add --spec-stdin", identify_bundle=True)
+        rc, err, actual = RM.rtq(NAME, "add --frozen-stdin", identify_bundle=True)
     assert rc == proto.EXIT["spec_refused"] and err == "unsupported shape" and actual == old and "pwd -P" in seen[0]
     with patched(RM, current_bundle=lambda _: active), patched(ST, update_state=lambda fn, *fields: fn(state)):
         RT.refuse(NAME, key, err, say=lambda _: None, bundle=actual)
@@ -1184,6 +1211,11 @@ def test_refusal_bundle_evidence():
         RT.refuse(NAME, key, err, say=lambda _: None, bundle=actual)
     assert state["refused"][NAME][key]["bundle"] == old and "fixture/current" in state["refused"][NAME]
     ok("a refusal is attributed to the physical bundle that produced it, without poisoning new-bundle eligibility")
+    for error in (RT.RelayError("staging busy"), RuntimeError("cannot verify")):
+        err = io.StringIO()
+        with patch.object(RT, "resend", side_effect=error), contextlib.redirect_stderr(err):
+            assert relay.main(["resend", NAME]) == 1 and str(error) in err.getvalue()
+    ok("resend reports staging conflicts and verification errors without a traceback")
 
 
 def test_claim_round():
@@ -1195,14 +1227,17 @@ def test_claim_round():
     for to, token in [(NAME, "old"), ("other", "new"), (NAME, None)]:
         old = dict(hjob("relay_fetch", key, "done"), to=to, claim_token=token)
         acts, stuck = relay.plan(S0([row], [old]), NAME, rs, st)
-        assert ops(acts) == [("beat", key), ("fetch", key)] and not stuck, (acts, stuck)
+        assert ops(acts) == [("fetch", key)] and not stuck, (acts, stuck)
     rs["taskq"]["tasks"][0].update(worker="worker", beat=time.time())
     assert relay.site_view(NAME, rs, st)[key]["state"] == "claimed"
-    assert ops(relay.plan(S0([row]), NAME, rs, st)[0]) == [("beat", key)]
+    assert ops(relay.plan(S0([row]), NAME, rs, st)[0]) == []
+    rs["taskq"]["tasks"][0].update(worker_held=False)
     st["keys"][NAME][key]["claim_token"] = "old"
     acts, stuck = relay.plan(S0([row]), NAME, rs, st)
-    assert ops(acts) == [("beat", key)] and proto.alert_id("site", NAME, "orphan", key) in stuck
-    sent, ci = [], dict(worker=NAME, token="old")
+    assert ops(acts) == [] and proto.alert_id("site", NAME, "orphan", key) in stuck
+    acts, stuck = relay.plan(S0([dict(row, state="done")]), NAME, RS(), st)
+    assert not acts and proto.alert_id("site", NAME, "orphan", key) in stuck
+    sent, ci = [], dict(assigned=NAME, token="old")
     with patched(relay.taskq, claim_info=lambda k: ci), patched(RT, drop_remote=lambda *a, **kw: sent.append("drop")):
         acts = [dict(op="drop", key=key), dict(op="release", key=key, why="done")]
         msgs = relay.execute(NAME, acts, S0([row]))
@@ -1225,31 +1260,27 @@ def test_claim_round():
     ok("claim tokens fence transfer history, execution, and a fetch whose claim changed during listing")
 
 
-def test_beat_lost():
-    """The hub claim is no longer its (beat --strict exit 13): leave these keys alone this pass (no stage, fetch, drop or
-    release); everything else proceeds."""
-    K, K2 = "D1_x/tr/0", "D1_x/tr/1"
+def test_claim_lost():
+    keys = ("D1_x/tr/0", "D1_x/tr/1")
+    snapshot = S0([mtask(k, claim_token="held") for k in keys])
     calls, removed = [], []
+    acts = [dict(op=op, key=k, why="done") for k in keys for op in ("drop", "release")]
 
-    def central(args, timeout=300):
-        calls.append(list(args) if not isinstance(args, str) else args.split())
-        if calls[-1][0] == "beat":
-            return relay.taskq.LOST, K + "\n", ""
-        return 0, "", ""
-    acts = [dict(op="beat", key=K), dict(op="beat", key=K2), dict(op="drop", key=K), dict(op="release", key=K, why="x"),
-            dict(op="drop", key=K2), dict(op="release", key=K2, why="x")]
-    with patched(relay.taskq, run=central), patched(RT, drop_remote=lambda name, k, gone=False: removed.append(k)):
-        msgs = relay.execute(NAME, acts, S0([]))
-    assert calls[0][:2] == ["beat", "--strict"] and set(calls[0][-2:]) == {K, K2}, calls
-    assert removed == [K2] and [c for c in calls if c[0] == "release"] == [["release", "--worker", NAME, "--", K2]], (removed, calls)
-    assert any("no longer holds the claim" in m and K in m for m in msgs), msgs
-    ok("relay renews with beat --strict: keys whose claim it no longer holds are left alone this pass; others proceed")
+    def claim(key):
+        return dict(assigned=NAME, token="held" if key == keys[1] else "successor")
+
+    with patched(relay.taskq, claim_info=claim, run=lambda args: calls.append(args) or (0, "", "")), \
+            patched(RT, drop_remote=lambda name, k, gone=False: removed.append(k)):
+        msgs = relay.execute(NAME, acts, snapshot)
+    assert removed == [keys[1]] and calls == [f"release --worker {NAME} --token held -- {keys[1]}"], (removed, calls)
+    assert any("no longer holds" in m and keys[0] in m for m in msgs), msgs
+    ok("relay fences each action with its claim token and skips a changed assignment")
 
 
 def test_fresh_site():
     """First time on a new machine: reachable but no bundle in the root (status fails) → deploy first, then read status; when
     deploying fails, treat it as unreachable this pass. With an old bundle, a failed switch (push error, timeout or build
-    error) also counts as unreachable: only beat."""
+    error) also counts as unreachable: no actions."""
     W = "site-res"
     s = {"ok": {M.hub(): True}, "taskq": {Q: {"tasks": []}}}
     # cur: remote code/current when status cannot be read ("" = none; "b0" = old bundle cannot run the new status script; "b1" = already new; None = unreachable)
@@ -1311,7 +1342,7 @@ def test_status_after_cleanup():
               patched(ST, update_state=lambda fn, *fields: None, load_state=lambda *fields: {})):
             context = relay.prepare(snapshot, NAME, False)
         if after is None:
-            assert context["rs"] is None and not published and ops(context["acts"]) == [("beat", key)], context
+            assert context["rs"] is None and not published and ops(context["acts"]) == [], context
         else:
             assert context["rs"] is fresh and published == [fresh], context
     ok("cleanup: lost fresh status leaves historical status alone and allows only safe lease renewal")
@@ -1319,7 +1350,7 @@ def test_status_after_cleanup():
 
 def test_observe_after_probe_error():
     first, second = "site-res", "site-slurm"
-    snapshot = S0([mtask("fixture/first", worker=first), mtask("fixture/second", worker=second)])
+    snapshot = S0([mtask("fixture/first", assigned=first), mtask("fixture/second", assigned=second)])
     seen, published = [], []
     for failure in (subprocess.TimeoutExpired("fixture", 30), OSError("fixture unavailable")):
         seen.clear()
@@ -1520,12 +1551,12 @@ def test_stranded():
         assert stuck[sid]["msg"].startswith(f"{K} is half-done on") and "has no cpu worker. Start it over elsewhere (taskq move" in stuck[sid]["msg"] \
             and "drain" not in stuck[sid]["msg"], stuck
         R2 = "site-res"
-        large = dict(cpu, worker=R2, spec=dict(cpu["spec"], res=dict(cpus=10)))
+        large = dict(cpu, assigned=R2, spec=dict(cpu["spec"], res=dict(cpus=10)))
         back, _ = run([large], name=R2)
         assert "cpus needs 10 CPUs, only 8" in back[R2][1][2], back
         assert not relay.topup(R2, dict(jobs=[], taskq=dict(tasks=[dict(large, state="free")])))[0]
         ok("stranded: a staged task too large for every worker is handed back without restarting idle workers")
-        res = mtask(K, worker=R2, since=now - W - 2 * H)
+        res = mtask(K, assigned=R2, since=now - W - 2 * H)
         drain(f"{R2}/gpu1", W + H)
         assert run([res], name=R2) == ({}, {})
         drain(f"{R2}/gpu0", W + H)
@@ -1558,16 +1589,16 @@ def test_stranded():
 
 def test_nobody():
     """Tasks in the hub queue assigned to a name that is not an executor (left after a rename or removal): feed:nobody with the
-    release command, from run_all even when nothing else runs."""
+    recovery advice, from run_all even when nothing else runs."""
     ct = lambda key, state, w: dict(key=key, state=state, assigned=w)  # noqa: E731
     q_ = dict(tasks=[ct("a/x/0", "claimed", "gone-host"), ct("a/x/1", "claimed", "site-res"), ct("a/x/3", "done", "old")])
     nb = relay.nobody(q_)
-    assert list(nb) == ["feed:nobody:gone-host"] and "release --worker gone-host" in nb["feed:nobody:gone-host"]["msg"] \
+    assert list(nb) == ["feed:nobody:gone-host"] and "restore gone-host" in nb["feed:nobody:gone-host"]["msg"] \
         and "a/x/0" in nb["feed:nobody:gone-host"]["msg"] and nb["feed:nobody:gone-host"]["data"] == dict(worker="gone-host", n=1, keys=["a/x/0"]), nb
     assert relay.nobody(None) == {}
     _, stuck = relay.run_all({"ok": {}, "taskq": {M.hub(): q_}}, dry=True)
     assert list(stuck) == ["feed:nobody:gone-host"], stuck
-    ok("assigned to a name that is not an executor: feed:nobody with worker, n, keys and the release command; executors and done tasks not reported")
+    ok("assigned to a name that is not an executor: feed:nobody with worker, n, keys and recovery advice; executors and done tasks not reported")
 
 
 def test_held_by():
@@ -1659,7 +1690,8 @@ def test_e2e():
     HDB.set_meta(HDB.connect(create=True), ws.plan_key(str(work)), plan)
     sp = plan["steps"][0]
     RT.lookup = lambda k: sp
-    relay.taskq.ST().claim_new(sp["key"], dict(worker=NAME))
+    token = "e2e-claim"
+    relay.taskq.ST().claim_new(sp["key"], dict(assigned=NAME, token=token))
     bid, path = relay_bundle.build(None, os.path.join(T, "bundles"))
 
     def lacks():
@@ -1743,24 +1775,33 @@ def test_e2e():
         real_store(what, dict(data, files=half), **kw)
         return []
     with patched(RM, store_op=short), raises_regex(RT.RelayError, "missing after transfer"):
-        RT.stage(NAME, sp["key"], nice=5, say=lambda m: None)
+        RT.stage(NAME, sp["key"], nice=5, say=lambda m: None, token=token)
     assert sent and relay.remote_status(NAME)["taskq"]["tasks"] == [] and sp["key"] not in ST.keys_of(ST.load_state(), NAME), sent
     assert sp["out"] in ST.cold_of(ST.load_state(), NAME)
-    assert RT.stage(NAME, sp["key"], nice=5) == sp["key"]
+    assert RT.stage(NAME, sp["key"], nice=5, token=token) == sp["key"]
     row = ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]]
     assert row["inventory"] == RT.inventory_id(real_store("export", dict(spec=sp)))
     assert row["private_bytes"] > 0 and row["accepted"]
-    sent_specs = []
-    def resend(name, cmd, input):
-        sent_specs.extend(json.loads(input))
-        return 0, "spec replaced: " + sp["key"]
-    with patched(RM, rtq=resend):
-        RT.resend(NAME)
-        assert sent_specs == [RT.S.sendable(RT.saved_definition(sp["key"], row, worker=True))]
-        assert ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]] == row
+    with patched(RT, lookup=lambda _: dict(sp, cmd="false")), raises_regex(RT.RelayError, "different frozen definition"):
+        RT.stage(NAME, sp["key"], nice=5, token=token)
+    assert ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]] == row
+    ST.update_state(lambda st: ST.keys_of(st, NAME)[sp["key"]].update(accepted=False), "keys")
+    with patch.object(RM, "rtq", side_effect=AssertionError("must not verify a changed inventory or claim")):
         with patched(RM, store_op=lambda *a, **kw: dict(real_store(*a, **kw), dirs=["changed"])):
             RT.resend(NAME)
-        assert len(sent_specs) == 1
+        with patched(relay.taskq, claim_info=lambda _: dict(assigned=NAME, token="other")):
+            RT.resend(NAME)
+    with patched(RM, rtq=lambda *a, **kw: (0, "spec replaced: " + sp["key"])), raises(RT.RelayError):
+        RT.resend(NAME)
+    claims = [dict(assigned=NAME, token=t) for t in (token, "other")]
+    with patch.object(relay.taskq, "claim_info", side_effect=claims), raises_regex(RT.RelayError, "no longer holds"):
+        RT.resend(NAME)
+    assert not ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]]["accepted"]
+    original = Path(RROOT, "queue", "tasks.jsonl").read_bytes()
+    RT.resend(NAME)
+    assert ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]] == row
+    assert Path(RROOT, "queue", "tasks.jsonl").read_bytes() == original
+    ok("resend only repairs a lost acknowledgement for a matching claim, inventory and frozen definition")
     assert not ST.cold_of(ST.load_state(), NAME)
     assert RT.drop_remote(NAME, sp["key"]) is None
     relay.taskq.ST().claim_drop(sp["key"])
@@ -1804,7 +1845,7 @@ command="test -f out/result && mkdir out/empty"
         key = spec["key"]
         RT.lookup = lambda k: spec
         token = f"mount{index}"
-        relay.taskq.ST().claim_new(key, dict(worker=NAME, token=token))
+        relay.taskq.ST().claim_new(key, dict(assigned=NAME, token=token))
         assert RT.stage(NAME, key, nice=5, token=token) == key
         copy = Path(RROOT) / "data" / spec["out"]
         assert (copy / "data").is_symlink()
@@ -1891,7 +1932,7 @@ def test_ws_links():
     k1, k2 = sorted(specs)
     sp1, ws1 = specs[k1], specs[k1]["ws"]
     copy = os.path.join(D, sp1["out"])
-    relay.taskq.ST().claim_new(k1, dict(worker=NAME))
+    relay.taskq.ST().claim_new(k1, dict(assigned=NAME))
     real_op = RM.op
     with patched(RM, op=lambda n, what, *a, **kw: real_op(n, "place_unknown" if what == "place" else what, *a, **kw)):
         with raises_regex((RuntimeError, RT.RelayError), "usage"):
@@ -1908,7 +1949,7 @@ def test_ws_links():
     ok("internal links resolve independently of sort order; only rw baselines are saved")
     time.sleep(0.01)
     write_bytes(os.path.join(shared, "f.txt"), b"F2-new")
-    relay.taskq.ST().claim_new(k2, dict(worker=NAME))
+    relay.taskq.ST().claim_new(k2, dict(assigned=NAME))
     said = []
     assert RT.stage(NAME, k2, nice=5, say=said.append) == k2, said
     assert open(os.path.join(D, specs[k2]["out"], "in/f.txt")).read() == "F2-new"
@@ -1946,7 +1987,7 @@ def test_ws_waits():
     assert [(x["op"], x["key"], x.get("why")) for x in acts] == [("release", ka, why)], acts
     write_bytes(os.path.join(b, proto.WS_DONE, "1"), b"")
     acts, _ = relay.plan(S0([mtask(ka, recipe=proto.WS_RECIPE, spec=frozen)]), NAME, RS(), {})
-    assert ops(acts) == [("beat", ka), ("stage", ka)], acts
+    assert ops(acts) == [("stage", ka)], acts
     ok("workspace waits: a step whose workspace waits for another is not assigned (reason recorded for taskq show), a claimed one not "
        "yet over there is handed back with it; once the other is done it is staged")
 
@@ -2491,7 +2532,10 @@ def test_worker_start_authorization():
     for rs, state in ((mixed, current), (status, old), (RS(rtask(orphan, "free")), current)):
         _, problems = run(rs, state=state)
         assert not starts and next(iter(problems.values()))["msg"].find("authorization") >= 0
-    ok("worker start is withheld for orphaned or replaced placements, even beside normal work")
+    for master in (dict(mt, control_error=True), dict(mt, claim_token=None)):
+        _, problems = run(status, master=master)
+        assert not starts and problems
+    ok("worker start is withheld for orphaned, unreadable or replaced placements, even beside normal work")
     _, problems = run(status, [dict(op="rstop", key=key)], refreshed=status, master=dict(mt, state="stopped"))
     assert not starts and calls == [NAME] and problems
     _, problems = run(status, [dict(op="rstop", key=key)], refreshed=stopped, master=dict(mt, state="stopped"))
@@ -2651,7 +2695,7 @@ if __name__ == "__main__":
     test_drop_refused()
     test_drop_after_lost_receipt()
     test_pending_placement_not_resumed()
-    test_beat_lost()
+    test_claim_lost()
     test_claim_round()
     test_refcount()
     test_fresh_site()

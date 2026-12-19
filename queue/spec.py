@@ -562,15 +562,9 @@ def metrics(s, fd):
 COLLECT_FIELDS = P.COLLECT_FIELDS
 
 
-def all_tasks(queue=()):
-    """Progress readers and status share submitted sources and any other queued tasks."""
-    tasks = {t["key"]: t for t in queue}
-    return [dict(key=k, spec=t.get("spec"), exp=t.get("exp")) for k, t in tasks.items()]
-
-
 def task_specs(queue=()):
     """Specs for collect() on each machine (only the fields it needs, to keep the amount sent over ssh small)."""
-    return [{k: t["spec"].get(k) for k in COLLECT_FIELDS} for t in all_tasks(queue) if t["spec"]]
+    return [{k: t["spec"].get(k) for k in COLLECT_FIELDS} for t in queue if t.get("spec")]
 
 
 COLLECT_READERS = 8  # cap simultaneous storage probes even for very large queues

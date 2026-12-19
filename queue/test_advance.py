@@ -46,16 +46,27 @@ task, = TQ.read_tasks()
 for state in ("claimed", "free", "stopped", "failed"):
     ok(state+" never advances", A.plan(snap([dict(task, state=state)])) == ([], {}))
 touch("work/chain/" + ws.done_rel(1))
-s = snap([dict(task, state=proto.S_DONE)])
-with patch.object(A, "fetching", return_value={task["key"]}):
-    ok("a pending fetch prevents advance", A.plan(s) == ([], {}))
-with patch.object(A, "fetching", side_effect=OSError("offline")):
-    todo, stuck = A.plan(s)
+done = dict(task, state=proto.S_DONE)
+s = snap([done])
+for flag in ("worker_held", "control_error"):
+    ok(f"{flag} overrides a visible marker", A.plan(snap([dict(done, **{flag: True})])) == ([], {}))
+assigned = dict(done, assigned="exec", claim_token="current", since=10)
+fetch = dict(key=task["key"], step="relay_fetch", state="failed", claim_token="current", to="exec", started=11)
+ok("a failed fetch prevents advance", A.plan(snap([assigned], [fetch])) == ([], {}))
+with patch.object(A.ST, "load_state", return_value={"keys": {"exec": {task["key"]: dict(claim_token="current", fetch_status="pending")}}}):
+    ok("an unconfirmed publication survives job pruning", A.plan(snap([assigned])) == ([], {}))
+with patch.object(A.ST, "load_state", side_effect=OSError("offline")):
+    todo, stuck = A.plan(snap([assigned]))
     ok("storage errors block advance and report a problem", not todo and "offline" in str(stuck))
 with patch.object(ws, "next_spec", side_effect=ws.WsError("invalid")):
     todo, stuck = A.plan(s)
     ok("a broken frozen definition produces no task", not todo and "invalid" in str(stuck))
 key = ws.key_of(root, 2)
+orphan = dict(fetch, key=key, state="running")
+ok("a running orphan fetch protects its own key", A.plan(snap([done], [orphan])) == ([], {}))
+with patch.object(A.ST, "load_state", return_value={}) as load:
+    ok("another assignment's fetch cannot block advance", len(A.plan(snap([assigned], [dict(fetch, claim_token="old")]))[0]) == 1)
+    load.assert_called_once_with("keys")
 preview, errors = A.run(s, dry=True)
 ok("preview does not edit the queue", preview == ["would queue "+key] and not errors and len(TQ.read_tasks()) == 1, (preview, errors))
 touch("work/chain/" + proto.WS_FILE, 'invalid')

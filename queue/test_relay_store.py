@@ -7,6 +7,7 @@ lists). Also the store's pull: it takes only the task's own results from the exe
 import os
 import shutil
 import sys
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
@@ -158,6 +159,37 @@ def hub_side():
     G.update_state(lambda st: st["keys"]["m"].pop("t/1"))
 
 
+def publications():
+    import jobs
+    task = dict(key="t/1", state="done", assigned="m", claim_token="current", since=10)
+    fetch = dict(key="t/1", step="relay_fetch", to="m", claim_token="current", started=11, state="failed")
+    rec = dict(claim_token="current", staged=10)
+    placed = dict(keys={"m": {"t/1": rec}})
+    with patch.object(G, "load_state", return_value=placed) as load, patch.object(jobs, "jobs", return_value=[fetch]) as scan:
+        assert not G.pending_publications([dict(task, assigned=None, worker="m"), dict(task, state="claimed")])
+        assert not scan.called and not load.called
+        assert G.pending_publications([task, dict(task, key="t/2")]) == {"t/1"}
+        assert G.pending_publications([task, dict(task, key="t/2")], [dict(fetch, started=None)], placements=placed) == {"t/1"}
+        scan.assert_called_once()
+        load.assert_called_once_with("keys")
+        for changed in (dict(to="elsewhere"), dict(claim_token="previous"), dict(started=9), dict(placement="partial"),
+                        dict(step="relay_stage"), dict(state="lost"), dict(key="t/2")):
+            assert not G.pending_publications([task], [dict(fetch, **changed)]), changed
+        success = dict(fetch, started=12, state="done")
+        assert not G.pending_publications([task], [fetch, success])
+        rec.update(fetch_status="pending")
+        for rows in ([], [success], [dict(fetch, state="lost")]):
+            assert G.pending_publications([task], rows) == {"t/1"}
+        rec.update(fetch_status="confirmed")
+        assert not G.pending_publications([task], [fetch])
+        assert G.pending_publications([dict(task, claim_token=None)], []) == {"t/1"}
+        assert G.pending_publications([task], [dict(fetch, state="running")]) == {"t/1"}
+        rec.update(claim_token="previous")
+        assert G.pending_publications([task], [fetch]) == {"t/1"}
+        scan.assert_called_once()
+    ok("views use the current fetch and receipt, scanning jobs at most once and never reloading a supplied list")
+
+
 def strict_paths():
     import site_ops as SO
     from taskq_api import RelayError
@@ -210,6 +242,7 @@ def main():
         have_place(tmp)
         gc_local(tmp)
         hub_side()
+        publications()
         strict_paths()
         push_local(tmp)
     finally:

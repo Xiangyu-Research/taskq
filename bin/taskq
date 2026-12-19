@@ -265,7 +265,7 @@ SECTIONS = {
             "status": Cmd("that executor's queue, disk, code and jobs",
                           sub("relay")),
             "bundle": Cmd("build, push and switch current", sub("relay")),
-            "resend": Cmd("resend frozen steps to an executor", sub("relay")),
+            "resend": Cmd("verify frozen steps on an executor and recover missing acknowledgements", sub("relay")),
             "env": Cmd("build envs on that machine as one hub job and return (<machine> [<env>...]; none named: every spec env not ready, "
                        "base envs first; --wait: build here; -n: the commands only; <machine> -n: each env's state)",
                        sub("envs_cli")),

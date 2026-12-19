@@ -12,6 +12,7 @@ import re
 import sys
 import time
 from contextlib import closing
+from itertools import groupby
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -413,25 +414,16 @@ def cmd_note(argv):
 
 # ---------------- progress snapshots ----------------
 def snapshot(db, tasks, t=None):
-    """tasks: [dict(key, state, progress, site, data)] -> one row per task whose state, progress, machine or word (data.word,
-    taskstate.py) changed. -> rows written."""
+    """Record each task instance's first observation and changes in state, progress, site or word."""
     t = time.time() if t is None else t
 
-    def word(d):
-        try:
-            return (json.loads(d) or {}).get("word") if isinstance(d, str) else (d or {}).get("word")
-        except (ValueError, AttributeError):
-            return None
-    tasks = list(tasks)
-    keys = json.dumps(list(dict.fromkeys(x["key"] for x in tasks)))
-    last = {k: (s, p, w, word(d)) for k, s, p, w, d in db.execute(
-        "SELECT p.key,p.state,p.progress,p.site,p.data FROM json_each(?) k "
-        "JOIN progress p ON p.rowid=(SELECT rowid FROM progress WHERE key=k.value ORDER BY t DESC LIMIT 1)",
-        (keys,))}
+    latest = """SELECT state,progress,site,CASE WHEN json_valid(data) THEN json_extract(data,'$.word') END
+                FROM progress WHERE key=? AND added IS ? ORDER BY t DESC LIMIT 1"""
     rows = []
     for x in tasks:
-        previous = last.get(x["key"])
-        current = (x.get("state"), x.get("progress"), x.get("site"), word(x.get("data")))
+        identity = x["key"], x.get("added")
+        previous = db.execute(latest, identity).fetchone()
+        current = (x.get("state"), x.get("progress"), x.get("site"), (x.get("data") or {}).get("word"))
         if previous == current:
             continue
         if (previous is not None and previous[1] is not None and previous[2] in x.get("unknown_sources", ())
@@ -440,51 +432,48 @@ def snapshot(db, tasks, t=None):
             # A failed source read cannot remove its previous observation. Do
             # publish proven state changes and stronger independent evidence.
             continue
-        rows.append((t, x["key"], *current[:3], json.dumps(x.get("data"), ensure_ascii=False)))
+        rows.append((t, *identity, *current[:3], json.dumps(x.get("data"), ensure_ascii=False)))
     with D.tx(db):
-        db.executemany("INSERT OR REPLACE INTO progress(t, key, state, progress, site, data) VALUES(?, ?, ?, ?, ?, ?)", rows)
+        db.executemany("INSERT INTO progress(t,key,added,state,progress,site,data) VALUES(?,?,?,?,?,?,?)", rows)
     return len(rows)
 
 
 def transitions(db, since, states):
-    """Tasks that changed into one of states at or after since -> [dict(t, key, state)] oldest first. A task's first record is
+    """Tasks that changed into one of states at or after since -> [dict(t, key, added, state)] oldest first. An instance's first record is
     not a change; from no state (not in the hub queue) is."""
     if db is None:
         return []
     marks = ",".join("?" * len(states))
-    sql = ("SELECT t, key, state FROM (SELECT t, key, state, LAG(state, 1, ?) OVER (PARTITION BY key ORDER BY t) AS prev FROM progress)"
+    sql = ("SELECT t,key,added,state FROM (SELECT t,key,added,state,LAG(state,1,?) OVER (PARTITION BY key,added ORDER BY t) AS prev FROM progress)"
            f" WHERE t>=? AND state IN ({marks}) AND prev IS NOT ? AND (prev IS NULL OR prev NOT IN ({marks})) ORDER BY t")
     first = "\x00first"
-    return [dict(t=t, key=k, state=st) for t, k, st in db.execute(sql, [first, since, *states, first, *states])]
+    return [dict(t=t, key=k, added=a, state=st) for t, k, a, st in db.execute(sql, [first, since, *states, first, *states])]
 
 
 def runs(db, since, moves=None):
-    """Stretches each task spent running or overdue (the progress rows' words, taskstate.py) from since on -> [dict(key, start,
+    """Stretches each task spent running or overdue (the progress rows' words, taskstate.py) from since on -> [dict(key, added, start,
     end, done, cut)] oldest first. end: the next row with another word (None: none yet); done: that word is done or coming back;
     cut: the task's first row from since on already said running, so the stretch began earlier."""
     if db is None:
         return []
-    W = proto.TASK_WORDS
-    on, fin = (W["running"], W["overdue"]), (W["done"], W["back"])
-    out, cur, seen = [], {}, set()
-    previous = {}
-    for t, k, site, w in db.execute("SELECT t, key, site, json_extract(data, '$.word') FROM progress WHERE t>=? ORDER BY key, t", (since,)):
-        if moves is not None and k in previous:
-            at, machine, before = previous[k]
-            if before != w and before in (W["sending"], W["back"]) and w in (*on, W["ready"], W["done"]):
-                moves.append((k, machine or site, before, t - at))
-        if k not in previous or w != previous[k][2]:
-            previous[k] = t, site, w
-        r = cur.get(k)
-        if w in on and r is None:
-            cur[k] = dict(key=k, start=t, end=None, done=False, cut=k not in seen)
-            if moves is not None:
-                cur[k]["site"] = site
-        elif w not in on and r is not None:
-            r.update(end=t, done=w in fin)
-            out.append(cur.pop(k))
-        seen.add(k)
-    return sorted(out + list(cur.values()), key=lambda r: r["start"])
+    on, fin = ("running", "overdue"), ("done", "back")
+    out = []
+    rows = db.execute("SELECT key,added,t,site,json_extract(data,'$.word') FROM progress WHERE t>=? ORDER BY key,added,t", (since,))
+    for (k, added), history in groupby(rows, lambda r: r[:2]):
+        run = previous = None
+        for _, _, t, site, w in history:
+            if previous and previous[2] == w:
+                continue
+            if moves is not None and previous and previous[2] in ("sending", "back") and w in (*on, "ready", "done"):
+                moves.append((k, previous[1] or site, previous[2], t - previous[0], added))
+            if w in on and run is None:
+                run = dict(key=k, added=added, start=t, end=None, done=False, cut=previous is None, site=site)
+                out.append(run)
+            elif w not in on and run:
+                run.update(end=t, done=w in fin)
+                run = None
+            previous = t, site, w
+    return sorted(out, key=lambda r: r["start"])
 
 
 def failed_since(db, since):
@@ -495,25 +484,11 @@ def failed_since(db, since):
     return sorted(rows, key=lambda r: r["t"])
 
 
-# ---------------- results on the store (advance checks every step's done files each pass) ----------------
-def set_stored(db, keys):
-    """Replace the set of task / step keys whose done files are on the store (not being fetched)."""
-    with D.tx(db):
-        before, after = stored(db), set(keys)
-        db.executemany("DELETE FROM stored WHERE key=?", ((k,) for k in before - after))
-        db.executemany("INSERT INTO stored(key) VALUES(?)", ((k,) for k in after - before))
-
-
-def stored(db):
-    """-> set of keys whose results were on the store at the last advance (empty before the first one)."""
-    return {k for (k,) in db.execute("SELECT key FROM stored")} if db is not None else set()
-
-
 def progress_rows(db, key=None, since=None):
     terms = (("key=?", (key,) if key else ()), ("t>=?", (since,) if since is not None else ()))
-    rows = _select(db, "SELECT t, key, state, progress, site, data FROM progress", terms, "t, key")
+    rows = _select(db, "SELECT t, key, state, progress, site, data, added FROM progress", terms, "t, key")
     return [dict(time=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)), t=t, key=k, state=state, progress=p, site=site,
-                 data=json.loads(data) if data else None) for t, k, state, p, site, data in rows]
+                 data=json.loads(data) if data else None, added=added) for t, k, state, p, site, data, added in rows]
 
 
 def cmd_progress(argv):
@@ -535,6 +510,7 @@ def cmd_progress(argv):
     for r in rows:
         p = f"{100 * r['progress']:.0f}%" if r["progress"] is not None else "-"
         w = (r["data"] or {}).get("word") if isinstance(r["data"], dict) else None
+        w = proto.TASK_WORDS.get(w, w)
         print(f"{r['time']}  {r['key']}  {r['state'] or '-'}{f' ({w})' if w else ''}  {p}  {r['site'] or ''}")
     return 0
 

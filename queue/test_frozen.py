@@ -18,10 +18,10 @@ db = store.conn()
 submitted = dict(cmd="a long command", inputs=["first", "second"], step=1, vars=dict(flag=1), log="*.log",
                  res=dict(gpus=1, wait_gpu=1, cpus=3), device="gpu")
 params = dict(submitted, metrics=dict(score=["m", "s"]), device="cpu")
-s = dict(key="f/a", recipe="custom", exp="a", params=params, cmd=params["cmd"], step=None, inputs=list(params["inputs"]),
+s = dict(key="f/a", recipe="ws", exp=None, params=params, cmd=params["cmd"], step=None, inputs=list(params["inputs"]),
          vars=dict(flag=True), log=None, res=dict(params["res"]), device="cpu", names=dict(x=1), out="a", done=["ok"])
 task = dict(key=s["key"], recipe=s["recipe"], exp=s["exp"], order=9, nice=10, params=submitted, spec=s, added=15)
-store.write_tasks([task])
+store.put_tasks([task])
 raw = db.execute("SELECT spec FROM task").fetchone()[0]
 copied, values = json.loads(raw)
 ok("task identity and repeated command live only on the row, supplemental and overridden params are frozen",
@@ -33,13 +33,16 @@ want = dict(task, spec=s)
 ok("explicit null, nested bool, defaults and original GPU parameters survive independently of schema",
    got == want and got["spec"]["vars"]["flag"] is True and got["params"]["vars"]["flag"] == 1
    and s["res"] == submitted["res"])
-store.write_tasks([got])
+with store.tx():
+    store.remove_tasks([got["key"]])
+    store.put_tasks([got])
 ok("repeated writes are stable", db.execute("SELECT spec FROM task").fetchone()[0] == raw)
 with store.status_reads() as rows:
     rows[0]["nice"] = 500
 with patch.object(frozen, "unpack_task", side_effect=AssertionError("unchanged row decoded twice")), store.status_reads() as rows:
     ok("status reuses unchanged definitions with fresh task rows", rows == [want])
 db.execute("BEGIN")
+store.remove_tasks([task["key"]])
 store.put_tasks([dict(task, spec=dict(s, out="new"))])
 with store.status_reads() as rows:
     ok("a new definition is immediately visible", rows[0]["spec"]["out"] == "new")

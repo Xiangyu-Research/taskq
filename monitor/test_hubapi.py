@@ -21,14 +21,10 @@ Q = os.path.join(os.path.dirname(HERE), "queue")
 sys.path.insert(0, os.path.join(Q, "testdata"))
 import fixture  # noqa: E402
 
-fixture.use()
-os.environ.update(TASKQ_QSTORE="db", TASKQ_MACHINE="hub", HOME=fixture.tmpdir())
+D = fixture.use_hub()
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sync"))
 sys.path.insert(0, Q)
 sys.path.insert(0, HERE)
-import db as D  # noqa: E402
-
-D.connect(create=True)
 import events  # noqa: E402
 import hubapi as HA  # noqa: E402
 import proto as P  # noqa: E402
@@ -37,6 +33,7 @@ import taskq  # noqa: E402
 import backup  # noqa: E402
 import summary as SU  # noqa: E402
 import tunnel  # noqa: E402
+from relay_flow import FETCH  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 12, 0)
 
@@ -50,7 +47,7 @@ def ts(dt):
 
 def train(epochs, total=1000, last=NOW, per_10=600):
     tl = [[ts(last - timedelta(seconds=per_10 * i)), epochs - 10 * i] for i in range(10, -1, -1)]
-    return dict(state="claimed", worker="w", runs=[dict(start=tl[0][0], end=ts(last), epochs_done=epochs, total=total, tl=tl)],
+    return dict(state="claimed", claim_token="claim", worker="w", runs=[dict(start=tl[0][0], end=ts(last), epochs_done=epochs, total=total, tl=tl)],
                 final=False, resumable=True, ran=True, debug={}, since=(last - timedelta(hours=3)).timestamp())
 
 
@@ -76,13 +73,14 @@ RUN, LATE, WAIT, HELD, FAIL, FREE, DONE = keys[:7]
 
 
 def q(key, state, assigned=None, nice=0, note=""):
-    return dict(key=key, recipe="toy", state=state, assigned=assigned, nice=nice, note=note, worker=None, host=None)
+    return dict(key=key, added=10, recipe="toy", state=state, assigned=assigned, claim_token="claim" if assigned else None,
+                nice=nice, note=note, worker=None, host=None)
 
 
 queue = dict(enabled=True, tasks=[q(DONE, "done"), q(RUN, "claimed", "site-res", 5, "assigned to site-res"), q(LATE, "claimed", "site-slurm"),
                                   q(WAIT, "claimed", "site-res"), q(HELD, "claimed", "site-slurm"), q(FAIL, "failed", note="failed 10-16 11:00 on site-res"), q(FREE, "free", nice=9)])
 since = (NOW - timedelta(hours=3)).timestamp()
-relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
+relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", claim_token="claim", runs=[])}, squeue=None, held={}),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm", tasks={LATE: train(500, last=NOW - timedelta(hours=10))},
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
                             bundle="b2", held={HELD: dict(bundle="b2", err="the spec is missing fields res", since=since)}),
@@ -92,7 +90,7 @@ probs = [dict(id="site:x", msg="m", plain="something broke", level="normal", kin
          dict(id="site:y", msg="m", plain="the same again", level="normal", kind="site", first="2026-10-16 09:30:00", active=True, notified=None,
               cause="c")]
 d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35:00",
-         changes=[dict(t=0, key=DONE, state="done")], failed=[dict(t=0, key=FAIL, site=None)], stored={keys[20]})
+         changes=[dict(t=since, key=DONE, added=10, state="done")], failed=[dict(t=since, key=FAIL, site=None)])
 s = HA.summary(NOW, d)
 ok("summary: exactly the fields of API_SUMMARY, and plain JSON (no time objects left)", tuple(s) == P.API_SUMMARY and json.loads(json.dumps(s)) == s)
 ok("summary: version, when it was made and the last pass in seconds, the hub, every machine's label, the window",
@@ -130,6 +128,9 @@ ok("steps: most tasks first, counts by word name without zeros that add up to th
    [tuple(x) for x in st] == [P.API_STEP] * len(st) and [x["total"] for x in st] == sorted((x["total"] for x in st), reverse=True)
    and all(sum(x["count"].values()) == x["total"] and 0 not in x["count"].values() and set(x["count"]) <= set(P.TASK_WORDS) for x in st), st)
 ok("done and failed in the window", (s["done"], s["failed"]) == (1, 1))
+old = HA.summary(NOW, dict(d, changes=[dict(t=since, key=DONE, added=9, state="done")]))
+ok("a previous submission counts in the window without supplying the current task's finish time",
+   old["done"] == 1 and not old["recent"] and s["recent"][0]["finished"] == int(since))
 ok("an unreadable hub queue: queue_ok false, the documents are still made",
    HA.summary(NOW, dict(d, queue=None))["queue_ok"] is False and HA.tasks(NOW, dict(d, queue=None))["queue_ok"] is False)
 _ls = taskq.local_status
@@ -155,6 +156,12 @@ ok("rank counts the unfinished tasks of the hub queue in its order; a task not i
    and keys[21] not in T, [T[k]["rank"] for k in keys[:7]])
 ok("a failed task keeps the hub queue's note", T[FAIL]["note"] == "failed 10-16 11:00 on site-res", T[FAIL])
 ok("tasks: no project table required", all(not x["exp"] for x in t["tasks"]), t["tasks"][0])
+publishing = dict(d, queue=dict(queue, tasks=[dict(queue["tasks"][0], assigned="site-res", claim_token="claim"), queue["tasks"][1]]),
+                  hub_jobs=[dict(step=FETCH.step, key=DONE, claim_token="claim", to="site-res", state="running", started=since)])
+pending, running = HA.tasks(NOW, publishing)["tasks"]
+ok("a pending publication stays ranked and absent from recent completions",
+   pending["word"] == "unobserved" and (pending["rank"], running["rank"]) == (1, 2)
+   and not HA.summary(NOW, publishing)["recent"], pending)
 
 with patch("cfg.config_dir", return_value=fixture.tmpdir()) as config:
     path = os.path.join(config.return_value, P.TASK_TITLES)
@@ -163,10 +170,9 @@ with patch("cfg.config_dir", return_value=fixture.tmpdir()) as config:
     ok("incomplete display config is ignored", HA.task_titles() == {})
     with open(path, "w") as f:
         json.dump({RUN: dict(added=10, title="验证"), LATE: dict(added=9, title="old"), WAIT: []}, f)
-    named = dict(d, queue=dict(queue, tasks=[dict(x, added=10) for x in queue["tasks"]]))
-    names = {x["key"]: x["stage_title"] for x in HA.tasks(NOW, named)["tasks"]}
+    names = {x["key"]: x["stage_title"] for x in HA.tasks(NOW, d)["tasks"]}
     ok("only the specified queue generation is renamed", names[RUN] == "验证" and not names[LATE])
-    ok("overview uses the same display names", any(x["stage_title"] == "验证" for x in HA.summary(NOW, named)["running"]))
+    ok("overview uses the same display names", any(x["stage_title"] == "验证" for x in HA.summary(NOW, d)["running"]))
 
 # ---- 3 ----
 import sample  # noqa: E402
@@ -179,13 +185,16 @@ ok("multi-step workspaces show progress in their short names", o["tasks"][0]["st
 ok("the added tasks are pending, at the nice they were added with", {x["key"]: (x["word"], x["nice"]) for x in o["tasks"]}[K[0]] == ("pending", 50))
 rc, out, err = hub("summary")
 ok("taskq hub get summary on a hub without a pass yet: checked is null", rc == 0 and json.loads(out)["checked"] is None, (rc, err))
-events.add("relay", "example task event\nsecond line", key=K[0], site="site-res", t=NOW.timestamp())
+submitted = taskq.read_tasks()[0]["added"]
+events.add("relay", "previous submission", key=K[0], site="site-res", t=submitted - 1)
+events.add("relay", "example task event\nsecond line", key=K[0], site="site-res", t=submitted + 1)
 rc, out, err = hub("task", f"key={K[0]}")
 o = json.loads(out)
 g = W.gather(K[0])
-ok("structured scheduling events preserve line breaks, origin and time",
-   any(e["at"] == int(NOW.timestamp()) and e["source"] == "relay" and e["site"] == "site-res"
-       and e["message"] == "example task event\nsecond line" for e in o["why"]["timeline"]))
+ok("the current submission's scheduling events preserve line breaks, origin and time",
+   any(e["at"] == int(submitted + 1) and e["source"] == "relay" and e["site"] == "site-res"
+       and e["message"] == "example task event\nsecond line" for e in o["why"]["timeline"])
+   and all(e["message"] != "previous submission" for e in o["why"]["timeline"]))
 ok("taskq hub get task key=<key>: the task row, the object of taskq show --json and the page taskq show prints",
    rc == 0 and tuple(o) == P.API_TASK_PAGE and o["key"] == K[0] and o["task"]["word"] == "pending" and o["why"] == json.loads(json.dumps(g))
    and o["page"] == W.show(g), (rc, err))
@@ -485,17 +494,38 @@ ok("activity events filter on task and source", any(e["key"] == K[0] and e["kind
                                                   for e in HA.activity(NOW, source="taskq", key=K[0])["events"]))
 c = D.connect(create=True)
 with D.tx(c):
-    c.executemany("INSERT INTO progress(key,t,state,site) VALUES(?,?,?,?)", [
-        ("recent", 10, "claimed", "site-res"), ("recent", 15, "done", "hub"), ("recent", 20, "done", "hub"),
-        ("unknown", 40, "done", "hub"), ("repeat", 1, "claimed", "site-res"), ("repeat", 3, "done", "hub"),
-        ("repeat", 10, "free", "hub"), ("repeat", 21, "done", "hub")])
+    c.executemany("INSERT INTO progress(key,added,t,state,site) VALUES(?,?,?,?,?)", [
+        ("recent", 1, 10, "claimed", "site-res"), ("recent", 1, 15, "done", "hub"), ("recent", 1, 20, "done", "hub"),
+        ("recent", 2, 40, "done", "hub"), ("repeat", 1, 1, "claimed", "site-res"), ("repeat", 1, 3, "done", "hub"),
+        ("repeat", 1, 10, "free", "hub"), ("repeat", 1, 21, "done", "hub")])
     D.set_meta(c, "ws:/work/parent", dict(steps=[dict(key=f"work/parent@{i}", params={}, plan_id="abc") for i in range(1, 4)], needs={}))
     D.set_meta(c, "ws:/work/demo", dict(steps=[dict(key="work/demo@1", params={"name":"Run"}),
                                                dict(key="work/demo@2", params={"name":"Report"})],
                                         needs={"/work/parent": "abc"}))
-done_at, sites = HA.task_times(["recent","unknown","repeat"])
 ok("completion time ignores repeated done, first observation and superseded results",
-   done_at == {"recent":15,"repeat":21} and sites["recent"] == (10,"site-res"), done_at)
+   HA.task_times(c, "recent", 1) == (15, "site-res") and HA.task_times(c, "recent", 2) == (None, None)
+   and HA.task_times(c, "repeat", 1) == (21, "site-res"))
+
+
+def snapshot(at, added, word):
+    task = dict(key=DONE, added=added, state="done" if word == "done" else "claimed", site="site-res", data=dict(word=word))
+    return events.snapshot(c, [task], t=at)
+
+
+ok("deduplication is per submission even for overlapping reads and matching words",
+   [snapshot(50, None, "sending"), snapshot(51, 9, "running"), snapshot(52, 10, "running"), snapshot(53, 9, "running"),
+    snapshot(54, 10, "done"), snapshot(55, 11, "done")] == [1, 1, 1, 0, 1, 1])
+moves = []
+runs = events.runs(c, 50, moves)
+ok("a new submission cannot complete an earlier run or transfer",
+   not moves and [(r["added"], r["end"]) for r in runs] == [(9, None), (10, 54)]
+   and events.transitions(c, 50, ["done"]) == [dict(t=54, key=DONE, added=10, state="done")])
+ok("raw progress retains older submissions while the task page reports only its own",
+   [r["added"] for r in events.progress_rows(c, DONE)] == [None, 9, 10, 10, 11]
+   and [r["at"] for r in WF.progress(c, DONE, 10)] == [54, 52])
+finished = next(row for row in HA.tasks(NOW, d)["tasks"] if row["key"] == DONE)
+ok("the task list reads the same submission's finish time and last executor",
+   (finished["finished"], finished["last_site"]) == (54, "site-res"))
 nodes = dict(WF.workspace_nodes(c))
 ok("workspace dependencies include the required final step and the previous step",
    nodes["work/demo@1"]["deps"] == ["work/parent@3"] and nodes["work/demo@2"]["deps"] == ["work/demo@1"])
@@ -504,7 +534,7 @@ c.close()
 preview = HA.task(NOW, "work/demo@2", d)
 ok("a future stage has details without a queue record", preview["task"] is None and preview["why"]["word"] == "planned")
 with patch.object(SU.TS, "claim_site", return_value="site-res"):
-    sample = dict(relay={"site-res":dict(tasks={"a":dict(claim_token="old", worker="w")},
+    sample = dict(relay={"site-res":dict(time=NOW.timestamp(), tasks={"a":dict(claim_token="old", worker="w")},
                                         tails={"a":{"run.log":["old"]}})})
     ok("a replaced claim cannot display another worker's log",
        not WF.execution(dict(key="a", claim_token="new"), {}, sample, NOW)["logs"])
@@ -513,6 +543,9 @@ with patch.object(SU.TS, "claim_site", return_value="site-res"):
        == {"run.log":["[redacted]"]})
 
 fake_job(80, P.ENV_BUILD, "site-res", "password=hidden\nready\n", rc=0)
+with patch("hubstate.view_sites", return_value=(relay, {"site-res": "partial log index"})):
+    ok("job and task pages agree on freshness even with an incomplete log index",
+       all(e["stale"] == M[e["name"]]["stale"] for e in HA.jobs_page(NOW, JD)["executors"]))
 build = next(j for j in HA.jobs_page(NOW, JD)["jobs"] if j["id"] == 80)
 ok("environment jobs omit commands and are not misidentified as tasks",
    build["step"] == P.ENV_BUILD and "cmd" not in build and build["key"] is None)

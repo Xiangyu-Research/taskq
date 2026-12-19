@@ -62,23 +62,30 @@ def failed(job):
 
 
 class History:
-    """One snapshot of jobs belonging to the observed claim generations."""
+    """Index Hub jobs (oldest first) by transfer identity, for one site or the current assignments."""
 
-    def __init__(self, rows, queue, site, code):
-        self.io: dict[str, list[Row]] = {}
+    def __init__(self, rows, queue, site=None, code=0):
+        self.io: dict[tuple, list[Row]] = {}
         self.staging = set()
-        self.code, self.site = code, site
+        self.code = code
         for job in rows:
-            if job["state"] == "lost" or job.get("to", site) != site:
+            step, key = job.get("step"), job.get("key")
+            if step not in proto.TASK_TRANSFER_STEPS or not key or job.get("state") == "lost":
                 continue
-            if job["state"] == "running" and job.get("step") == STAGE.step:
-                self.staging.add(job.get("key"))
-            if job.get("claim_token") == (queue.get(job.get("key")) or {}).get("claim_token"):
-                self.io.setdefault(job["name"], []).append(job)
+            task = queue.get(key) or {}
+            owner = site or task.get("assigned")
+            if not owner or job.get("to") != owner:
+                continue
+            if step == STAGE.step and job["state"] == "running":
+                self.staging.add(key)
+            if job.get("claim_token") == task.get("claim_token"):
+                self.io.setdefault((step, key, job.get("placement")), []).append(job)
 
     def recent(self, op: Transfer, key, since, placement=None):
-        return (j for j in reversed(self.io.get(f"{op.step}:{key}", ())) if j["started"] >= since - 60
-                and (j.get("placement") == placement and j.get("to") == self.site if placement else not j.get("placement")))
+        # A normal fetch and its claim are both timestamped on the Hub. Only
+        # executor observations (such as missing inputs) need clock skew tolerance.
+        start = since if op == FETCH else since - 60
+        return (j for j in reversed(self.io.get((op.step, key, placement), ())) if j["started"] >= start)
 
     def last(self, op: Transfer, key, since, placement=None) -> Row | None:
         return next(self.recent(op, key, since, placement), None)

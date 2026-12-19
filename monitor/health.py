@@ -663,7 +663,7 @@ def web_snapshot(s):
         now = datetime.now()
         queue = s["taskq"].get(M.hub())
         snapshot = taskq.store_status(queue, s["now"].timestamp()) if queue is not None else None
-        data = summary.read_local(now, snapshot=snapshot)
+        data = summary.read_local(now, snapshot=snapshot, hub_jobs=s["jobs"].get(M.hub()))
         built = summary.build(data, now)
         repo = None if cfg.standalone() else os.path.realpath(cfg.project_dir())
         web.publish(tunnel.srv_dir(), repo, hubapi.summary(now, data, built), hubapi.tasks(now, data, built["tasks"]))

@@ -79,13 +79,13 @@ def script(where):
     keys = sorted(t["key"] for t in status(where)["tasks"])
     k0, k1, k2, k3 = keys
     steps = [("stop", "--why", "paused by hand", k0),
-             ("take", "--worker", "siteA", k1),
-             ("beat", "--worker", "siteA", k1),
-             ("release", "--worker", "siteA", "--failed", "boom: exit 1", k1),
-             ("take", "--worker", "siteB", k2),
-             ("release", "--worker", "siteB", "--skip", "no such env here", k2),
-             ("take", "--worker", "siteA", k3),
-             ("missing", "--worker", "siteA", "--why", "input x not found", k3),
+             ("take", "--worker", "siteA", "--token", "first", k1),
+             ("beat", "--worker", "siteA", "--token", "first", k1),
+             ("release", "--worker", "siteA", "--token", "first", "--failed", "boom: exit 1", k1),
+             ("take", "--worker", "siteB", "--token", "second", k2),
+             ("release", "--worker", "siteB", "--token", "second", "--skip", "no such env here", k2),
+             ("take", "--worker", "siteA", "--token", "third", k3),
+             ("missing", "--worker", "siteA", "--token", "third", "--why", "input x not found", k3),
              ("nice", "--nice", "7", k0),
              ("resume", k0),
              ("stop", "--why", "again", k0),
@@ -111,7 +111,7 @@ ok("... and the same status --json (times aside)", sf == sd and len(sf["tasks"])
    + [(f, sf[f], sd[f]) for f in sf if f != "tasks" and sf[f] != sd.get(f)])
 ok("... which really holds each kind of record (stopped, failure with its tail that a later take does not claim, skip undone by retry, claim)",
    sf["tasks"][kf[0]]["state"] == "stopped" and sf["tasks"][kf[1]]["state"] == "failed" and sf["tasks"][kf[1]]["failures"] == 1
-   and sf["tasks"][kf[1]]["fail_tail"] and not sf["tasks"][kf[1]]["worker"] and sf["tasks"][kf[2]]["worker"] == "siteC",
+   and sf["tasks"][kf[1]]["fail_tail"] and not sf["tasks"][kf[1]]["worker"] and sf["tasks"][kf[2]]["assigned"] == "siteC",
    json.dumps(sf, default=str)[:800])
 c = sqlite3.connect(DB[1])
 kinds = {k for (k,) in c.execute("SELECT DISTINCT kind FROM mark")}
@@ -161,7 +161,7 @@ old = time.time() - 3600
 os.makedirs(os.path.join(H[1], proto.QUEUE["claims"], proto.safe(key)))
 os.utime(os.path.join(H[1], proto.QUEUE["claims"], proto.safe(key)), (old, old))
 c = sqlite3.connect(HD[1])
-c.execute("INSERT INTO claim(name, info, t) VALUES(?, NULL, ?)", (proto.safe(key), old))
+c.execute("INSERT INTO claim(key, info, t) VALUES(?, NULL, ?)", (key, old))
 c.commit()
 c.close()
 for bad_info in ("not json", "[]", "{}", '{"worker":"job","beat":"invalid"}'):
@@ -182,7 +182,7 @@ with sqlite3.connect(HD[1]) as conn:
 a, b = norm(status(H)), norm(status(HD))
 ok("a claim made but never written, an hour old: the same state in both", a == b and a["tasks"][key]["state"] == b["tasks"][key]["state"], (a, b))
 ok("... and the next take replaces it in the database", tq(HD, "take", "--worker", "siteZ", key)[0] == 0
-   and status(HD)["tasks"][0]["worker"] == "siteZ")
+   and status(HD)["tasks"][0]["assigned"] == "siteZ")
 
 def ordered_priorities(world):
     return [(t["key"], t["nice"], t["order"]) for t in status(world)["tasks"]]
@@ -277,26 +277,37 @@ retry_store.conn().close()
 
 
 def saved_claim():
-    data, made = claims.q("SELECT info, t FROM claim WHERE name=?", (proto.safe(key),)).fetchone()
+    data, made = claims.q("SELECT info, t FROM claim WHERE key=?", (key,)).fetchone()
     return json.loads(data), made
 
 
 raw, made = saved_claim()
-ok("a hub assignment stores the executor once and keeps its token", raw["assigned"] == "siteZ" and raw["token"]
-   and "worker" not in raw and "host" not in raw)
-original = dict(raw, worker="siteZ", host="siteZ")
+ok("a hub assignment stores the executor once and keeps its token",
+   set(raw) == {"assigned", "token", "since"} and raw["assigned"] == "siteZ" and raw["token"])
 row = status(HD)["tasks"][0]
-ok("the claimant sees the same fields via single and batch reads", claims.claim(key) == original and
-   all(row[field] == "siteZ" for field in ("worker", "host", "assigned")) and "claim_token" not in row)
+alias = proto.safe(key)
+claims.put("skips", key, "first\n")
+claims.put("skips", alias, "second\n")
+with claims.status_reads():
+    ok("only the assignment identifies the executor, without exposing its token",
+       claims.claim(key) == raw and row["assigned"] == "siteZ" and all(row[field] is None for field in ("worker", "host", "beat"))
+       and "claim_token" not in row)
+    ok("a filename alias cannot inherit another task's assignment or marks in the same snapshot",
+       alias != key and claims.claim(alias) is None and claims.lines("skips", key) == ["first"] and claims.lines("skips", alias) == ["second"])
+claims.drop("skips", alias)
+ok("deleting the alias leaves the original key intact", claims.lines("skips", key) == ["first"] and claims.no_claim(alias))
+claims.drop("skips", key)
 claims.q("UPDATE claim SET info='[]'")
-ok("invalid claim data does not lose the creation time", claims.claim(key) is None and claims.claim_made(key) == made)
-claims.q("UPDATE claim SET info=?", (json.dumps(original),))
-ok("an existing assignment is read untouched", claims.claim(key) == original and saved_claim() == (original, made))
-assert not tq(HD, "beat", "--worker", "siteZ", key)[0]
-renewed, t = saved_claim()
-ok("a heartbeat removes only the two duplicate names and updates beat", t == made and renewed == dict(raw, beat=renewed["beat"])
-   and renewed["beat"] > raw["beat"])
-job = dict(original, worker="job1", host="node")
+ok("invalid claim data does not lose the creation time", claims.claim(key) is None and saved_claim() == ([], made))
+claims.q("UPDATE claim SET info=?", (json.dumps(raw),))
+ok("an existing assignment is read untouched", claims.claim(key) == raw and saved_claim() == (raw, made))
+ok("a heartbeat cannot replace the hub assignment or change its start time",
+   tq(HD, "beat", "--worker", "siteZ", "--token", raw["token"], key)[0] == 0 and saved_claim() == (raw, made))
+for token in ([], ["--token", "superseded"]):
+    tq(HD, "release", "--worker", "siteZ", *token, "--skip", "old attempt", key)
+    ok("a missing or superseded token cannot release the assignment or publish a skip",
+       saved_claim() == (raw, made) and not claims.lines("skips", key) and not claims.get("released", key))
+job = dict(worker="job1", host="node", token="local", since=made, beat=time.time())
 claims.claim_put(key, job)
 ok("distinct worker and host are preserved", saved_claim() == (job, made) and claims.claim(key) == job)
 claims.conn().close()
@@ -311,7 +322,7 @@ with patch.dict(os.environ, {"TASKQ_DB": blocked[1]}):
     switches.put("queue", "", "off", why_="fixture pause")
     rc, why = tq(blocked, "take", "--worker", "site-res", key)
     ok("assignment checks committed queue shutdown inside its write transaction",
-       rc == proto.EXIT["paused"] and "fixture pause" in why and not status(blocked)["tasks"][0]["worker"])
+       rc == proto.EXIT["paused"] and "fixture pause" in why and not status(blocked)["tasks"][0]["assigned"])
     switches.drop("queue")
     switches.put("pause", "site-res", "on", why_="fixture unavailable")
     rc, why = tq(blocked, "take", "--worker", "site-res", key)
@@ -322,9 +333,9 @@ with patch.dict(os.environ, {"TASKQ_DB": blocked[1]}):
         rc, why = tq(blocked, "take", "--worker", "site-res", key)
         ok("unreadable current switches hold new assignments rather than assuming they are allowed",
            rc == proto.EXIT["paused"] and "controls could not be read" in why)
-    assert tq(blocked, "take", "--worker", "site-res", key)[0] == 0
+    assert tq(blocked, "take", "--worker", "site-res", "--token", "current", key)[0] == 0
     switches.put("queue", "", "off")
-    ok("queue off does not change an already active assignment", tq(blocked, "beat", "--worker", "site-res", key)[0] == 0)
+    ok("queue off does not change an already active assignment", tq(blocked, "beat", "--worker", "site-res", "--token", "current", key)[0] == 0)
     switches.drop("queue")
 
 # ---- 3. hub_db() ----
@@ -347,7 +358,13 @@ ok("hub_db(): the database on the hub (none made yet); never with TASKQ_DIR or a
 store = taskq.ST()
 assert isinstance(store, taskq.qstore.DbStore) and store.p == os.path.join(T, "hub-fixture.db")
 tasks = [dict(sample.row(dict(key=f"cmd/{i}", out=f"out/{i}", done="done", cmd="true", env="base"), i), added=i) for i in range(100)]
-store.write_tasks(tasks)
+store.put_tasks(tasks)
+try:
+    store.put_tasks([dict(tasks[0], nice=42)])
+except sqlite3.IntegrityError:
+    ok("a duplicate insert cannot replace a frozen task", store.read_tasks(keys=["cmd/0"])[0] == [tasks[0]])
+else:
+    raise AssertionError("frozen task was replaced")
 store.add_line("skips", "cmd/1", time.strftime("%F %T") + "\tw1\treason")
 for full in (None, ()):
     sql = []
@@ -377,6 +394,7 @@ def edit_during_scan(tasks):
     edited = taskq.find_task("cmd/0")
     edited["spec"]["cmd"] = "changed"
     with store.tx():
+        store.remove_tasks([edited["key"]])
         store.put_tasks([edited])
     return {}
 
@@ -392,7 +410,9 @@ with patch.object(taskq, "spec_of", wraps=taskq.spec_of) as resolve:
 
 def replace_after_check(tasks):
     key = tasks[0]["key"]
-    store.put_tasks([dict(tasks[0], spec=dict(tasks[0]["spec"], out="different"))])
+    with store.tx():
+        store.remove_tasks([key])
+        store.put_tasks([dict(tasks[0], spec=dict(tasks[0]["spec"], out="different"))])
     return {key: dict(done=False, log_age=None, resumable=False, ran=False)}
 
 

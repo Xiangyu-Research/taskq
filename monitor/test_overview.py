@@ -13,6 +13,7 @@ fixture.use()
 os.environ["HOME"] = fixture.tmpdir()  # health state (cfg.state) live under the temp HOME
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import overview as O  # noqa: E402
+import events  # noqa: E402
 import proto  # noqa: E402
 import plain as PL  # noqa: E402
 
@@ -44,7 +45,7 @@ s = dict(now=NOW, ok={"hub": True, "site-res": False}, why={"site-res": "unreach
                                   dict(name=proto.safe(A) + "__78_part2.log", first="", trained=False),
                                   dict(name="other.log", first=seg_first)]}},
          taskq={"hub": dict(enabled=True, tasks=[dict(key=B, spec=dict(key=B, out="b",recipe="ws"), state="done", nice=0, assigned=None, note="", worker=None, host=None),
-                                                 dict(key=A, spec=dict(key=A, out="a",recipe="ws"), state="claimed", nice=0, assigned="site-res", note="", worker="w1", host="h"),
+                                                 dict(key=A, spec=dict(key=A, out="a",recipe="ws"), state="claimed", nice=0, assigned="site-res", note="", added=123, claim_token="first"),
                                                  dict(key="extra/key", state="free", nice=5, assigned=None, note="", worker=None, host=None,
                                                       spec=dict(key="extra/key", out="extra/out", recipe="r"))] + [dict(key=k, nice=8, state="free", spec=dict(key=k, out=k,recipe="ws")) for k in (C, keys[4])])},
          jobs={"hub": [dict(id=1, name=f"relay_fetch:{A}", cmd="f", cwd="/", started=NOW.timestamp() - 600, step="relay_fetch", key=A,
@@ -54,7 +55,7 @@ s = dict(now=NOW, ok={"hub": True, "site-res": False}, why={"site-res": "unreach
                             ended=NOW.timestamp() - 60, pid=11, stop=None)],
                "site-res": None},
          code={"main": "abc"})
-relay = {"relay-site-res": dict(name="site-res", time=NOW.timestamp(), tasks={A: dict(prog(epochs=300), metrics={})}, seglogs=[])}
+relay = {"relay-site-res": dict(name="site-res", time=NOW.timestamp(), tasks={A: dict(prog(epochs=300), metrics={}, state="claimed", claim_token="first")}, seglogs=[])}
 o = O.build(s, relay=relay)
 line = json.dumps(o, ensure_ascii=False, default=str)
 ok("overview v2 has no placeholder owner or checkpoint fields", tuple(o) == proto.OVERVIEW_TOP
@@ -97,7 +98,7 @@ same_label = {
     "site-slurm": dict(time=NOW.timestamp(), label="Shared", tasks={C: prog(epochs=9)}),
 }
 for ordering in (same_label, dict(reversed(tuple(same_label.items())))):
-    sources = O.relay_sources(NOW.timestamp(), ordering)
+    sources = O.relay_sources(NOW, ordering)
     rows = {t["key"]: t for t in O.build(s, relay=sources)["tasks"]}
     ok("same display label retains independent relay sources and their best historical copies",
        len(sources) == 2 and rows["extra/key"]["copy"]["source"] == "site-res"
@@ -108,6 +109,8 @@ _off = O.build(dict(s, taskq={"hub": dict(s["taskq"]["hub"], enabled=False)}), r
 T = {t["key"]: t for t in _off["tasks"]}
 ok("queue switch off: queued tasks keep their queue state and rank, the switch shows in queue.enabled",
    _off["queue"]["enabled"] is False and T[A]["queue"]["state"] == "claimed" and T["extra/key"]["queue"]["rank"] == 2)
+_bad = O.build(dict(s, taskq={"hub": dict(s["taskq"]["hub"], unreadable_rows=1)}), relay=relay)
+ok("an incomplete queue never gives misleading ranks", not _bad["tasks"] and "hub queue unreadable" in O.text(_bad))
 import health as H  # noqa: E402
 ok("progress snapshot: the hub queue not read -> nothing written", H.progress_snapshot(dict(s, taskq={"hub": None}), None) == 0)
 
@@ -122,7 +125,7 @@ def _save_progress(src, at, collect=None, task=None):
     state = dict(s, src=src, collect=collect or {})
     if task:
         state["taskq"] = {"hub": dict(enabled=True, tasks=[task])}
-    return O.events.snapshot(_exp_db, O.build(state, relay={}, progress_only=True), t=at)
+    return events.snapshot(_exp_db, O.build(state, relay={}, progress_only=True), t=at)
 
 
 def _xp(task):
@@ -175,9 +178,10 @@ ok("best copy: the same rounds done -> the later update wins", O.best_copy(_src.
 from unittest.mock import patch  # noqa: E402
 with patch.object(O, "part_index", side_effect=AssertionError("progress does not scan logs")):
     rows = O.build(s, progress_only=True)
+codes = {label: code for code, label in proto.TASK_WORDS.items()}
 ok("progress rows match the full overview", rows == [
-    dict(key=k, state=(t["queue"] or {}).get("state"), progress=t["progress"], site=t["where"] or (t["copy"] or {}).get("source"),
-         data=dict(epochs=None if k == A else (t["copy"] or {}).get("epochs"), total=t["total"], word=t["word"])) for k, t in T.items()])
+    dict(key=k, added=123 if k == A else None, state=t["queue"]["state"], progress=t["progress"], site=t["where"] or (t["copy"] or {}).get("source"),
+         data=dict(epochs=None if k == A else (t["copy"] or {}).get("epochs"), total=t["total"], word=codes[t["word"]])) for k, t in T.items()])
 ok("a sending task retains its historical copy, not its progress", T[A]["copy"]["epochs"] == 200 and T[A]["progress"] is None)
 claim = s["taskq"]["hub"]["tasks"][1]
 claim["claim_token"] = "new"
@@ -189,7 +193,7 @@ for token, expected in [("old", None), (None, None), ("new", 0.1)]:
     ok(f"claim generation {token}: use current progress only, retain best copy separately",
        full["copy"]["epochs"] == 200 and full["progress"] == expected and row["progress"] == expected
        and row["site"] == "site-res" and row["data"]["epochs"] == (100 if expected else None)
-       and full["word"] == (O.TS.RUNNING if expected else O.TS.SENDING), (full, row))
+       and full["word"] == proto.TASK_WORDS["running" if expected else "unobserved"], (full, row))
 for age in (O.proto.SITE_FRESH - 1, O.proto.SITE_FRESH, O.proto.SITE_FRESH + 1, 0):
     boundary = {"site-res": dict(name="site-res", label="site-res", time=NOW.timestamp() - age, tasks={A: record})}
     full = next(t for t in O.build(s, relay=boundary)["tasks"] if t["key"] == A)
@@ -197,7 +201,40 @@ for age in (O.proto.SITE_FRESH - 1, O.proto.SITE_FRESH, O.proto.SITE_FRESH + 1, 
     fresh = age < O.proto.SITE_FRESH
     ok(f"the exact freshness boundary is consistent in both overview and progress output ({age})",
        full["where"] == row["site"] == "site-res" and (full["progress"] is not None) == fresh
-       and full["word"] == row["data"]["word"] == (O.TS.RUNNING if fresh else O.proto.TASK_WORDS["unobserved"]))
+       and full["word"] == proto.TASK_WORDS[row["data"]["word"]] and row["data"]["word"] == ("running" if fresh else "unobserved"))
+for site in (None, {}, {"time": NOW.timestamp()}, {"tasks": {A: record}}, {"time": NOW.timestamp(), "tasks": {}}):
+    row = O.TS.compute([claim], {"site-res": site}, NOW)[A]
+    expected = O.TS.SENDING if site and site.get("tasks") == {} else O.TS.UNOBSERVED
+    ok("only a readable empty task list confirms the current key is absent", row["word"] == expected and row["frac"] is None)
+
+unconfirmed = dict(claim, key=B, state=proto.S_DONE, claim_token="delivery")
+job = dict(s["jobs"]["hub"][0], key=B, claim_token="delivery")
+sample = dict(s, taskq={"hub": dict(enabled=True, tasks=[unconfirmed, claim])}, jobs={"hub": [job]})
+with patch("relay_store.load_state", return_value={}), patch("jobs.jobs", side_effect=AssertionError("reuse Hub jobs")):
+    finished, other = O.build(sample, relay={})["tasks"]
+    receipt = O.build(sample, relay={}, progress_only=True)[0]
+ok("a pending publication is still ranked, with no current progress despite a final historical copy",
+   finished["copy"]["final"] and finished["queue"]["rank"] == 1 and other["queue"]["rank"] == 2
+   and finished["word"] == proto.TASK_WORDS["unobserved"] and receipt["data"]["word"] == "unobserved"
+   and finished["queue"]["state"] == receipt["state"] == proto.S_CLAIMED
+   and receipt["added"] == 123 and finished["progress"] is None and receipt["progress"] is None
+   and unconfirmed["state"] == proto.S_DONE)
+
+for raw, held, word, state in [
+        (proto.S_STOPPED, True, O.TS.STOPPING, proto.S_STOPPING), (proto.S_STOPPED, False, O.TS.STOPPED, proto.S_STOPPED),
+        (proto.S_DONE, True, O.TS.RUNNING, proto.S_CLAIMED), (proto.S_DONE, False, O.TS.DONE, proto.S_DONE),
+        (proto.S_BAD, True, O.TS.UNOBSERVED, proto.S_UNOBSERVED), (proto.S_BAD, False, O.TS.BAD, proto.S_BAD)]:
+    local = dict(key=A, state=raw, worker_held=held, worker="local")
+    row = O.TS.compute([local], {}, NOW)[A]
+    ok(f"a local worker's hold resolves {raw} consistently (held={held})", row["word"] == word and row["state"] == state)
+row = O.TS.compute([dict(claim, state=proto.S_STOPPED)], {}, NOW)[A]
+ok("a stopped assignment is still stopping until release", row["word"] == O.TS.STOPPING and row["where"] == "site-res")
+row = O.TS.compute([dict(claim, state=proto.S_BAD, control_error=True)], {}, NOW)[A]
+ok("unreadable controls are not a settled specification error", row["word"] == O.TS.UNOBSERVED)
+for fields in (dict(state="unknown"), dict(state="bad", control_error=True), dict(state="claimed", claim_confirmed=False)):
+    observation = dict(record, **fields)
+    row = O.TS.compute([claim], {"site-res": dict(time=NOW.timestamp(), tasks={A: observation})}, NOW)[A]
+    ok("uncertain remote observations are neither ready nor running", row["word"] == O.TS.UNOBSERVED and row["frac"] is None)
 logs = [dict(name=n) for n in ("t__1_part1.log", "t__v__2_part1.log", "t__old__job_part3.log", "other__2_part1.log")]
 duplicate = dict(name=logs[0]["name"], trained=False)
 parts = O.part_index([dict(seglogs=logs), dict(seglogs=[duplicate])], {"t", "t__v"})

@@ -261,9 +261,11 @@ def describe(nice, spec):
     return f"{spec['key']} (nice {nice}): {', '.join(bits)}; " + spec["cmd"]
 
 
-def relay_keys():
-    import relay_store as ST
-    return {key for site in (ST.load_state("keys").get("keys") or {}).values() for key in site}
+def relay_keys(placements=None):
+    if placements is None:
+        import relay_store as ST
+        placements = ST.load_state("keys")
+    return {key for site in (placements.get("keys") or {}).values() for key in site}
 
 
 def staged_dirs(keys):

@@ -3,8 +3,8 @@
   FileStore: a queue dir (proto.QUEUE): every executor and a queue named by TASKQ_DIR.
   DbStore:   the hub database's queue tables (db.py): the hub queue.
 
-Both keep the same records under the same names (proto.safe(key)): a record file there is a row here, its text the row's
-body, so a record reads the same whichever store holds it. Only the hub queue has a master switch: the "queue" row in the switch
+Only file queues encode task keys as filenames. The database uses original keys.
+Only the hub queue has a master switch: the "queue" row in the switch
 table (off when its value is "off"); a file queue is always on.
 """
 import glob
@@ -22,11 +22,11 @@ from common import atomic_write, write_json
 
 Q = proto.QUEUE
 safe = proto.safe
-COLS = ("key", "ord", "nice", "exp", "recipe", "params", "spec", "added")
+COLS = ("key", "ord", "nice", "params", "spec", "added")
 
 
 def collisions(keys, have):
-    """Raw task identities must remain distinct in the legacy marker namespace."""
+    """Task keys must remain distinct when encoded for executor files."""
     seen, bad = {}, {}
     requested = set(keys)
     for k in [*have, *keys]:
@@ -51,7 +51,7 @@ class Records:
     def check_keys(self, keys):
         """Under the queue lock, refuse ambiguous markers before any changes."""
         if self.db:
-            have = [row[0] for row in self.select("key")]
+            have = self.keys()
         else:
             rows, bad = self.read_tasks()
             if bad:
@@ -82,6 +82,7 @@ class Records:
 
 
 class FileStore(Records):
+    name = staticmethod(safe)
     db = False
     tx = nullcontext  # file edits already hold the directory lock
 
@@ -143,23 +144,12 @@ class FileStore(Records):
                 return None
         raise OSError(f"cannot read the claim for {key}")
 
-    def claim_made(self, key):
-        """When the claim was made (its dir), None when there is none."""
-        try:
-            return os.stat(self._cd(key)).st_mtime
-        except OSError:
-            return None
-
     def no_claim(self, key):
         """True: certainly no claim; False: there is one, or the claims cannot be read."""
         try:
             return safe(key) not in os.listdir(self.path(Q["claims"]))
         except OSError:
             return False
-
-    def claim_names(self):
-        d = self.path(Q["claims"])
-        return set(os.listdir(d)) if os.path.isdir(d) else set()
 
     def claim_new(self, key, info):
         """Make the claim unless one exists -> made?"""
@@ -247,14 +237,18 @@ class FileStore(Records):
 
 
 def claim_json(info):
-    """On the hub a take names the same executor three times. Keep distinct job and host names intact."""
-    if info.get("assigned") and info["assigned"] == info.get("worker") == info.get("host"):
-        info = {k: v for k, v in info.items() if k not in ("worker", "host")}
+    """Hub assignments persist only their site, token and start time."""
+    if info.get("assigned"):
+        info = {k: v for k, v in info.items() if k not in ("beat", "worker", "host")}
     return json.dumps(info, ensure_ascii=False)
 
 
 class DbStore(Records):
     db = True
+
+    @staticmethod
+    def name(key):
+        return key
 
     def __init__(self, path=None):
         import db as D
@@ -288,11 +282,23 @@ class DbStore(Records):
         return os.path.exists(self.p)
 
     # ---- tasks ----
-    def select(self, columns, keys=None):
+    def _select(self, columns, keys=None):
         sql = f"SELECT {columns} FROM task"
         if keys is None:
             return self.q(sql)
         return self.q(sql + " WHERE key IN (SELECT value FROM json_each(?))", (json.dumps(list(keys)),))
+
+    def keys(self, keys=None):
+        return {k for k, in self._select("key", keys)}
+
+    def set_nice(self, keys, nice, dry_run=False):
+        previous = {k: n for n, _, k in sorted(self._select("nice,ord,key", keys))}
+        if not dry_run:
+            self.conn().executemany("UPDATE task SET nice=? WHERE key=?", ((nice, k) for k, n in previous.items() if n != nice))
+        return previous
+
+    def remove_tasks(self, keys):
+        self.conn().executemany("DELETE FROM task WHERE key=?", ((k,) for k in keys))
 
     @contextmanager
     def read_snapshot(self):
@@ -307,18 +313,14 @@ class DbStore(Records):
                 c.rollback()
 
     def read_tasks(self, *, keys=None, snapshot=False):
-        with self.read_snapshot():
-            return self._read_tasks(keys=keys, snapshot=snapshot)
-
-    def _read_tasks(self, *, keys=None, snapshot=False):
         """Only status readers share nested definitions. Reuse exactly matching SQLite rows from the last scan."""
         previous = getattr(self._local, "definitions", {}) if snapshot else {}
         out, current = [], {}
-        for row in self.select(",".join(COLS), keys):
+        for row in self._select(",".join(COLS), keys):
             t = previous.get(row)
             if t is None:
-                key, o, n, exp, recipe, params, spec, added = row
-                t = dict(order=o, nice=n, key=key, exp=exp, recipe=recipe, params=json.loads(params), added=added)
+                key, o, n, params, spec, added = row
+                t = dict(order=o, nice=n, key=key, exp=None, recipe=proto.WS_RECIPE, params=json.loads(params), added=added)
                 if spec is not None:
                     t["spec"] = frozen.unpack_task(t, json.loads(spec))
             if snapshot and "spec" in t:
@@ -331,50 +333,40 @@ class DbStore(Records):
 
     @staticmethod
     def task_row(r):
-        return (r["key"], int(r["order"]), int(r["nice"]), r.get("exp"), r.get("recipe"),
+        if r.get("exp") is not None or r.get("recipe", proto.WS_RECIPE) != proto.WS_RECIPE:
+            raise ValueError("only workspace tasks are supported")
+        return (r["key"], int(r["order"]), int(r["nice"]),
                 json.dumps(r.get("params"), ensure_ascii=False, sort_keys=True),
                 frozen.task_json(r) if r.get("spec") else None, r.get("added"))
 
     def put_tasks(self, recs):
-        self.conn().executemany(f"INSERT OR REPLACE INTO task({','.join(COLS)}) VALUES({','.join('?' * len(COLS))})",
+        self.conn().executemany(f"INSERT INTO task({','.join(COLS)}) VALUES({','.join('?' * len(COLS))})",
                                 map(self.task_row, recs))
-
-    def write_tasks(self, recs):
-        """Replace the entire queue, reserved for imports and tests. Edits write only affected keys."""
-        with self.tx() as c:
-            gone = {k for k, in self.select("key")} - {r["key"] for r in recs}
-            c.executemany("DELETE FROM task WHERE key=?", [(k,) for k in gone])
-            self.put_tasks(recs)
 
     @contextmanager
     def status_reads(self):
         """Read one consistent queue snapshot. End the read transaction before checking disk or calling the store."""
         with self.read_snapshot():
             tasks, _ = self.read_tasks(snapshot=True)
-            claims = {name: (info, t) for name, info, t in self.q("SELECT name, info, t FROM claim")}
+            claims = {key: (info, t) for key, info, t in self.q("SELECT key, info, t FROM claim")}
             marks = {}
-            for kind, name, body in self.q("SELECT kind, name, body FROM mark"):
-                marks.setdefault(kind, {})[name] = body
+            for kind, key, body in self.q("SELECT kind, key, body FROM mark"):
+                marks.setdefault(kind, {})[key] = body
         old = getattr(self._local, "status", None)
         self._local.status = SimpleNamespace(claims=claims, marks=marks)
         try:
-            yield sorted(tasks, key=lambda t: (t["nice"], t["order"]))
+            yield sorted(tasks, key=lambda t: (t["nice"], t["order"], t["key"]))
         finally:
             self._local.status = old
 
     # ---- claims ----
     def _lease(self, key):
         """Read the same claim row in one live query or the pinned queue snapshot."""
-        name = safe(key)
         view = getattr(self._local, "status", None)
-        return (view.claims.get(name) if view else self.q("SELECT info,t FROM claim WHERE name=?", (name,)).fetchone()) or (None, None)
+        return (view.claims.get(key) if view else self.q("SELECT info,t FROM claim WHERE key=?", (key,)).fetchone()) or (None, None)
 
     def claim(self, key):
-        raw, _ = self._lease(key)
-        info = parse_claim(raw)
-        if info and info.get("assigned") and "worker" not in info and "host" not in info:
-            info["worker"] = info["host"] = info["assigned"]
-        return info
+        return parse_claim(self._lease(key)[0])
 
     def incomplete(self, key):
         raw, at = self._lease(key)
@@ -382,62 +374,53 @@ class DbStore(Records):
             raise OSError(f"cannot read the claim for {key}")
         return at
 
-    def claim_made(self, key):
-        return self._lease(key)[1]
-
     def no_claim(self, key):
-        return self.q("SELECT 1 FROM claim WHERE name=?", (safe(key),)).fetchone() is None
-
-    def claim_names(self):
-        return {r[0] for r in self.q("SELECT name FROM claim")}
+        return self.q("SELECT 1 FROM claim WHERE key=?", (key,)).fetchone() is None
 
     def claim_new(self, key, info):
-        return self.q("INSERT OR IGNORE INTO claim(name, info, t) VALUES(?,?,?)",
-                      (safe(key), claim_json(info), time.time())).rowcount == 1
+        return self.q("INSERT OR IGNORE INTO claim(key, info, t) VALUES(?,?,?)",
+                      (key, claim_json(info), time.time())).rowcount == 1
 
     def claim_clear(self, key):
-        with self.tx():
-            if not self.q("DELETE FROM claim WHERE name=?", (safe(key),)).rowcount:
-                return False
-            return True
+        return self.q("DELETE FROM claim WHERE key=?", (key,)).rowcount > 0
 
     def claim_put(self, key, info):
-        self.q("INSERT INTO claim(name, info, t) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET info=excluded.info",
-               (safe(key), claim_json(info), time.time()))
+        self.q("INSERT INTO claim(key, info, t) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET info=excluded.info",
+               (key, claim_json(info), time.time()))
 
     def claim_drop(self, key):
         self.claim_clear(key)
 
     # ---- records ----
-    def get(self, kind, key):
+    def get(self, kind, key, *, strict=False):
         view = getattr(self._local, "status", None)
         if view:
-            return view.marks.get(kind, {}).get(safe(key))
-        r = self.q("SELECT body FROM mark WHERE kind=? AND name=?", (kind, safe(key))).fetchone()
+            return view.marks.get(kind, {}).get(key)
+        r = self.q("SELECT body FROM mark WHERE kind=? AND key=?", (kind, key)).fetchone()
         return r[0] if r else None
 
     def put(self, kind, key, text):
-        self.q("INSERT OR REPLACE INTO mark(kind, name, body) VALUES(?,?,?)", (kind, safe(key), text))
+        self.q("INSERT OR REPLACE INTO mark(kind, key, body) VALUES(?,?,?)", (kind, key, text))
 
     def drop(self, kind, key):
-        return self.q("DELETE FROM mark WHERE kind=? AND name=?", (kind, safe(key))).rowcount > 0
+        return self.q("DELETE FROM mark WHERE kind=? AND key=?", (kind, key)).rowcount > 0
 
     def names(self, kind):
         view = getattr(self._local, "status", None)
         if view:
             return set(view.marks.get(kind, {}))
-        return {r[0] for r in self.q("SELECT name FROM mark WHERE kind=?", (kind,))}
+        return {r[0] for r in self.q("SELECT key FROM mark WHERE kind=?", (kind,))}
 
     def add_line(self, kind, key, line):
-        self.q("INSERT INTO mark(kind, name, body) VALUES(?,?,?) ON CONFLICT(kind, name) DO UPDATE SET body=body || excluded.body",
-               (kind, safe(key), line + "\n"))
+        self.q("INSERT INTO mark(kind, key, body) VALUES(?,?,?) ON CONFLICT(kind, key) DO UPDATE SET body=body || excluded.body",
+               (kind, key, line + "\n"))
 
     def lines(self, kind, key=None):
         if key:
             return (self.get(kind, key) or "").splitlines()
         view = getattr(self._local, "status", None)
         bodies = view.marks.get(kind, {}).values() if view else (
-            body for body, in self.q("SELECT body FROM mark WHERE kind=? ORDER BY name", (kind,)))
+            body for body, in self.q("SELECT body FROM mark WHERE kind=? ORDER BY key", (kind,)))
         return [line for body in bodies for line in body.splitlines()]
 
     def enabled(self):

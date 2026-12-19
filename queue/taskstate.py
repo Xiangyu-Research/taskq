@@ -1,16 +1,5 @@
-"""Where each task is, in plain words (proto.TASK_WORDS): the one rule taskq status, taskq status --all --json and the progress
-snapshot each pass use.
-
-    compute(queue, sites, stored, now) -> {key: dict(key, exp, step, title, group, word, where, since, frac, eta, last, epochs,
-                                                     total)}
-
-queue: hub queue tasks (taskq.local_status()["tasks"]); sites: what relay last read on each executor (hubstate.sites); stored:
-keys whose results are on the store (events.stored). A task claimed for an executor gets its word from what that executor
-reported: not there yet -> being sent, claimed there -> running (overdue when past its
-estimated finish by proto.SUMMARY_OVERDUE), done there -> coming back, otherwise ready. Any other task's word follows its
-hub queue state; not in the queue -> done when its results are on the store, otherwise not queued yet. Progress (frac, eta,
-last, epochs, total) is spec.progress_of on the executor's record. A workspace step's title is "<label>, step i/n" (ws.title), its
-step a row of dirs holding workspaces and its group the dir holding its workspace (dir_rows); other tasks have no title or group.
+"""Project Hub queue rows and relay observations into the shared status, rank and progress for Hub views.
+The caller supplies keys whose Store publication is still pending. Scheduling always uses the original queue.
 """
 import os
 import sys
@@ -23,15 +12,14 @@ import proto as P  # noqa: E402
 import spec as S  # noqa: E402
 import ws as WS  # noqa: E402
 
-W = P.TASK_WORDS
-OVERDUE, RUNNING, SENDING, READY, BACK = W["overdue"], W["running"], W["sending"], W["ready"], W["back"]
-FAILED, MISSING, STOPPED, BAD, PENDING, NOT_QUEUED, DONE = (W["failed"], W["missing"], W["stopped"], W["bad"], W["pending"],
-                                                            W["not_queued"], W["done"])
-ORDER = tuple(W.values())
-WORD_NAME = {text: name for name, text in W.items()}
+# Internal rows, history and API filters use codes. Render labels only when formatting output.
+OVERDUE, RUNNING, SENDING, READY, BACK = "overdue", "running", "sending", "ready", "back"
+FAILED, MISSING, STOPPED, BAD, PENDING, DONE = "failed", "missing", "stopped", "bad", "pending", "done"
+STOPPING, UNOBSERVED = P.S_STOPPING, P.S_UNOBSERVED
+ORDER = tuple(P.TASK_WORDS)
 # hub queue state -> word; claimed by a worker on the hub itself, or unclaimed but its log still changing (busy), it is running
 HUB_WORDS = {P.S_FAILED: FAILED, P.S_INPUT: MISSING, P.S_STOPPED: STOPPED, P.S_BAD: BAD, P.S_DONE: DONE,
-             P.S_FREE: PENDING, P.S_STALE: PENDING, P.S_BUSY: RUNNING, P.S_CLAIMED: RUNNING}
+             P.S_FREE: PENDING, P.S_STALE: PENDING, P.S_BUSY: RUNNING, P.S_CLAIMED: RUNNING, P.S_STOPPING: STOPPING}
 SITE_WORDS = {**HUB_WORDS, P.S_FREE: READY, P.S_STALE: READY, P.S_DONE: BACK}
 
 
@@ -62,11 +50,6 @@ def dir_rows(dirs):
     return {d: ("/".join(parts[d][:cut[d]]) + "/", "/".join(parts[d][:max(cut[d], len(parts[d]) - 1)]) + "/") for d in n}
 
 
-def ranks(queue):
-    """Hub queue tasks -> {key: position among the unfinished ones, 1-based}."""
-    return {t["key"]: i + 1 for i, t in enumerate(t for t in queue if t.get("state") != P.S_DONE)}
-
-
 def queue_readable(queue):
     """A complete queue can be empty; missing observations are not an empty queue."""
     return isinstance(queue, dict) and isinstance(queue.get("tasks"), list) and not queue.get("unreadable_rows")
@@ -75,60 +58,86 @@ def queue_readable(queue):
 def claim_site(task):
     """Executor owning the current hub claim, if any."""
     name = (task or {}).get("assigned")
-    if name and task.get("state") == P.S_CLAIMED and cfg.mtab().is_exec(name):
+    if isinstance(name, str) and task.get("state") == P.S_CLAIMED and cfg.mtab().is_exec(name):
         return name
     return None
 
 
 def stale_observation(site, now):
-    if isinstance(site, dict) and site.get("unavailable"):
+    """An absent task list proves nothing. A fresh, explicitly empty one does."""
+    if not isinstance(site, dict) or site.get("unavailable") or not isinstance(site.get("tasks"), dict):
         return True
-    seen = (site or {}).get("time") if isinstance(site, dict) else None
-    return isinstance(seen, (int, float)) and now.timestamp() - seen >= P.SITE_FRESH
+    seen = site.get("time")
+    return type(seen) not in (int, float) or not 0 < seen < 100_000_000_000 or abs(now.timestamp() - seen) >= P.SITE_FRESH
 
 
 def claim_snapshot(task, sites, now=None):
-    """Read only the assigned executor's matching generation. Two legacy rows may both lack tokens."""
+    """Use only this assignment. Task logs may also request an explicitly labelled stale observation."""
     site = sites.get(claim_site(task))
     if not isinstance(site, dict) or now is not None and stale_observation(site, now):
         return None
-    snapshot = (site.get("tasks") or {}).get(task["key"])
-    if snapshot and snapshot.get("claim_token") == task.get("claim_token"):
-        return snapshot
-    return None
+    tasks = site.get("tasks")
+    f = tasks.get(task["key"]) if isinstance(tasks, dict) else None
+    token = task.get("claim_token")
+    return f if token and isinstance(f, dict) and f.get("claim_token") == token else None
 
 
-def compute(queue, sites, stored, now, definitions=None):
-    qt = {t["key"]: t for t in queue or []}
+def effective_state(t, now):
+    """A hold protects a task even while a stop, completion or read error is being resolved."""
+    state = t.get("state")
+    if not isinstance(state, str) or state not in P.STATES or t.get("control_error") or t.get("claim_confirmed") is False:
+        return P.S_UNOBSERVED
+    if state in (P.S_STOPPED, P.S_DONE, P.S_BAD):
+        held = P.worker_holds(t, now.timestamp())
+        if state == P.S_STOPPED and (held or t.get("assigned")):
+            return P.S_STOPPING
+        if held and not t.get("assigned"):
+            return P.S_CLAIMED if state == P.S_DONE and t.get("worker") else P.S_UNOBSERVED
+    return state
+
+
+def observe(queue, now, sites=None, hub_jobs=None):
+    """Read any missing Hub observations once, then project the supplied queue or selected tasks."""
+    if not any(t.get("assigned") for t in queue):
+        return compute(queue, {}, now)
+    import relay_store as ST
+    if sites is None:
+        import hubstate as HS
+        sites, _ = HS.view_sites()
+    return compute(queue, sites, now, pending=ST.pending_publications(queue, hub_jobs))
+
+
+def compute(queue, sites, now, *, pending=()):
     tasks, dirs = {}, {}
-    if definitions is None:
-        definitions = S.all_tasks(list(qt.values()))
-    for t in definitions:
-        k = t["key"]
-        x = qt.get(k) or {}
-        sp = x.get("spec") or t["spec"] or x
-        word = HUB_WORDS.get(x.get("state"), NOT_QUEUED) if x else DONE if k in stored else NOT_QUEUED
-        if x.get("state") == P.S_CLAIMED and (x.get("claim_confirmed") is False or x.get("assigned") and not claim_site(x)):
-            word = W["unobserved"]
-        w = WS.of_task(sp)
-        if w:
+    rank = 0
+    for x in queue:
+        k = x["key"]
+        sp = x.get("spec") or x
+        state = effective_state(x, now)
+        word = HUB_WORDS.get(state, UNOBSERVED)
+        assigned = x.get("assigned")
+        f = None
+        if state == P.S_DONE and k in pending:
+            state, word = P.S_CLAIMED, UNOBSERVED
+        elif state == P.S_CLAIMED and assigned:
+            site = sites.get(claim_site(x))
+            if not x.get("claim_token") or stale_observation(site, now):
+                word = UNOBSERVED
+            elif k not in site["tasks"]:
+                word = SENDING
+            else:
+                f = claim_snapshot(x, sites)
+                word = SITE_WORDS.get(effective_state(f, now), UNOBSERVED) if f else UNOBSERVED
+        if word != DONE:
+            rank += 1
+        if w := WS.of_task(sp):
             dirs[k] = os.path.normpath("/" + str(w["ws"]).lstrip("/"))
-        tasks[k] = dict(key=k, exp=x.get("exp") or t.get("exp"),
-                        step=sp.get("step") or sp.get("recipe") or "?", title=WS.title(sp), group=None, word=word,
-                        where=(x.get("assigned") or x.get("host")) if word == RUNNING else None, since=None, frac=None, eta=None,
-                        last=None, epochs=None, total=None)
-        assigned = claim_site(x)
-        if not assigned:
-            continue
-        row = tasks[k]
-        if stale_observation(sites.get(assigned), now):
-            row["word"] = W["unobserved"]
-            continue
-        f = claim_snapshot(x, sites, now)
-        row["word"] = SITE_WORDS.get(f.get("state"), READY) if f else SENDING
-        if row["word"] == RUNNING and f.get("claim_confirmed") is False:
-            row["word"] = W["unobserved"]
-        if row["word"] == RUNNING:
+        where = assigned if state in (P.S_CLAIMED, P.S_STOPPING, P.S_UNOBSERVED) else None
+        row = tasks[k] = dict(key=k, exp=x.get("exp"), added=x.get("added"), state=state, rank=rank if word != DONE else None,
+                              step=sp.get("step") or sp.get("recipe") or "?", title=WS.title(sp), group=None, word=word,
+                              where=where or (x.get("host") if word in (RUNNING, STOPPING) else None),
+                              since=None, frac=None, eta=None, last=None, epochs=None, total=None)
+        if f and word == RUNNING:
             pg = S.progress_of(f)
             if f.get("runs") and f["runs"][-1].get("phase"):
                 row["phase"] = f["runs"][-1]["phase"]

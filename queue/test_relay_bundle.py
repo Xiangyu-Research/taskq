@@ -289,7 +289,8 @@ def test_in_bundle(T, bid, path):
         assert r.returncode == 0, r
         return json.loads(next(ln for ln in r.stdout.splitlines() if ln.startswith(proto.JSON_MARK))[len(proto.JSON_MARK):])
     key = "D999_abcdef/V_save/0"
-    r = run(tq + ["add", "--nice", "0", "--spec-stdin"], env, input=sp)
+    receive = tq + ["add", "--nice", "0", "--frozen-stdin"]
+    r = run(receive, env, input=sp)
     assert r.returncode == 0 and key in r.stdout, r
     st = status()
     assert st["version"] == proto.VERSION and [t["key"] for t in st["tasks"]] == [key] and st["tasks"][0]["state"] == "free", st
@@ -299,6 +300,12 @@ def test_in_bundle(T, bid, path):
     lines = r.stdout.strip().split("\n")
     assert lines[0] == key and "--spec" in lines[1] and "D999_abcdef" in lines[1], lines
     assert os.listdir(os.path.join(R, "queue", "claims"))
+    original = open(os.path.join(R, "queue", "tasks.jsonl"), "rb").read()
+    verified = run(receive + ["--verify-only"], env, input=sp)
+    changed = run(receive + ["--verify-only"], env, input=json.dumps(dict(json.loads(sp), cmd="false")))
+    assert verified.returncode == 0 and verified.stdout.strip() == f"exists, skipped: {key}", verified
+    assert changed.returncode == proto.EXIT["refused"] and proto.VERIFY_REFUSED in changed.stderr, changed
+    assert open(os.path.join(R, "queue", "tasks.jsonl"), "rb").read() == original
     assert run(tq + ["next", "--worker", "124", "--envs", "base", "--device", "gpu"], env).returncode == 10
     assert run(tq + ["beat", "--worker", "123", key], env).returncode == 0
     assert run(tq + ["stop", key], env).returncode == 0
@@ -307,6 +314,7 @@ def test_in_bundle(T, bid, path):
     assert run(tq + ["release", "--worker", "123", key], env).returncode == 0
     assert run(tq + ["resume", key], env).returncode == 0
     assert run(tq + ["remove", key], env).returncode == 0
+    assert run(receive + ["--verify-only"], env, input=sp).returncode == proto.EXIT["refused"]
     assert not open(os.path.join(R, "queue", "tasks.jsonl")).read().strip()
     assert status()["enabled"] is True
     ok("taskq.py in the bundle: receive frozen step → status --json → next (0; claiming again gives 10) → beat → stop → release → "
@@ -336,7 +344,7 @@ def test_in_bundle(T, bid, path):
 
 
 HUB_ONLY = ("check", "db", "envs", "events", "hubstate", "intents", "problems", "refill", "relay", "relay_bundle", "relay_remote", "relay_store", "relay_transfer",
-            "switches", "taskstate", "web")
+            "summary", "switches", "taskstate", "web")
 
 
 def test_runtime_imports():

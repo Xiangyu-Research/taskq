@@ -76,11 +76,13 @@ switches.put("drain", "site-slurm", "on", why_="maintenance")
 rc, out = why(k2)
 ok("claimed: who holds it; the move under way; the drain of a machine it can go to",
    "claimed by site-res" in out and "under way: move" in out and "switch drain site-slurm" in out and "maintenance" in out, out)
+ok("stopping while a move is in progress does not suggest resuming the task",
+   "stopping" in out and "next: taskq resume" not in out, out)
 ok("its events are listed", "recent events:" in out and "move" in out, out)
 
 # ---- 4 ----
 I.main(["intents", "--drop", str(I.rows(key=k2)[0]["id"])])
-taskq.run(["release", "--worker", "site-res", k2])
+taskq.run(["release", "--worker", "site-res", "--token", taskq.claim_info(k2)["token"], k2])
 taskq.run(["rm", k2])
 rc, out = why(k2)
 ok("a removed key is absent from the queue", rc == taskq.GONE, out)

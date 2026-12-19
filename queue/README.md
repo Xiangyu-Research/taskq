@@ -306,10 +306,16 @@ output path and completion marker. New `params` hold only the workspace path, st
 metadata and optional display names. The hub stores references to shared values. Reading a task restores
 its frozen definition without applying current defaults or rereading the pipeline. Plans retain their own
 definitions after a task leaves the queue. Skip records are lines in one mark per
-task in their original order. Database migration leaves active claims and their task rows untouched.
+task in their original order. The Hub uses task keys directly. Only file queues and logs encode keys as filenames.
+A submission is identified by its key and `added` timestamp. Priority can change independently. To change
+a queued definition, remove the old task and submit again. `taskq site resend` verifies the staged inventory
+and the executor's frozen definition before recording a missing acknowledgement. It cannot insert or replace a task.
 
-The hub stores an assignment's executor once in `assigned`. Queue readers also expose it as `worker` and `host`.
-On an executor the job and host keep their distinct names. `taskq status --all --json` uses overview version 2
+A Hub assignment names its executor in `assigned` and keeps its claim token until release.
+Local workers keep their distinct `worker`, `host` and heartbeat fields. A worker that still holds
+the task can be writing results. Missing, stale or mismatched observations show as `unobserved`.
+Only a fresh executor report with no entry for the task can confirm that it is still being sent.
+`taskq status --all --json` uses overview version 2
 (`proto.OVERVIEW_VERSION`). The worker commands `status --json` and `collect --json` use `proto.VERSION`.
 
 A failure has one record: `release --failed` writes `failtail/<key>` (`proto.FAIL_TAIL_FIELDS`) with the reason given and the last 50
@@ -337,7 +343,8 @@ Claim order: lower nice first; within a nice, half-done tasks first (has a check
 then arrival order. A `taskq stop`ped task is not claimed again; a worker
 of the same queue running it stops and releases it within `STOP_POLL` + `STOP_WAIT`, while for a task the hub sent to an executor the stop reaches
 the executor in the pass the command starts; `taskq resume` undoes it. After the release the entry stays in the
-executor's queue as `stopped` (its results kept) and does not disappear: check that a stop has finished by the "released" line in
+executor's queue as `stopped` (its results kept) and does not disappear. The Hub shows `stopping` while
+the assignment or worker still holds the task. Check that a stop has finished by the "released" line in
 `taskq events --source relay` or by the hub queue's state. Resumed before the release, the task continues on the same executor;
 resumed after it, the next pass deletes the executor's copy and its results and the hub queue dispatches the frozen step again.
 
@@ -346,6 +353,8 @@ pass before sending (rm intents again after it) and each change of state logged 
 them, `--drop ID` gives one up and undoes the stop it made. An intent not finished by its deadline (`INTENT_KEEP`) expires and undoes its stop;
 it is reported once (`intent:<id>`) unless it is a move whose task already waits free in the hub queue, stopped by no one: then only
 the pin to its target is lifted, and the task goes wherever it can like any other.
+Only one removal or move can control a submission at a time. Cancelling it preserves an independent manual stop.
+File queues support local removal, stop and resume. Moves and intent changes require the Hub database.
 - `taskq rm` of a task in use: stopped at once in the hub queue (the next pass stops it on its executor), removed once released;
   resuming it or replacing it with a new task of the same name cancels the removal. The intent checks the original task and its
   own stop record together. Older intents without those identifiers are dropped and leave the stop for manual review.
@@ -505,7 +514,8 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
 2. **Per-machine actions** (`plan`): for each task assigned to this machine in the hub queue --
    - not yet in its queue -> `stage` (start `taskq internal stage` as a hub job: the store sends the input files not there yet, then
      the hub checks they are all there and adds the task to that queue);
-   - queued or training there -> `beat` (renew the hub queue claim); finished there -> `fetch` (fetch to the store and verify);
+   - queued or training there -> keep the Hub assignment until release. Workers renew their own local claims.
+     Once the worker releases a finished task, `fetch` returns its results to the Store for verification.
    - verified on the store -> release the claim and drop the executor's copy. A newly fetched result
      carries an acknowledgement of its exact placement and file listing, written by the Store after durable publication.
      Lost replies replay that receipt rather than republishing the same result. A legacy Store that cannot acknowledge the
@@ -833,8 +843,8 @@ its own:
   The visible page checks for updates every five seconds and checks again on returning to the tab. The header also has
   a manual refresh control. A failed refresh keeps the last successful reading with a warning.
   Run `node sync/test_ui.cjs` with Playwright and Chromium installed for browser tests using local fixtures only.
-- **Finish estimate** (`monitor/summary.py`) uses stage progress, historical step runtimes, worker slots, dependencies
-  and transfer times. The forecast can include dependent work that has yet to enter the queue. The page shows how
+- **Finish estimate** (`monitor/summary.py`) uses stage progress, historical step runtimes, worker slots
+  and transfer times for queued work. The page shows how
   many tasks the forecast covers when some are blocked or lack an estimate.
 - **Text** (`monitor/views.py`): what `taskq status` (with `--all` or `<words>`) and `taskq problems` print, drawn
   from the documents alone, so the console and the commands show the same.
@@ -949,7 +959,7 @@ When a dir tree on the hub's host moves (every `OLD/x` becomes `NEW/x`: a disk m
 `OLD`. `taskq self repath OLD NEW` lists what it would change (per table, with a few examples); `--apply` changes it, holding the pass
 lock (a pass running: exit code `pass_busy`). It rewrites, in one transaction of the hub database, every absolute path under `OLD` and every
 workspace step key whose workspace is under `OLD` (`ws.key_of`): the hub queue's tasks (key, params, spec), the records named after
-a task (marks, lines, progress, stored), intents (key and arguments) and the relay records' task keys; then, in each workspace of the
+a task (marks and progress), intents (key and arguments) and the relay records' task keys; then, in each workspace of the
 hub queue's tasks and every absolute symlink pointing under `OLD` (relative links stay). It leaves the event log and
 the executors' paths (`abs/...` copies on an executor stay as they are; inputs are sent again under the new path, the old copies go cold),
 and lists the lines of `pipeline.toml` files naming `OLD` for editing by hand. It refuses, changing nothing, while a task under `OLD`
@@ -976,7 +986,7 @@ Executor and store root R (the machine table's `root`, `proto.ROOT`):
 | `envs/` | envs built on this machine |
 
 Hub state dir: `relay/` (bundles and stage locks), `health/` (the pass lock `proto.PASS`), `jobs/` (the hub's jobs), `hub-run.json` (`taskq
-hub run`'s heartbeat and loop state) and `hub-run.lock`, `wake/` (one empty file per reason for a pass), `taskq.db` (the hub queue, `queue/qstore.py`; events, problems, progress, results on the store; and the hub's bookkeeping, `queue/hubstate.py`:
+hub run`'s heartbeat and loop state) and `hub-run.lock`, `wake/` (one empty file per reason for a pass), `taskq.db` (the hub queue, `queue/qstore.py`; events, problems, progress by submission; and the hub's bookkeeping, `queue/hubstate.py`:
 what relay last read on each executor, relay's placement record per staged task, each
 distinct list of staged input files once, and each executor's cold input paths; the daily upkeep compacts it when mostly free pages), `format` (on-disk format stamp),
 `snapshots/` (taken by `taskq self migrate --apply`), `wheelhouse/`, `tunnel*` etc., and:
@@ -1007,10 +1017,15 @@ Each step inherits the submitted priority. The worker accepts progress written a
 `TASKQ_PROGRESS`, for example `{"phase":"Analysis","done":12,"total":30}`. A stage can include
 `started` (Unix seconds) and `initial` (completed before this run). With those values the first new
 sample gives the remaining time. Otherwise the rate uses observations from the same stage and claim.
-A new phase or total starts another series. The task's done markers still determine success.
+A new phase or total starts another series. Progress history separates submissions by `added`.
+The `data.word` field in `taskq progress --json` uses the same status codes as the Web API and `wait`.
+Overview version 2 continues to render the corresponding labels in `taskq status --all --json`.
+Older samples with no provable submission retain a null `added`. For a dispatched step, the executor's
+completion marker starts result collection. The Hub waits for verified publication before reporting success
+or advancing dependent steps.
 
 The finish forecast uses historical stage runtimes, assignment restrictions, worker slots and observed
-transfer durations. It includes registered dependent stages. Missing baselines and blocked tasks are shown
+transfer durations. It covers tasks already in the queue. Missing baselines and blocked tasks are shown
 separately. External scheduler delays, new jobs and changes to capacity can shift this estimate.
 Task input aliases with identical source identity and version cross the network once and become independent
 local copies. Directories stay whole and existing workspace links keep their own targets.

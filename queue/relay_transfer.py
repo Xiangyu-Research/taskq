@@ -20,6 +20,7 @@ import common as C  # noqa: E402
 import mtab as M  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
+from frozen import identical  # noqa: E402
 from proto import alert, alert_id  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
 import relay_remote as RM  # noqa: E402
@@ -34,8 +35,6 @@ class Gone(RelayError):
 def lookup(key):
     task = taskq.find_task(key) if taskq.have_queue() else None
     if task is None:
-        if taskq.bad_lines():
-            raise RelayError(f"{key}: cannot confirm its absence from an incomplete hub queue")
         raise Gone(f"no {key} in the hub queue")
     s = taskq.spec_of(task)
     if s is None:
@@ -53,7 +52,7 @@ def remote_spec(real, name):
 def frozen_placement(store, worker):
     """Private placement data, not display metadata: preserve exact submitted definitions."""
     plain = S.sendable(store)
-    return dict(version=1, store=store, **({"worker": worker} if worker != plain else {}))
+    return dict(version=1, store=store, **({"worker": worker} if not identical(worker, plain) else {}))
 
 
 def saved_definition(key, k, *, worker):
@@ -76,8 +75,23 @@ def check_claim(name, key, token):
     """A queued transfer belongs to one hub assignment, even when its successor uses the same machine."""
     if token:
         ci = taskq.claim_info(key) or {}
-        if ci.get("token") != token or name and ci.get("worker") != name:
+        if ci.get("token") != token or name and ci.get("assigned") != name:
             raise RelayError(f"{key}: {name} no longer holds this claim")
+
+
+def accept(name, sent):
+    """A reply can only confirm the still-current assignment and placement."""
+    def record(st):
+        placed = ST.keys_of(st, name)
+        for key, (token, staged) in sent.items():
+            row = placed.get(key)
+            if row and (row.get("claim_token"), row.get("staged")) == (token, staged):
+                check_claim(name, key, token)
+                row["accepted"] = True
+
+    with taskq.Lock():
+        store = taskq.ST()
+        ST.update_state(record, "keys", connection=store.conn() if store.db else None)
 
 
 def unwanted(name, key, say=print):
@@ -120,12 +134,19 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
     checked = kept = False
     try:
         with target_lock(name, say, who=key, give_up=cancelled) as held:
-            if not held or waiting(key, say):
+            if not held or cancelled() or waiting(key, say):
                 return None
-            ST.update_state(lambda st: ST.warm(st, name, roots), "cold")
             staged = ST.keys_of(ST.load_state("keys"), name)
+            if key in staged:
+                # A retry or a missing-input repair must keep the original environment pins.
+                if not identical(saved_definition(key, staged[key], worker=False), real):
+                    raise RelayError(f"{key}: a different frozen definition is still staged on {name}")
+                submitted = saved_definition(key, staged[key], worker=True)
+            else:
+                submitted = remote_spec(real, name)
             if any(private in ST.paths_of(k) or k.get("private") in shared for r, k in staged.items() if r != key):
                 raise RelayError(f"private copy for {key} overlaps another placement")
+            ST.update_state(lambda st: ST.warm(st, name, roots), "cold")
             miss = meta_op(name, "have", request, len(src))["missing"]
             checked = True
             say(f"{key}: {len(src)} input files, {len(miss)} not over there yet")
@@ -147,7 +168,6 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
                 raise RelayError(f"{len(left)} input files of {key} are missing after transfer: {left[:3]}")
             if cancelled():
                 return None
-            submitted = remote_spec(real, name)
             frozen = frozen_placement(real, submitted)
             staged_at = time.time()
 
@@ -164,8 +184,9 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             if cancelled():
                 return None
             if add:
-                r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([submitted]), identify_bundle=True)
-                if r is not None and r[0] == proto.EXIT["spec_refused"]:
+                r = RM.rtq(name, f"add --nice {int(nice)} --frozen-stdin", input=json.dumps([submitted]), identify_bundle=True)
+                if r is not None and (r[0] == proto.EXIT["spec_refused"] or
+                                      r[0] == proto.EXIT["refused"] and r[1].startswith(proto.VERIFY_REFUSED)):
                     refuse(name, key, RM.err_tail(r[1]), say, bundle=r[2])
                     return None
             else:  # restage: clear the missing-input marker so the task can claim again
@@ -174,17 +195,12 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
                 label = RM.conf(name)["label"]
                 edit = f"add to the {label} queue" if add else f"clear the missing-input marker on {label}"
                 raise RuntimeError(f"could not {edit}: {RM.queue_error(r, 300)}")
-            if add and not any(line in (f"spec replaced: {key}", f"exists, skipped: {key}")
+            if add and not any(line == f"exists, skipped: {key}"
                                or re.fullmatch(r"added:\s+-?\d+\s+" + re.escape(key) + r" \(.*\)", line)
                                for line in r[1].splitlines()):
                 raise RelayError(f"{key}: executor did not acknowledge its staged definition")
 
-            def accepted(st):
-                row = ST.keys_of(st, name).get(key)
-                if row and (row.get("claim_token"), row.get("staged")) == (token, staged_at):
-                    row["accepted"] = True
-
-            ST.update_state(accepted, "keys")
+            accept(name, {key: (token, staged_at)})
             say(r[1] if add else r[1] or "no missing-input marker over there")
             return key
     finally:
@@ -338,7 +354,7 @@ def inventory_id(ex):
 
 
 def resend(name, say=print):
-    """Resend only the original worker definition, after rechecking the staged inventory."""
+    """Recover lost acknowledgements without adding or editing any executor task."""
     with target_lock(name, wait=False) as held:
         if not held:
             raise RelayError(f"{name}: staging is active; try resending after it finishes")
@@ -350,34 +366,32 @@ def _resend(name, say):
     specs, sent = [], {}
     for key, k in keys.items():
         try:
+            if k.get("dropped") or k.get("drop_pending") or not k.get("claim_token") or not ST.placement_id(name, key, k):
+                raise RelayError("no verifiable placement")
+            check_claim(name, key, k["claim_token"])
             real = saved_definition(key, k, worker=False)
             spec = S.sendable(saved_definition(key, k, worker=True))
             if not k.get("inventory") or inventory_id(RM.store_op("export", dict(spec=real))) != k["inventory"]:
                 raise RelayError("no matching inventory; stage it again")
         except (RelayError, RuntimeError, S.SpecError, KeyError) as e:
-            say(f"{key} not updated: {e}")
+            say(f"{key} not verified: {e}")
             continue
         specs.append(spec)
-        sent[key] = (k.get("claim_token"), k.get("staged"))
+        sent[key] = (k["claim_token"], k["staged"])
     if not specs:
-        say("no staged tasks to update")
+        say("no staged tasks to verify")
         return
-    r = RM.rtq(name, "add --nice 0 --spec-stdin --update-only", input=json.dumps(specs))
-    if (r is None or r[0] not in (0, proto.EXIT["spec_refused"], proto.EXIT["refused"])
-            or r[0] == proto.EXIT["refused"] and not any(line.startswith((proto.REPLACE_REFUSED, "not in queue, not replaced: "))
-                                                         for line in r[1].splitlines())):
-        raise RuntimeError(f"could not replace specs on {RM.conf(name)['label']}: {RM.queue_error(r, 300)}")
-    acknowledged = {ln[len(prefix):] for ln in r[1].splitlines()
-                    for prefix in ("spec replaced: ", "exists, skipped: ") if ln.startswith(prefix)}
-
-    def rec_sent(st):
-        have = ST.keys_of(st, name)
-        for key in acknowledged & sent.keys():
-            token, staged = sent[key]
-            if key in have and (have[key].get("claim_token"), have[key].get("staged")) == (token, staged):
-                have[key]["accepted"] = True
-    ST.update_state(rec_sent, "keys")
-    say(r[1] or "nothing to replace")
+    r = RM.rtq(name, "add --nice 0 --frozen-stdin --verify-only", input=json.dumps(specs))
+    if r is None or (r[0] and (r[0] not in (proto.EXIT["spec_refused"], proto.EXIT["refused"])
+                               or not any(line.startswith(proto.VERIFY_REFUSED) for line in r[1].splitlines()))):
+        raise RuntimeError(f"could not verify specs on {RM.conf(name)['label']}: {RM.queue_error(r, 300)}")
+    replies = set(r[1].splitlines())
+    matched = {k: v for k, v in sent.items() if f"exists, skipped: {k}" in replies}
+    if not r[0] and len(matched) != len(sent):
+        raise RelayError(f"{name}: executor did not confirm every frozen definition")
+    if matched:
+        accept(name, matched)
+    say(r[1])
 
 
 # ---------------- fetch (queued in the hub's IO group; data moves between the store and the executor) ----------------

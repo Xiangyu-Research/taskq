@@ -43,7 +43,7 @@ RUN, LATE, WAIT, SEND, HELD, BACK, FAIL, FREE, DONE = keys[:9]
 
 
 def q(key, state, assigned=None):
-    return dict(key=key, recipe="toy", state=state, assigned=assigned, nice=0, note="", worker=None, host=None)
+    return dict(key=key, recipe="toy", state=state, assigned=assigned, claim_token=key if assigned else None, nice=0, note="", worker=None, host=None)
 
 
 queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-res"), q(LATE, "claimed", "site-slurm"), q(WAIT, "claimed", "site-res"),
@@ -55,12 +55,14 @@ relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: t
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
                             bundle="b2", held={HELD: dict(bundle="b2", err="the spec is missing fields res", since=(NOW - timedelta(hours=3)).timestamp())}),
          "site-slurm2": dict(time=NOW.timestamp() - 5 * 3600, label="Slurm2", tasks={}, squeue=[], held={})}
+for rec in relay.values():
+    for key, observed in rec["tasks"].items():
+        observed["claim_token"] = key
 probs = [dict(id="site:x", msg="m", plain="something broke", level="normal", kind="site", first=1, active=True, notified=None),
          dict(id="posted:board", msg="n", plain="a note", level="normal", kind="state", first=1, active=True, notified=None)]  # taskq problems post
 d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35",
-         changes=[dict(t=0, key=DONE, state="done")],
-         failed=[dict(t=0, key=FAIL, site=None), dict(t=1, key=FAIL, site="site-slurm")],
-         stored={keys[21]})
+         changes=[dict(t=0, key=DONE, added=None, state="done")],
+         failed=[dict(t=0, key=FAIL, site=None), dict(t=1, key=FAIL, site="site-slurm")])
 o = SU.build(d, NOW)
 T = o["tasks"]
 AT = [a["text"] for a in o["attention"]]
@@ -68,7 +70,7 @@ ok("words: running / being sent / ready / done, coming back / failed / pending /
    [T[k]["word"] for k in (RUN, SEND, WAIT, BACK, FAIL, FREE, DONE)]
    == [TS.RUNNING, TS.SENDING, TS.READY, TS.BACK, TS.FAILED, TS.PENDING, TS.DONE])
 for raw, expected in [("busy", TS.RUNNING), ("input", TS.MISSING), ("bad", TS.BAD), ("stopped", TS.STOPPED)]:
-    rows = TS.compute([q(WAIT, "claimed", "site-res")], {"site-res": {"tasks": {WAIT: dict(state=raw)}}}, set(), NOW)
+    rows = TS.compute([q(WAIT, "claimed", "site-res")], {"site-res": {"time": NOW.timestamp(), "tasks": {WAIT: dict(state=raw, claim_token=WAIT)}}}, NOW)
     ok(f"an executor reporting {raw} is not shown as ready", rows[WAIT]["word"] == expected)
 ok("only submitted steps are counted", keys[20] not in T and keys[21] not in T)
 _q2 = dict(queue, tasks=queue["tasks"] + [dict(q(keys[22], "claimed"), host="hubhost"), q(keys[23], "busy")])
@@ -76,9 +78,9 @@ _T2 = SU.build(dict(d, queue=_q2), NOW)["tasks"]
 ok("claimed by a worker on the hub itself, or unclaimed with its log still changing (busy): running",
    (_T2[keys[22]]["word"], _T2[keys[22]]["where"], _T2[keys[23]]["word"]) == (TS.RUNNING, "hubhost", TS.RUNNING))
 for task, sites in [(dict(q(WAIT, "claimed"), claim_confirmed=False), {}),
-                    (q(WAIT, "claimed", "site-res"), {"site-res": {"tasks": {WAIT: dict(state="claimed", claim_confirmed=False)}}})]:
+                    (q(WAIT, "claimed", "site-res"), {"site-res": {"time": NOW.timestamp(), "tasks": {WAIT: dict(state="claimed", claim_token=WAIT, claim_confirmed=False)}}})]:
     ok("a protected claim without running evidence stays unobserved",
-       TS.compute([task], sites, set(), NOW)[WAIT]["word"] == TS.W["unobserved"])
+       TS.compute([task], sites, NOW)[WAIT]["word"] == TS.UNOBSERVED)
 ok("a running training has progress and an estimated finish", abs(T[RUN]["frac"] - 0.5) < 1e-9 and T[RUN]["eta"] > NOW)
 ok("a training past its estimated finish by over an hour is overdue and listed under Needs you",
    T[LATE]["word"] == TS.OVERDUE and any(LATE in a and "past its estimated finish" in a for a in AT))
@@ -120,15 +122,15 @@ ok("machine heads: free slots on a resident executor, jobs on Slurm, tasks its q
    and any(RUN in x and "running  50%  done ~" in x for x in txt.splitlines()))
 ok("progress lines: done / all and the words of the rest", any(x.startswith("  toy ") and " 1 / " in x and all(w in x for w in ("1 running", "1 overdue", "1 failed", "1 done, coming back"))
                                                              for x in txt.splitlines()), txt)
-_one = [dict(step=n, total=1, count=c) for n, c in (("a1", {"done": 1}), ("a2", {"done": 1}), ("a3", {"not_queued": 1}),
+_one = [dict(step=n, total=1, count=c) for n, c in (("a1", {"done": 1}), ("a2", {"done": 1}), ("a3", {"done": 1}),
                                                      ("a4", {"failed": 1}), ("a5", {"running": 1}), ("ws/", {"done": 1}))]
 _pl = V.summary(dict(S, steps=S["steps"] + _one)).splitlines()
 _pl = _pl[_pl.index("Progress (done / all)") + 1:]
-ok("progress: steps of one task that is done or not queued yet share an \"other steps\" row at the end; one failed or running, "
+ok("progress: steps of one task that is done share an \"other steps\" row at the end; one failed or running, "
    "or a workspace dir, keeps its own", _pl[0].startswith("  toy ") and not any(x.startswith(("  a1 ", "  a2 ", "  a3 ")) for x in _pl)
    and any(x.startswith("  a4 ") and "1 failed" in x for x in _pl) and any(x.startswith("  a5 ") for x in _pl)
    and any(x.startswith("  ws/ ") for x in _pl)
-   and [x for x in _pl if "other steps" in x][0].split() == ["other", "steps", "(3)", "2", "/", "3", "1", "not", "queued", "yet"]
+   and [x for x in _pl if "other steps" in x][0].split() == ["other", "steps", "(3)", "3", "/", "3"]
    and _pl.index([x for x in _pl if "other steps" in x][0]) == len([x for x in _pl if x.startswith("  ")]) - 1, _pl)
 ok("progress: a single step of one task keeps its own row", V.lone_steps([("b", {"done": 1}, 1)]) == [("b", {"done": 1}, 1)])
 TD = HA.tasks(NOW, d)
@@ -140,9 +142,6 @@ unknown = dict(TD, queue_ok=False)
 view, rc = V.status(lambda _: unknown, words=("not-in-the-observed-table",))
 ok("unreadable queue listing stays incomplete even when there is no matching record",
    rc == 1 and "may be incomplete" in view and "no such task" not in view)
-seen = [dict(TD["tasks"][0], word="not_queued")]
-ok("unconfirmed state for a catalogued task is labelled as such", "queue state unconfirmed" in V.listing(unknown, seen, "x"))
-
 o2 = dict(d, problems=[], relay={n: dict(r, time=NOW.timestamp()) for n, r in relay.items()},
           queue=dict(queue, tasks=[t for t in queue["tasks"] if t["key"] != LATE]))
 H = 3600
@@ -160,12 +159,13 @@ def run(key, start, end, done=True, cut=False):
 
 _tk = dict(a1=task("a", TS.DONE), a2=task("a", TS.DONE), a3=task("a", TS.DONE), b1=task("b", TS.DONE),
            r=task("a", TS.RUNNING, eta=NOW + timedelta(hours=5), frac=0.5), o=task("a", TS.OVERDUE, frac=0.75),
-           p=task("a", TS.PENDING), s=task("b", TS.SENDING), y=task("a", TS.READY), q=task("a", TS.NOT_QUEUED),
+           p=task("a", TS.PENDING), s=task("b", TS.SENDING), y=task("a", TS.READY), q=task("a", TS.STOPPING),
            n=task("c", TS.PENDING), f=task("a", TS.FAILED), m=task("b", TS.MISSING), x=task("a", TS.STOPPED), k=task("b", TS.BACK))
 _rn = [run("a1", -10 * DAY, -10 * DAY + 10 * H), run("a2", -9 * DAY, -9 * DAY + 20 * H), run("a3", -3 * DAY, -3 * DAY + 12 * H),
        run("b1", -2 * DAY, -2 * DAY + 4 * H), run("f", -2 * DAY, -2 * DAY + 50 * H, done=False), run("a1", -40 * DAY, -DAY, cut=True),
        run("r", -6 * H, None), run("gone", -DAY, None), run("o", -8 * DAY, None, cut=True)]
-F = SU.finish(_tk, _rn, NOW)
+_queue = [dict(key=k, spec=dict(device="gpu", place=["site-res"])) for k in _tk]
+F = SU.finish(_tk, _rn, NOW, _queue, [])
 from random import Random  # noqa: E402
 rng = Random(101)
 calendar, intervals = SU.TransferCalendar(), []
@@ -180,33 +180,33 @@ for _ in range(400):
         intervals.append((start, start + seconds))
     assert planned == (start, start + seconds) and calendar.reserve(planned) == start + seconds
 ok("transfer calendar: random gaps, touching windows and zero-duration transfers match a full scan", bool(intervals))
-# Two independent slots can overlap. Downstream work waits for the final result, including the fetch.
-sim = {"a": task("a", TS.PENDING), "b": task("a", TS.PENDING), "end": task("b", TS.NOT_QUEUED)}
+# Independent slots can overlap, but transfers share the machine link.
+sim = {"a": task("a", TS.PENDING), "b": task("a", TS.PENDING)}
 rows = [dict(key=k, spec=dict(device="gpu", place=["site-res"])) for k in sim]
-plan = dict(nodes={"end":dict(step=dict(nice=1), deps=["a","b"])})
-delay, known, total = SU.forecast(sim, rows, plan, [], [("a","site-res",TS.BACK,60)], NOW, {"a":100,"b":100,"end":40})
-ok("forecast: concurrent slots, serialized returns, dependent stage last", (delay, known, total) == (260, 3, 3), (delay, known, total))
-external = dict(nodes={"end": dict(step={}, deps=["input"])}, external=["input"])
-child = {"end": sim["end"]}
-for present, expected in [(False, (0, 0, 1)), (True, (40, 1, 1))]:
-    ext = dict(external, stored={"input"} if present else set())
-    ok(f"forecast: external input present={present}", SU.forecast(child, rows, ext, [], [], NOW, {"end":40}) == expected)
+delay, known, work = SU.forecast(sim, rows, {}, [("a","site-res",TS.BACK,60,None)], {"a":100,"b":100})
+ok("forecast: concurrent slots, serialized returns", (delay, known, work) == (220, 2, 200), (delay, known, work))
+child = {"end": task("b", TS.PENDING)}
 limited = dict(device="gpu", place=["site-slurm2"], hours=96)
-for resume, expected in [(False, (0, 0, 1)), (True, (40, 1, 1))]:
+for resume, expected in [(False, (0, 0, 0)), (True, (40, 1, 40))]:
     row = dict(key="end", spec=dict(limited, resumable=resume))
-    ok(f"forecast: actual job limit, resumable={resume}", SU.forecast(child, [row], {}, [], [], NOW, {"end":40}) == expected)
-sim["b"]["word"] = TS.FAILED
-ok("a blocked dependency keeps its child out of the estimate", SU.forecast(sim, rows, plan, [], [], NOW, {"a":100,"end":40}) == (100,1,3))
-_work = 5 * H + 12 * H * 0.25 + 12 * H * 3 + 4 * H
+    ok(f"forecast: actual job limit, resumable={resume}", SU.forecast(child, [row], {}, [], {"end":40}) == expected)
+ok("forecast work uses the duration of the selected machine",
+   SU.forecast(sim, rows, {("a", "site-res"): 50}, [], {"a":100, "b":100}) == (50, 2, 100))
+reused = {"a": dict(sim["a"], added=20)}
+result = SU.finish(reused, [dict(run("a", -DAY, -H), added=10)], NOW, rows[:1], [])
+ok("completion from another submission cannot supply a duration for this key", result["eta"] is None and result["unknown"] == 1)
+result = SU.finish({"a": dict(reused["a"], word=TS.RUNNING)}, [dict(run("a", -H, None), added=10)], NOW, rows[:1], [])
+ok("unfinished runs from another submission do not add to today's pace", result["pace"] == 0)
+_work = 5 * H + 12 * H * 0.25 + 12 * H * 2 + 4 * H
 _busy = 12 * H + 4 * H + 48 * H + 6 * DAY + 6 * H + 7 * DAY
 ok("finish: a step's typical run is the median of its runs that ended done and were not cut; a running task needs the time to "
    "its estimate, one past it or not started its step's typical time (less what it has done); the pace counts running time within "
    "SUMMARY_PACE, a run with no end only while its task still runs; failed, missing and stopped are left out, as is a step with no run",
-   F == dict(eta=datetime.fromtimestamp(t0 + _work / (_busy / 7) * DAY), work=round(_work), pace=round(_busy / 7), over=7 * DAY, tasks=6,
-             unknown=1, stuck=3), (F, _work, _busy))
-ok("finish: nothing ran within SUMMARY_PACE -> no estimate; nothing left -> none counted",
-   SU.finish(_tk, [r for r in _rn if r["end"] is not None and r["end"] < t0 - 8 * DAY], NOW)["eta"] is None
-   and SU.finish(dict(a1=_tk["a1"], f=_tk["f"]), _rn, NOW) == dict(eta=None, work=0, pace=round((64 * H + 6 * DAY) / 7), over=7 * DAY,
+   F == dict(eta=datetime.fromtimestamp(t0 + 21 * H), work=round(_work), pace=round(_busy / 7), over=7 * DAY, tasks=5,
+             unknown=3, stuck=3), (F, _work, _busy))
+ok("finish: no matching durations -> no estimate; nothing left -> none counted",
+   SU.finish({"n": _tk["n"]}, _rn, NOW, [{"key":"n"}], [])["eta"] is None
+   and SU.finish(dict(a1=_tk["a1"], f=_tk["f"]), _rn, NOW, [_queue[0], {"key":"f"}], []) == dict(eta=None, work=0, pace=round((64 * H + 6 * DAY) / 7), over=7 * DAY,
                                                                      tasks=0, unknown=0, stuck=1))
 _S = HA.summary(NOW, dict(d, runs=[run(RUN, -DAY, -DAY + 10 * H), run(FREE, -DAY, None)]))
 ok("summary: the finish estimate with its eta in seconds, and a line under the last hours",
@@ -316,7 +316,7 @@ probes = {m["name"]: m for m in health["machines"]}
 site_alerts = {a["id"]: a["text"] for a in health["attention"]}
 ok("a missing site timestamp and a malformed scheduler row are separate unknowns, never an all-clear or zero jobs",
    probes["site-res"]["read"] is None and probes["site-res"]["stale"] and probes["site-slurm"]["jobs"] is None
-   and health["tasks"][RUN]["word"] == SU.P.TASK_WORDS["unobserved"]
+   and health["tasks"][RUN]["word"] == TS.UNOBSERVED
    and "time is missing" in site_alerts["siteview:site-res"]
    and "job counts are unavailable" in site_alerts["siteview:site-slurm"])
 with patch.object(SU.HS, "_db", return_value=nullcontext(type("DisplayDB", (), {"execute": lambda self, query: [
@@ -370,7 +370,7 @@ for age in (SU.P.SITE_FRESH - 1, SU.P.SITE_FRESH, SU.P.SITE_FRESH + 1, 0):
     machine = next(m for m in result["machines"] if m["name"] == "site-res")
     ok(f"summary distinguishes ownership and unknown liveness at every freshness boundary ({age})",
        task["where"] == "site-res" and machine["stale"] == stale
-       and (task["word"] == SU.P.TASK_WORDS["unobserved"]) == stale
+       and (task["word"] == TS.UNOBSERVED) == stale
        and (not stale or (task["frac"] is None and task["eta"] is None
                           and all(t["key"] != RUN for t in result["soon"] + machine["running"]))))
 

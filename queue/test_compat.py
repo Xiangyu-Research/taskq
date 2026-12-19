@@ -153,13 +153,14 @@ def new_queue(name):
 
 
 def add(core, q, data, *keys):
-    """Add command tasks (device cpu, env base) with core's spec.py resolve and taskq.py add --spec-stdin, as the hub sends them."""
+    """Add command tasks (device cpu, env base) using each bundle's own executor receive command."""
     env = env_for(core, q, data)
     for k in keys:
         r = run([os.path.join(HERE, "testdata", "sample.py"), "spec", f"key={k}", "cmd=true", "env=base",
                  f"out=out/{k}", "done=ok.txt", "device=cpu"], env)
         assert r.returncode == 0, (core, r.stderr[-500:])
-        a = run([os.path.join(core, "queue", "taskq.py"), "add", "--nice", "0", "--spec-stdin"], env, stdin=r.stdout)
+        source = "--frozen-stdin" if core == CORE else "--spec-stdin"
+        a = run([os.path.join(core, "queue", "taskq.py"), "add", "--nice", "0", source], env, stdin=r.stdout)
         assert a.returncode == 0, (core, a.stdout[-300:], a.stderr[-500:])
 
 
@@ -422,7 +423,7 @@ def mixed_hub(previous, scenario="previous"):
         return run([os.path.join(core, "queue", "taskq.py"), *args], env_for(core, q, d, **kw))
 
     for key in keys:
-        r = invoke(previous, "add", "--nice", "0", "--recipe", "command", f"key={key}", "cmd=true",
+        r = invoke(previous, "add", "--nice", "0", "--recipe", "ws", f"ws={d}/out/{key}", "step=1", "n=1", f"key={key}", "cmd=true",
                    "env=base", f"out=out/{key}", "done=ok.txt", "device=cpu")
         assert r.returncode == 0, (r.stdout, r.stderr)
     worker_args = ("--worker", MACHINE)
@@ -432,7 +433,7 @@ def mixed_hub(previous, scenario="previous"):
     assert claim and claim[0] == keys[0] and claim[2], (initial.returncode, initial.stdout, initial.stderr)
     lease = (*worker_args, "--token", claim[2], keys[0])
     _, before = status(previous, q, d, **kw)
-    # The v12 cutover is transactional. A rollback restores the snapshot, including the lease.
+    # Schema upgrades are transactional. A rollback restores the snapshot, including the lease.
     import migrate
     recovery = db + ".rollback"
     with sqlite3.connect(db, isolation_level=None) as conn, sqlite3.connect(recovery) as backup:

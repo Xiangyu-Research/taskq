@@ -195,7 +195,7 @@
   const fmt = n => n.toLocaleString("zh-CN");
   const count = n => h("span", {class:"muted"}, "(" + fmt(n) + ")");
   const jump = (href, text) => h("a", {class:"jump", href}, text);
-  const active = ["running", "overdue"], waiting = ["ready", "pending", "not_queued"];
+  const active = ["running", "overdue"], waiting = ["ready", "pending", "sending"];
   const taskList = (words, extra) => link("tasks", {word:words.join(",") || "all", ...extra});
   function notice(text, action) {
     return h("div", {class:"notice"}, icon("alert"), h("div", null, text), action);
@@ -302,7 +302,7 @@
     const eta = f.eta > d.now;
     const duration = eta ? span(f.eta - d.now) :
       f.tasks || f.unknown ? "未知" : f.stuck ? "受阻" : left ? "未知" : "已完成";
-    const blocked = sum(["failed","bad","missing","stopped"]);
+    const blocked = sum(problemWords);
     const busy = new Set(running.map(t => t.where || d.hub)).size;
     const forecast = f.tasks + (f.unknown || 0) + (f.stuck || 0);
     const coverage = f.tasks < forecast ? ` · 已估算 ${fmt(f.tasks)} / ${fmt(forecast)} 个阶段` : "";
@@ -333,7 +333,7 @@
   }
 
   function attention(d, n) {
-    const blocked = ["failed","bad","missing","stopped"].filter(w => n[w]);
+    const blocked = [...problemWords,"unobserved"].filter(w => n[w]);
     const machineIssues = d.machines.filter(m => m.paused || m.stale || m.held.length);
     const issues = d.attention.map(a => {
       const key = /^(?:idle|overdue):(.+)$/.exec(a.id)?.[1];
@@ -358,9 +358,9 @@
         const run = m.running.length, known = d.queue_ok && !m.stale;
         const status = m.paused ? "已暂停" : m.stale ? "数据已过期" : !known ? "运行状态未知" : run ? run + " 个运行中" : "空闲";
         const detail = m.jobs && !m.stale ? `${m.jobs.running} 个作业运行中 · ${m.jobs.queued} 个排队中` :
-          m.scheduler === "slurm" ? "无法获取作业信息" : !known ? "空闲槽位未知" :
+          m.scheduler === "slurm" ? "无法获取作业信息" : !known || m.count.unobserved || m.count.stopping ? "空闲槽位未知" :
           m.slots != null ? `空闲槽位 ${Math.max(0, m.slots-run)} / ${m.slots}` : "槽位总数未知";
-        const extras = known ? ["ready","sending","back","unobserved"].filter(w => m.count[w]).map(w => `${m.count[w]} 个${said(w)}`) : [];
+        const extras = known ? ["ready","sending","back","stopping","unobserved"].filter(w => m.count[w]).map(w => `${m.count[w]} 个${said(w)}`) : [];
         return h("article", {class:"machine"},
           h("a", {href:link("machine",{name:m.name}), title:m.read ? "上次读取时间 " + full(m.read) : "暂无报告"},
             h("div", null, h("strong", null, m.label), h("small", null, detail)),
@@ -749,7 +749,7 @@
     if (claim.since) rows.push(["领取时间",full(claim.since)]);
     if (claim.beat) rows.push(["上次心跳",full(claim.beat)]);
     if (why.note && why.note !== t?.note) rows.push(["队列备注",why.note]);
-    if (why.stopped) rows.push(["已停止",why.stopped]);
+    if (why.stopped) rows.push(["停止请求",why.stopped]);
     if (why.input_since) rows.push(["开始等待输入的时间",full(why.input_since)]);
     if (why.skipped_by?.length) rows.push(["无法运行此任务的机器",machines(why.skipped_by)]);
     if (why.failures) rows.push(["失败次数",why.failures]);
@@ -1070,12 +1070,10 @@
   // Keep protocol values intact for URLs, filtering and sorting.
   const glossary = {
     overdue:"已超时", running:"运行中", sending:"发送中", ready:"就绪", back:"结果回传中",
-    failed:"失败", missing:"缺少输入", stopped:"已停止", bad:"配置无法读取", pending:"待分配",
-    not_queued:"未入队", done:"已完成", unobserved:"状态已过期", planned:"已计划", observed:"仅有观测记录",
+    failed:"失败", missing:"缺少输入", stopping:"正在停止", stopped:"已停止", bad:"配置无法读取", pending:"待分配",
+    done:"已完成", unobserved:"状态待确认", planned:"已计划", observed:"仅有观测记录",
     unknown:"未知", blocked:"受阻", waiting:"等待中", lost:"已失联", queued:"排队中", cancelled:"已取消",
     claimed:"已分配", free:"待分配", stale:"领取已过期", busy:"忙碌", input:"缺少输入",
-    "being sent":"发送中", "done, coming back":"结果回传中", "missing inputs":"缺少输入",
-    "spec unreadable":"配置无法读取", "not queued yet":"未入队", "last observation expired":"状态已过期",
     ok:"已就绪", "not spec-built":"外部环境", "no space":"空间不足", "check failed":"检查失败",
     "not built":"未构建", "spec changed":"配置已变更", building:"构建中", "building (may have stopped)":"构建可能已停止",
     relay:"任务中转", health:"健康检查", notify:"通知", advance:"推进阶段", backup:"备份", taskq:"任务队列",

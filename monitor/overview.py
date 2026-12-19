@@ -16,7 +16,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(CORE, "queue"))
 sys.path.insert(0, HERE)
-import events  # noqa: E402
 import proto  # noqa: E402
 import hubstate as HS  # noqa: E402
 import taskstate as TS  # noqa: E402
@@ -27,12 +26,12 @@ import spec as S  # noqa: E402
 M = H.M
 
 
-def relay_sources(now_ts, st):
+def relay_sources(now, st):
     """Executor progress recorded by relay.py on each pass (hubstate.sites) -> {machine: dict(name, label, time, tasks, seglogs)}
     (within proto.SITE_FRESH)."""
     out = {}
     for name, r in st.items():
-        if not isinstance(r, dict) or now_ts - (r.get("time") or 0) >= proto.SITE_FRESH:
+        if TS.stale_observation(r, now):
             continue
         tasks = {k: dict(f, metrics={}, resumable=None) for k, f in (r.get("tasks") or {}).items()}
         out[name] = dict(name=name, label=r.get("label") or name, time=r.get("time"), tasks=tasks, seglogs=r.get("seglogs") or [])
@@ -86,12 +85,11 @@ def build(s, relay=None, *, progress_only=False):
     now = s.get("now") or datetime.now()
     hub = M.hub()
     q = (s.get("taskq") or {}).get(hub)
-    queue = list((q or {}).get("tasks") or [])
-    qt = {t["key"]: t for t in queue}
+    queue = q["tasks"] if TS.queue_readable(q) else []
     seen = [n for n in M.MACHINES if n in (s.get("ok") or {})]
     if relay is None:
         sites, _site_errors = HS.view_sites()
-        relay = relay_sources(now.timestamp(), sites)
+        relay = relay_sources(now, sites)
     else:
         sites = {r.get("name") or lab: r for lab, r in relay.items()}
         _site_errors = {}
@@ -109,54 +107,55 @@ def build(s, relay=None, *, progress_only=False):
                     incomplete.setdefault(key, set()).add(name)
     sources = [dict(srcs[n], name=n, label=M.label(n), kind="machine", time=None) for n in seen if n in srcs]
     sources.extend(dict(r, label=r.get("label") or name, kind="relay") for name, r in relay.items())
-    db = H.PR.open_db(write=False)
-    definitions = S.all_tasks(queue)
-    claim_sites = HS.site_claim_views(sites, _site_errors)
-    words = TS.compute(queue, claim_sites, events.stored(db), now, definitions)
+    rows = TS.observe(queue, now, sites, (s.get("jobs") or {}).get(hub))
     if not progress_only:
-        rank = TS.ranks(queue)
-        index = part_index(sources, {proto.safe(k) for k in words})
+        index = part_index(sources, {proto.safe(k) for k in rows})
     tasks = []
-    for t in definitions:
-        key = t["key"]
-        x = qt.get(key)
-        src, f = best_copy(sources, key)
-        # The best historical copy need not be the worker running this claim.
-        current = TS.claim_snapshot(x, claim_sites, now) if TS.claim_site(x) else f
-        pg = S.progress_of(current)
+    for x in queue:
+        key = x["key"]
+        row = rows[key]
+        state = row["state"]
+        # Only a matching live assignment can supply its current progress. The
+        # historical copy remains available separately in the full overview.
+        use_copy = row["word"] not in (TS.UNOBSERVED, TS.STOPPING) and not (x.get("assigned") and state == proto.S_CLAIMED)
+        src, f = best_copy(sources, key) if use_copy or not progress_only else ({}, None)
+        pg = S.progress_of(f) if use_copy and f and (not f.get("final") or state == proto.S_DONE) else row
         total, epochs, eta = pg["total"], pg["epochs"], pg["eta"]
         if progress_only:
-            state = (x or {}).get("state")
-            # Claims use their exact current placement, never keep historical progress
-            # across the unknown observation of a different generation.
-            suspect = (missing_sources | incomplete.get(key, set())) if state != proto.S_CLAIMED else ()
-            tasks.append(dict(key=key, state=state, progress=pg["frac"], site=words[key]["where"] or src.get("name"),
-                              data=dict(epochs=epochs if current else None, total=total, word=words[key]["word"]),
+            suspect = missing_sources | incomplete.get(key, set()) if use_copy else ()
+            site = row["where"] or (src.get("name") if use_copy else None)
+            tasks.append(dict(key=key, added=row["added"], state=state, progress=pg["frac"], site=site,
+                              data=dict(epochs=epochs, total=total, word=row["word"]),
                               **({"unknown_sources": suspect} if suspect else {})))
             continue
-        sp = (x or {}).get("spec") or t["spec"]
-        fields = sp or x or {}
+        sp = x.get("spec")
+        fields = sp or x
         runs = (f or {}).get("runs") or []
         out = sp.get("out") if sp else None
         parts = index.get(proto.safe(key), [])
         tasks.append(dict(
-            key=key, exp=words[key]["exp"], recipe=fields.get("recipe"), params=fields.get("params") or {},
+            key=key, exp=row["exp"], recipe=fields.get("recipe"), params=fields.get("params") or {},
             names=fields.get("names") or {}, out=out,
-            queue=dict(rank=rank.get(key), **{k: x.get(k) for k in proto.OVERVIEW_TASK_QUEUE if k != "rank"}) if x else None,
+            queue={k: row[k] if k in ("rank", "state") else x.get(k) for k in proto.OVERVIEW_TASK_QUEUE},
             copy=dict(where=src.get("label"), source=src.get("name"), final=bool(f.get("final")),
-                      epochs=epochs if current is f else S.progress_of(f)["epochs"],
+                      epochs=epochs if pg is not row else S.progress_of(f)["epochs"],
                       start=min([r["start"] for r in runs if r.get("start")] or [None], key=lambda v: v or ""),
                       last=max((r.get("end") or "" for r in runs), default="") or None, runs=runs, metrics=f.get("metrics") or {}, debug=f.get("debug") or {},
                       resumable=f.get("resumable")) if f else None,
             total=total, progress=pg["frac"], eta=eta.strftime("%Y-%m-%d %H:%M") if eta else None,
             parts=parts, commits=list(dict.fromkeys(p["commit"] for p in parts if p["commit"] and p["trained"])),
-            word=words[key]["word"], where=words[key]["where"], since=words[key]["since"]))
+            word=proto.TASK_WORDS[row["word"]], where=row["where"], since=row["since"]))
     if progress_only:
         return tasks
     machines = [dict(name=n, label=M.label(n), scheduler=M.MACHINES[n].get("scheduler"), ok=bool(s["ok"].get(n)), why=(s.get("why") or {}).get(n) or _site_errors.get(n),
                      gpus=(s.get("gpus") or {}).get(n, []), jobs=jobs_view((s.get("jobs") or {}).get(n))) for n in seen]
     src_info = [dict(name=r.get("name"), label=r["label"], kind=r["kind"], time=r.get("time")) for r in sources]
-    probs, checked = H.PR.problems(db)
+    db = H.PR.open_db(write=False)
+    try:
+        probs, checked = H.PR.problems(db)
+    finally:
+        if db is not None:
+            db.close()
     health = dict(checked=checked, problems=H.PR.problem_rows(probs, everything=True))
     return dict(version=proto.OVERVIEW_VERSION, now=now.strftime("%Y-%m-%d %H:%M:%S"), hub=hub,
                 data=dict(machine=M.store(), path=M.data()),
@@ -166,7 +165,8 @@ def build(s, relay=None, *, progress_only=False):
 
 def text(o):
     """For people: one line per machine, one per task."""
-    lines = [f"{o['now']}, hub {o['hub']}, hub queue {'enabled' if o['queue']['enabled'] else 'disabled' if o['queue']['readable'] else 'unreadable'}"]
+    q = o["queue"]
+    lines = [f"{o['now']}, hub {o['hub']}, hub queue {'unreadable' if not q['readable'] else 'enabled' if q['enabled'] else 'disabled'}"]
     for m in o["machines"]:
         health = ("reachable" if m["ok"] else "unreachable") + (f" ({m['why']})" if m.get("why") else "")
         g = ", ".join(f"GPU {x['gpu']} {x['util']}%" for x in m["gpus"]) or "-"

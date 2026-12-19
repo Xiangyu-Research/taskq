@@ -246,7 +246,7 @@ def test_db_race():
     take, rm = tq("take", "--worker", "wx", k1), tq("rm", k1)
     done(take), done(rm)
     task = rows(f"SELECT 1 FROM task WHERE key='{k1}'")
-    claim = rows(f"SELECT 1 FROM claim WHERE name='{k1.replace('/', '__')}'")
+    claim = rows(f"SELECT 1 FROM claim WHERE key='{k1}'")
     assert bool(task) == bool(claim), f"take racing rm left task={task} claim={claim}"
     c = sqlite3.connect(dbp, isolation_level=None)
     c.execute("BEGIN IMMEDIATE")
@@ -256,7 +256,7 @@ def test_db_race():
     c.execute("COMMIT")
     c.close()
     rc, out = done(p)
-    assert waited and rc == 0 and rows(f"SELECT body FROM mark WHERE kind='stopped' AND name='{k0.replace('/', '__')}'"), (waited, rc, out)
+    assert waited and rc == 0 and rows(f"SELECT body FROM mark WHERE kind='stopped' AND key='{k0}'"), (waited, rc, out)
 
 
 TESTS = dict(zero_timeout=test_zero_lock_budget_is_one_immediate_attempt, registration=test_registration_serializes_stale_recycling, lock=test_lock, lock_noowner=test_lock_noowner, gc_stage=test_gc_stage, db_race=test_db_race)

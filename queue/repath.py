@@ -156,86 +156,73 @@ class OutputPaths:
 def plan(db, mv, jobs_dir):
     """What --apply changes in the hub database -> dict(rows={table: [(old row id, new values)]}, blockers=[lines], wss=[(workspace
     dir of a hub queue's task, its name after the change)])."""
-    rows, blockers, wss, hit = {}, [], set(), set()
+    rows, blockers, wss = {}, [], set()
     outputs = OutputPaths(mv, blockers)
-    keys, identities = {}, {}
-    task_rows = list(db.execute("SELECT key, params, spec, recipe, exp FROM task"))
+    task_rows = list(db.execute("SELECT key, params, spec FROM task"))
     prefix = ws.plan_key("")
     plans = [(rid, k, F.unpack_plan(jload(raw))) for rid, k, raw in
              db.execute("SELECT rowid, k, v FROM meta WHERE k GLOB ?", (prefix + "/*",))]
-    recipes = {key: recipe for key, _, _, recipe, _ in task_rows}
-    for key in [k for k, recipe in recipes.items() if recipe == P.WS_RECIPE] + [
-            step["key"] for _, _, plan in plans for step in plan.get("steps", ())]:
-        if moved := mv.key(key):
-            if key in recipes and recipes[key] != P.WS_RECIPE:
-                blockers.append(f"{key}: queued owner does not match its frozen workspace identity")
-            else:
-                identities[key] = moved
-
+    queued = {key for key, _, _ in task_rows}
+    known = queued | {step["key"] for _, _, plan in plans for step in plan["steps"]}
+    identities = {key: moved for key in known if (moved := mv.key(key))}
+    affected = set(identities)
     paths = mv.path
 
-    for key, params, spec, recipe, exp in task_rows:
-        k2 = identities.get(key) if recipe == P.WS_RECIPE else None
+    for key, params, spec in task_rows:
+        k2 = identities.get(key)
         old = jload(params) or {}
-        task = dict(key=key, recipe=recipe, exp=exp, params=old)
+        task = dict(key=key, recipe=P.WS_RECIPE, exp=None, params=old)
         submitted = F.unpack_task(task, jload(spec))
-        identify = identities.get if recipe == P.WS_RECIPE else lambda value: None
-        p2, a = rewrite_definition(old, paths, identify)
-        s2, b = rewrite_definition(submitted, paths, identify)
+        p2, a = rewrite_definition(old, paths, identities.get)
+        s2, b = rewrite_definition(submitted, paths, identities.get)
         outputs.record(key, old if old.get("ws") else submitted or old, s2, p2)
         w = old.get("ws")
-        if recipe == P.WS_RECIPE and isinstance(w, str):
+        if isinstance(w, str):
             wss.add((w, mv.path(w) or w))
         if k2 or a or b:
-            hit.add(key)
-            keys[key] = k2 or key
+            affected.add(key)
             rows.setdefault("task", []).append((key, dict(key=k2 or key, params=json.dumps(p2, ensure_ascii=False, sort_keys=True),
                                                          spec=None if spec is None else F.task_json(dict(task, key=k2 or key, params=p2, spec=s2)))))
-    all_keys = [r[0] for r in db.execute("SELECT key FROM task")]
-    final_keys = [keys.get(k, k) for k in all_keys]
+    final_keys = [identities.get(k, k) for k in queued]
     counts = Counter(final_keys)
     raw_collisions = sorted(k for k, count in counts.items() if count > 1)
     if raw_collisions:
         blockers.append(f"the hub queue has these keys already: {', '.join(raw_collisions[:EXAMPLES])}")
     for message in sorted(set(qstore.collisions(final_keys, ()).values())):
         blockers.append(f"task name collision: {message}")
-    names = {P.safe(k): P.safe(v) for k, v in {**identities, **keys}.items()}
-    import_names = {v for k, v in names.items() if k != v}
-    orig = {P.safe(k): k for k in keys}
-    for name, info in db.execute("SELECT name, info FROM claim"):
-        if name in names or name in import_names:
+    destinations = set(identities.values())
+    for key, info in db.execute("SELECT key, info FROM claim"):
+        if key in affected or key in destinations:
             a = (jload(info) or {}) if info else {}
-            blockers.append(f"{orig.get(name) or name.replace(P.SAFE, '/')}: claimed by {a.get('assigned') or a.get('worker') or '?'}")
+            blockers.append(f"{key}: claimed by {a.get('assigned') or a.get('worker') or '?'}")
     final_marks = set()
-    for rid, kind, name in db.execute("SELECT rowid, kind, name FROM mark"):
-        n2 = names.get(name)
-        if not n2 and name in import_names:
-            blockers.append(f"destination task mark {kind} for {name!r} is already occupied")
-        final = (kind, n2 or name)
+    for rid, kind, key in db.execute("SELECT rowid, kind, key FROM mark"):
+        k2 = identities.get(key)
+        if not k2 and key in destinations:
+            blockers.append(f"destination task mark {kind} for {key!r} is already occupied")
+        final = (kind, k2 or key)
         if final in final_marks:
             blockers.append(f"marker collision: {kind} for {final[1]!r}")
         final_marks.add(final)
-        if n2 and n2 != name:
-            rows.setdefault("mark", []).append((rid, dict(name=n2)))
+        if k2:
+            rows.setdefault("mark", []).append((rid, dict(key=k2)))
     for site, key, body in db.execute("SELECT site, key, body FROM placed"):
-        if key in hit or key in identities or walk(jload(body), paths)[1]:
+        if key in affected or walk(jload(body), paths)[1]:
             blockers.append(f"{key}: its copy or inputs are on {site} (relay record)")
     for site, body in db.execute("SELECT name, body FROM site"):
         for key, t in ((jload(body) or {}).get("tasks") or {}).items():
-            if key in hit or key in identities:
+            if key in affected:
                 blockers.append(f"{key}: in the queue of {site} ({(t or {}).get('state')})")
     if jobs_dir and os.path.isdir(jobs_dir):
         import jobs
         for j in jobs.jobs(jobs_dir):
-            if j.get("state") == "running" and (j.get("key") in hit or j.get("key") in identities):
+            if j.get("state") == "running" and j.get("key") in affected:
                 blockers.append(f"{j['key']}: hub job {j['id']} ({j.get('name')}) is running")
-    for t in ("progress", "stored"):
-        for rid, key in db.execute(f"SELECT rowid, key FROM {t}"):
-            k2 = keys.get(key) or identities.get(key)
-            if k2 and k2 != key:
-                rows.setdefault(t, []).append((rid, dict(key=k2)))
+    for rid, key in db.execute("SELECT rowid, key FROM progress"):
+        if k2 := identities.get(key):
+            rows.setdefault("progress", []).append((rid, dict(key=k2)))
     for rid, key, args in db.execute("SELECT id, key, args FROM intent"):
-        k2 = keys.get(key) or identities.get(key)
+        k2 = identities.get(key)
         a2, n = jload(args) or {}, 0
         for field in ("from", "to", "path", "ws"):
             if field in a2:

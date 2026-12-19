@@ -173,7 +173,88 @@ def db_14(db, say, dry):
     say(f"compact {len(rows)} placements and retire per-file lists")
 
 
+def db_15(db, say, dry):
+    """Restore exact task keys from recorded identities. A filename alone cannot distinguish '/' from '__'."""
+    import frozen
+    import qstore
+
+    bad = db.execute("SELECT key FROM task WHERE recipe IS NOT ? OR exp IS NOT NULL LIMIT 1", (proto.WS_RECIPE,)).fetchone()
+    if bad:
+        raise Stop(f"{bad[0]}: not a workspace task")
+    owners = {}
+
+    def record(key):
+        owners.setdefault(safe(key), set()).add(key)
+
+    for key, in db.execute("SELECT key FROM task UNION SELECT key FROM placed"):
+        record(key)
+    for plan, raw in db.execute("SELECT k,v FROM meta WHERE k GLOB ?", (frozen.WS_PREFIX + "*",)):
+        try:
+            for step in frozen.unpack_plan(json.loads(raw))["steps"]:
+                record(step["key"])
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise Stop(f"{plan}: cannot recover task identities from frozen plan ({e})") from None
+    # Removed tasks can still have release notes. History is authoritative only
+    # for names without a live owner or a frozen plan.
+    missing = {name for name, in db.execute("SELECT name FROM mark UNION SELECT name FROM claim")} - owners.keys()
+    if missing:
+        for key, in db.execute("SELECT key FROM stored UNION SELECT key FROM progress UNION SELECT key FROM intent UNION SELECT key FROM log"):
+            if key and safe(key) in missing:
+                record(key)
+
+    def resolve(kind, name):
+        keys = owners.get(name)
+        if not keys:
+            if kind == "released":
+                return None  # historical release note with no remaining task, placement or plan
+            raise Stop(f"{kind}/{name}: no recorded task key")
+        if len(keys) != 1:
+            raise Stop(f"{kind}/{name}: ambiguous task keys {sorted(keys)}")
+        return next(iter(keys))
+
+    claims = []
+    for name, raw in db.execute("SELECT name,info FROM claim"):
+        info = qstore.parse_claim(raw)
+        if info and info.get("assigned"):
+            if not isinstance(info.get("token"), str) or not info["token"].strip():
+                raise Stop(f"{name}: assignment missing its token")
+            if any(info.get(k) and info[k] != info["assigned"] for k in ("worker", "host")):
+                raise Stop(f"{name}: conflicting assignment identities")
+            raw = qstore.claim_json(info)
+        claims.append((resolve("claim", name), raw, name))
+    marks, retired = [], []
+    for kind, name in db.execute("SELECT kind,name FROM mark"):
+        key = resolve(kind, name)
+        if key is None:
+            retired.append((kind, name))
+        else:
+            marks.append((key, kind, name))
+    say(f"restore task keys for {len(claims)} claims and {len(marks)} marks, retire {len(retired)} orphan release notes")
+    if dry:
+        return
+    db.executemany("UPDATE claim SET name=?,info=? WHERE name=?", claims)
+    db.executemany("UPDATE mark SET name=? WHERE kind=? AND name=?", marks)
+    db.executemany("DELETE FROM mark WHERE kind=? AND name=?", retired)
+    db.execute("ALTER TABLE claim RENAME COLUMN name TO key")
+    db.execute("ALTER TABLE mark RENAME COLUMN name TO key")
+    db.execute("ALTER TABLE task DROP COLUMN exp")
+    db.execute("ALTER TABLE task DROP COLUMN recipe")
+    db.execute("ALTER TABLE progress ADD COLUMN added REAL")
+    db.execute("UPDATE progress SET added=task.added FROM task WHERE progress.key=task.key AND progress.t>=task.added")
+    # Historical snapshots recorded human-facing labels. Freeze this translation
+    # here so future wording changes cannot change the interpretation of old runs.
+    words = {"being sent": "sending", "done, coming back": "back", "missing inputs": "missing",
+             "spec unreadable": "bad", "last observation expired": "unobserved", "waiting there": "ready",
+             "not sent yet": "pending", "not queued yet": "planned"}
+    db.execute("""UPDATE progress SET data=json_set(data,'$.word',words.value)
+                  FROM json_each(?) AS words
+                  WHERE words.key=CASE WHEN json_valid(data) THEN json_extract(data,'$.word') END""",
+               (json.dumps(words),))
+    db.execute("DROP TABLE stored")
+
+
 DB_STEPS = {
+    15: ("store task keys directly, bind progress to submissions and retire stored results", db_15),
     14: ("store private and shared roots per placement", db_14),
     13: ("remove unused pipeline template data", db_13),
     12: ("bind frozen dependencies to plan versions and store literal commands", db_12),

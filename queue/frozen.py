@@ -16,7 +16,7 @@ def is_plan(key):
     return key.startswith(WS_PREFIX)
 
 
-def _same(a, b):
+def identical(a, b):
     # Python treats True, 1 and 1.0 as equal, even inside nested lists and dictionaries.
     if a is b:
         return True
@@ -30,13 +30,13 @@ def _pack(s, identity, submitted):
         return s
     params = s.get("params")
     if (not isinstance(params, dict) or not isinstance(submitted, dict) or not submitted.keys() <= params.keys()
-            or not all(k in s and _same(s[k], v) for k, v in identity.items())):
+            or not all(k in s and identical(s[k], v) for k, v in identity.items())):
         return s
     values = {k: v for k, v in s.items() if k not in identity and k != "params"}
-    copied = sorted(k for k in values if k in params and _same(values[k], params[k]))
+    copied = sorted(k for k in values if k in params and identical(values[k], params[k]))
     for k in copied:
         del values[k]
-    extra = {k: v for k, v in params.items() if k not in submitted or not _same(submitted[k], v)}
+    extra = {k: v for k, v in params.items() if k not in submitted or not identical(submitted[k], v)}
     if extra:
         values["params"] = extra
     return [copied, values]
