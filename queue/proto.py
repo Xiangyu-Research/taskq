@@ -20,6 +20,7 @@ BASE_DIR = "~/.taskq"
 BASE_PATHS = {name: f"{BASE_DIR}/{name}" for name in (
     "config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "envs", "runtime", "executor", "store", "hub", "agent")}
 SETTINGS_FILE = "settings.json"
+TASK_TITLES = "task_titles.json"  # optional display names for existing queue entries
 HOME_DIR = BASE_PATHS["core"]  # installed scheduler; TASKQ_HOME may name another installation
 CONFIG_DIR = BASE_PATHS["config"]
 STATE_DIR = BASE_PATHS["state"]  # state local to an account, independent of the hub and executor roots
@@ -1078,6 +1079,7 @@ API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "sinc
             "title", "group", "experiment_title", "stage_title", "added", "finished", "last_site")
 # added: queue entry time. finished: observed change into done, never inferred from first sight or an older entry.
 # last_site: last claimed executor for a finished task in the task list, distinct from a current assignment.
+# stage_title: short display name for this queue entry, or null when unavailable.
 # title: a workspace step's "<label>, step i/n" (queue/ws.py), else null; group: the dir holding
 # its workspace (queue/taskstate.py dir_rows), else null
 # hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK]: experiment table order, then tasks only in the queue

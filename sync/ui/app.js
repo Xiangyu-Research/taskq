@@ -200,10 +200,15 @@
   function notice(text, action) {
     return h("div", {class:"notice"}, icon("alert"), h("div", null, text), action);
   }
+  function taskName(t) {
+    return t.stage_title || t.title || t.key;
+  }
   function identity(t) {
-    const sub = [t.phase || t.title || t.stage_title || t.step, t.exp, t.experiment_title].filter(Boolean);
-    return h("a", {class:"identity", href:taskLink(t.key), title:t.key, "aria-label":t.key},
-      h("strong", null, keyText(t.key)), h("small", null, sub.join(" · ")));
+    const name = taskName(t);
+    const sub = [t.phase || (!t.title && !t.stage_title && t.step), t.exp, t.experiment_title]
+      .filter(v => v && v !== name);
+    return h("a", {class:"identity", href:taskLink(t.key), title:t.key, "aria-label":name},
+      h("strong", null, keyText(name)), sub.length ? h("small", null, sub.join(" · ")) : null);
   }
 
   const progressValue = t => t.word === "done" ? 1 : Number.isFinite(t.frac) ? t.frac : null;
@@ -724,12 +729,15 @@
       root, need:() => ["task",{key}],
       paint(d) {
         const t = d.task, why = d.why || {};
-        document.title = "taskq · " + key;
-        const rows = [];
+        const planned=d.pipeline?.nodes.find(n=>n.key===key);
+        const name = taskName(t || planned || {key});
+        document.title = "taskq · " + name;
+        const rows = name === key ? [] : [["Task key", keyText(key)]];
         if (t) {
           if (t.where) rows.push(["Machine", machineLink(t.where)]);
           if (t.exp) rows.push(["Experiment", h("a", {href:taskList([],{q:t.exp})},t.exp)]);
-          rows.push(["Stage", t.phase || t.title || t.stage_title || t.step]);
+          const stage = t.phase || t.title || t.step;
+          if (stage && stage !== name) rows.push(["Stage", stage]);
           if (t.frac != null) rows.push(["Progress",progress(t,d.now)]);
           if (t.total) rows.push(["Completed", `${t.epochs} / ${t.total}`]);
           if (t.eta > d.now) rows.push(["Stage finish",clock(h("span"),d.now,at => t.eta > at ? full(t.eta) : "—")]);
@@ -739,14 +747,13 @@
           if (t.nice != null) rows.push(["Priority", t.nice]);
           if (t.note) rows.push(["Note",t.note]);
         }
-        const planned=d.pipeline?.nodes.find(n=>n.key===key);
         if (!t && planned) rows.push(["Stage",planned.title || planned.step],["Queue","Not queued"]);
         if (!t?.where && planned?.last_site) rows.push(["Last executor",machineLink(planned.last_site)]);
         const hint=why.next && !(d.execution && /^taskq show .* --log$/.test(why.next)) ? why.next : null;
         const expanded=root.querySelector("details[open]");
         if (t?.finished) rows.push(["Finished",tinyTime(t.finished)]);
         root.replaceChildren(back,
-          h("section", {class:"panel detail"}, h("div", {class:"section-title"}, h("h2", null, keyText(key)),state(planned?.word || t?.word || why.word),copyButton(key,"Copy key")),
+          h("section", {class:"panel detail"}, h("div", {class:"section-title"}, h("h2", null, keyText(name)),state(planned?.word || t?.word || why.word),copyButton(key,"Copy key")),
             !d.queue_ok ? notice("Hub queue unavailable. Details may be incomplete.") : null,
             rows.length ? facts(rows) : null,
             hint ? h("p",{class:"hint"},h("strong",null,"Operator guidance"),hint) : null),
@@ -1065,7 +1072,7 @@
     return h(n.known ? "a" : "span",props,
       h("strong",null,title),state(n.word),
       h("small",null,[n.device?.toUpperCase(),label(n.where || n.last_site),n.frac != null ? pct(n.frac) : ""].filter(Boolean).join(" · ")),
-      h("small",{class:"node-key"},keyText(n.key)));
+      !n.title ? h("small",{class:"node-key"},keyText(n.key)) : null);
   }
   function contextPanel(d,key) {
     const nodes = d.pipeline.nodes;

@@ -10,7 +10,7 @@ const running = [
   { key: "train/<b>& ?#%例", step: "train", phase: "Verification", exp: "moon", where: "two", word: "running", frac: 0.998, eta: now + 180, since: now - 120, last: now - 60 },
 ];
 const tasks = [...running, ...Array.from({length:205}, (_,i) => ({key:"run/" + i, step:"score", word:"done"}))];
-Object.assign(tasks[2],{finished:now-90000,added:now-92000,last_site:"one"});
+Object.assign(tasks[2],{title:"raw, step 1/1",stage_title:"验证样本 · <demo>",finished:now-90000,added:now-92000,last_site:"one"});
 Object.assign(tasks[3],{finished:now-130,added:now-300,last_site:"two"});
 Object.assign(tasks[4],{finished:now-260,added:now-1000,last_site:"one"});
 const flow = {name:"sun",kind:"Experiment",key:running[0].key,total:2,authors:["tester"],counts:{running:1,planned:1},current:["train"],machines:["one"]};
@@ -205,6 +205,15 @@ async function test(browser) {
   await p.goBack();
   await p.waitForSelector("#search");
   assert.equal(await p.inputValue("#search"),"moon train");
+  await p.fill("#search","验证样本");
+  assert.equal(await text(".task-row .identity"),tasks[2].stage_title);
+  assert.equal(await p.locator(".task-row .identity").getAttribute("title"),tasks[2].key);
+  await p.click(".task-row .identity");
+  await p.waitForSelector(".detail");
+  assert.equal(await text(".detail:first-of-type h2"),tasks[2].stage_title);
+  assert.match(await text(".detail:first-of-type"),/Task key[\s\S]*run\/0/);
+  await p.goBack();
+  await p.waitForSelector("#search");
   await p.fill("#search","missing");
   assert.match(await text(".results"),/No matching/);
   await p.click(".matches > button");
@@ -225,7 +234,7 @@ async function test(browser) {
   assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/1");
   await fits(1280);
   await p.click('[aria-label="Sort by Finished"]');
-  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/0");
+  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),tasks[2].stage_title);
   await p.click('[aria-label="Sort by Finished"]');
   await p.selectOption('[aria-label="Time range"]',"24");
   assert.equal(await p.locator(".task-row .identity").count(),2);

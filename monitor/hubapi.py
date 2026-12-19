@@ -89,9 +89,25 @@ def task_times(keys):
         db.close()
 
 
+def task_titles():
+    """A missing or invalid optional display file must not hide the queue."""
+    import cfg
+    try:
+        with open(os.path.join(cfg.config_dir(), P.TASK_TITLES), encoding="utf-8") as f:
+            entries = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(entries, dict):
+        return {}
+    return {(key, item["added"]): item["title"].strip() for key, item in entries.items()
+            if isinstance(item, dict) and type(item.get("added")) is int and isinstance(item.get("title"), str)}
+
+
 def rower(d, times=None):
     """What summary.read_local read -> a function turning one taskstate.compute row into API_TASK."""
     import taskstate as TS
+    import task_detail
+    titles = task_titles()
     queue = list((d["queue"] or {}).get("tasks") or [])
     qt = {t["key"]: t for t in queue}
     rank = TS.ranks(queue)
@@ -102,6 +118,7 @@ def rower(d, times=None):
         exp = t["exp"]
         finished, last_site = None, None
         added = x.get("added")
+        name = titles.get((t["key"], epoch(added))) or task_detail.stage_title(x.get("spec") or x)
         if t["word"] == TS.DONE:
             end = done.get(t["key"])
             if end and end >= (added or 0):
@@ -111,7 +128,7 @@ def rower(d, times=None):
                 last_site = site
         return cut(P.API_TASK, dict(key=t["key"], exp=exp, step=t["step"],
                                     finished=finished, added=epoch(added), last_site=last_site,
-                                    experiment_title=None, stage_title=None, phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
+                                    experiment_title=None, stage_title=name, phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
                                     word=TS.WORD_NAME[t["word"]], where=t["where"],
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),

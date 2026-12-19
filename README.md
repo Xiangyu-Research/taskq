@@ -103,6 +103,14 @@ Use `--project DIR` to select an optional `.taskq.toml` site configuration.
 
 Open `/ui/` on the hub file service. The console is read-only.
 
+Set the pipeline `name` and optional step `name` to describe the work. The console shows those names and numbers multi-step pipelines.
+Search by name or key. Hover over a task to see its key or open the task to copy it.
+
+To label an existing submission, put a JSON object in `task_titles.json` in the hub config directory.
+Use the exact key and integer `added` from `taskq hub get tasks`, for example
+`{"work/demo@1":{"added":1780000000,"title":"Validate sample predictions"}}`.
+Names apply only to that submission and leave the queue and submitted files unchanged.
+
 - **Overview** shows the last 24 hours of completions, upcoming finishes and machine capacity.
 - **Tasks** shows each task’s pipeline, dependencies, current step and execution details.
 - **Tasks → Recently finished** orders tasks by the last observed transition to done. If the first reading already showed done, the finish time is unknown.

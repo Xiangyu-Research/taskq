@@ -156,6 +156,18 @@ ok("rank counts the unfinished tasks of the hub queue in its order; a task not i
 ok("a failed task keeps the hub queue's note", T[FAIL]["note"] == "failed 10-16 11:00 on site-res", T[FAIL])
 ok("tasks: no project table required", all(not x["exp"] for x in t["tasks"]), t["tasks"][0])
 
+with patch("cfg.config_dir", return_value=fixture.tmpdir()) as config:
+    path = os.path.join(config.return_value, P.TASK_TITLES)
+    with open(path, "w") as f:
+        f.write("{")
+    ok("incomplete display config is ignored", HA.task_titles() == {})
+    with open(path, "w") as f:
+        json.dump({RUN: dict(added=10, title="验证"), LATE: dict(added=9, title="old"), WAIT: []}, f)
+    named = dict(d, queue=dict(queue, tasks=[dict(x, added=10) for x in queue["tasks"]]))
+    names = {x["key"]: x["stage_title"] for x in HA.tasks(NOW, named)["tasks"]}
+    ok("only the specified queue generation is renamed", names[RUN] == "验证" and not names[LATE])
+    ok("overview uses the same display names", any(x["stage_title"] == "验证" for x in HA.summary(NOW, named)["running"]))
+
 # ---- 3 ----
 import sample  # noqa: E402
 sample.submit(steps=2)
@@ -163,6 +175,7 @@ K = [x["key"] for x in taskq.read_tasks()]
 rc, out, err = hub("tasks")
 o = json.loads(out)
 ok("taskq hub get tasks: exit 0 and one line of JSON", rc == 0 and out.count("\n") == 1 and tuple(o) == P.API_TASKS, (rc, err))
+ok("multi-step workspaces show progress in their short names", o["tasks"][0]["stage_title"].endswith(" · 1/2"))
 ok("the added tasks are pending, at the nice they were added with", {x["key"]: (x["word"], x["nice"]) for x in o["tasks"]}[K[0]] == ("pending", 50))
 rc, out, err = hub("summary")
 ok("taskq hub get summary on a hub without a pass yet: checked is null", rc == 0 and json.loads(out)["checked"] is None, (rc, err))

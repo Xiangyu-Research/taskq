@@ -3,6 +3,18 @@ import json
 import frozen
 import proto as P
 import spec
+import ws
+
+
+def stage_title(sp):
+    """Human-readable pipeline and step names from the submitted spec."""
+    w = ws.of_task(sp)
+    if not w:
+        return None
+    parts = [w["label"], w["name"]]
+    if w["n"] > 1:
+        parts.append(f'{w["step"]}/{w["n"]}')
+    return " · ".join(str(p) for p in parts if p)
 
 
 def workspace_nodes(db):
@@ -65,6 +77,7 @@ def detail(db, key, queue, rows, stored):
         if not word or word == "not_queued":
             word = "done" if k in stored else "planned" if node else "unknown"
         result.append(dict(key=k, own=k in steps, known=k in nodes or k in queue, step=node.get("rule"),
+                           title=row.get("stage_title") or stage_title(node.get("spec")),
                            word=word, where=row.get("where"), frac=row.get("frac"), last_site=row.get("last_site"),
                            device=node.get("spec", {}).get("device"), origin=origin, actor=actor, deps=node.get("deps", [])))
     return dict(nodes=result), nodes[key]
