@@ -426,8 +426,7 @@ class DbStore(Records):
     def enabled(self):
         import switches
         try:
-            return not any(r["name"] == "queue" and r["target"] == "" and r["value"] == "off" and switches.live(r)
-                           for r in switches.fresh_rows())
+            return self.exists() and switches.queue_off(self.conn()) is None
         except Exception:  # noqa: BLE001
             # A positive status requires a readable, current set of Hub controls.
             return False

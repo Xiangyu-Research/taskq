@@ -21,19 +21,17 @@ def machine(name=None):
 
 
 def roots(entry):
+    """The configured roots and data paths, without expanding the machine's home."""
+    paths = {}
     root = entry.get("root")
-    roles = entry.get("roles") or ()
-    if root and entry.get("scheduler"):
-        yield "executor", root
-    if root and "store" in roles:
-        yield "store", root
-
-
-def machine_data(entry):
+    if root and cfg.mtab().capability(entry) is not None:
+        paths["executor"] = root
+        paths["data"] = os.path.join(root, P.ROOT["data"])
+    if root and "store" in (entry.get("roles") or ()):
+        paths["store"] = root
     if entry.get("data"):
-        return Path(entry["data"])
-    if entry.get("root") and entry.get("scheduler"):
-        return Path(entry["root"]) / P.ROOT["data"]
+        paths["data"] = entry["data"]
+    return paths
 
 
 def database():
@@ -45,9 +43,47 @@ def database():
     return cfg.db_path()
 
 
+def account_paths(entry, remote):
+    """Only local paths use this process's overrides, project, and existing aliases."""
+    roles = entry.get("roles") or ()
+    paths = {"home": P.BASE_DIR, **roots(entry)}
+    if remote:
+        paths.update(site=P.CONFIG_DIR, envs=os.path.join(P.CONFIG_DIR, "specs"))
+        if "hub" in roles:
+            paths["db"] = os.path.join(P.HUB_STATE_DIR, P.DB)
+        if entry.get("repo"):
+            paths["project"] = entry["repo"]
+    else:
+        paths.update(core=cfg.CORE, config=cfg.config_dir(), site=P.path("config"), envs=cfg.specs_dir(),
+                     state=cfg.local_state().rstrip("/") or "/")
+        if not cfg.standalone():
+            paths["project"] = cfg.project_dir()
+        if "hub" in roles or Path(P.HUB_VIEW).expanduser().is_symlink():
+            paths["db"] = database()
+        if root := os.environ.get("TASKQ_ROOT"):
+            paths["executor"] = root
+        if root or os.environ.get("TASKQ_DATA"):
+            paths["data"] = cfg.data_dir()
+    for key, default in P.BASE_PATHS.items():
+        if key in paths:
+            continue
+        value = default if remote else P.path(key)
+        if key in ("hub", "store", "executor") and key not in roles and (remote or not os.path.isdir(value)):
+            continue
+        paths[key] = value
+    if not remote:
+        paths = {k: os.path.expanduser(v) for k, v in paths.items()}
+        for key in ("executor", "store"):
+            alias = P.path(key)
+            if key in paths and os.path.isdir(alias) and os.path.isdir(paths[key]) and os.path.samefile(alias, paths[key]):
+                paths[key] = alias
+    paths["api"] = os.path.join(paths["core"], "queue")
+    return paths
+
+
 def show(args):
     ap = argparse.ArgumentParser(description="Show account paths. --machine uses configured paths and leaves ~ unexpanded.")
-    ap.add_argument("name", nargs="?", choices=["home", "site", "project", "data", "db", "api", *P.BASE_PATHS])
+    ap.add_argument("name", nargs="?", choices=["home", "site", "project", "data", "db", "api", "envs", *P.BASE_PATHS])
     ap.add_argument("--machine")
     a = ap.parse_args(args)
     remote = bool(a.machine)
@@ -58,37 +94,7 @@ def show(args):
         name, entry = machine(a.machine)
     except ValueError as e:
         ap.error(str(e))
-    paths = dict(home=P.BASE_DIR, **P.BASE_PATHS)
-    roles = entry.get("roles") or ()
-    if not remote:
-        paths.update({k: P.path(k) for k in P.BASE_PATHS})
-        paths.update(core=cfg.CORE, config=cfg.config_dir(), site=P.path("config"), state=cfg.local_state().rstrip("/") or "/")
-        paths["envs"] = cfg.specs_dir()
-        if not cfg.standalone():
-            paths["project"] = cfg.project_dir()
-        if "hub" in roles or Path(P.HUB_VIEW).expanduser().is_symlink():
-            paths["db"] = database()
-    if remote and entry.get("repo"):
-        paths["project"] = entry["repo"]
-    for key in ("hub", "store", "executor"):
-        if key not in roles and (remote or not os.path.isdir(paths[key])):
-            paths.pop(key)
-    paths.update(roots(entry))
-    if data := machine_data(entry):
-        paths["data"] = str(data)
-    if remote and "hub" in roles:
-        paths["db"] = os.path.join(P.HUB_STATE_DIR, P.DB)
-    if not remote:
-        if os.environ.get("TASKQ_ROOT"):
-            paths["executor"] = os.environ["TASKQ_ROOT"]
-        if os.environ.get("TASKQ_DATA") or os.environ.get("TASKQ_ROOT"):
-            paths["data"] = cfg.data_dir()
-        paths = {k: os.path.expanduser(v) for k, v in paths.items()}
-        for key in ("executor", "store"):
-            alias = P.path(key)
-            if key in paths and os.path.isdir(alias) and os.path.isdir(paths[key]) and os.path.samefile(alias, paths[key]):
-                paths[key] = alias
-    paths["api"] = os.path.join(paths["core"], "queue")
+    paths = account_paths(entry, remote)
     if a.name:
         if a.name not in paths:
             ap.error(f"no {a.name} path configured here")
@@ -107,17 +113,17 @@ def aliases(entry):
     """Destinations relative to the account home tree. Use existing sources only."""
     for name, path in P.LEGACY_DIRS.items():
         yield name, Path(path).expanduser()
-    yield "envs", Path(P.path("config", "specs"))
     old = Path(P.LEGACY_DIRS["state"]).expanduser()
     for log in sorted(old.glob("agent-*.log")):
         yield "logs/" + log.name, log
-    for name, path in roots(entry):
-        yield name, Path(path).expanduser()
-    data = machine_data(entry)
-    if data:
+    paths = roots(entry)
+    for key in ("executor", "store"):
+        if key in paths:
+            yield key, Path(paths[key]).expanduser()
+    if "data" in paths:
+        data = Path(paths["data"])
         yield P.TASK_LOGS, data.expanduser() / P.TASK_LOGS
-        colocated = entry.get("root") and entry.get("scheduler") and "store" in (entry.get("roles") or ())
-        worker_data = Path(entry["root"]) / P.ROOT["data"] if colocated else data
+        worker_data = Path(paths["executor"]) / P.ROOT["data"] if "executor" in paths and "store" in paths else data
         yield P.WORKER_LOGS, worker_data.expanduser() / P.WORKER_LOGS
     if entry.get("repo"):
         repo = Path(entry["repo"]).expanduser()

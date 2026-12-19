@@ -3,13 +3,16 @@ commands that take a machine accept either. Hub commands only: not in the bundle
 import mtab as M
 
 
+def _labels(text):
+    return {n for n, m in M.MACHINES.items() if isinstance(m.get("label"), str) and m["label"].casefold() == text}
+
+
 def key(name):
-    """name when it is a key; else the one machine whose label is name (case ignored); else name unchanged, so the caller's
-    "no such machine" message shows what was typed."""
+    """Historical events may refer to a key no longer in the machine table."""
     if not name or name in M.MACHINES:
         return name
-    hits = [n for n, m in M.MACHINES.items() if (m.get("label") or "").casefold() == name.casefold()]
-    return hits[0] if len(hits) == 1 else name
+    hits = _labels(name.casefold())
+    return next(iter(hits)) if len(hits) == 1 else name
 
 
 def user_key(name):
@@ -22,12 +25,14 @@ def user_key(name):
             raise ValueError(f"no machine key {explicit!r}")
         return explicit
     text = name.casefold()
-    labels = {n for n, m in M.MACHINES.items() if (m.get("label") or "").casefold() == text}
-    matching_keys = {n for n in M.MACHINES if n.casefold() == text}
-    if labels and matching_keys and len(labels | matching_keys) > 1:
-        choices = ", ".join("key:" + n for n in sorted(labels | matching_keys))
-        raise ValueError(f"{name!r} is both a label and a machine key; choose {choices} explicitly")
-    return key(name)
+    labels = _labels(text)
+    if not labels:
+        return name
+    matches = labels | {n for n in M.MACHINES if n.casefold() == text}
+    if len(matches) > 1:
+        choices = ", ".join("key:" + n for n in sorted(matches))
+        raise ValueError(f"ambiguous machine {name!r}; choose {choices} explicitly")
+    return next(iter(matches))
 
 
 def cross_kind_conflicts():

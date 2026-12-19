@@ -42,6 +42,20 @@ def main():
                 "env=demo", "out=toy/pin", 'done=["DONE"]']
         spec = json.loads(subprocess.run(argv, env=env, capture_output=True, text=True, check=True).stdout)
         spec["env_pins"] = {"demo": expected}
+        queue = root / "queue"
+        queue.mkdir()
+        (queue / "tasks.jsonl").touch()
+
+        def tq(*args, stdin=None):
+            return subprocess.run([sys.executable, str(CORE / "queue" / "taskq.py"), *args],
+                                  env=dict(env, TASKQ_DIR=str(queue)), input=stdin, capture_output=True, text=True, timeout=20)
+
+        claim = ("next", "--worker", "fixture", "--envs", "demo", "--device", "gpu")
+        added = tq("add", "--nice", "0", "--frozen-stdin", stdin=json.dumps(spec))
+        assert added.returncode == 0, added
+        missed = tq(*claim)
+        assert missed.returncode == proto.EXIT["nothing"], missed
+        fixture.passed("a task waiting for an older version is skipped before claiming it")
         launch = ["bash", str(CORE / "queue" / "run_task.sh"), "--stdin"]
         inp = json.dumps(["--spec", json.dumps(spec)])
 
@@ -55,6 +69,14 @@ def main():
         active.unlink()
         active.symlink_to("demo-" + expected[:12])
         marker.write_text(expected + "\n")
+        failed = state / "demo.failed"
+        failed.write_text(f"{expected} 1 1\n")
+        assert tq(*claim).returncode == proto.EXIT["nothing"] and run().returncode == proto.EXIT["run_unreadable"]
+        failed.unlink()
+        acquired = tq(*claim)
+        assert acquired.returncode == 0 and acquired.stdout.splitlines()[0] == spec["key"], acquired
+        assert tq("release", "--worker", "fixture", "--token", acquired.stdout.splitlines()[2], spec["key"]).returncode == 0
+        fixture.passed("claim and launch use the same validation and recover without rewriting the task")
         r = run()
         assert r.returncode == 0 and output.read_text() == "staged", (r.stdout, r.stderr)
         fixture.passed("an ordinary rollback lets the existing placement run its original verified environment")

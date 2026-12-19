@@ -52,8 +52,3 @@ def of(name):
     if t is not None and t not in TYPES:
         raise LookupError(f"{name}: scheduler {t!r} is not an executor type ({', '.join(TYPES)})")
     return get(t)
-
-
-def resident():
-    """Types whose workers are resident (RESIDENT)."""
-    return [t for t, x in TYPES.items() if x.RESIDENT]

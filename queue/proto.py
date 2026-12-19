@@ -18,7 +18,7 @@ VERSION = 1  # included in cross-version command output (status --json, collect 
 # ---------------- account layout (independent of project discovery and machine roles) ----------------
 BASE_DIR = "~/.taskq"
 BASE_PATHS = {name: f"{BASE_DIR}/{name}" for name in (
-    "config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "envs", "runtime", "executor", "store", "hub", "agent")}
+    "config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "runtime", "executor", "store", "hub", "agent")}
 SETTINGS_FILE = "settings.json"
 TASK_TITLES = "task_titles.json"  # optional display names for existing queue entries
 HOME_DIR = BASE_PATHS["core"]  # installed scheduler; TASKQ_HOME may name another installation
@@ -50,16 +50,33 @@ def _existing(current, old, marker=None):
     return old
 
 
+def _site_dir():
+    """Keep the machine table, publication journal and notification settings on one mount."""
+    old = LEGACY_DIRS["config"]
+    current, previous = map(os.path.expanduser, (CONFIG_DIR, old))
+    if not os.path.isdir(previous) or os.path.isdir(current) and os.path.samefile(current, previous):
+        return CONFIG_DIR
+
+    def configured(directory):
+        files = ("machines.py", "specs", HUB_RUN + ".publication.json", LIVE, PUSH_TOPIC, PUSH_TOKEN)
+        return any(os.path.lexists(os.path.join(directory, os.path.basename(name))) for name in files)
+
+    if configured(previous):
+        if os.path.islink(current) or configured(current):
+            raise ValueError(f"conflicting site settings in {current} and {previous}; use one directory for both paths")
+        return old
+    return _existing(CONFIG_DIR, old)
+
+
 def path(name, *parts, expand=True):
     """Account path. Keep ~ for shell commands when expand=False. No project config or machine table is needed."""
     base = BASE_PATHS[name]
-    if name == "core" and os.environ.get("TASKQ_HOME"):
-        base = os.environ["TASKQ_HOME"]
-    elif name == "envs":
-        base = _existing(base, path("config", "specs", expand=False))
+    if name == "core":
+        base = os.environ.get("TASKQ_HOME") or base
+    elif name == "config":
+        base = _site_dir()
     elif name in LEGACY_DIRS:
-        marker = {"config": "machines.py", "core": "bin/taskq", "agent": "agent.py"}.get(name)
-        base = _existing(base, LEGACY_DIRS[name], marker)
+        base = _existing(base, LEGACY_DIRS[name], "agent.py" if name == "agent" else None)
     p = os.path.join(base, *parts)
     return os.path.expanduser(p) if expand else p
 
@@ -71,13 +88,10 @@ def hub_state_dir(expand=True):
 
 
 def site_file(filename):
-    """Account settings shared with the hub. An existing file in the old mount is still usable during a move."""
-    current = os.path.expanduser(filename)
-    if not filename.startswith(CONFIG_DIR + "/") or os.path.lexists(current):
-        return current
-    rel = filename[len(CONFIG_DIR) + 1:]
-    old = os.path.join(os.path.expanduser(LEGACY_DIRS["config"]), rel)
-    return old if os.path.isfile(old) else path("config", rel)
+    """Use one account directory independently of project overrides."""
+    if filename.startswith(CONFIG_DIR + "/"):
+        return path("config", filename.removeprefix(CONFIG_DIR + "/"))
+    return os.path.expanduser(filename)
 
 
 # ---------------- executor root R (the root in the machine table machines.py; relay.py creates it, the bundle's worker uses it) ----------------
@@ -529,11 +543,12 @@ SEGLOG_FIELDS = ("name", "first", "trained")
 LOG_HEAD_CODE = r"code (\S+?),"  # how the code commit appears in the first part log line (run_task.sh writes; regex)
 
 # cli_json.py (taskq machines show): values the core computes from the machine table
+MSHOW_VERSION = 2  # machine configuration, independent of worker status and collection
 MSHOW_TOP = ("version", "hub", "machines", "specs")
 MSHOW_MACHINE = ("name", "label", "scheduler", "roles", "executor", "paused", "kinds", "workers", "worker_cmds", "root",
-                 "root_q", "ready_envs", "activate", "task_sh")
+                 "root_q", "manual_envs", "activate")
 # workers: mtab.workers list; worker_cmds: {worker id: command that starts it} (resident executors);
-# paused: current pause reason in PAUSE or null; ready_envs: envs usable without a built marker; task_sh: statements spec shell adds on this machine
+# paused: current pause reason in PAUSE or null; manual_envs: envs usable without a built marker
 MSHOW_SPEC = ("hash", "base", "torch", "error")  # torch: {variant: index_url}; error: why the description is unreadable, null when fine
 
 
@@ -799,17 +814,26 @@ AUTO_SWITCHES = {  # the [auto] table of .taskq.toml
     "advance": "queue the next frozen step after its predecessor is published",
     "revive": "a pass restarts agents that stopped calling",
 }
-# day-to-day switches (queue/switches.py; table switch in the hub database): name -> (target, values, what it does). A set
-# switch holds until it is cleared or expires; executors get theirs in ROOT["overrides"].
+# Day-to-day switches. The first value is the default. Worker scope also accepts an entire machine.
 SWITCHES = dict(
-    queue=("", ("off",), "the hub queue's master switch: off = nothing is assigned or sent; running tasks keep running"),
-    drain=("machine or machine/worker", ("on", "soft"), "on: stop the workers there now (running tasks are released and resume later or"
-           " elsewhere) and start none; soft: running tasks finish, nothing new is claimed; a drained machine is sent no new tasks and"
-           " a drained Slurm executor submits no jobs"),
-    pause=("machine", ("on",), "no connections or sends to that machine"),
+    queue=dict(scope=None, values=("off",), help="nothing is assigned or sent; running tasks keep running"),
+    drain=dict(scope="worker", values=("on", "soft"), help="stop workers and release their tasks on the next pass; "
+               "with --soft let running tasks finish. Drained workers take no new tasks"),
+    pause=dict(scope="machine", values=("on",), help="no connections or sends to that machine"),
 )
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")
+
+
+def switch_live(name, row, now):
+    """Hub rows and executor overrides use the same values and expiry rules."""
+    if name not in SWITCHES or not isinstance(row, dict) or row.get("value") not in SWITCHES[name]["values"]:
+        raise ValueError(f"invalid {name} switch")
+    until = row.get("until")
+    if until is not None and (type(until) not in (int, float) or not 0 <= until < float("inf")):
+        raise ValueError(f"invalid {name} switch deadline")
+    return not until or until > now
+
 
 TASK_TRANSFER_STEPS = frozenset(("relay_stage", "relay_fetch"))
 ENV_BUILD = "env_build"    # step of the hub job taskq site env starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
@@ -837,8 +861,16 @@ ENV_STATE = dict(
     stopped="building (may have stopped)",
     changed="spec changed",
     missing="not built",
+    invalid="invalid spec or lock",
+    unobserved="unknown",
     not_spec="not spec-built",
 )
+
+
+def env_prefix(env_root, env, digest):
+    """Immutable managed prefix. Verify the full digest in .built before use."""
+    return os.path.join(env_root, f"{env}-{digest[:12]}")
+
 
 # ---------------- env build marker files (sites/envs.py's build script and site_ops.py env_mark write them; site_ops.py
 # env_states reads them) ----------------

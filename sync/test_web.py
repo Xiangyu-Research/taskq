@@ -592,8 +592,9 @@ up(eport)
 s, o = doc("index")
 ok("index: the documents of proto.API_DOCS, made by taskq hub get in the live project", s == 200 and tuple(o) == P.API_INDEX
    and [d["name"] for d in o["documents"]] == list(P.API_DOCS), (s, o, open(os.path.join(E, "serve.log")).read()))
-os.makedirs(os.path.join(home, ".config/taskq"))
-os.replace(live, os.path.join(home, ".config/taskq/live.json"))
+old_live = os.path.join(home, ".config/taskq/live.json")
+os.makedirs(os.path.dirname(old_live))
+os.replace(live, old_live)
 s, o = doc("summary")
 ok("summary: the same file service finds the previous live.json location", s == 200 and tuple(o) == P.API_SUMMARY and o["hub"] == "hub", (s, o))
 subprocess.run([sys.executable, os.path.join(HERE, "../queue/testdata/sample.py"), "submit"], env=env, check=True)
@@ -621,6 +622,9 @@ ok("refusals from the command: a task that is not there, a missing parameter, on
    [(s, o["error"]["kind"]) for s, o in (doc("task?key=no%2Fsuch%2F0"), doc("task"), doc("summary?x=1"), doc("nosuch"))]
    == [(404, "not_found"), (400, "bad_request"), (400, "bad_request"), (404, "not_found")])
 shutil.copy(os.path.join(fixture.CONFIG, "machines.py"), os.path.dirname(live))
+ok("a machine table split from the active grant cannot authorize Web reads",
+   ask(eport, API + "summary", **USER)[:2] == (404, b""))
+os.replace(old_live, live)
 next_epoch = want_policy(live, None, ("127.0.0.1",))
 ok("Web waits for a matching documented activation before switching to standalone",
    ask(eport, API + "summary", **USER)[:2] == (404,b""))

@@ -11,20 +11,20 @@ import proto
 
 
 def entry(w, now=None):
-    """→ this worker's drain entry in force ({value, until, why}) or None (no file, unreadable, none, expired)."""
+    """An absent file means no control. An unreadable one cannot authorize a launch or a stop."""
     root = os.environ.get("TASKQ_ROOT") or os.path.dirname(os.path.abspath(w.qdir))
     try:
         with open(os.path.join(os.path.expanduser(root), proto.ROOT["overrides"])) as f:
-            d = json.load(f).get("drain") or {}
-    except (OSError, ValueError, AttributeError):
+            doc = json.load(f)
+    except FileNotFoundError:
         return None
+    if not isinstance(doc, dict) or doc and not isinstance(doc.get("drain"), dict):
+        raise ValueError("invalid executor controls")
+    d = doc.get("drain", {})
     now = time.time() if now is None else now
     for k in (w.W, getattr(w, "control_worker_id", None), "*"):
-        if not k:
-            continue
-        e = d.get(k) if isinstance(d, dict) else None
-        if isinstance(e, dict) and (not e.get("until") or e["until"] > now):
-            return e
+        if k and k in d and proto.switch_live("drain", d[k], now):
+            return d[k]
     return None
 
 
@@ -37,12 +37,18 @@ def active(w):
 
 
 def admit(w):
-    e = entry(w)
+    try:
+        e = entry(w)
+    except (OSError, ValueError) as exc:
+        return f"cannot read executor controls: {exc}"
     return why(e) if e else None
 
 
 def tick(w):
-    e = entry(w)
+    try:
+        e = entry(w)
+    except (OSError, ValueError):
+        return  # Keep current work running until the effective control is known.
     if not e:
         return
     busy = bool(w.runs)

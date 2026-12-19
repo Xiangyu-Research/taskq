@@ -16,6 +16,9 @@ import subprocess
 import sys
 import urllib.error
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -98,6 +101,8 @@ MM = fixture.tar_bytes([("info/index.json", b"{}"), ("bin/micromamba", MM_BIN)],
 
 
 def content(url):
+    if url.startswith("file://"):
+        return Path(url[7:]).read_bytes()
     if url in FILES:
         return FILES[url]
     if "/torch-" in url:
@@ -262,6 +267,7 @@ def fake_get(url, dest):
 d = fixture.tmpdir(prefix="envlock.")
 SPECS = os.path.join(d, "specs")
 HOME = os.path.join(d, "home")
+os.environ["TASKQ_STATE"] = HOME
 os.makedirs(SPECS)
 M.SPECS = SPECS
 
@@ -382,7 +388,7 @@ ok("python unquoted (YAML reads 3.10 as 3.1) → refused, asks for quotes", "in 
 unspec("flt")
 
 # ---------- source packages are built only with --build-sdist ----------
-h0 = M.spec_hash("base")
+h0 = EV.spec_hash("base")
 e = raises(lk0.lock, "base")
 ok("without --build-sdist: a req with only a source package is an error naming it and the flag",
    e and "purepkg==1.0" in e and "--build-sdist" in e, e)
@@ -413,6 +419,17 @@ pp = next(x for x in base["pip"] if x["name"] == "purepkg")
 ok("pure Python with only a source package: wheel built locally, url null, built_from is the source package", pp["url"] is None
    and pp["built_from"] == "https://files/purepkg-1.0.tar.gz" and pp["fn"] == "purepkg-1.0-py3-none-any.whl"
    and open(lk.path(pp["sha256"]), "rb").read() == b"built purepkg")
+wheel = Path(d) / pp["fn"]
+local = {}
+lk.link_wheel(d, local, pp)
+foreign = item("purepkg", "1.0", (Path(HOME) / pp["fn"]).as_uri(), hashed=False)
+ok("a same-named file outside this solve cannot borrow the built wheel's identity",
+   "not built here" in (raises(lk.entries, [foreign], local) or ""))
+wheel.write_bytes(b"changed")
+ok("the pip report must identify the exact wheel made available for this solve",
+   "different local wheel" in (raises(lk.entries, [item("purepkg", "1.0", wheel.as_uri())], local) or ""))
+ok("two different packages with one filename cannot silently replace each other",
+   "conflicting" in (raises(lk.link_wheel, d, local, dict(pp, sha256=sha(b"changed"))) or ""))
 ok("SOURCE_DATE_EPOCH is set when building the wheel", ("wheel", L.SOURCE_EPOCH) in CALLS)
 ok("platform info goes into the lock", base["platform"] == dict(glibc_floor="2.34", pip_platforms=pl, python="3.11", python_full="3.11.18",
                                                                 implementation="cp", abi="cp311", conda_subdir=None), base["platform"])
@@ -481,17 +498,16 @@ finally:
 yml = open(os.path.join(SPECS, "base.yml"), "rb").read()
 canon = json.dumps({k: v for k, v in base.items() if k != "created"}, sort_keys=True, separators=(",", ":"),
                    ensure_ascii=False).encode()
-ok("with a lock the hash = sha256(spec + lock without created)", M.spec_hash("base") == sha(yml + canon) != h0)
-ok("without a lock: default is the spec alone (as before), another variant counts too (a cu128 build is not the default one)",
-   h0 == sha(yml) and M.spec_hash("base", "cu128") == sha(yml + b"\0variant cu128") != h0)
-ok("no such spec → None", M.spec_hash("no-such-spec") is None)
+ok("with a lock the hash = sha256(spec + lock without created)", EV.spec_hash("base") == sha(yml + canon) != h0)
+ok("an unlocked variant has no buildable version", h0 is None and EV.spec_hash("base", "cu128") is None)
+ok("no such spec → None", EV.spec_hash("no-such-spec") is None)
 first = open(p).read()
 os.utime(p)
 CALLS.clear()
 lk.lock("base")
 again = open(p).read()
 strip = lambda t: re.sub(r'"created": "[^"]*"', "", t)  # noqa: E731
-ok("locking the same input again: the file is the same except created, the hash does not change", strip(first) == strip(again) and M.spec_hash("base") == sha(yml + canon))
+ok("locking the same input again: the file is the same except created, the hash does not change", strip(first) == strip(again) and EV.spec_hash("base") == sha(yml + canon))
 ok("the second run builds no wheel (it uses the record in wheelhouse/built)", not any(c[0] == "wheel" for c in CALLS))
 ok("the helper Python is unpacked once", sum(m.startswith("unpacking Python") for m in LOG) <= 1)
 CALLS.clear()
@@ -516,6 +532,15 @@ ok("venv: the lock is one the build accepts", raises(EV.load_lock, "layer", "def
 ok("no lock for that variant of base → error", "lock base first" in (raises(lk.lock, "layer", "nope") or ""))
 bp, cp = Path(M.lock_path("base")), Path(M.lock_path("layer"))
 good_base, good_child = bp.read_bytes(), cp.read_bytes()
+source = Path(M.spec_path("layer"))
+original = source.read_bytes()
+fetch_all = lk.fetch_all
+try:
+    with patch.object(lk, "fetch_all", side_effect=lambda rows: (fetch_all(rows), source.write_bytes(original + b"# edited\n"))):
+        problem = raises(lk.lock, "layer") or ""
+    ok("a spec edited while solving cannot overwrite its previous lock", "older layer.yml" in problem and cp.read_bytes() == good_child, problem)
+finally:
+    source.write_bytes(original)
 try:
     bp.write_text(json.dumps(dict(json.loads(good_base), format=1)))
     problem = raises(lk.lock, "layer") or ""
@@ -523,9 +548,12 @@ try:
        "lock base again first" in problem and cp.read_bytes() == good_child, problem)
 finally:
     bp.write_bytes(good_base)
-spec("deep", "base: layer\npip:\n  - numpy==2.0.0\n")
+spec("deep", "base: layer\npip:\n  - numpy==2.0.0\n  - newpkg\n"
+             "  - https://gh/rel/ext-1.0+torch{torch_mm}abi{abi}-{cp}-{cp}-linux_x86_64.whl\n")
 _, dp = lk.lock("deep")
 ok("venv on a venv: the Python comes from the end of the base chain", dp["base"]["name"] == "layer" and dp["platform"]["python_full"] == "3.11.18")
+ok("a nested child inherits every ancestor's packages and torch placeholders",
+   [e["fn"] for e in dp["pip"]] == ["ext-1.0+torch2.5abiFALSE-cp311-cp311-linux_x86_64.whl"])
 unspec("deep")
 spec("rvenv", "base: stats\npip:\n  - six==1.16.0\n")
 ok("venv on a conda env: no Python at the end of the base chain → error", "ends in no Python env" in (raises(lk.lock, "rvenv") or ""))
@@ -553,6 +581,29 @@ ok("taskq env lock: one line per lock: file, what it is (Python version / conda 
    [r[1:4] for r in rows] == [["python 3.11.18", "pip 4", "0 MB"], ["conda 2", "pip 0", "0 MB"], ["on base", "pip 1", "0 MB"]]
    and rows[0][0].endswith("base.default.lock.json"), out)
 ok("taskq env lock: exit 0, and 1 with FAILED on stderr when a lock fails", rc == (0, 0, 0, 1) and "FAILED\tbad.default\t" in err)
+
+# A workspace arriving during a manual solve waits, then reuses its publication.
+ws_bytes = b'python: "3.11"\n'
+ws_env = L.P.WS_ENV_PREFIX + sha(ws_bytes)[:L.P.WS_ENV_HASH]
+C.atomic_write(M.spec_path(ws_env), ws_bytes)
+started, waiting = Event(), Event()
+solve, flock = lk.lock, C.flock
+
+
+def slow_solve(env, variant):
+    started.set()
+    assert waiting.wait(5), "workspace did not wait on the CLI solve lock"
+    return solve(env, variant)
+
+
+with (patch.object(C, "flock", side_effect=lambda p: flock(p, waiting=waiting.set)),
+      patch.object(L, "Locker", return_value=lk), patch.object(lk, "lock", side_effect=slow_solve) as lock_call,
+      ThreadPoolExecutor(1) as pool):
+    manual = pool.submit(fixture.capture, lambda: L.main(["lock", ws_env]))
+    assert started.wait(5)
+    pinned = EV.pin_workspace(ws_env, "env.yml", ws_bytes)
+    result = manual.result()
+ok("manual and workspace solves of one variant publish once", pinned == ws_env and result[0] == 0 and lock_call.call_count == 1)
 
 # A bad input in one spec must not prevent an unrelated target from finishing.
 for n in ("batch-timeout", "batch-report", "zz-batch-good"):
@@ -588,7 +639,7 @@ try:
        and "FAILED\tbatch-invalid\t" in err
        and "FAILED\tbatch-timeout.default\tenvironment resolver timed out" in err and "opaque-argument" not in err
        and "FAILED\tbatch-report.default\tpip returned an incomplete package" in err
-       and "FAILED\tbatch-unknown.default\tunknown package placeholder(s): unknown" in err, err)
+       and "FAILED\tbatch-unknown\tunknown package placeholder(s): unknown" in err, err)
     ok("failed batch items keep their existing lock", all(Path(M.lock_path(n)).read_bytes() == b for n, b in snapshots.items()))
     original_floor = L.glibc_floor
     try:
@@ -607,12 +658,12 @@ SAVE = {k: dict(v) for k, v in M.MACHINES.items()}
 M.MACHINES["tl"] = dict(label="t", hostname=r"tl-host", ssh="fake-tl", scheduler="resident", root="/r",
                         envs={"base": ("spec", "cu128"), "layer": "spec", "ext": "spec", "stats": "spec"}, workers=[dict(gpu="0")])
 ok("a venv follows the base variant even if the child still needs a lock",
-   M.spec_variant("tl", "ext") == "cu128" and M.spec_variant("tl", "layer") == "cu128" and M.spec_variant("tl", "base") == "cu128")
+   EV.spec_variant("tl", "ext") == "cu128" and EV.spec_variant("tl", "layer") == "cu128" and EV.spec_variant("tl", "base") == "cu128")
 def ready(h):
-    return M.ready_envs("tl", L.EV.site_states("tl", dict(envs_st={"base": dict(ok=h, active=True)})))
+    return M.ready_envs("tl", L.EV.site_states("tl", dict(envs_st={"base": dict(ok=h, active=True, built=h)})))
 
 
-ok("readiness hashes by the variant used here", "base" in ready(M.spec_hash("base", "cu128")) and "base" not in ready(M.spec_hash("base")))
+ok("readiness hashes by the variant used here", "base" in ready(EV.spec_hash("base", "cu128")) and "base" not in ready(EV.spec_hash("base")))
 t = L.targets()
 ok("--all: base envs first; base uses default and the variants written on machines; a venv locks variants selected on its machines",
    t.index(("base", "default")) + 1 == t.index(("base", "cu128")) < min(t.index(("ext", "cu128")), t.index(("layer", "default")))
@@ -620,17 +671,29 @@ ok("--all: base envs first; base uses default and the variants written on machin
    and ("layer", "cu128") in t, t)
 SAVE_TABLE = M.MACHINES["tl"]["envs"].pop("layer")
 t = L.targets()
-open(M.lock_path("layer", "cu128"), "w").write("{}")
+Path(M.lock_path("layer", "cu128")).write_text(json.dumps(dict(lay, variant="cu128")))
 t2 = L.targets()
 os.remove(M.lock_path("layer", "cu128"))
 M.MACHINES["tl"]["envs"]["layer"] = SAVE_TABLE
 ok("--all: a variant that already has a lock is locked again (a venv follows its base's variant wherever that lock exists)",
    ("layer", "cu128") in t2 and set(t2) - set(t) == {("layer", "cu128")}, t2)
+spec("layer.other", "base: base\n")
+Path(M.lock_path("layer.other")).write_text(json.dumps(dict(lay, name="layer.other")))
+ok("a dotted environment cannot add a spurious variant to another one", ("layer", "other.default") not in L.targets())
+unspec("layer.other")
+with patch.dict(M.MACHINES["tl"]["envs"], base=("spec", "undeclared")):
+    ok("an invalid machine variant reaches the solver and fails explicitly",
+       ("base", "undeclared") in L.targets() and "has no variant" in (raises(lk.lock, "base", "undeclared") or ""))
+    ws_bytes = b"base: base\n"
+    ws_env = L.P.WS_ENV_PREFIX + sha(ws_bytes)[:L.P.WS_ENV_HASH]
+    with patch.object(L, "Locker", return_value=lk):
+        problem = raises(EV.pin_workspace, ws_env, "env.yml", ws_bytes) or ""
+    ok("a workspace cannot skip a selected variant with no base lock", "lock base first" in problem and "undeclared" in problem, problem)
 spec("cycle1", "base: cycle2\n")
 spec("cycle2", "base: cycle1\n")
 M.MACHINES["tl"]["envs"].update(cycle1="spec", cycle2="spec")
 ok("a circular base without pip placeholders is reported by --all, and does not break variant lookup",
-   "loops back" in (raises(L.targets) or "") and M.spec_variant("tl", "cycle1") == "default")
+   "loops back" in (raises(L.targets) or "") and EV.spec_variant("tl", "cycle1") == "default")
 unspec("cycle1")
 unspec("cycle2")
 spec("orphan", "base: absent\n")
@@ -665,7 +728,7 @@ ok("check: no problems when the locks match", r.problems == [], r.problems)
 json.dump(dict(format=1, name="bad", variant="default"), open(M.lock_path("bad"), "w"))
 r = R()
 CK.check_locks(r, M, L.spec_names())
-ok("check: a lock of the old format → lock it again", len(r.problems) == 1 and "bad.default.lock.json has format 1, not 2; lock it again" in r.problems[0], r.problems)
+ok("check: a lock of the old format → lock it again", len(r.problems) == 1 and "format is not 2" in r.problems[0], r.problems)
 with open(M.lock_path("bad"), "w") as f:
     json.dump([], f)
 r = R()
@@ -684,32 +747,29 @@ M.MACHINES.update(SAVE)
 lyml, eyml = (open(os.path.join(SPECS, f"{n}.yml"), "rb").read() for n in ("layer", "ext"))
 load_err = lambda env, v="default": raises(EV.load_lock, env, v)  # noqa: E731
 ok("the spec changed after locking: the lock is stale and building from it is refused (it would build the old env under the new hash)",
-   "older layer.yml" in (M.lock_stale("layer") or "") and "taskq env lock layer" in (load_err("layer") or ""))
+   "older layer.yml" in (load_err("layer") or "") and "taskq env lock layer" in (load_err("layer") or ""))
 ok("a venv with a current lock: its hash is the spec plus its lock, as before (envs built from current locks keep their hash)",
-   M.lock_stale("ext") is None and load_err("ext") is None and M.spec_hash("ext") == M.locked_hash(eyml, M.read_lock(M.lock_path("ext"))))
+   load_err("ext") is None and EV.spec_hash("ext") == EV.locked_hash(eyml, EV.read_lock(M.lock_path("ext"))))
 _bad = os.path.join(os.path.dirname(M.lock_path("ext")), "broken.json")
 with open(_bad, "w") as f:
     f.write("{not json")
-ok("a corrupt lock file reads as no lock (None), not a JSON error that stops every placement", M.lock_bytes(_bad) is None)
+ok("a corrupt lock file reads as no lock (None), not a JSON error that stops every placement", EV.lock_bytes(_bad) is None)
 os.remove(_bad)
 spec("plain", "base: base\npip:\n  - six==1.16.0\n")  # a venv without a lock
-hp = M.spec_hash("plain")
-ok("a venv without a lock: its hash takes in its base's (every locked variant), and is stable",
-   hp == M.spec_hash("plain") and hp != sha(open(os.path.join(SPECS, "plain.yml"), "rb").read()))
-he, he8 = M.spec_hash("ext"), M.spec_hash("ext", "cu128")
+ok("a venv without a lock has no buildable version", EV.spec_hash("plain") is None)
+he, he8 = EV.spec_hash("ext"), EV.spec_hash("ext", "cu128")
 open(os.path.join(SPECS, "base.yml"), "a").write("# base changed\n")
 lk.lock("base")  # the base is locked again (and rebuilt): what was built on it is old
 ok("the base locked again: a venv locked on its old lock is stale, its hash changes (not ok) and building it says to lock it again",
-   "another lock of its base base" in (M.lock_stale("ext") or "") and M.spec_hash("ext") != he and "taskq env lock ext" in (load_err("ext") or ""))
+   "another lock of its base base" in (load_err("ext") or "") and EV.spec_hash("ext") != he and "taskq env lock ext" in (load_err("ext") or ""))
 ok("the base's spec changed but that variant was not locked again: the base lock is stale, and so is the venv locked on it",
-   "older base.yml" in (M.lock_stale("base", "cu128") or "") and "its base's lock is stale" in (M.lock_stale("ext", "cu128") or "")
-   and M.spec_hash("ext", "cu128") != he8 and load_err("base", "cu128"))
-hp2 = M.spec_hash("plain")
+   "older base.yml" in (load_err("base", "cu128") or "") and "older base.yml" in (load_err("ext", "cu128") or "")
+   and EV.spec_hash("ext", "cu128") != he8 and load_err("base", "cu128"))
 lk.lock("base", "cu128")
-ok("a venv without a lock: its hash changes whenever its base changes (spec or any variant's lock)", hp2 != hp and M.spec_hash("plain") != hp2)
+ok("relocking the base alone cannot make an unlocked child buildable", EV.spec_hash("plain") is None)
 lk.lock("ext")
 ok("the venv locked again on the new base lock: current again, and its hash is the spec plus the new lock",
-   M.lock_stale("ext") is None and load_err("ext") is None and M.spec_hash("ext") == M.locked_hash(eyml, M.read_lock(M.lock_path("ext"))) != he)
+   load_err("ext") is None and EV.spec_hash("ext") == EV.locked_hash(eyml, EV.read_lock(M.lock_path("ext"))) != he)
 r = R()
 CK.check_locks(r, M, L.spec_names())
 ok("check: stale locks of venvs whose base was locked again are reported too",
@@ -732,19 +792,19 @@ for i, n in enumerate(chain):
     Path(M.lock_path(n)).write_text(json.dumps(lock))
 
 leaf = chain[-1]
-old_hash = M.spec_hash(leaf)
+old_hash = EV.spec_hash(leaf)
 ok("inline YAML base and a chain longer than five are usable without changing a valid lock hash",
-   M.spec_base(leaf) == chain[-2] and EV.load_lock(leaf, "default") == lock
-   and old_hash == M.locked_hash(Path(M.spec_path(leaf)).read_bytes(), lock))
+   EV.base_of(leaf) == chain[-2] and EV.load_lock(leaf, "default") == lock
+   and old_hash == EV.locked_hash(Path(M.spec_path(leaf)).read_bytes(), lock))
 with open(M.spec_path(chain[0]), "a") as f:
     f.write("# root changed\n")
 ok("a deep ancestor becoming stale changes the leaf's readiness hash",
-   "older " + chain[0] + ".yml" in (load_err(leaf) or "") and M.spec_hash(leaf) != old_hash)
+   "older " + chain[0] + ".yml" in (load_err(leaf) or "") and EV.spec_hash(leaf) != old_hash)
 unlinkable = dict(lock, base=dict(name=leaf, variant="default", lock_sha256="0" * 64))
-ok("a cyclic base lock is refused explicitly", "cycle" in (M.lock_stale(leaf, lock=unlinkable) or ""))
-ok("a deliberately overlong lock traversal is not considered ready",
-   "base lock limit" in (M.lock_stale(leaf, lock=lock, _seen=tuple((f"gen{i}", "default")
-                                                         for i in range(M.MAX_BASE_CHAIN))) or ""))
+ok("a cyclic base lock is refused explicitly", "cycle" in (raises(EV.lock_chain, leaf, "default", unlinkable) or ""))
+with patch.object(EV, "MAX_BASE_CHAIN", 2):
+    ok("a deliberately overlong lock traversal is not considered ready",
+       "base lock limit" in (load_err(leaf) or ""))
 for n in chain:
     unspec(n)
 

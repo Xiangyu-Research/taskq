@@ -112,6 +112,12 @@ ok("resident workers: slots; a scheduler: jobs running and queued, no slots; whe
 ok("a machine not read for long is stale; one never read has no read time and is stale too",
    M["site-slurm2"]["read"] == int(NOW.timestamp()) - 5 * 3600 and M["site-slurm2"]["stale"] is True
    and [(m["read"], m["stale"]) for m in HA.summary(NOW, dict(d, relay={}))["machines"]] == [(None, True)] * len(M))
+env_snap = dict(environments={"ws-fixture": dict(state="ok", variant="cu128"), "legacy": "ok"})
+for stale in (False, True):
+    envs = {e["name"]: e for e in HA.machine_info("site-res", env_snap, stale)["environments"]}
+    ok("display inherited variants from the observation and never infer readiness from stale or incomplete evidence",
+       envs["ws-fixture"] == dict(name="ws-fixture", variant="cu128", state=P.ENV_STATE["unobserved"] if stale else "ok")
+       and envs["legacy"]["state"] == P.ENV_STATE["unobserved"] and envs["base"]["state"] == P.ENV_STATE["not_spec"])
 ok("held (tasks its queue refused): the task, why in words and since", [tuple(h) for h in sl["held"]] == [P.API_HELD]
    and sl["held"][0]["key"] == HELD and "bundle b2 cannot read the spec" in sl["held"][0]["why"] and sl["held"][0]["since"] == int(since), sl["held"])
 r = pu["running"][0]

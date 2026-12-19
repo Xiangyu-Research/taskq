@@ -11,6 +11,43 @@ def _proto():
     return proto
 
 
+def _env_marker(path):
+    try:
+        with open(path, encoding="ascii") as f:
+            return f.read(256).strip()
+    except FileNotFoundError:
+        return ""
+
+
+def env_prefix_state(env_root, name, digest):
+    """Probe the exact version directory used for launch, independently of the moving alias."""
+    import proto
+    import re
+    import stat
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return "", False
+    prefix = proto.env_prefix(env_root, name, digest)
+    try:
+        if not stat.S_ISDIR(os.lstat(prefix).st_mode):
+            return "", False
+        built = _env_marker(os.path.join(prefix, ".built"))
+        active = stat.S_ISREG(os.stat(os.path.join(prefix, proto.ENV_ACTIVATE)).st_mode)
+    except FileNotFoundError:
+        return "", False
+    return built, active
+
+
+def env_markers(state_dir, env_root, name):
+    """Evidence for one environment. A read error differs from an absent marker."""
+    import proto
+    try:
+        row = {k: _env_marker(os.path.join(state_dir, name + proto.ENV_MARK[k])) for k in ("ok", "failed", "building")}
+        row["built"], row["active"] = env_prefix_state(env_root, name, row["ok"])
+        return row
+    except (OSError, UnicodeError):
+        return None
+
+
 def controls_digest(doc):
     """A canonical marker for worker controls, independent of JSON formatting."""
     import hashlib

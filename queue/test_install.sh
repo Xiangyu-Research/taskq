@@ -58,12 +58,34 @@ check_paths "$HOME/.taskq/core" "$HOME/.taskq/projects/demo"
 echo "PASS: fresh hub, health check and installer share the new layout"
 
 export HOME="$T/old"
-mkdir -p "$HOME/.local/share" "$HOME/auto/demo/.git" "$HOME/.taskq/core" "$HOME/.taskq/projects/demo"
+mkdir -p "$HOME/.local/share" "$HOME/auto/demo/.git"
 cp -r "$T/source" "$HOME/.local/share/taskq"
+for start in "$hub" "$CORE/install.sh"; do
+    if bash "$start" > "$T/out" 2>&1; then exit 1; fi
+    grep -q TASKQ_HOME "$T/out"
+    [[ ! -e $HOME/.taskq ]]
+done
+export TASKQ_HOME="$HOME/.local/share/taskq"
+if bash "$hub" run > "$T/out" 2>&1; then exit 1; fi
+grep -q HUB_PROJECT "$T/out"
+export TASKQ_PROJECT="$HOME/auto/demo"
 check_paths "$HOME/.local/share/taskq" "$HOME/auto/demo"
-echo "PASS: existing scheduler and project are reused"
+unset TASKQ_HOME TASKQ_PROJECT
+mkdir -p "$HOME/.taskq/projects"
+ln -s "$HOME/.local/share/taskq" "$HOME/.taskq/core"
+ln -s "$HOME/auto/demo" "$HOME/.taskq/projects/demo"
+check_paths "$HOME/.taskq/core" "$HOME/.taskq/projects/demo"
+echo "PASS: existing scheduler and project require explicit paths or links and never trigger a second clone"
 
+unlink "$HOME/.taskq/core"
+unlink "$HOME/.taskq/projects/demo"
+mkdir "$HOME/.taskq/core" "$HOME/.taskq/projects/demo"
 cp -r "$T/source/." "$HOME/.taskq/core"
+touch "$HOME/.taskq/projects/demo/.taskq.toml"
+expected="$HOME/.taskq/core/bin/taskq --project $HOME/.taskq/projects/demo hub run"
+bash "$hub" run > "$T/out"
+[[ $(tail -1 "$T/out") == "$expected" && $(bash "$hub" check) == "$expected --check" && ! -e $HOME/.taskq/projects/demo/.git ]]
+echo "PASS: an inferred project with only .taskq.toml wins over an old clone"
 mkdir "$HOME/.taskq/projects/demo/.git"
 check_paths "$HOME/.taskq/core" "$HOME/.taskq/projects/demo"
 echo "PASS: new checkouts win when both layouts are present"
@@ -158,11 +180,16 @@ export HOME=$base_home
 # Run the container command through its real CLI, without booting the service.
 ln -s "$hub" "$T/bin/taskq"
 export TASKQ_HOME="$CORE" TASKQ_MACHINE=hub HUB_PROJECT_ORIGIN="local:group/demo.git"
-unset TASKQ_PROJECT
+unset TASKQ_PROJECT TASKQ_CONFIG TASKQ_STATE TASKQ_DB TASKQ_ROOT
 project="$HOME/.taskq/projects/demo"
+mkdir -p "$HOME/.taskq/config/specs"
+printf 'MACHINES = {"hub": dict(roles=("hub",))}\n' > "$HOME/.taskq/config/machines.py"
 printf 'config = "%s"\nstate = "%s"\n' "$CORE/queue/testdata/config" "$HOME/isolated state" > "$project/.taskq.toml"
 explicit=$(python3 "$CORE/bin/taskq" --project "$project" path db)
 manual=$(bash "$T/bin/taskq" path db)
 [[ $explicit == "$HOME/isolated state/"* && $manual == "$explicit" ]]
-[[ $(bash "$T/bin/taskq" --no-project path db) != "$manual" ]]
+standalone=$(bash "$T/bin/taskq" --no-project path db)
+[[ $standalone == "$HOME/.taskq/hub/state/"* ]]
+[[ $(bash "$T/bin/taskq" --no-project path envs) == "$HOME/.taskq/config/specs" ]]
+[[ $(bash "$T/bin/taskq" path envs) == "$CORE/queue/testdata/config/specs" ]]
 echo "PASS: the container CLI and the hub agree on the project database, an explicit override still wins"

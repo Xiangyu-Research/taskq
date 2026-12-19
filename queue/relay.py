@@ -64,7 +64,7 @@ import jobs  # noqa: E402
 def remote_status(name, ws=(), *, errors=None):
     """→ remote status dict; unreachable (relay_remote.unreachable) or failed → None. ws: envs made from workspace env files
     whose marker files are read too."""
-    c = RM.conf(name)
+    c = M.machine(name)
     if errors is None:
         errors = {}
     errors.pop(name, None)
@@ -146,7 +146,7 @@ def deploy(name, bid, path, claims=None):
                 f"while read -r d; do if [ \"$d\" != {b} ] && [ \"$(stat -c %Y \"$d\")\" -lt {floor} ]; then rm -rf \"$d\"; fi; done")
     r2 = subprocess.run(RM.site_argv(name, cmd, 600), input=tar, capture_output=True, timeout=600)
     if r2.returncode:
-        raise RuntimeError(f"could not push bundle {bid} to {RM.conf(name)['label']}: {RM.err_tail(r2.stderr.decode(errors='replace'))}")
+        raise RuntimeError(f"could not push bundle {bid} to {M.label(name)}: {RM.err_tail(r2.stderr.decode(errors='replace'))}")
 
 
 BUNDLE_REF = "origin/main"  # commit to build bundles from (pinned in tests; pushing main elsewhere does not change it)
@@ -183,7 +183,7 @@ def bundle(name, have=None, claims=None, wanted=None):
     if bid == have:
         return None
     deploy(name, bid, path, claims)
-    return f"{RM.conf(name)['label']} switched to code {bid}"
+    return f"{M.label(name)} switched to code {bid}"
 
 
 def bundle_cmd(prog, name, push):
@@ -216,7 +216,7 @@ def update_code(stuck):
         try:
             cur = RM.current_bundle(name)
             if cur is None:
-                stuck[alert_id("code", name)] = f"cannot reach {RM.conf(name)['label']} to read its bundle"
+                stuck[alert_id("code", name)] = f"cannot reach {M.label(name)} to read its bundle"
                 continue
             if cur and name not in co:
                 continue
@@ -225,7 +225,7 @@ def update_code(stuck):
                 log([msg], name)
                 out.append(msg)
         except Exception as e:  # noqa: BLE001
-            stuck[alert_id("code", name)] = f"building or pushing the bundle to {RM.conf(name)['label']} failed: {e}"[:300]
+            stuck[alert_id("code", name)] = f"building or pushing the bundle to {M.label(name)} failed: {e}"[:300]
     return out
 
 
@@ -255,7 +255,7 @@ def plan(s, name, rs, st, now=None):
     automatically (auto_drain)."""
     now = now or time.time()
     mtq = s.get("taskq", {}).get(taskq.queue_host())
-    L, keys = RM.conf(name)["label"], ST.keys_of(st, name)
+    L, keys = M.label(name), ST.keys_of(st, name)
     mine = {t["key"]: t for t in (mtq or {}).get("tasks", []) if t.get("assigned") == name}
     acts, stuck = [], {}
     if not mtq or not mtq.get("enabled") or mtq.get("unreadable_rows"):
@@ -535,7 +535,7 @@ def site_for(name, rs, st, mtq, ws=None, states=None, drains=None):
     kind; reserve out_gb for the outputs of every remote task (queued, running, done but not fetched, plus claimed but not yet
     staged) less what each has already written. A kind drained there (the machine, or every worker of that
     kind) takes no task."""
-    c, kinds, keys = RM.conf(name), M.kinds(name), ST.keys_of(st, name)
+    c, kinds, keys = M.machine(name), M.kinds(name), ST.keys_of(st, name)
     rt = {t["key"]: t for t in rs["taskq"]["tasks"]}
     spec = {t["key"]: t.get("spec") or {} for t in rs["taskq"]["tasks"]}
     spec.update({t["key"]: t.get("spec") or {} for t in mtq.get("tasks", [])})
@@ -585,10 +585,10 @@ def site_for(name, rs, st, mtq, ws=None, states=None, drains=None):
     drained = {w["name"]: switches.why(d) for w in M.workers(name) if (d := drains.get(f"{name}/{w['name']}") or drains.get(name))}
     if states is None:
         states = EV.site_states(name, rs)
-    envs = M.ready_envs(name, states) | {k for k, d in (ws or {}).items() if d["state"] == proto.ENV_STATE["ok"]}
+    envs = M.ready_envs(name, states) | {k for k, d in (ws or {}).items() if d == proto.ENV_STATE["ok"]}
     ready_inputs = {p for k in keys.values() if k.get("accepted") is not False for p in ST.inputs_of(k)}
     staging = any(remote(t) is None or keys.get(t["key"], {}).get("accepted") is False for t in mine)
-    site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, ready_inputs,
+    site = refill.Site(name, {k: c["ready"] - have[k] for k in kinds}, ready_inputs,
                        envs, (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on), reserved=sum(reserved.values()),
                        drained=drained, ws=ws, staging=staging)
     return site
@@ -687,7 +687,7 @@ def stranded(s, ctxs, now=None):
         mine = [t for t in mtq.get("tasks", []) if t.get("assigned") == n and t["state"] in (proto.S_CLAIMED, proto.S_BUSY) and t.get("spec")]
         if not mine:
             continue
-        L, p = RM.conf(n)["label"], switches.get("pause", n, now)
+        L, p = M.label(n), switches.get("pause", n, now)
         if p:
             for t in mine if not p.get("until") else []:
                 h = (now - max(t.get("since") or 0, p["t"])) / 3600
@@ -747,9 +747,8 @@ def topup(name, rs, run=None):
     type's plan, the one place that decides how many (sites/executors.py; resident.resident_plan: each worker in the table,
     slurm.slurm_plan: the QOS quotas); none on a drained machine (taskq drain). run: fn(name, command) → (exit code, output,
     error), replaced in tests."""
-    d = switches.machine_drained(name, [w["name"] for w in M.workers(name)])
-    if d:
-        return [], f"drained ({switches.why(d)})", {}
+    if blocked := switches.drain_rows(name, [w["name"] for w in M.workers(name)]):
+        return [], f"drained ({switches.why(blocked[0])})", {}
     return EX.of(name).plan(name, rs, lambda c: (lambda r: (r[0], r[1] + r[2]))((run or RM.rsh)(name, c)))
 
 
@@ -772,7 +771,7 @@ class _SiteUnconfirmed(RuntimeError):
 def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
     """Run actions → [messages]. A failing step is reported in the messages and later ones still run. Failing to start a hub job
     (stage, fetch) goes to stuck; the next pass retries and the alert disappears once it succeeds."""
-    L, msgs = RM.conf(name)["label"], []
+    L, msgs = M.label(name), []
     stuck = {} if stuck is None else stuck
     raw_add = run_add or refill.add
 
@@ -888,8 +887,11 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             elif op == "envbuild":
                 import envs_cli
                 try:
-                    jid = raw_add(proto.ENV_BUILD, name, envs_cli.command(name, a["envs"]), name, f"build of {k} on {L}", envs=a["envs"])
-                    msgs.append(f"started the build of {k} on {L} for the tasks that need it ({M.hub()} job {jid})")
+                    jid = envs_cli.submit(name, a["envs"], add=raw_add, previous=(s.get("jobs") or {}).get(M.hub()))
+                    if jid is None:
+                        msgs.append(f"waiting one pass before retrying the build of {k} on {L}")
+                    else:
+                        msgs.append(f"started the build of {k} on {L} for the tasks that need it ({M.hub()} job {jid})")
                 except jobs.Busy:
                     msgs.append(f"an env build for {L} is running; {k} waits for it")
             elif op == "forget":
@@ -958,7 +960,7 @@ def write_status(name, rs, st):
     workers = None if rs.get("jobs") is None else [
         {k: j.get(k) for k in ("id", "name", "state", "started", "ended", "rc")}
         for j in rs["jobs"] if isinstance(j, dict)]
-    HS.put_site(name, dict(time=time.time(), label=RM.conf(name)["label"], tasks=out, seglogs=segs, tails=tails,
+    HS.put_site(name, dict(time=time.time(), tasks=out, seglogs=segs, tails=tails,
                            tail_clipped=sorted(k for k in (rs.get("tail_clipped") or ()) if k in out), squeue=rs.get("squeue"),
                            resources=rs.get("resources"), free=rs.get("free"), worker_jobs=workers,
                            environments=rs.get("environments"),
@@ -971,19 +973,25 @@ def log(lines, name):
 
 
 def env_problem(name, states, ws=None):
-    """The spec envs name needs that are not ready (envs.site_states), and the envs
-    made from workspace env files whose build failed there (ws: envs.ws_view) → one problem site:<machine>:env naming each with
-    its state and the command that builds them (only recorded while every one is building); {} when all are ready."""
-    bad = {k: v for k, v in states.items() if v != proto.ENV_STATE["ok"]}
-    wb = {k: d for k, d in (ws or {}).items() if d["state"] in (proto.ENV_STATE["failed"], proto.ENV_STATE["nospace"])}
-    if not bad and not wb:
+    """Report configuration and observation failures separately from actionable builds."""
+    es = proto.ENV_STATE
+    bad = {k: v for k, v in states.items() if v != es["ok"]}
+    bad.update({k: v for k, v in (ws or {}).items() if v in (es["failed"], es["nospace"], es["invalid"], es["unobserved"])})
+    if not bad:
         return {}
-    how = ([f"taskq site env {name}"] if bad else []) + ([f"taskq site env {name} {' '.join(wb)}"] if wb else [])
-    items = [f"{k} ({v})" for k, v in bad.items()] + [f"{k} ({d['why'] or d['state']})" for k, d in wb.items()]
-    msg = (f"envs not ready on {RM.conf(name)['label']}: {', '.join(items)}; tasks using them are not sent there. "
-           f"Build them: {'; '.join(how)}")
-    return {alert_id("site", name, "env"): alert(msg, level="info" if not wb and set(bad.values()) == {proto.ENV_STATE["building"]} else None,
-                                                  machine=name, sub="env", envs=dict(bad, **{k: d["state"] for k, d in wb.items()}))}
+    items = ", ".join(f"{k} ({v})" for k, v in bad.items())
+    msg = f"envs not ready on {M.label(name)}: {items}. Tasks using them are not sent there."
+    values = set(bad.values())
+    if es["invalid"] in values:
+        msg += " Check the environment declarations and locks with taskq check."
+    if es["unobserved"] in values:
+        msg += " Waiting for a complete observation."
+    build = [k for k, v in bad.items() if v not in (es["invalid"], es["unobserved"], es["building"])]
+    if build:
+        args = " " + " ".join(build) if any(k not in states for k in build) else ""
+        msg += f" Build them: taskq site env {name}{args}"
+    return {alert_id("site", name, "env"): alert(msg, level="info" if values == {es["building"]} else None,
+                                                 machine=name, sub="env", envs=bad)}
 
 
 def nobody(ctq):
@@ -1082,22 +1090,24 @@ def observe(s):
             continue
         observe_envs(name, rs, wse, s)
         write_status(name, rs, ST.load_state("keys", "refused"))
-        read.append(RM.conf(name)["label"])
+        read.append(M.label(name))
     return read
 
 
 def observe_envs(name, rs, wse, s):
-    states = EV.site_states(name, rs)
-    workspaces = EV.ws_view(name, rs, wse, (s.get("jobs") or {}).get(M.hub()))
+    verified, variants = {}, {}
+    states = EV.site_states(name, rs, verified=verified, variants=variants)
+    workspaces = EV.ws_view(name, rs, wse, (s.get("jobs") or {}).get(M.hub()), verified=verified, variants=variants)
     if rs.get("envs_st") is not None:
-        rs["environments"] = dict(states, **{k: v["state"] for k, v in workspaces.items()})
-    return states, workspaces
+        observed = states | workspaces
+        rs["environments"] = {k: dict(state=v, variant=variants.get(k)) for k, v in observed.items()}
+    return states, workspaces, verified
 
 
 def prepare(s, name, dry, wanted=None):
     """Read remote state (deploy first when unreadable or the bundle differs, then read again), clean up and plan this
     machine's actions → dict(rs, st, acts, stuck, notes)."""
-    L = RM.conf(name)["label"]
+    L = M.label(name)
     wse = EV.ws_of((s.get("taskq", {}).get(taskq.queue_host()) or {}).get("tasks"))
     errors = s.setdefault("status_errors", {})
     rs = remote_status(name, wse, errors=errors)
@@ -1124,20 +1134,20 @@ def prepare(s, name, dry, wanted=None):
             if rs is None:
                 notes.append(f"{L}: status unavailable after cleanup; keeping claims and skipping new assignments")
     st = ST.load_state("keys", "bundle_since", "last_ok", "refused", "in_use", "jobfate", "stalls")
-    states, ws_ = observe_envs(name, rs, wse, s) if rs is not None else ({}, {})
+    states, ws_, verified = observe_envs(name, rs, wse, s) if rs is not None else ({}, {}, {})
     if rs is not None and not dry:
         write_status(name, rs, st)
     acts, stuck = plan(s, name, rs, st)
     stuck.update(env_problem(name, states, ws_))
     stuck.update(RT.lock_problem(name))
-    return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes, ws=ws_, envs=states)
+    return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes, ws=ws_, envs=states, verified=verified)
 
 
 def cleanup(name, rs):
     """When name has a budget and less free space than its soft limit: remove its cold input paths, oldest first, until the
     soft limit is free again (under target_lock; skipped while a staging holds it). Paths a record uses never
     go. Removed paths leave cold → (notes, whether anything was removed)."""
-    machine, free = RM.conf(name), rs.get("free")
+    machine, free = M.machine(name), rs.get("free")
     budget = machine.get("budget")
     if not budget or free is not None and free >= budget[0] * 1e9:
         return [], False
@@ -1163,16 +1173,15 @@ def cleanup(name, rs):
 def push_switches(name, rs, dry, now=False, run=None):
     """Bring machine name's copy of its switches up to date: switches.site_doc → ROOT["overrides"] (read by consumers/drain.py),
     and stop the resident workers a drain "on" covers that still run (SIGTERM: they release their tasks and
-    exit 0; a Slurm worker stops on reading the file). Compare with actual controls when the remote version reports them;
-    older versions compare to the last acknowledged write. rs: this pass's remote state (worker jobs and observed controls), or None
+    exit 0; a Slurm worker stops on reading the file). Compare with actual controls in this pass's remote state, or None
     (now=True: right after an automatic drain; otherwise only enforce hard drains when status is missing).
     → (lines, {problem id: alert}); dry: the lines only."""
-    m = RM.conf(name)
+    m = M.machine(name)
     L = m["label"]
     ws = M.workers(name)
     aid = alert_id("site", name, "switches")
     try:
-        doc = switches.site_doc(name, {w["name"]: w["id"] for w in ws}, current=True)
+        doc = switches.site_doc(name, {w["name"]: w["id"] for w in ws})
     except Exception:  # noqa: BLE001
         return [], {aid: alert(f"cannot read Hub switches for {L}; existing executor restrictions were not changed", after=60)}
     drains = doc.get("drain", {})
@@ -1183,12 +1192,9 @@ def push_switches(name, rs, dry, now=False, run=None):
     live = None if live is None else {j["name"] for j in live if j["state"] == "running"}
     kill = [w for w in ws if (drains.get(w["id"]) or drains.get("*") or {}).get("value") == "on" and EX.of(name).RESIDENT
             and (live is None or w["id"] in live)]
-    if fallback:
-        write = True  # no observed digest, and the last acknowledged file may have been lost
-    elif rs is not None and "overrides_digest" in rs:
-        write = rs["overrides_digest"] != C.controls_digest(doc)
-    else:
-        write = doc != (switches.pushed(name) or {}).get("doc", {})
+    # Without a report we can apply a drain, but must not blindly clear an existing one.
+    write = (rs["overrides_digest"] != C.controls_digest(doc)
+             if rs and "overrides_digest" in rs else bool(doc))
     if not write and not kill:
         return [], {}
     what = (["switches" if doc else "no switches"] if write else []) + [f"stop {w['id']}" for w in kill]
@@ -1208,7 +1214,6 @@ def push_switches(name, rs, dry, now=False, run=None):
             stuck[aid] = alert(f"cannot write the switches on {L} ({RM.failure_reason(res[0], res[2])})",
                                after=0 if kill else 60, level="urgent" if kill else None)
         else:
-            switches.mark_pushed(name, dict(doc=doc))
             msgs.append(f"{L}: pushed switches" if doc else f"{L}: pushed no switches")
     for w in kill:
         ok, out = EX.of(name).stop_worker(name, lambda c: (lambda r: (r[0], r[1] + r[2]))(run(c)), w)
@@ -1226,7 +1231,7 @@ def job_fate(s, name, rs, st, dry, now=None, run=None):
     → (lines, {problem id: alert}): site:<machine>:jobs while the last proto.JOB_CANCELS worker jobs there were all cancelled by
     someone else before they started, site:<machine>:cut:<key> while a task stopped that way stays stopped. dry: only the
     problems recorded, nothing read or written. run: fn(command) → (exit code, output) on name, replaced in tests."""
-    now, L, lines = now or time.time(), RM.conf(name)["label"], []
+    now, L, lines = now or time.time(), M.label(name), []
     old = (st.get("jobfate") or {}).get(name) or {}
     rec = json.loads(json.dumps(old))
     if not dry and rs is not None:
@@ -1303,7 +1308,7 @@ def stall_events(name, rs, st, dry):
     tasks = ((rs or {}).get("taskq") or {}).get("tasks")
     if dry or tasks is None:
         return
-    L = RM.conf(name)["label"]
+    L = M.label(name)
     old = (st.get("stalls") or {}).get(name) or {}
     rec = {t["key"]: old[t["key"]] for t in tasks if t["key"] in old}
     for t in tasks:
@@ -1319,7 +1324,7 @@ def stall_events(name, rs, st, dry):
 
 def fate_problems(name, rec):
     """job_fate's problems from its record of name."""
-    L, out, sk = RM.conf(name)["label"], {}, rec.get("streak") or {}
+    L, out, sk = M.label(name), {}, rec.get("streak") or {}
     if sk.get("n", 0) >= proto.JOB_CANCELS:
         out[alert_id("site", name, "jobs")] = alert(
             f"worker jobs cancelled before start on {L}: the last {sk['n']} were all cancelled before they started (last: job {sk['job']} "
@@ -1375,14 +1380,14 @@ def plan_worker_start(s, name, rs, state, *, live=False):
     unsafe = unsafe_worker_targets(s, name, rs, state, live=live)
     if unsafe:
         why = f"could still claim {', '.join(unsafe[:5])} without matching Hub authorization"
-        label = RM.conf(name)["label"]
+        label = M.label(name)
         return [], why, {alert_id("site", name, "worker-authorization"): alert(f"{label}: no new workers; {why}", after=60)}
     return topup(name, rs)
 
 
 def finish(s, name, c, more, why, dry):
     """Carry out prepare's actions and assign's tasks, push switches, then top up workers → (messages, stuck)."""
-    L, rs, acts, stuck, notes = RM.conf(name)["label"], c["rs"], c["acts"], c["stuck"], c["notes"]
+    L, rs, acts, stuck, notes = M.label(name), c["rs"], c["acts"], c["stuck"], c["notes"]
     sw, sst = push_switches(name, rs, dry) if rs is not None else ([], {})
     stuck.update(sst)
     jl, jst = job_fate(s, name, rs, c.get("st") or {}, dry)
@@ -1390,17 +1395,31 @@ def finish(s, name, c, more, why, dry):
     stall_events(name, rs, c.get("st") or {}, dry)
     notes = notes + sw + jl
     state = c.get("st") or {}
-    desc = ", ".join(f"{a['op']} {a['key']}" for a in acts + more)
+    keys = ST.keys_of(state, name)
+    verified = c.get("verified", {})
+    queue = (s.get("taskq") or {}).get(taskq.queue_host()) or {}
+    specs = {t["key"]: t.get("spec") for t in queue.get("tasks", [])}
+    wanted = []
+    for a in acts + more:
+        key = a["key"]
+        if a["op"] == "drop" and (k := keys.get(key)) is not None:
+            a = dict(a, placement=(k.get("claim_token"), k.get("staged")))
+        elif a["op"] in ("take", "stage") and key not in keys:
+            # Includes retries of a claim whose stage job never published a placement.
+            required = M.managed_envs(name, S.envs_of(specs.get(key)))
+            if not required <= verified.keys():
+                notes.append(f"{L}: waiting for verified environments for {key}")
+                continue
+            a = dict(a, env_pins={env: verified[env] for env in sorted(required)})
+        wanted.append(a)
     if dry:
+        desc = ", ".join(f"{a['op']} {a['key']}" for a in wanted)
         subs, swhy, failed = plan_worker_start(s, name, rs, state)
         stuck.update(failed)
         sdesc = ", ".join(EX.of(name).describe(x) for x in subs)
         return [f"{L}: would {desc}" if desc else f"{L}: nothing to do ({why})",
                 f"{L}: would {sdesc}" if sdesc else f"{L}: submitting no jobs ({swhy})"] + notes, stuck
     unavailable = set()
-    keys = ST.keys_of(c.get("st") or {}, name)
-    wanted = [dict(a, placement=(k.get("claim_token"), k.get("staged")))
-              if a["op"] == "drop" and (k := keys.get(a["key"])) is not None else a for a in acts + more]
     msgs = notes + execute(name, wanted, s, stuck=stuck, unavailable=unavailable)
     changed = {"rstop", "rresume", "forget", "drop"}
     reread = rs is not None and name not in unavailable and any(a["op"] in changed for a in wanted)
@@ -1437,9 +1456,9 @@ def main(argv):
         sub.add_parser(name, help=text).add_argument("name")
     a = ap.parse_args(argv)
     op = TRANSFERS.get(a.cmd)
-    if getattr(a, "name", None):
+    if not op:
         try:
-            a.name = machine_name.key(a.name) if op else machine_name.user_key(a.name)
+            a.name = machine_name.user_key(a.name)
         except ValueError as e:
             sub.choices[a.cmd].error(str(e))
     if op and (why := C.format_problem()):
@@ -1465,7 +1484,7 @@ def main(argv):
         elif op is FETCH:
             RT.fetch(a.name, a.key, token=a.token, placement=a.placement, partial=a.partial)
         else:
-            RT.stage(a.name, a.key, a.nice, add=not a.no_add, token=a.token)
+            RT.stage(a.name, a.key, a.nice, add=not a.no_add, token=a.token, env_pins=a.env_pins)
     except (RuntimeError, RelayError, S.SpecError, OSError, subprocess.SubprocessError) as e:
         if op is STAGE:
             print(f"relay.py {a.cmd} {a.name} {a.key}: {type(e).__name__}: {e}", file=sys.stderr)

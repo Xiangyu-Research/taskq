@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """taskq: command line for the task queue and scheduler. Commands and conventions are in README.md.
 
-Finding the project (--project / TASKQ_PROJECT / .taskq.toml up from the current dir) must happen before importing core modules: cfg.py reads TASKQ_REPO and TASKQ_CONFIG at import time. Subcommands call each module's main(argv) in-process; bash scripts use exec.
+Select the account or project before importing the scheduler. cfg.py binds REPO at import time. Subcommands call each module's main(argv) in-process; bash scripts use exec.
 """
 import importlib
 import os
@@ -488,11 +488,11 @@ def in_hub(cmd, argv, kind, here, root, seen=None):
 def use_project(explicit):
     """Export an explicit or discovered project. Otherwise use the account configuration."""
     import project
+    if project.BUNDLED:
+        explicit = project.EMBEDDED
     if explicit:
         os.environ.pop("TASKQ_STANDALONE", None)
-    elif os.environ.get("TASKQ_STANDALONE") == "1" or (
-            not os.environ.get("TASKQ_PROJECT") and not os.environ.get("TASKQ_REPO")
-            and os.path.isfile(proto.path("runtime", proto.SETTINGS_FILE))):
+    elif project.account_mode():
         os.environ["TASKQ_STANDALONE"] = "1"
         if os.environ.get("TASKQ_PROJECT"):
             for key in ("TASKQ_PLUGINS", "TASKQ_CONFIG"):

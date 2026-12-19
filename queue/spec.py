@@ -876,26 +876,11 @@ def shell_lines(s, data, repo=REPO):
     return "\n".join(lines)
 
 
-def env_function(s, data, repo=REPO, machine=None):
-    """For run_task.sh: the shell function task_env, which the command's own subshell calls: machine_vars, then the spec's vars
-    exported. Kept out of run_task.sh's own variables, so a vars name such as TASK_OUT, DATA or PATH changes only the command's env."""
-    e = expand({"vars": s.get("vars") or {}}, data, repo)
-    return "\n".join(["task_env() {", ":"] + machine_vars(machine, ws=bool(s.get("ws")))
-                     + [f"export {k}={shlex.quote(str(v))}" for k, v in e["vars"].items() if VAR_NAME.fullmatch(str(k))] + ["}"])
-
-
-def machine_vars(name=None, ws=False, settings=None):
-    """The project's (.taskq.toml; settings: these instead) task_unset and task_vars for machine name (default this machine) ->
-    shell statements: first unset what task_unset lists (set for the whole job in the worker's env, but the task computes its own),
-    then set task_vars entries not set (non-empty) yet. ws: the task is a workspace step, which gets neither (it has no project)."""
-    if ws:
-        return []
-    s = _cfg.settings() if settings is None else settings
-    name = _cfg.mtab().whoami() if name is None else name
-    un = (s.get("task_unset") or {}).get(name) or ()
-    tv = (s.get("task_vars") or {}).get(name) or {}
-    return ([f"unset {k}" for k in ([un] if isinstance(un, str) else un) if VAR_NAME.fullmatch(str(k))]
-            + [f"[[ -n ${{{k}:-}} ]] || export {k}={shlex.quote(str(v))}" for k, v in tv.items() if VAR_NAME.fullmatch(str(k))])
+def env_function(s, data, repo=REPO):
+    """Export task variables only inside the command's subshell, keeping run_task.sh's own variables intact."""
+    values = expand(s.get("vars") or {}, data, repo)
+    exports = [f"export {k}={shlex.quote(str(v))}" for k, v in values.items() if VAR_NAME.fullmatch(str(k))]
+    return "\n".join(["task_env() {", ":", *exports, "}"])
 
 
 MARKER_COMMANDS = ("done", "begin", "complete", "failed")

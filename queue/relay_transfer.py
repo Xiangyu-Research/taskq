@@ -42,10 +42,14 @@ def lookup(key):
     return s
 
 
-def remote_spec(real, name):
-    """Keep the submitted command and pin this placement's managed environments."""
+def remote_spec(real, name, pins):
+    """The planner verified these versions. A later lock must never replace them here."""
     spec = S.sendable(real)
-    pins = M.environment_pins(name, S.envs_of(spec))
+    if pins is None:
+        pins = {}
+    if not isinstance(pins, dict) or pins.keys() != M.managed_envs(name, S.envs_of(spec)) or any(
+            not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v) for v in pins.values()):
+        raise RelayError(f"{name}: expected verified versions for every managed environment")
     return dict(spec, env_pins=pins) if pins else spec
 
 
@@ -98,22 +102,23 @@ def unwanted(name, key, say=print):
     """Does the hub queue no longer want this task sent to the executor (stopped, released or claimed elsewhere)? Says why."""
     why = taskq.unwanted(key, name)
     if why:
-        say(f"{key} is {why} in the hub queue; not sending it to {RM.conf(name)['label']}")
+        say(f"{key} is {why} in the hub queue; not sending it to {M.label(name)}")
     return bool(why)
 
 
-def stage(name, key, nice=None, add=True, say=print, token=None):
+def stage(name, key, nice=None, add=True, say=print, token=None, env_pins=None):
     """Serialize staging, protect mounted roots from GC and recheck ownership before queueing."""
+    real = lookup(key)
+
     def cancelled():
         check_claim(name, key, token)
-        if add and (why := taskq.assignment_block(name)):
+        if add and (why := taskq.assignment_block(name, real)):
             say(f"{key}: staging paused before queueing: {why}")
             return True
         return add and unwanted(name, key, say)
 
     if cancelled():
         return None
-    real = lookup(key)
     mounted = pipeline_mounts(real)
     if waiting(key, say):
         return None
@@ -143,7 +148,7 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
                     raise RelayError(f"{key}: a different frozen definition is still staged on {name}")
                 submitted = saved_definition(key, staged[key], worker=True)
             else:
-                submitted = remote_spec(real, name)
+                submitted = remote_spec(real, name, env_pins)
             if any(private in ST.paths_of(k) or k.get("private") in shared for r, k in staged.items() if r != key):
                 raise RelayError(f"private copy for {key} overlaps another placement")
             ST.update_state(lambda st: ST.warm(st, name, roots), "cold")
@@ -192,7 +197,7 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             else:  # restage: clear the missing-input marker so the task can claim again
                 r = RM.rtq(name, f"input-ok -- {shlex.quote(key)}")
             if r is None or r[0]:
-                label = RM.conf(name)["label"]
+                label = M.label(name)
                 edit = f"add to the {label} queue" if add else f"clear the missing-input marker on {label}"
                 raise RuntimeError(f"could not {edit}: {RM.queue_error(r, 300)}")
             if add and not any(line == f"exists, skipped: {key}"
@@ -233,7 +238,7 @@ def target_lock(name, say=print, wait=True, who=None, give_up=None):
     p = lock_path(name)
     f = C.flock(p, False)
     if f is None and wait:
-        say(f"another transfer to {RM.conf(name)['label']} is running, waiting for it")
+        say(f"another transfer to {M.label(name)} is running, waiting for it")
         asked = time.time()
         while f is None:
             time.sleep(proto.LOCK_WAIT)
@@ -279,7 +284,7 @@ def lock_problem(name, now=None):
     held = (now or time.time()) - h["since"] if isinstance(h.get("since"), (int, float)) else 0
     if held < proto.STAGE_HOLD:
         return {}
-    L, who = RM.conf(name)["label"], h.get("who")
+    L, who = M.label(name), h.get("who")
     what = f"the staging of {who}" if who else "the cleanup of unused inputs"
     return {alert_id("site", name, "stagelock"): alert(
         f"{what} has held {L}'s staging lock for {held / 3600:.1f} h (pid {h.get('pid')} on {M.hub()}); every other staging to {L} waits"
@@ -312,7 +317,7 @@ def refuse(name, key, err, say=print, *, bundle=None):
         st.setdefault("refused", {}).setdefault(name, {})[key] = dict(bundle=bundle, err=err, since=time.time())
 
     ST.update_state(record, "refused")
-    say(f"the {RM.conf(name)['label']} queue (bundle {bundle}) refused the spec for {key}: {err}; handed back until it switches bundles")
+    say(f"the {M.label(name)} queue (bundle {bundle}) refused the spec for {key}: {err}; handed back until it switches bundles")
 
 
 def waiting(key, say=print):
@@ -330,7 +335,7 @@ def holds(st, name):
 
 
 def hold(name, key, users, say=print, *, why=None):
-    why = why or f"files it needs changed on the store while {', '.join(users[:3])} on {RM.conf(name)['label']} still reads the old ones; sent once they finish"
+    why = why or f"files it needs changed on the store while {', '.join(users[:3])} on {M.label(name)} still reads the old ones; sent once they finish"
     ST.update_state(lambda st: st.setdefault("in_use", {}).setdefault(name, {}).update({key: dict(by=users, why=why, since=time.time())}), "in_use")
     say(f"{key}: {why}")
 
@@ -384,7 +389,7 @@ def _resend(name, say):
     r = RM.rtq(name, "add --nice 0 --frozen-stdin --verify-only", input=json.dumps(specs))
     if r is None or (r[0] and (r[0] not in (proto.EXIT["spec_refused"], proto.EXIT["refused"])
                                or not any(line.startswith(proto.VERIFY_REFUSED) for line in r[1].splitlines()))):
-        raise RuntimeError(f"could not verify specs on {RM.conf(name)['label']}: {RM.queue_error(r, 300)}")
+        raise RuntimeError(f"could not verify specs on {M.label(name)}: {RM.queue_error(r, 300)}")
     replies = set(r[1].splitlines())
     matched = {k: v for k, v in sent.items() if f"exists, skipped: {k}" in replies}
     if not r[0] and len(matched) != len(sent):
@@ -417,7 +422,7 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
         raise RelayError(f"{key}: the staging record belongs to a different claim")
     if not k:
         lookup(key)  # Distinguish a missing task from one awaiting placement.
-        raise RelayError(f"no record of {key} staged to {RM.conf(name)['label']}")
+        raise RelayError(f"no record of {key} staged to {M.label(name)}")
     real = saved_definition(key, k, worker=False)
     mounted = pipeline_mounts(real)
     if partial and (placement or not token):
@@ -431,7 +436,7 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     except RuntimeError as e:
         raise RelayError(f"could not list outputs of {key}: {e}") from None
     if not res["done"] and not partial:
-        raise RelayError(f"{key} is not done on {RM.conf(name)['label']} yet")
+        raise RelayError(f"{key} is not done on {M.label(name)} yet")
     # cmd_release checks for a running fetch under the same lock. Once accepted here,
     # the assignment cannot change while the store verifies and commits the results.
     record = (token, k.get("staged")) if not partial and token and k.get("claim_token") == token else None

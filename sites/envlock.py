@@ -96,12 +96,8 @@ def lock_text(d):
 
 
 def lock_digest(path):
-    b = M.lock_bytes(path)
+    b = EV.lock_bytes(path)
     return hashlib.sha256(b).hexdigest() if b is not None else None
-
-
-def placeholders(pkgs):
-    return {x for p in pkgs for x in re.findall(r"\{(\w+)\}", str(p))}
 
 
 def run_cmd(cmd, env=None, timeout=3600):
@@ -376,7 +372,7 @@ class Locker:
         cmd = [mm, "create", "--dry-run", "--json", "-p", os.path.join(self.home, P.ENVLOCK_TOOLS, "none"), "--platform", CONDA_SUBDIR]
         for c in sp.get("channels") or []:
             cmd += ["-c", c]
-        cmd += ["--override-channels"] + [str(x) for x in sp.get("conda") or []]
+        cmd += ["--override-channels", *sp["conda"]]
         env = dict(CONDA_OVERRIDE_GLIBC=floor, MAMBA_ROOT_PREFIX=os.path.join(self.home, P.ENVLOCK_TOOLS, "mamba"))  # repodata only; a dry run downloads nothing
         rc, out, err = self.run(cmd, env)
         try:
@@ -402,24 +398,20 @@ class Locker:
     def pip_base(self, py, rv):
         return [py, "-m", "pip", "--isolated", "--disable-pip-version-check", "--python", os.path.join(rv, "bin", "python")]
 
-    def built_index(self):
-        """Pure-Python wheels built locally: {file name: record} (wheelhouse/built/<source package sha256>.json)."""
-        out = {}
-        for p in sorted(glob.glob(os.path.join(self.wh, "built", "*.json"))):
-            b = json.load(open(p, encoding="utf-8"))
-            out[b["fn"]] = b
-        return out
+    def link_wheel(self, fl, local, b):
+        """Expose exactly one verified wheel per name to this resolver."""
+        fn = b["fn"]
+        if os.path.basename(fn) != fn or wheel_tags(fn)[1:] != ("none", "any"):
+            raise LockError(f"invalid locally built wheel: {fn}")
+        dst = os.path.join(fl, fn)
+        if dst in local and local[dst]["sha256"] != b["sha256"]:
+            raise LockError(f"conflicting locally built wheels named {fn}")
+        shutil.copyfile(self.local_wheel(b), dst)
+        local[dst] = b
 
-    def links(self, fl):
-        os.makedirs(fl, exist_ok=True)
-        for fn, b in self.built_index().items():
-            dst = os.path.join(fl, fn)
-            if not os.path.exists(dst) and self.cached_size(b["sha256"]) is not None:
-                shutil.copyfile(self.path(b["sha256"]), dst)
-
-    def build_pure(self, py, rv, req, index, fl, floor, tmp):
-        """A req with only a source package: build a wheel and put pure Python (none-any) ones into the wheelhouse and
-        find-links; anything that needs compiling is an error. Even reading a source package's metadata runs its setup code,
+    def build_pure(self, py, rv, req, index, floor, tmp):
+        """Build a pure Python (none-any) wheel and put it in the wheelhouse.
+        Anything that needs compiling is an error. Even reading a source package's metadata runs its setup code,
         so without build_sdist nothing of it is fetched or run."""
         if not self.build_sdist:
             raise LockError(f"{req}: no wheel usable with glibc <= {floor} (and none built earlier); building one from its source package "
@@ -461,12 +453,12 @@ class Locker:
             b = dict(fn=fn, sha256=h, size=n, built_from=url, built_from_sha256=sh)
             os.makedirs(os.path.dirname(rec), exist_ok=True)
             C.atomic_write(rec, lock_text(b))
-        shutil.copyfile(self.local_wheel(b), os.path.join(fl, b["fn"]))
         return b
 
-    def resolve(self, py, rv, reqs, index, no_deps, fl, floor, full, tmp):
+    def resolve(self, py, rv, reqs, index, no_deps, local, floor, full, tmp):
         """One pip install --dry-run --report step → [entries] (only what this step installs; already installed ones do not count)."""
         built = set()
+        fl = os.path.join(tmp, "links")
         for _ in range(MAX_BUILDS):
             rpt = os.path.join(tmp, "report.json")
             if os.path.exists(rpt):
@@ -478,7 +470,7 @@ class Locker:
             cmd += ["--index-url", index, "--find-links", fl] + (["--no-deps"] if no_deps else []) + list(reqs)
             rc, out, err = self.run(cmd)
             if rc == 0 and os.path.isfile(rpt):
-                return self.entries({"install": read_pip_report(rpt)})
+                return self.entries(read_pip_report(rpt), local)
             miss = re.findall(r"No matching distribution found for (\S[^\n]*)", err)
             if not miss:
                 raise LockError(f"pip could not resolve: {tail(out + err)}")
@@ -486,13 +478,13 @@ class Locker:
             if req in built:
                 raise LockError(f"{req}: still unresolvable after building its wheel: {tail(err)}")
             built.add(req)
-            self.build_pure(py, rv, req, index, fl, floor, tmp)
+            self.link_wheel(fl, local, self.build_pure(py, rv, req, index, floor, tmp))
         raise LockError(f"too many source packages to build (> {MAX_BUILDS})")
 
-    def entries(self, report):
-        built = {b["fn"]: b for b in self.built_index().values()}
+    @staticmethod
+    def entries(items, local):
         out = []
-        for it in report.get("install") or []:
+        for it in items:
             md, di = it["metadata"], it["download_info"]
             if "archive_info" not in di:
                 raise LockError(f"{md['name']}: only wheel files are accepted ({di.get('url')} is a dir or repository)")
@@ -501,34 +493,35 @@ class Locker:
             h = (ai.get("hashes") or {}).get("sha256")
             if not h and str(ai.get("hash", "")).startswith("sha256="):
                 h = ai["hash"].split("=", 1)[1]
-            fn = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(url).path))
+            source = urllib.parse.urlparse(url)
+            path = urllib.parse.unquote(source.path)
+            fn = os.path.basename(path)
             e = dict(name=md["name"], version=md["version"], url=url, fn=fn, sha256=h, size=None, built_from=None)
-            if url.startswith("file:"):
-                b = built.get(fn)
-                if b is None:
+            if source.scheme == "file":
+                b = local.get(path)
+                if b is None or source.netloc:
                     raise LockError(f"{fn} is a local file but was not built here")
+                if (h or C.sha256(path)) != b["sha256"]:
+                    raise LockError(f"{fn}: pip selected a different local wheel")
                 e.update(url=None, sha256=b["sha256"], size=b["size"], built_from=b["built_from"],
                          built_from_sha256=b["built_from_sha256"])
             out.append(e)
         return out
 
     def fill(self, pkgs, have, full):
-        """{torch_mm}, {abi}, {cp} → filled from the resolved torch and Python versions (same algorithm as envs.py builds)."""
-        need = placeholders(pkgs)
-        unknown = need - {"torch_mm", "abi", "cp"}
-        if unknown:
-            raise LockError("unknown package placeholder(s): " + ", ".join(sorted(unknown)))
+        """Expand package placeholders from the current torch and Python versions."""
+        need = EV.placeholders(pkgs)
         if not need:
-            return list(pkgs)
+            return pkgs
         val = {"cp": cp(full)}
         if need & {"torch_mm", "abi"}:
-            t = next((e for e in reversed(have) if canon(e["name"]) == "torch"), None)
+            t = have.get("torch")
             if t is None:
                 raise LockError("the spec uses {torch_mm} / {abi} but the env has no torch")
             val["torch_mm"] = mm(t["version"].split("+")[0])
             if "abi" in need:
                 val["abi"] = self.torch_abi(t)
-        return [re.sub(r"\{(\w+)\}", lambda m: val[m.group(1)], str(p)) for p in pkgs]
+        return [re.sub(r"\{(\w+)\}", lambda m: val[m.group(1)], p) for p in pkgs]
 
     def torch_abi(self, e):
         if e.get("url"):
@@ -541,13 +534,12 @@ class Locker:
                         return "TRUE" if m.group(1) == "1" else "FALSE"
         raise LockError(f"_GLIBCXX_USE_CXX11_ABI not found in {e['fn']}")
 
-    def pip_solve(self, steps, pye, installed, have, floor):
-        """steps: [(step name, packages, index, no_deps)] in build order; pye: the env's python entry; installed: {canonical
-        name: (name, version)} already present (the base's lock). Each step resolves on a venv with only fake dist-info
+    def pip_solve(self, steps, pye, have, floor):
+        """steps: [(step name, packages, index, no_deps)] in build order; pye: the env's python entry; have: inherited
+        wheels. Each step resolves on a venv with only fake dist-info
         dirs, so pip reports only what that step installs."""
         py, full = self.python(pye), pye["version"]
-        tmp = tempfile.mkdtemp(prefix="envlock.")
-        try:
+        with tempfile.TemporaryDirectory(prefix="envlock.") as tmp:
             rv = os.path.join(tmp, "rv")
             rc, out, err = self.run([py, "-m", "venv", "--without-pip", rv])
             if rc:
@@ -556,42 +548,30 @@ class Locker:
             if len(spd) != 1:
                 raise LockError(f"no site-packages in the resolver venv: {rv}")
             fl = os.path.join(tmp, "links")
-            self.links(fl)
-            for name, ver in installed.values():
-                fake_dist(spd[0], name, ver)
-            got = []
+            os.mkdir(fl)
+            local = {}
+            for path in sorted(glob.glob(os.path.join(self.wh, "built", "*.json"))):
+                with open(path, encoding="utf-8") as f:
+                    wheel = json.load(f)
+                if self.cached_size(wheel["sha256"]) is not None:
+                    self.link_wheel(fl, local, wheel)
+            for e in have.values():
+                fake_dist(spd[0], e["name"], e["version"])
+            got = {}
             for step, pkgs, index, no_deps in steps:
-                reqs = self.fill(pkgs, have + got, full)
+                reqs = self.fill(pkgs, have, full)
                 self.log(f"  pip {step}: {len(reqs)} requirements")
-                for e in self.resolve(py, rv, reqs, index, no_deps, fl, floor, full, tmp):
+                for e in self.resolve(py, rv, reqs, index, no_deps, local, floor, full, tmp):
                     c = canon(e["name"])
-                    got = [x for x in got if canon(x["name"]) != c]
-                    if c in installed:
-                        unfake_dist(spd[0], installed[c][0])
+                    if c in have:
+                        unfake_dist(spd[0], c)
                     fake_dist(spd[0], e["name"], e["version"])
-                    installed[c] = (e["name"], e["version"])
                     e.update(step=step, no_deps=no_deps)
-                    got.append(e)
-            return got
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+                    got.pop(c, None)  # Keep the order of the final installs in the lock.
+                    have[c] = got[c] = e
+            return list(got.values())
 
     # ---------- one lock ----------
-    def base_python(self, b, variant, bl):
-        """The python entry at the root of b's base chain (a venv runs on its base's Python)."""
-        seen = []
-        while b not in seen:
-            seen.append(b)
-            if not bl:
-                raise LockError(f"cannot read the lock of {b} ({variant})")
-            if bl.get("python"):
-                return dict(bl["python"])
-            b = (bl.get("base") or {}).get("name")
-            if not b:
-                break
-            bl = M.read_lock(M.lock_path(b, variant))
-        raise LockError(f"the base chain {' → '.join(seen)} ends in no Python env")
-
     def lock(self, env, variant="default"):
         sp, yml = EV.read_spec(env)
         floor = glibc_floor()
@@ -601,39 +581,41 @@ class Locker:
             raise LockError(f"{env}.yml has no variant {variant} (have: {', '.join(tv) or 'default'})")
         out = dict(format=P.LOCK_FORMAT, name=env, variant=variant, spec_sha256=hashlib.sha256(yml).hexdigest(), base=None,
                    python=None, micromamba=None, conda=[], pip=[])
-        installed, have, pye = {}, [], None
+        have, pye = {}, None
         self.log(f"locking {env} ({variant})")
         if sp.get("base"):
             b = sp["base"]
-            bp = M.lock_path(b, variant)
-            if not os.path.isfile(bp):
-                raise LockError(f"{env} builds on {b}, lock {b} first: taskq env lock {b} --variant {variant}")
+            snapshots = {}
             try:
-                bl = EV.load_lock(b, variant)
+                bl = EV.load_lock(b, variant, snapshots=snapshots)
             except EV.EnvError as e:
                 raise LockError(f"{e}; lock {b} again first") from None
             if bl is None:
                 raise LockError(f"{env} builds on {b}, lock {b} first: taskq env lock {b} --variant {variant}")
             out["base"] = dict(name=b, variant=variant, lock_sha256=lock_digest(bl))
-            pye = self.base_python(b, variant, bl)
-            have = list(bl.get("pip") or [])
+            # Each layer adds only its own wheels. Apply them from root to
+            # nearest parent so both the solver and placeholders see overrides.
+            for _, layer in reversed(snapshots.values()):
+                if layer.get("python"):
+                    pye = dict(layer["python"])
+                have.update((canon(e["name"]), e) for e in layer.get("pip") or ())
+            if pye is None:
+                raise LockError(f"the base chain of {b} ends in no Python env")
         elif sp.get("python"):
             pye = out["python"] = self.find_python(sp["python"])
         else:
             out["micromamba"] = self.micromamba()[0]
             out["conda"] = self.conda_solve(sp, floor)
-        for e in have:
-            installed[canon(e["name"])] = (e["name"], e["version"])
         steps = []
         if tv:
             t = tv[variant]
-            steps.append(("torch", [str(x) for x in t["packages"]], t["index_url"], False))
+            steps.append(("torch", t["packages"], t["index_url"], False))
         if sp.get("pip"):
-            steps.append(("pip", [str(x) for x in sp["pip"]], PYPI, False))
+            steps.append(("pip", sp["pip"], PYPI, False))
         if sp.get("pip_no_deps"):
-            steps.append(("pip_no_deps", [str(x) for x in sp["pip_no_deps"]], PYPI, True))
+            steps.append(("pip_no_deps", sp["pip_no_deps"], PYPI, True))
         if steps:
-            out["pip"] = self.pip_solve(steps, pye, installed, have, floor)
+            out["pip"] = self.pip_solve(steps, pye, have, floor)
         full = pye["version"] if pye else None
         out["platform"] = dict(glibc_floor=floor, pip_platforms=pip_platforms(floor) if full else None, python=mm(full) if full else None,
                                python_full=full, implementation="cp" if full else None, abi=cp(full) if full else None,
@@ -653,10 +635,8 @@ class Locker:
                             pip=self.version([self.python(pye), "-m", "pip", "--version"]) if steps else None)
         out["created"] = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
         p = M.lock_path(env, variant)
-        EV.validate_lock(env, variant, out, os.path.basename(p))
-        why = M.lock_stale(env, variant, lock=out, yml=yml)
-        if why:
-            raise LockError(why)
+        # Publication checks the same chain as a build, after the network solve.
+        EV.lock_chain(env, variant, out)
         C.atomic_write(p, lock_text(out))
         return p, out
 
@@ -681,6 +661,13 @@ def spec_names():
     return sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(M.SPECS, "*.yml")))
 
 
+def solve_lock(env, variant):
+    """Serialize manual and workspace solves without adding files to the specs directory."""
+    if not M.base_label(env) or not M.base_label(variant):
+        raise LockError(f"invalid environment or variant: {env!r}, {variant!r}")
+    return C.flock(cfg.state(P.ENVLOCK_TOOLS, f"{env}.{variant}.solve"))
+
+
 def targets(errors=None):
     """--all: [(name, variant)], base envs first. Not a venv: default plus the variants the table entries use; venv:
     default plus the entry's variants, and every variant of the base env when pip uses {torch_mm} / {abi}. Both also lock
@@ -689,7 +676,7 @@ def targets(errors=None):
     for n in M.MACHINES:
         for env, e in (M.machine(n)["envs"] or {}).items():
             if M.is_spec(e):
-                used.setdefault(env, set()).add(M.spec_variant(n, env))
+                used.setdefault(env, set()).add(EV.spec_variant(n, env))
     names = spec_names()
     vs, depth = {}, {}
 
@@ -698,17 +685,21 @@ def targets(errors=None):
             return vs[n]
         if n in seen or n not in names:
             raise LockError(f"spec {n} is missing, or base loops back to itself")
+        if len(seen) >= EV.MAX_BASE_CHAIN:
+            raise LockError(f"spec {n} exceeds the base lock limit")
         sp = EV.load(n)
-        pre, post = M.lock_path(n, "\0").split("\0")
-        v = {"default"} | used.get(n, set()) | {f[len(pre):-len(post)] for f in glob.glob(glob.escape(pre) + "*" + glob.escape(post))}
+        v = {"default", *EV.lock_variants(n)}
         if b := sp.get("base"):
             variants = of(b, seen + (n,))
             depth[n] = depth[b] + 1
-            if placeholders((sp.get("pip") or []) + (sp.get("pip_no_deps") or [])) & {"torch_mm", "abi"}:
+            if EV.placeholders((sp.get("pip") or []) + (sp.get("pip_no_deps") or [])) & {"torch_mm", "abi"}:
                 v |= variants
         else:
             depth[n] = 0
             v &= set(sp.get("torch") or {"default": 1})
+        # An explicit machine requirement must reach the solver even when it
+        # is invalid; skipping it would report a misleading successful batch.
+        v.update(used.get(n, ()))
         vs[n] = v
         return v
     for n in names:
@@ -759,12 +750,13 @@ def main(argv):
     bad, done = len(errors), []
     for n, v in todo:
         try:
-            p, d = lk.lock(n, v)
+            with solve_lock(n, v):
+                p, d = lk.lock(n, v)
         except subprocess.TimeoutExpired as e:
             print(f"FAILED\t{n}.{v}\tenvironment resolver timed out after {e.timeout:g}s", file=sys.stderr)
             bad += 1
             continue
-        except (LockError, EV.EnvError) as e:
+        except (LockError, EV.EnvError, OSError) as e:
             print(f"FAILED\t{n}.{v}\t{e}", file=sys.stderr)
             bad += 1
             continue

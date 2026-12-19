@@ -45,7 +45,7 @@ each part runs, where files live, and how to add things.
 ## Switches and config
 
 Each account has one machine table in `~/.taskq/config/machines.py`, plugins under `~/.taskq/plugins/`, and
-environment specifications, checks and locks under `~/.taskq/envs/`. The config directory also holds site notes in
+environment specifications, checks and locks under `~/.taskq/config/specs/`. The config directory also holds site notes in
 `notes/` and runtime settings such as `live.json`, `ntfy_topic` and `agent-*.json`. An explicit `TASKQ_CONFIG`
 or project config uses its own `specs/`. Existing installations may link `envs/` to `config/specs/`.
 Executor bundles pin the machine table, environment files and readers. They ignore host plugin overrides.
@@ -86,16 +86,17 @@ side to expand. An executor's `ready` (default 1) is how many unclaimed tasks wi
 `.taskq.toml` at the project root (TOML; fields in PROJECT_FIELDS, dirs relative to the project root): where the config dir, plugins
 are, the main loop `entry` and the `cron`
 entries that call it, the state dir, the push title prefix `name`, the `quiet_hours` (hub time) in which only urgent problems are
-pushed, the `[auto]` table, and env vars for the project's tasks per machine (`task_vars`, `task_unset`). Every command reads it
+pushed, and the `[auto]` table. Every command reads it
 again, so a pushed change applies from the next pass.
 
 - `[auto]`: `advance` (queue the next step after training), `revive` (start a machine's agent again when it stops calling the hub). Each is on unless set to `false`;
   a part that is off only records "what it would do" and changes nothing.
 - `cron`: `taskq site setup` clones the hub repo's git origin into the repo of each machine an entry names, when it is missing.
-- `[task_vars.<machine>]` (`NAME = "value"` lines) and `[task_unset]` (`<machine> = ["NAME", ...]`), keyed by machine table names:
-  on that machine `run_task.sh` first drops the `task_unset` names from the task's env (set for the whole job, the task computes its
-  own), then exports each `task_vars` entry not set (non-empty) already. They reach executors in the bundle's `.taskq.toml`; workspace
-  steps get neither. `taskq check` reports a machine name not in the machine table.
+
+Command variables belong in the step's `vars` table. Remove legacy `task_vars` and `task_unset` from site settings.
+`taskq machines show` returns configuration JSON version 2. `manual_envs` lists hand-managed environments.
+Use `taskq site env MACHINE -n` for actual managed environment readiness. The former `ready_envs` and `task_sh`
+fields are gone. The worker status and collection protocols are unchanged.
 
 Push settings belong to the hub's deployment, not the project: the channel name is in `~/.taskq/config/ntfy_topic` and an access token
 in `~/.taskq/config/ntfy_token` (files on the hub, not in the repo); `TASKQ_PUSH_URL` is the ntfy server (default https://ntfy.sh;
@@ -106,7 +107,7 @@ switch alerts when they stop. The hub container sets them from `HUB_PUSH_URL`, `
 State dir order: `TASKQ_STATE` > `TASKQ_ROOT` (processes on an executor: queue in `R/queue`, the rest in `R/state`) > the `state` setting
 (default `~/.taskq/hub/state/`). Data dir order: `TASKQ_DATA` > `TASKQ_ROOT/data` > the machine table's `data` when this machine is the store.
 
-Account directories are defined in `proto.py`. Existing installs under `~/.local/share/taskq`, settings under
+Account directories are defined in `proto.py`. Link an existing installation to `~/.taskq/core` or set `TASKQ_HOME`. Settings under
 `~/.config/taskq` and state under `~/.local/state/taskq` are detected before starting fresh. `taskq self layout --apply`
 links directories as units so SQLite and its WAL, queues and locks stay together. Log aliases follow the existing files.
 Machine roots and data paths remain authoritative. The file service and agent use account state under `~/.taskq/state`.
@@ -422,7 +423,7 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 | `TASKQ_DATA`, `TASKQ_LIB` | `run_task.sh` | the data dir; the core's `queue/` (the core's `bin/` comes first on `PATH`) |
 | `TASKQ_PROGRESS` | `run_task.sh` | where the task's command may write its progress: `<out>/PROGRESS.json` |
 | `TASKQ_TASK` | `run_task.sh` | the task's key; with `TASKQ_ROOT` set, hub queue and database edits from the command are refused (see "Task queues") |
-| the spec's `vars`, `.taskq.toml`'s `task_vars` | `run_task.sh` | exported for the command (minus `task_unset`; a `task_vars` entry set already keeps its value; neither for a workspace step) |
+| the step’s `vars` | `run_task.sh` | exported in the command subshell |
 
 `RUN_TASK_STOP_WAIT`, `RUN_TASK_BOSS_POLL` and `WORKER_TEST_GPU` replace timings and GPU records in tests only. The shell
 variables `spec.py shell` prints for `run_task.sh` (`TASK_CMD`, `TASK_OUT`, ...) are in `proto.SHELL_VARS`.
@@ -901,10 +902,13 @@ executor's status and reports one problem `site:<machine>:env` listing every nee
 changed, check failed, no space, building) and the command `taskq site env <machine>` (recorded, not pushed, while every one of them is building).
 `taskq env lock` names that command for each machine using the env it locked.
 
-The hash (`mtab.spec_hash`, what `.ok` records) is the description plus the lock of the variant used there. A lock pins its base's lock,
-so a venv with a current lock keeps its hash; a stale lock (`mtab.lock_stale`: the description changed
-after locking, or the base was locked again) changes the hash and is not built from (lock it again), so an env never shows ready while
-built from an old description or on an old base.
+A managed environment has a version only when the YAML and the full chain of locks match. Manual and workspace
+locking serialize publication per environment and variant. Each build and scheduling pass uses the same validation.
+The Hub passes the exact versions verified on the selected machine to staging. Subsequent transfers reuse that
+placement's saved versions. Before claiming and again at launch, the executor checks the full digest in `.ok`
+and the fixed directory's `.built`, plus its activation script. A mismatch leaves the step waiting.
+An existing complete version can be checked again without reinstalling its packages. A damaged or conflicting
+directory is never overwritten in place. Inspect it and its users before recovery.
 
 #### Env locks
 
@@ -931,9 +935,9 @@ variant its base uses on an executor); same content, same env and no new lock. A
 description or does not lock makes submit fail with that reason. Such an env needs no machine table entry: it counts as `'spec'` on every
 executor (variant as for the project's envs). When a step's env is not built on the executor chosen for it, the pass starts
 `taskq site env <machine> <env>` there (the same hub job, one per machine at a time) and the step waits; `taskq show` says it is being
-built. A failed build makes the step wait with the end of the build log as reason (and the next executor that can take it builds it
-there), and the machine's env problem names it with the command to build it again; it is not retried by itself. Built envs stay like
-any other.
+built. Only a failure marker for the requested version blocks its automatic retry. Other members of the same batch
+remain eligible after a delay of at least one regular pass interval. A missing or invalid lock needs attention,
+and an unreachable executor must be observed again before a build is scheduled.
 
 ### Format cutovers
 

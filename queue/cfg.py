@@ -11,12 +11,9 @@ machine's state dir), TASKQ_ROOT (processes on an executor: that machine's root)
     cfg.py repo                      the project's root (REPO)
     cfg.py project                   active project root (empty in standalone mode)
 
-Plugins: each TASKQ_PLUGINS dir is searched by filename and only the names below (KINDS) are taken for each kind; other names
-(helpers, imports) do not enter the core; a plugin exporting none is an error. A plugin imports only taskq_api (taskq_api.py) from
-the core, never other core modules.
-  labels.py          PLAN_TITLES  function() -> {analysis number: title} (a hub job label <number> or <number>_... becomes "analysis <number> <title>")
-  readers/*.py       PROGRESS, INFO (read by spec.py; stdlib only, carried to executors in the bundle)
-Merging duplicate keys is an error; a function (a name that is None in the core) may come from one plugin only.
+A labels.py plugin may provide PLAN_TITLES() -> {analysis id: title}. Only one provider is allowed.
+readers/*.py supply PROGRESS and INFO to spec.py and are carried to executors.
+Plugins import only taskq_api from the core.
 """
 import importlib.util
 import json
@@ -30,13 +27,6 @@ if QUEUE not in sys.path:
     sys.path.insert(0, QUEUE)
 import proto as P  # noqa: E402
 
-_BUNDLED = (CORE.endswith(os.sep + P.BUNDLE_CORE) and os.path.isfile(os.path.join(CORE, "VERSION"))
-            and os.path.isfile(os.path.join(CORE, "..", "..", ".taskq.toml")))
-
-
-def _no_project():
-    return not _BUNDLED and os.environ.get("TASKQ_STANDALONE") == "1"
-
 
 @lru_cache(maxsize=1)
 def _project():
@@ -47,18 +37,19 @@ def _project():
     return m
 
 
+_BUNDLED = _project().BUNDLED
+
+
 def _user_repo():
-    """A bundle always uses its own root. Without a project, read account settings from their own directory."""
-    if not _no_project():
-        v = os.environ.get("TASKQ_REPO")
-        if v and not _BUNDLED:
-            return os.path.abspath(os.path.expanduser(v))
-        if CORE.endswith(os.sep + P.BUNDLE_CORE):
-            return CORE[:-len(P.BUNDLE_CORE) - 1]
-        project = _project().find()
-        if project:
-            return project
-    return P.path("runtime") if os.path.isfile(P.path("runtime", P.SETTINGS_FILE)) else CORE
+    """Bind the working tree once, using the same discovery as the shell and CLI."""
+    pj = _project()
+    if pj.BUNDLED:
+        return pj.EMBEDDED
+    if not pj.account_mode():
+        if repo := os.environ.get("TASKQ_REPO"):
+            return os.path.abspath(os.path.expanduser(repo))
+        return pj.EMBEDDED or pj.find() or CORE
+    return pj.RUNTIME or CORE
 
 
 REPO = _user_repo()
@@ -82,35 +73,31 @@ def local(*parts):
     return os.path.join(CORE, *parts)
 
 
-# State dir: TASKQ_STATE > TASKQ_ROOT (processes on an executor: under the root, the task queue in queue/ and the rest in state/,
-# proto.STATE_IN_ROOT) > the state setting
-
-
-_PROJECT = {}
-_SETTINGS = {}
-
-
 def project_dir():
-    """The dir holding .taskq.toml: TASKQ_PROJECT, else REPO."""
-    v = None if _BUNDLED or _no_project() else os.environ.get("TASKQ_PROJECT")
-    return os.path.abspath(os.path.expanduser(v)) if v else REPO
+    """The directory of .taskq.toml. Bundles always use their packaged project."""
+    if not _BUNDLED and os.environ.get("TASKQ_STANDALONE") != "1" and (v := os.environ.get("TASKQ_PROJECT")):
+        return os.path.abspath(os.path.expanduser(v))
+    return REPO
+
+
+_SETTINGS = {}  # directory -> (raw project for check, validated runtime settings). None denotes account mode.
+
+
+def _source():
+    pj = _project()
+    d = None if pj.account_mode() else project_dir()
+    if d not in _SETTINGS:
+        raw = pj.load(d) if d and os.path.isfile(os.path.join(d, pj.NAME)) else None
+        _SETTINGS[d] = raw, None
+    raw, normalized = _SETTINGS[d]
+    if d and raw is None and (_BUNDLED or os.environ.get("TASKQ_PROJECT")):
+        raise ValueError(f"TASKQ_PROJECT {d} has no {pj.NAME}")
+    return d, raw, normalized
 
 
 def project_conf():
-    """The project file (project_dir()/.taskq.toml, project.py) as written -> dict; no such file -> None (TASKQ_PROJECT names a
-    dir without one -> error: never fall back to the default state dir silently)."""
-    if _no_project():
-        return None
-    d = project_dir()
-    if d not in _PROJECT:
-        pj = _project()
-        if os.path.isfile(os.path.join(d, pj.NAME)):
-            _PROJECT[d] = pj.load(d)
-        elif os.environ.get("TASKQ_PROJECT"):
-            raise ValueError(f"TASKQ_PROJECT {d} has no {pj.NAME}")
-        else:
-            _PROJECT[d] = None
-    return _PROJECT[d]
+    """Return the original fields so taskq check can report all errors together."""
+    return _source()[1]
 
 
 def standalone():
@@ -118,56 +105,53 @@ def standalone():
 
 
 def settings_file():
-    """Only a standalone account or its packaged copy can supply runtime settings."""
-    p = os.path.join(REPO, P.SETTINGS_FILE)
-    return p if (_BUNDLED or standalone()) and os.path.isfile(p) else None
+    """Only the standalone account selects extra runtime files."""
+    path = P.path("runtime", P.SETTINGS_FILE)
+    return path if REPO == os.path.dirname(path) and standalone() and os.path.isfile(path) else None
 
 
-ACCOUNT_SETTINGS = ("bundle", "bundle_skip", "task_vars", "task_unset")
+ACCOUNT_SETTINGS = ("bundle", "bundle_skip")
 
 
-@lru_cache(maxsize=1)
 def account_settings():
-    """Standalone runtime settings. Project definitions never enter the scheduler."""
     path = settings_file()
     if not path:
         return {}
     with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-    conf = data
+        conf = json.load(f)
     if not isinstance(conf, dict) or set(conf).difference(ACCOUNT_SETTINGS):
         raise ValueError(f"{path}: allowed settings are {', '.join(ACCOUNT_SETTINGS)}")
-    for key in ("bundle", "bundle_skip"):
-        value = conf.get(key, [])
+    for key, value in conf.items():
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
             raise ValueError(f"{path}: {key} must be a list of paths")
-    return data
-
-
-def _repo_rel(p):
-    return p if os.path.isabs(p) else os.path.normpath(os.path.relpath(os.path.join(project_dir(), p), REPO))
+    return conf
 
 
 def settings():
-    """The project settings (schema.PROJECT_FIELDS, defaults filled in, auto over all on); path fields relative to REPO."""
-    d = project_dir()
-    if d not in _SETTINGS:
-        from schema import PROJECT_FIELDS, PROJECT_PATHS, defaults
-        conf = project_conf()
-        if conf is None:
-            conf = account_settings()
+    """Validated project settings, cached separately from account defaults even in the same directory."""
+    d, raw, out = _source()
+    if out is None:
+        from schema import PROJECT_FIELDS, PROJECT_PATHS, defaults, project_errors
+        conf = raw or {}
+        if errors := project_errors(conf):
+            raise ValueError(f"{d}/{_project().NAME}: " + "; ".join(errors))
         out = defaults(PROJECT_FIELDS, {k: v for k, v in conf.items() if k in PROJECT_FIELDS})
         if "state" not in conf:
             out["state"] = P.hub_state_dir(expand=False) + "/"
-        out["auto"] = {**PROJECT_FIELDS["auto"][1], **(conf.get("auto") or {})}
+        out["auto"] = {**PROJECT_FIELDS["auto"][1], **out["auto"]}
+
+        def repo_rel(path):
+            p = os.path.expanduser(path)
+            return p if os.path.isabs(p) else os.path.relpath(os.path.join(d, p), REPO)
+
         for k in PROJECT_PATHS:
             v = out[k]
             if isinstance(v, str):
-                out[k] = _repo_rel(v)
+                out[k] = repo_rel(v)
             elif v:
-                out[k] = [_repo_rel(x) for x in v]
-        _SETTINGS[d] = out
-    return _SETTINGS[d]
+                out[k] = [repo_rel(x) for x in v]
+        _SETTINGS[d] = raw, out
+    return out
 
 
 def setting(key):
@@ -180,7 +164,7 @@ def setting(key):
 
 def auto(name):
     """Is the automatic part name on (the auto setting)."""
-    return bool(settings()["auto"].get(name))
+    return settings()["auto"][name]
 
 
 def config_dir():
@@ -193,10 +177,8 @@ def config_dir():
 
 
 def specs_dir():
-    """Specs and locks form one directory. Bundles and explicit configs always use their own copy."""
-    if _BUNDLED or os.environ.get("TASKQ_CONFIG") or (project_conf() or {}).get("config"):
-        return os.path.join(config_dir(), "specs")
-    return P.path("envs")
+    """Environment specifications and their locks live beside the selected machine table."""
+    return os.path.join(config_dir(), "specs")
 
 
 def mtab():
@@ -225,9 +207,12 @@ def use_config():
     return d
 
 
-def _state_from_project(path):
-    """Anchor a project declaration, but never silently split an existing legacy Hub database."""
-    if not path or path.startswith("~") or os.path.isabs(path):
+def _state_home(*, local=False):
+    """Honor explicit project state for both hub and local services. Keep distinct account defaults."""
+    path = setting("state")
+    if local and "state" not in (project_conf() or {}):
+        return P.path("state", expand=False)
+    if path.startswith("~") or os.path.isabs(path):
         return path
     fixed = os.path.abspath(os.path.join(project_dir(), path))
     old = os.path.abspath(path)
@@ -238,17 +223,9 @@ def _state_from_project(path):
     return fixed
 
 
-def state_home():
-    """The configured hub state dir (without expanding ~, ending in /)."""
-    base = setting("state")
-    if (project_conf() or {}).get("state"):
-        base = _state_from_project(base)
-    return base.rstrip("/") + "/"
-
-
 def local_state(*parts, expand=True):
     """Account state shared by local processes, independent of the executor root and the hub database."""
-    base = os.environ.get("TASKQ_STATE") or _state_from_project((project_conf() or {}).get("state")) or P.path("state", expand=False)
+    base = os.environ.get("TASKQ_STATE") or _state_home(local=True)
     p = base.rstrip("/") + "/" + "/".join(parts)
     return os.path.expanduser(p) if expand else p
 
@@ -262,7 +239,7 @@ def state(*parts, expand=True):
         p = next((f"{r}/{v}{rel[len(k):]}" for k, v in P.STATE_IN_ROOT.items() if rel == k or rel.startswith(k + "/")),
                  f"{r}/{P.ROOT['state']}/{rel}")
     else:
-        p = (base or state_home()).rstrip("/") + "/" + rel
+        p = (base or _state_home()).rstrip("/") + "/" + rel
     return os.path.expanduser(p) if expand else p
 
 
@@ -376,11 +353,6 @@ def gpu_log_dir():
     return os.path.expanduser(os.environ.get("GPU_LOG_DIR") or "") or machine_state(P.GPU_LOG_SUB)
 
 
-def env(name, default=None):
-    v = os.environ.get(name)
-    return v if v else default
-
-
 def plugin_dirs():
     """Explicit lists (even empty) replace account plugins. Discover only the root and its immediate children."""
     v = None if _BUNDLED else os.environ.get("TASKQ_PLUGINS")
@@ -394,12 +366,7 @@ def plugin_dirs():
         return []
     dirs = [root] + [os.path.join(root, d) for d in sorted(os.listdir(root)) if not d.startswith((".", "_")) and d != "readers"]
     return [d for d in dirs if os.path.isdir(os.path.join(d, "readers"))
-            or any(os.path.isfile(os.path.join(d, name + ".py")) for name in KINDS)]
-
-
-KINDS = {
-    "labels": ("PLAN_TITLES",),
-}
+            or os.path.isfile(os.path.join(d, "labels.py"))]
 
 
 def readers(plugin):
@@ -411,62 +378,27 @@ def readers(plugin):
             yield name, path
 
 
-def plugins(name):
-    """<name>.py in each plugin dir -> [module]. Plugin dirs must be absolute; a stated one (TASKQ_PLUGINS, .taskq.toml) that is
-    missing -> error."""
-    mods = []
-    named = os.environ.get("TASKQ_PLUGINS") is not None or project_conf() is not None
+def plan_titles():
+    """The optional PLAN_TITLES function. Plugin helpers never enter the caller's namespace."""
+    provider = None
     for i, d in enumerate(plugin_dirs()):
         if not os.path.isabs(d):
             raise ValueError(f"a plugin dir must be an absolute path: {d}")
-        if named and not os.path.isdir(d):
+        if not os.path.isdir(d):
             raise ValueError(f"plugin dir {d} does not exist (TASKQ_PLUGINS or .taskq.toml plugins)")
-        p = os.path.join(d, name + ".py")
-        if not os.path.isfile(p):
+        path = os.path.join(d, "labels.py")
+        if not os.path.isfile(path):
             continue
-        mn = f"taskq_plugin{i}_{name}"
-        s = importlib.util.spec_from_file_location(mn, p)
-        m = importlib.util.module_from_spec(s)
-        sys.modules[mn] = m
-        s.loader.exec_module(m)
-        mods.append(m)
-    return mods
-
-
-def extend(ns, name, tables=None):
-    """Merge the tables a plugin exports into the same-named tables in ns (tables defaults to KINDS[name]): plugin dicts go first
-    and duplicate keys are an error; lists are appended without duplicates. A name that is None in ns is a function: a plugin's
-    value must be callable and only one plugin may supply it. Only these tables merge; other plugin names do not enter ns. A
-    plugin exporting none of the tables, or a table of the wrong type, is an error."""
-    tables = tuple(tables or KINDS[name])
-    add = {t: ({} if isinstance(ns[t], dict) else [] if isinstance(ns[t], list) else None) for t in tables}
-    for m in plugins(name):
-        got = [t for t in tables if t in vars(m)]
-        if not got:
-            raise ValueError(f"plugin {m.__file__} exports none of {', '.join(tables)}")
-        for k in got:
-            v = vars(m)[k]
-            if ns[k] is None:
-                if not callable(v):
-                    raise ValueError(f"{k} in plugin {m.__file__} must be a function")
-                if add[k] is not None:
-                    raise ValueError(f"{k} in plugin {m.__file__} is a duplicate (another plugin already supplies it)")
-                add[k] = v
-                continue
-            if not isinstance(v, type(add[k])):
-                raise ValueError(f"{k} in plugin {m.__file__} must be a {'dict' if isinstance(add[k], dict) else 'list'}")
-            if isinstance(add[k], dict):
-                dup = sorted(set(add[k]) & set(v) | set(ns[k]) & set(v))
-                if dup:
-                    raise ValueError(f"duplicate {', '.join(map(str, dup))} in {k} of plugin {m.__file__}")
-                add[k].update(v)
-            else:
-                add[k] += [x for x in v if x not in add[k] and x not in ns[k]]
-    for t, v in add.items():
-        if ns[t] is None:
-            ns[t] = v
-        else:
-            ns[t] = {**v, **ns[t]} if isinstance(v, dict) else ns[t] + v
+        spec = importlib.util.spec_from_file_location(f"taskq_plugin{i}_labels", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        if not callable(getattr(module, "PLAN_TITLES", None)):
+            raise ValueError(f"PLAN_TITLES in plugin {path} must be a function")
+        if provider is not None:
+            raise ValueError(f"PLAN_TITLES in plugin {path} is a duplicate (another plugin already supplies it)")
+        provider = module.PLAN_TITLES
+    return provider
 
 
 if __name__ == "__main__":

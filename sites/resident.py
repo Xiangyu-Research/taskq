@@ -104,8 +104,8 @@ def resident_plan(name, rs):
         if j and j["state"] == "running":
             why.append(f"{w['id']} is running")
             continue
-        if switches.drained(name, w["name"]):
-            why.append(f"{w['id']} is drained ({switches.why(switches.drained(name, w['name']))})")
+        if drain := switches.drained(name, w["name"]):
+            why.append(f"{w['id']} is drained ({switches.why(drain)})")
             continue
         if j and j["state"] == "failed":
             last_run = f"its job {j['id']} exited {j['rc']}"

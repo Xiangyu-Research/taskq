@@ -16,9 +16,15 @@ a project and reads `~/.taskq/runtime/settings.json` when present. It updates on
     sudo chown <HUB_UID>:<HUB_GID> home home/.taskq    # Docker would create both as root
     docker compose up -d --build
 
-When upgrading, keep the existing `.env` and home volume. The hub reuses checkouts in `~/.local/share/taskq` and
-`~/auto/<repo name>` when the corresponding new checkout is absent. A deployment without `HUB_CONFIG_TARGET`
-keeps its original config mount at `~/.config/taskq`, including when `~/.taskq/config` links there.
+When upgrading, keep the existing `.env` and home volume. Before rebuilding, run `taskq self layout` inside the
+existing container. Review and apply the links with `taskq self layout --apply`. If the scheduler still lives
+only in `~/.local/share/taskq`, set `TASKQ_HOME` to its absolute path in the service environment. For a project
+under `~/auto/<repo name>`, link it into `~/.taskq/projects/` or set `HUB_PROJECT` to its absolute path.
+Startup stops if an old checkout has no corresponding link or explicit selection.
+
+An existing deployment without `HUB_CONFIG_TARGET` keeps its original mount at `~/.config/taskq`.
+The machine table, notification files, `live.json` and publication journal share one site directory.
+If both site paths contain settings, resolve the conflict before starting. Links to the same directory work.
 
 To keep running a project, keep its `HUB_PROJECT` or `HUB_PROJECT_ORIGIN` setting. The latter alone clones
 `me/myproject.git` into `~/.taskq/projects/myproject`, for example. A project directory with `.taskq.toml` also works without
@@ -65,7 +71,10 @@ Another machine-table machine on the same host (`ssh=None`, such as the host as 
 files but not its processes. Its root must lie inside `HUB_DATA`, where both see the same paths, so transfers between them stay
 local copies.
 
-`taskq env lock` runs where it is typed and writes the lock next to the env spec in the config dir. On the host,
+`taskq env lock` runs where it is typed and writes beside the spec in `<config>/specs/`. Verify that
+`taskq path envs` on the host and `docker exec taskq-hub taskq path envs` see the same files.
+Existing links from `~/.taskq/envs` to that directory can stay. If it was a separate directory,
+make the specs and locks available at `HUB_CONFIG_DIR/specs` before starting. On the host,
 set `TASKQ_STATE` to the absolute path of the hub's state dir in the volume (normally `home/.taskq/hub/state`,
 previously `home/.local/state/taskq`) so the files it fetches land in the hub's wheelhouse.
 

@@ -794,9 +794,8 @@ class Session:
 
 
 def local(name):
-    """Whether machine name shares this machine's files (itself, or one without ssh, which lives beside the hub): copy directly."""
-    M = machines()
-    return name == M.whoami() or M.local(name)
+    """Direct filesystem access is independent of how commands reach the target."""
+    return machines().shares_files(name)
 
 
 def here():
@@ -1839,7 +1838,7 @@ def copy_main(argv):
     M = machines()
     host = (rs or rd).group(1)
     try:
-        name = host if host in M.MACHINES else M.by_ssh(host)
+        name = M.by_ssh(host)
     except ValueError as e:
         ap.error(str(e))
     if name is None:

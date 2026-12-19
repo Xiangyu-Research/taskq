@@ -716,6 +716,7 @@
         .replace(/^env (.+) failed to build here: (.+)$/, "环境 $1 构建失败（$2）")
         .replace(/^env (.+) builds on (.+), which is not among its envs$/, "环境 $1 依赖未配置的基础环境 $2")
         .replace(/^env (.+) not ready$/, "环境 $1 未就绪")
+        .replace(/^env (.+): (invalid spec or lock|unknown)$/, (_,env,state) => `环境 ${env}（${said(state)}）`)
         .replace(/^env (.+) (?:not built here yet, building it|being built here) \(taskq jobs\)$/, "正在构建环境 $1（taskq jobs）")
         .replace(/^input not on the store: (.+)$/, "存储端缺少输入文件 $1")
         .replace(/^no room \(after (.+) input and (.+) output, (.+) left, need to keep (.+)\)$/, "空间不足，输入占 $1，输出占 $2，剩余 $3，需保留 $4")
@@ -1074,7 +1075,7 @@
     done:"已完成", unobserved:"状态待确认", planned:"已计划", observed:"仅有观测记录",
     unknown:"未知", blocked:"受阻", waiting:"等待中", lost:"已失联", queued:"排队中", cancelled:"已取消",
     claimed:"已分配", free:"待分配", stale:"领取已过期", busy:"忙碌", input:"缺少输入",
-    ok:"已就绪", "not spec-built":"外部环境", "no space":"空间不足", "check failed":"检查失败",
+    ok:"已就绪", "not spec-built":"外部环境", "invalid spec or lock":"环境定义或锁文件无效", "no space":"空间不足", "check failed":"检查失败",
     "not built":"未构建", "spec changed":"配置已变更", building:"构建中", "building (may have stopped)":"构建可能已停止",
     relay:"任务中转", health:"健康检查", notify:"通知", advance:"推进阶段", backup:"备份", taskq:"任务队列",
     switch:"调度开关", intent:"操作请求", note:"备注", push:"推送", submitted:"已提交", advanced:"已自动推进",
@@ -1278,7 +1279,7 @@
     return m.environments?.length ? h("div",{class:"env-list"},m.environments.map(e =>
       h("a",{href:link("jobs",{type:"env_build",machine:m.name}),class:"env",title:"查看保留的构建作业"},
         h("strong",null,e.name,e.variant ? h("small",null," · "+e.variant) : null),h("span",{class:"state","data-state":e.state==="ok" ? "done" :
-          ["no space","check failed","not built","spec changed"].includes(e.state) ? "failed" : "unknown"},
+          ["no space","check failed","not built","spec changed","invalid spec or lock"].includes(e.state) ? "failed" : "unknown"},
           said(e.state) || "暂无数据")))) :
       empty("暂无环境信息");
   }

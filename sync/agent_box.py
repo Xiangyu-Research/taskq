@@ -400,7 +400,7 @@ def xssh_main(argv):
         name = opts["machine"]
     else:
         try:
-            name = host if host in M.MACHINES else M.by_ssh(host)
+            name = M.by_ssh(host)
         except ValueError as e:
             return refused(e)
     if name is None:

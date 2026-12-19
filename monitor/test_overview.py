@@ -4,6 +4,7 @@ import json
 import os
 import sys
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -64,7 +65,7 @@ T = {t["key"]: t for t in o["tasks"]}
 ok("each task has the fields in proto.OVERVIEW_TASK", all(tuple(t) == proto.OVERVIEW_TASK for t in o["tasks"]))
 ok("each task has a word from taskstate (as taskq status shows it)", all(t["word"] in proto.TASK_WORDS.values() for t in o["tasks"]))
 ok("all submitted tasks are there", set(keys[:3]) <= set(T) and "extra/key" in T)
-ok("the copy with the most rounds wins (executor 300 > store 200)", T[A]["copy"]["where"] == "relay-site-res" and T[A]["copy"]["epochs"] == 300
+ok("the copy with the most rounds wins (executor 300 > store 200)", T[A]["copy"]["where"] == O.M.label("site-res") and T[A]["copy"]["epochs"] == 300
    and T[A]["copy"]["source"] == "site-res" and tuple(T[A]["copy"]) == proto.OVERVIEW_COPY)
 ok("progress = rounds / total; a running task has eta", abs(T[A]["progress"] - 0.3) < 1e-9 and T[A]["total"] == 1000 and T[A]["eta"])
 ok("a finished task has progress 1 and no eta", T[B]["progress"] == 1.0 and T[B]["eta"] is None and T[B]["copy"]["final"])
@@ -84,7 +85,7 @@ ok("jobs keep their fields (times in seconds) and carry about: plain.label of th
    _J[1]["started"] == NOW.timestamp() - 600 and _J[1]["state"] == "running"
    and _J[1]["about"] == [A, PL.step_name("relay_fetch"), None]
    and _J[2]["about"] == ["Other", "hub-cpu", None])
-ok("sources: machines first, executors after", [(x["label"], x["kind"]) for x in o["sources"]][-1] == ("relay-site-res", "relay"))
+ok("sources: machines first, executors after", [(x["label"], x["kind"]) for x in o["sources"]][-1] == (O.M.label("site-res"), "relay"))
 ok("problems are empty when there is no health record", o["health"] == dict(checked=None, problems=[]))
 ok("JSON is one line and reads back", "\n" not in line and json.loads(line)["version"] == proto.OVERVIEW_VERSION)
 ok("the text table has every task", all(k in O.text(o) for k in T))
@@ -99,7 +100,8 @@ same_label = {
 }
 for ordering in (same_label, dict(reversed(tuple(same_label.items())))):
     sources = O.relay_sources(NOW, ordering)
-    rows = {t["key"]: t for t in O.build(s, relay=sources)["tasks"]}
+    with patch.dict(O.M.MACHINES["site-res"], label="Shared"), patch.dict(O.M.MACHINES["site-slurm"], label="Shared"):
+        rows = {t["key"]: t for t in O.build(s, relay=sources)["tasks"]}
     ok("same display label retains independent relay sources and their best historical copies",
        len(sources) == 2 and rows["extra/key"]["copy"]["source"] == "site-res"
        and rows[C]["copy"]["source"] == "site-slurm"
@@ -158,7 +160,7 @@ o = O.build(s, relay=dict(relay, **{_lab: dict(name="hub", time=NOW.timestamp(),
 T = {t["key"]: t for t in o["tasks"]}
 ok("a relay record sharing the store's label does not hide the store's copies (finished task still found there)",
    T[B]["copy"] and T[B]["copy"]["final"] and T[B]["copy"]["where"] == _lab and T[B]["copy"]["source"] == "hub"
-   and T[A]["copy"]["where"] == "relay-site-res")
+   and T[A]["copy"]["where"] == O.M.label("site-res"))
 
 # problems recorded by the passes, what relay last read on each executor (hubstate.sites)
 import health as H  # noqa: E402
@@ -169,7 +171,7 @@ o = O.build(s)
 T = {t["key"]: t for t in o["tasks"]}
 ok("problems carry id and the fields in proto.OVERVIEW_PROBLEM", [tuple(p) for p in o["health"]["problems"]] == [proto.OVERVIEW_PROBLEM])
 ok("problems carry plain wording (unknown kind falls back to msg)", o["health"]["problems"][0]["plain"] == "m")
-ok("what relay read: only entries within 2 hours count", T[C]["copy"]["where"] == "L1" and T[C]["copy"]["epochs"] == 5)
+ok("recent observations use the current machine label", T[C]["copy"]["where"] == O.M.label("site-res") and T[C]["copy"]["epochs"] == 5)
 ok("the problem appears in the text table", "p:1" in O.text(o))
 
 _src = {"old": dict(tasks={A: prog(epochs=50, end=NOW)}), "new": dict(tasks={A: prog(epochs=50, end=NOW + timedelta(hours=1))})}

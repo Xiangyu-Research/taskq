@@ -32,6 +32,13 @@ from testdata.sample import parse_kv, step, row as sample_row  # noqa: E402
 
 check = fixture.ok
 
+with patch.dict(os.environ, TASKQ_MACHINE="unknown-machine", TASKQ_ROOT=T), patch.object(taskq, "_claim") as claim:
+    assert taskq.here() is None and not taskq.at_hub()
+    assert taskq.cmd_next(argparse.Namespace(envs="base")) == taskq.PAUSED
+    claim.assert_not_called()
+with patch.object(taskq, "queue_host", return_value=None), patch.object(taskq, "here", return_value=None):
+    assert not taskq.at_hub()
+
 
 def runner(base, out="joined"):
     """Exercise normal commands in process. Keep real CLI startup for installation and environment boundaries."""

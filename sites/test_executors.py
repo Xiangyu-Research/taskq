@@ -28,7 +28,7 @@ def registry():
     assert EX.get("resident") is RS and EX.get("slurm") is SL and EX.get(None) is None and EX.get("nope") is None
     assert EX.of("site-res") is RS and EX.of("site-slurm") is SL and EX.of("site-slurm2") is SL and EX.of("hub") is None
     names = ("RESIDENT", "check", "workers", "status_args", "read_status", "parse_status", "plan", "describe", "start", "job_ends", "env_launch", "worker_cmd")
-    assert [k for k in names for m in (RS, SL) if not hasattr(m, k)] == [] and EX.resident() == ["resident"]
+    assert [k for k in names for m in (RS, SL) if not hasattr(m, k)] == [] and RS.RESIDENT and not SL.RESIDENT
     assert all(hasattr(RS, k) and not hasattr(SL, k) for k in ("stop_worker", "jobs_cmd"))
     assert all(hasattr(m, "owns_jobtag") for m in (RS, SL))
     old = M.MACHINES["site-res"]["scheduler"]
@@ -45,10 +45,9 @@ def registry():
 
 
 def types():
-    assert f"{{ timeout -k 60 {EV.BUILD_MIN}m nice -n 10 env CUDA_VISIBLE_DEVICES= bash " in EV.runner("site-res")[0]
-    assert "{ srun -p cpu-part --qos=normal -c 8 --mem=16G -t 120 bash " in EV.runner("site-slurm")[0]
-    assert f"{{ srun -p cpu-part --qos=normal -c 4 --mem=4G -t {EV.BUILD_MIN} bash " in EV.runner("site-slurm2")[0]
-    assert all(EV.runner(n)[1] == n for n in M.executors())
+    assert f"{{ timeout -k 60 {EV.BUILD_MIN}m nice -n 10 env CUDA_VISIBLE_DEVICES= bash " in EV.runner("site-res")
+    assert "{ srun -p cpu-part --qos=normal -c 8 --mem=16G -t 120 bash " in EV.runner("site-slurm")
+    assert f"{{ srun -p cpu-part --qos=normal -c 4 --mem=4G -t {EV.BUILD_MIN} bash " in EV.runner("site-slurm2")
     ok("env build launch: resident uses the local form (nice, no GPUs, BUILD_MIN); Slurm runs env_job in srun, "
        "adding a time limit only when the options have none")
     assert RS.status_args("site-res") == {} and SL.status_args("site-slurm") == {}

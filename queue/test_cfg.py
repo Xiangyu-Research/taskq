@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for cfg.py: TASKQ_CONFIG / TASKQ_PLUGINS / TASKQ_STATE / TASKQ_ROOT unset, empty, missing, relative; state(), data_dir(),
-project settings (setting, auto), env(); cfg.py get / state / cron; plugin merging (extend) duplicates. Temp files only, no machine connection.
-    python3 queue/testcfg.py
+project settings (setting, auto), cfg.py get / state / cron, label plugins. Temp files only, no machine connection.
+    python3 queue/test_cfg.py
 """
 import os
 import subprocess
@@ -52,7 +52,7 @@ ok("TASKQ_CONFIG missing: still returned, no error", cfg.config_dir() == os.path
 setenv(TASKQ_PLUGINS=None)
 ok("TASKQ_PLUGINS unset and no .taskq.toml -> no plugins", cfg.plugin_dirs() == [])
 setenv(TASKQ_PLUGINS="")
-ok("TASKQ_PLUGINS empty -> no plugins", cfg.plugin_dirs() == [] and cfg.plugins("labels") == [])
+ok("TASKQ_PLUGINS empty -> no plugins", cfg.plugin_dirs() == [] and cfg.plan_titles() is None)
 setenv(TASKQ_PLUGINS="~/p1::/abs/p2:rel/p3")
 ok("TASKQ_PLUGINS splits on :, expands ~, skips empty entries, keeps relative paths as-is",
    cfg.plugin_dirs() == [os.path.join(HOME, "p1"), "/abs/p2", "rel/p3"])
@@ -60,7 +60,7 @@ ok("TASKQ_PLUGINS splits on :, expands ~, skips empty entries, keeps relative pa
 
 def plugin_error():
     try:
-        cfg.plugins("labels")
+        cfg.plan_titles()
     except ValueError as e:
         return str(e)
     return None
@@ -72,7 +72,7 @@ setenv(TASKQ_PLUGINS="rel/p3")
 ok("TASKQ_PLUGINS relative path: error", "absolute path" in (plugin_error() or ""))
 os.makedirs(os.path.join(T, "noplug"))
 setenv(TASKQ_PLUGINS=os.path.join(T, "noplug"))
-ok("TASKQ_PLUGINS empty dir: no plugins, no error", cfg.plugins("labels") == [])
+ok("TASKQ_PLUGINS empty dir: no plugins, no error", cfg.plan_titles() is None)
 
 # where the scheduler code sits in the user's repo: embedded (<repo>/scripts/taskq) and standalone (the core is the repo)
 lay = {}
@@ -124,15 +124,6 @@ setenv(TASKQ_DATA=None)
 ok("data_dir: TASKQ_ROOT set -> data under the root", cfg.data_dir() == os.path.join(HOME, "rt/data"))
 setenv(TASKQ_ROOT=None)
 
-# env()
-setenv(TASKQ_DATA="/new")
-ok("env: set -> its value", cfg.env("TASKQ_DATA") == "/new")
-setenv(TASKQ_DATA="")
-ok("env: empty -> the default", cfg.env("TASKQ_DATA", "d") == "d")
-setenv(TASKQ_DATA=None)
-ok("env: unset -> the default", cfg.env("TASKQ_DATA", "d") == "d" and cfg.env("TASKQ_DATA") is None)
-
-
 # project settings (.taskq.toml in TASKQ_PROJECT, else the repo root): each case in its own process
 def project(name, text):
     d = os.path.join(T, name)
@@ -166,10 +157,8 @@ ok("setting: TASKQ_PROJECT naming a dir without .taskq.toml -> error, no default
    "has no .taskq.toml" in setting_in(os.path.join(T, "c_empty"), "cfg.setting('name')"))
 c2 = project("c_bad", 'name = "x\n')
 ok("setting: a .taskq.toml that cannot be parsed -> error", "ERR" in setting_in(c2, "cfg.setting('name')"))
-short = project("short", 'plugins = "bin"\n[task_unset]\nhub = "NAME"\n')
-ok("one string per list field is normalized once",
-   setting_in(short, "(cfg.setting('plugins'), cfg.setting('task_unset'))", TASKQ_REPO=short)
-   == repr((["bin"], {"hub": ["NAME"]})))
+short = project("short", 'plugins = "bin"\n')
+ok("one plugin path is normalized to a list", setting_in(short, "cfg.setting('plugins')", TASKQ_REPO=short) == repr(["bin"]))
 cp = project(os.path.join("rr", "proj"), 'plugins = ["bin", "/abs/x"]\n')
 ok("setting: paths are relative to the project dir, given relative to the repo root; absolute ones stay",
    setting_in(cp, "cfg.setting('plugins')", TASKQ_REPO=os.path.join(T, "rr"))
@@ -180,6 +169,21 @@ ok("auto: each part on unless set false", setting_in(ca, "[cfg.auto(k) for k in 
 ok("settings: TASKQ_PROJECT changed after import -> that project's settings (read per project dir)",
    setting_in(fixture.FIX, "(cfg.setting('name'), __import__('os').environ.update(TASKQ_PROJECT=%r), cfg.setting('name'))[::2]" % c1)
    == repr(("Demo", schema.PROJECT_FIELDS["name"][1])))
+
+
+ok("account defaults never reuse the project settings cached for the same directory",
+   setting_in(fixture.FIX, "(cfg.setting('name'), __import__('os').environ.update(TASKQ_STANDALONE='1'), cfg.setting('name'))[::2]",
+              TASKQ_REPO=fixture.FIX) == repr(("Demo", schema.PROJECT_FIELDS["name"][1])))
+ok("explicitly selecting a previously absent project is an error",
+   "has no .taskq.toml" in setting_in(None, "(cfg.settings(), __import__('os').environ.update(TASKQ_PROJECT=cfg.REPO), cfg.settings())",
+                                      TASKQ_REPO=T))
+for i, invalid in enumerate(('""', '"   "', 'false')):
+    invalid_dir = project(f"bad_state_{i}", f"state = {invalid}")
+    ok("invalid state cannot select a database or local service path",
+       all("state must be a non-empty path" in setting_in(invalid_dir, call) for call in ("cfg.db_path()", "cfg.local_state()")))
+for i, invalid in enumerate(('auto = false', '[auto]\nadvance = "false"', '[auto]\nrevive = 0', '[auto]\nunknown = true')):
+    invalid_dir = project(f"bad_auto_{i}", invalid)
+    ok("invalid automation settings fail before scheduling", "[auto]" in setting_in(invalid_dir, "cfg.auto('advance')"))
 
 
 def cfg_get(proj, *args, **env):
@@ -293,78 +297,28 @@ r, r2, r3 = cfg_get(cc, "cron"), cfg_get(cc, "cron", "site-res"), cfg_get(cc, "c
 ok("cfg.py cron: entries without a machine and those naming the hub run on the hub; one naming a machine runs only there; "
    "time<TAB>subcommand", r.stdout == "5 * * * *\ta\n@daily\tc\n" and r2.stdout == "30 8-20/2 * * *\tb\n" and r3.stdout == "")
 
-# plugin merging
-NAME = "extmod"
+# The optional label plugin has exactly one public function.
+def labels(tag, text):
+    directory = os.path.join(T, "plug_" + tag)
+    write(os.path.join(directory, "labels.py"), text)
+    return directory
 
 
-def plugdir(tag, text):
-    d = os.path.join(T, "plug_" + tag)
-    write(os.path.join(d, NAME + ".py"), text)
-    return d
-
-
-def core_fn():
-    return "core"
-
-
-def merged(*dirs):
-    setenv(TASKQ_PLUGINS=os.pathsep.join(dirs))
-    ns = dict(TABLE={"core": 1}, LIST=["a"], FN=None, core_fn=core_fn, CONST=1)
-    try:
-        cfg.extend(ns, NAME, ("TABLE", "LIST", "FN"))
-        return ns
-    except ValueError as e:
-        return e
-
-
-pa = plugdir("a", """
-    import json
-    from os.path import join
-    TABLE = {"pa": 2}
-    LIST = ["a", "b"]
-    CONST = 2
+pa = labels("a", """
     def helper():
-        return "a"
-    def _private():
-        return "a"
-    class Thing:
-        pass
+        return {"sample": "label"}
+    def PLAN_TITLES():
+        return helper()
 """)
-pb = plugdir("b", """
-    import json
-    from os.path import join
-    TABLE = {"pb": 3}
-    LIST = ["b", "c"]
-    def _private():
-        return "b"
-    def other():
-        return "b"
-""")
-ns = merged(pa, pb)
-ok("extend: merging two plugin dirs does not error", isinstance(ns, dict))
-if isinstance(ns, dict):
-    ok("extend: plugin dicts first, core last, all present", list(ns["TABLE"]) == ["pa", "pb", "core"])
-    ok("extend: lists append without duplicates", ns["LIST"] == ["a", "b", "c"])
-    ok("extend: only agreed tables merge; other plugin names (functions, classes, imported modules, constants) do not",
-       not {"helper", "other", "Thing", "_private", "json", "join"} & set(ns))
-    ok("extend: existing core constants and functions are not changed by plugins", ns["CONST"] == 1 and ns["core_fn"] is core_fn)
+setenv(TASKQ_PLUGINS=pa)
+ok("labels can use private helpers", cfg.plan_titles()() == {"sample": "label"})
+pb = labels("b", "def PLAN_TITLES(): return {}")
+setenv(TASKQ_PLUGINS=os.pathsep.join((pa, pb)))
+ok("two providers are rejected", "duplicate" in (plugin_error() or ""))
+for name, text in (("missing", "def helper(): pass"), ("invalid", "PLAN_TITLES = 1")):
+    setenv(TASKQ_PLUGINS=labels(name, text))
+    ok("labels must provide a callable PLAN_TITLES", "must be a function" in (plugin_error() or ""))
 
-pg = plugdir("g", 'FN = lambda: "g"')
-ok("optional function stays None when absent", ns["FN"] is None)
-ok("plugin supplies optional function", merged(pa, pg)["FN"]() == "g")
-for name, body, prior, errors in (
-    ("duplicate", 'TABLE = {"pa": 9}', [pa], ["pa"]),
-    ("shadow", 'TABLE = {"core": 9}', [], ["core"]),
-    ("empty", "helper = 1", [], ["exports none"]),
-    ("type", "TABLE = [1]", [], ["TABLE", "dict"]),
-    ("twice", 'FN = lambda: "i"', [pg], ["FN"]),
-    ("badfn", "FN = {}", [], ["FN", "function"]),
-):
-    error = merged(*prior, plugdir(name, body))
-    ok(f"extend rejects {name}", isinstance(error, ValueError) and all(word in str(error) for word in errors), error)
-
-
-ok("plugin extensions are labels only", cfg.KINDS == {"labels": ("PLAN_TITLES",)})
 
 # project lookup (project.py): --project (passed to child processes via TASKQ_PROJECT) > find .taskq.toml upwards from the current dir; cfg's repo root: TASKQ_REPO > embedded > found project > CORE
 import project  # noqa: E402
@@ -429,6 +383,9 @@ r = proj_sh(T)
 ok("project.py sh: not found -> prints nothing, exit 1", r.returncode == 1 and r.stdout == "" and ".taskq.toml" in r.stderr)
 r = proj_sh(T, "--project", PJ)
 ok("project.py sh --project", r.returncode == 0 and f"export TASKQ_REPO={PJ}\n" in r.stdout)
+r = proj_sh(T, "--project", PJ, TASKQ_STANDALONE="1")
+ok("an explicit project also clears inherited standalone mode in the shell",
+   r.returncode == 0 and "unset TASKQ_STANDALONE" in r.stdout and f"export TASKQ_PROJECT={PJ}" in r.stdout)
 r = proj_sh(T, "--project", os.path.join(T, "proj_s"), TASKQ_CONFIG="/other/conf", TASKQ_REPO="/other")
 ok("project.py sh --project: prints every one it states, unsets another project's leftovers",
    r.returncode == 0 and "unset TASKQ_CONFIG\n" in r.stdout and f"export TASKQ_REPO={T}/proj_s\n" in r.stdout)
@@ -484,6 +441,8 @@ EMB = os.path.join(T, "disc_embed")
 write(os.path.join(EMB, ".taskq.toml"), 'config = "cfgdir"\n')
 ok("cfg: embedded in <repo>/scripts/taskq means that repo (no searching upwards); the repo root .taskq.toml is still read",
    cfg_in(os.path.join(PJ, "a"), "(cfg.REPO, cfg.config_dir())", layout="embed") == repr((EMB, os.path.join(EMB, "cfgdir"))))
+ok("an external project can select settings without redirecting an embedded worker away from its bundle",
+   cfg_in(T, "(cfg.REPO, cfg.project_dir())", layout="embed", TASKQ_PROJECT=PJ) == repr((EMB, PJ)))
 os.remove(os.path.join(EMB, ".taskq.toml"))
 ok("cfg: embedded, no .taskq.toml at the repo root -> the site settings dir",
    cfg_in(os.path.join(PJ, "a"), "(cfg.REPO, cfg.config_dir())", layout="embed") == repr((EMB, SITE)))
@@ -493,26 +452,27 @@ base = os.path.join(account, ".taskq")
 plugins = os.path.join(base, "plugins")
 runtime = os.path.join(base, "runtime")
 workflow = write(os.path.join(runtime, "settings.json"), "{}")
+write(os.path.join(runtime, ".taskq.toml"), 'name = "unrelated"')
 for rel in ("labels.py", "a/labels.py", "b/readers/r.py", "ignored/deeper/labels.py", ".old/labels.py"):
     write(os.path.join(plugins, rel), "PLAN_TITLES = None")
 ok("cfg: account plugins may be flat or one directory deep, in deterministic order",
-   cfg_in(T, "(cfg.plugin_dirs(), len(cfg.plugins('labels')))", HOME=account)
-   == repr(([plugins, plugins + "/a", plugins + "/b"], 2)))
+   cfg_in(T, "cfg.plugin_dirs()", HOME=account) == repr([plugins, plugins + "/a", plugins + "/b"]))
+ok("cfg: an account runtime wins over automatic discovery in the shell and Python",
+   cfg_in(PJ, "(cfg.standalone(), cfg.REPO, cfg.settings_file())", HOME=account) == repr((True, runtime, workflow))
+   and proj_sh(PJ, HOME=account).returncode == 1)
 ok("cfg: named plugins or an explicit empty plugin list replace global plugins",
-   cfg_in(PJ, "cfg.plugin_dirs()", HOME=account) == repr([os.path.join(PJ, "p1"), os.path.join(PJ, "p/two")])
+   cfg_in(PJ, "cfg.plugin_dirs()", HOME=account, TASKQ_PROJECT=PJ) == repr([os.path.join(PJ, "p1"), os.path.join(PJ, "p/two")])
    and cfg_in(T, "cfg.plugin_dirs()", HOME=account, TASKQ_PLUGINS="") == "[]")
 ok("cfg: --no-project ignores a parent project and inherited repo, picks the account runtime",
    cfg_in(PJ, "(cfg.standalone(), cfg.REPO, cfg.project_dir(), cfg.settings_file())", HOME=account,
           TASKQ_PROJECT=PJ, TASKQ_REPO=PJ, TASKQ_STANDALONE="1") == repr((True, runtime, runtime, workflow)))
-ok("cfg: normal project selection isolates the workflow", cfg_in(PJ, "cfg.settings_file()", HOME=account) == "None")
-old = os.path.join(base, "config", "specs")
-write(os.path.join(old, "base.yml"), "")
-ok("cfg: legacy specs stay active until the new directory contains files",
-   cfg_in(T, "cfg.specs_dir()", HOME=account) == repr(old))
+ok("cfg: normal project selection isolates the workflow", cfg_in(PJ, "cfg.settings_file()", HOME=account, TASKQ_PROJECT=PJ) == "None")
+ok("an unrelated repo cannot apply the account runtime file selection to its own files",
+   cfg_in(T, "cfg.settings_file()", HOME=account, TASKQ_REPO=T) == "None")
 write(os.path.join(base, "envs", "base.yml"), "")
-ok("cfg: account env specs win over legacy files, explicit configs keep their own specs",
-   cfg_in(T, "cfg.specs_dir()", HOME=account) == repr(os.path.join(base, "envs"))
-   and cfg_in(PJ, "cfg.specs_dir()", HOME=account) == repr(os.path.join(PJ, "conf", "specs"))
+ok("cfg: specs and locks always stay with the selected machine table",
+   cfg_in(T, "cfg.specs_dir()", HOME=account) == repr(os.path.join(base, "config", "specs"))
+   and cfg_in(PJ, "cfg.specs_dir()", HOME=account, TASKQ_PROJECT=PJ) == repr(os.path.join(PJ, "conf", "specs"))
    and cfg_in(T, "cfg.specs_dir()", HOME=account, TASKQ_CONFIG="/fixture") == repr("/fixture/specs"))
 
 setenv(TASKQ_PLUGINS=None, TASKQ_CONFIG=None)

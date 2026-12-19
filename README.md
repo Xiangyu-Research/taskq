@@ -63,8 +63,8 @@ is general; the site's notes on its machines and operations go in `~/.taskq/conf
 `add.md`, ...), valid for every project and for workspaces with no project, and a project adds its own in `.claude/taskq/<same name>`.
 Each skill reads the site note first, then the project's, which wins on project matters.
 
-TaskQ requires Python 3.11+ on the hub and executors for TOML configuration (the core uses only the standard library; PyYAML is needed on the hub only to lock and build envs from env specs
-`~/.taskq/envs/*.yml`), ssh; `python3` on executors' PATH (envs come from env specs or hand-made venvs).
+TaskQ requires Python 3.11+ on the hub and executors for TOML configuration (the core uses only the standard library; PyYAML is needed on the hub to read, lock and verify managed environments from
+`~/.taskq/config/specs/*.yml`), ssh; `python3` on executors' PATH (envs come from env specs or hand-made venvs).
 `taskq site setup [machine]` writes a machine's agent clock (the GPU usage log at boot and the project's timed commands). For
 another machine with a root it first brings that machine's bundle up to date (as `taskq site bundle`), so what it writes there comes
 from the current core and project, and a new machine can be set up before a pass has reached it.
@@ -79,7 +79,7 @@ A leading `~` belongs to that account. Use `taskq path site` for site settings a
 |---|---|
 | `config/`, `core/`, `agent/` | Machine settings, installed scheduler and standalone agent |
 | `plugins/` | Trusted labels and progress readers, optionally in one directory per plugin |
-| `envs/` | Shared environment specifications, checks and locks. Built environments stay on each executor. |
+| `config/specs/` | Shared environment specifications, checks and locks. Built environments stay on each executor. |
 | `runtime/` | Optional bundle files and `settings.json` |
 | `projects/` | Working copies for automation. Keep development checkouts separate. |
 | `state/`, `logs/` | Local agent and file service state, agent logs and links to existing task and worker logs |
@@ -90,16 +90,21 @@ A leading `~` belongs to that account. Use `taskq path site` for site settings a
 For an existing installation, run `taskq self layout` on each account, including inside the hub container.
 Review the preview and use `taskq self layout --apply` to create links. The command skips missing sources, checks
 for conflicting destinations first and leaves open files and their original names in place. It is safe to repeat.
-The installation, settings and state under the old account directories remain usable during upgrades.
+Link an existing installation to `~/.taskq/core` or set `TASKQ_HOME` before upgrading. Keep machines, site files and
+`specs/` together under `config/`. An old `~/.taskq/envs` link to that same directory can stay. If it is a separate
+directory, reconcile its specifications, checks and locks with `taskq path envs` before switching.
 Keep the old paths while these links, services, jobs or mount points use them. Explicit settings still take priority.
 A workspace keeps its own `.taskq/` records with its files.
 
 ## Runtime settings
 
-An account can package additional files with `~/.taskq/runtime/settings.json`. The allowed keys are
-`bundle`, `bundle_skip`, `task_vars` and `task_unset`. Paths in the bundle are relative to the runtime directory.
+The Hub reads `bundle` and `bundle_skip` from `~/.taskq/runtime/settings.json` to select additional runtime files.
+Paths are relative to the runtime directory. The selection file stays on the Hub. Put command variables in the
+step's `vars` table. Remove any obsolete `task_vars` and `task_unset` settings before upgrading.
 Keep experiment design, parameter expansion, scripts and aggregation in the project.
-Use `--project DIR` to select an optional `.taskq.toml` site configuration.
+Use `--project DIR` to select a `.taskq.toml` site configuration or `--no-project` for the account alone.
+When neither mode is selected, an account with `runtime/settings.json` takes precedence over implicit project discovery.
+An executor always reads the configuration packaged in its bundle.
 
 ## Web console
 

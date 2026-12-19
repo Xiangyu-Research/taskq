@@ -111,7 +111,7 @@ def git(*args, binary=False, input=None, repo=None):
 
 def _wanted(path, size, skip):
     """Only applies to explicitly selected standalone account runtime files."""
-    if "__pycache__" in path:
+    if path == proto.SETTINGS_FILE or "__pycache__" in path:
         return False
     if not (path.endswith(CODE) or path.endswith(SMALL) and size <= SMALL_MAX):
         return False
@@ -268,11 +268,9 @@ def config_files(commit=None):
                 out[dest] = (f.read(), False)
 
     plugins = list(plugin_paths())
-    if cfg.standalone() and (settings := cfg.settings_file()):
-        account = cfg.account_settings()
+    if account := cfg.account_settings():
         entries = _local_entries(account.get("bundle", []))
         out.update(_load([e for e in entries if _wanted(e[0], e[3], account.get("bundle_skip", []))]))
-        add(proto.SETTINGS_FILE, settings)
     out[PROJECT_FILE] = (project_text(commit, plugins).encode(), False)
     local = config_in_repo()
     machines = os.path.join(cfg.config_dir(), "machines.py")

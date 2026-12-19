@@ -100,11 +100,25 @@ class Layout(unittest.TestCase):
             self.assertEqual(self.cli("path", key), str(self.base / key))
         self.assertFalse(self.base.exists())
         self.cli("self", "layout", "--apply")
+        active = self.base / "config/specs"
+        self.assertTrue(active.samefile(specs))
+        self.assertEqual(self.cli("path", "envs"), str(active))
+        (self.base / "envs").symlink_to(active)
+        self.assertEqual(self.cli("self", "layout", "--apply"), "no links needed")
         self.assertTrue((self.base / "envs").samefile(specs))
-        self.assertEqual(self.cli("path", "envs"), str(self.base / "envs"))
+        self.assertEqual(self.cli("path", "envs"), str(active))
+
+    def test_explicit_config_does_not_change_site(self):
+        project = self.home / "project"
+        project.mkdir()
+        self.env["TASKQ_CONFIG"] = str(project)
+        self.assertEqual(self.cli("path", "site"), str(self.config))
+        self.assertEqual(self.cli("path", "envs"), str(project / "specs"))
 
     def test_remote_is_display_only(self):
         self.assertEqual(self.cli("path", "data", "--machine", "other"), "~/other queue/data")
+        self.assertEqual(self.cli("path", "site", "--machine", "other"), "~/.taskq/config")
+        self.assertEqual(self.cli("path", "envs", "--machine", "other"), "~/.taskq/config/specs")
         self.assertNotIn("store ", self.cli("path", "--machine", "other"))
         self.cli("path", "--machine", "absent", rc=2)
         self.assertFalse(self.base.exists())

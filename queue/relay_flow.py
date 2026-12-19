@@ -1,4 +1,5 @@
 """Typed transfer lifecycle shared by the relay planner, dispatcher and CLI."""
+import json
 import shlex
 from enum import Enum
 from typing import Any, NamedTuple
@@ -34,6 +35,7 @@ class Transfer(NamedTuple):
         if self.verb == "stage":
             parser.add_argument("--nice", type=int)
             parser.add_argument("--no-add", action="store_true")
+            parser.add_argument("--env-pins", type=json.loads)
         parser.add_argument("--token")
         if self.verb == "fetch":
             parser.add_argument("--placement")
@@ -42,6 +44,8 @@ class Transfer(NamedTuple):
     def command(self, site, key, action):
         arg = shlex.quote(key)
         suffix = " --no-add" if self.op == "restage" else f" --nice {int(action['nice'])}" if self.op == "stage" else ""
+        if self.op == "stage" and action.get("env_pins"):
+            suffix += " --env-pins " + shlex.quote(json.dumps(action["env_pins"], separators=(",", ":")))
         return f"{self.verb} {site} {arg}{suffix}"
 
 

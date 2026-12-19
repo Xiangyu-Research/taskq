@@ -120,7 +120,7 @@ class ProtoAlone(unittest.TestCase):
 
     def test_account_paths(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home, TASKQ_HOME=""):
-            for name in ("config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "envs", "runtime", "executor", "store", "hub", "agent"):
+            for name in ("config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "runtime", "executor", "store", "hub", "agent"):
                 self.assertEqual(proto.path(name), os.path.join(home, ".taskq", name))
                 self.assertEqual(proto.path(name, "file", expand=False), f"~/.taskq/{name}/file")
             self.assertEqual(proto.hub_state_dir(), os.path.join(home, ".taskq/hub/state"))
@@ -128,7 +128,7 @@ class ProtoAlone(unittest.TestCase):
             old = os.path.join(home, ".local/share/taskq")
             os.makedirs(os.path.join(old, "bin"))
             open(os.path.join(old, "bin/taskq"), "w").close()
-            self.assertEqual(proto.path("core"), old)
+            self.assertEqual(proto.path("core"), os.path.join(home, ".taskq", "core"))
             os.environ["TASKQ_HOME"] = "~/custom"
             self.assertEqual(proto.path("core"), os.path.join(home, "custom"))
 
@@ -136,17 +136,26 @@ class ProtoAlone(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home, TASKQ_CONFIG="/project/config"):
             old, new = os.path.join(home, ".config/taskq"), os.path.join(home, ".taskq/config")
             os.makedirs(old)
-            for name in ("machines.py", "live.json", "ntfy_topic", "ntfy_token"):
+            for name in ("machines.py", "live.json", "ntfy_topic", "ntfy_token", proto.HUB_RUN + ".publication.json"):
                 open(os.path.join(old, name), "w").close()
             self.assertEqual(proto.path("config"), old)
             os.makedirs(new)
             self.assertEqual(proto.path("config"), old)
-            for name in ("machines.py", "live.json"):
-                open(os.path.join(new, name), "w").close()
-            self.assertEqual(proto.path("config"), new)
-            self.assertEqual(proto.site_file(proto.LIVE), os.path.join(new, "live.json"))
+            open(os.path.join(new, "unrelated"), "w").close()
             self.assertEqual(proto.site_file(proto.PUSH_TOPIC), os.path.join(old, "ntfy_topic"))
             self.assertEqual(proto.site_file(proto.PUSH_TOKEN), os.path.join(old, "ntfy_token"))
+            for name in ("machines.py", "live.json", "ntfy_token", proto.HUB_RUN + ".publication.json"):
+                target = os.path.join(new, name)
+                open(target, "w").close()
+                with self.assertRaisesRegex(ValueError, "conflicting site settings"):
+                    proto.site_file(proto.LIVE)
+                os.unlink(target)
+            os.unlink(os.path.join(new, "unrelated"))
+            os.rmdir(new)
+            os.symlink(old, new)
+            self.assertEqual(proto.path("config"), new)
+            self.assertEqual(proto.site_file(proto.LIVE), os.path.join(new, "live.json"))
+            self.assertEqual(proto.site_file(proto.PUSH_TOPIC), os.path.join(new, "ntfy_topic"))
 
     def test_stdlib_only(self):
         tree = ast.parse(read(os.path.join(HERE, "proto.py")))

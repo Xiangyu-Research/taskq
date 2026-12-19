@@ -160,7 +160,7 @@ if [[ $TASK_WS == 1 ]] && ! spec_py begin; then
     not_started "cannot reserve the completion marker"
     exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
-# own process group so a stop takes the whole group; the task's command gets its vars and task_vars (task_env, only in this subshell), the core's library (TASKQ_LIB), commands (bin/ first on PATH), its progress file (TASKQ_PROGRESS) and its key (TASKQ_TASK)
+# own process group so a stop takes the whole group; the task's command gets its vars (task_env, only in this subshell), the core's library (TASKQ_LIB), commands (bin/ first on PATH), its progress file (TASKQ_PROGRESS) and its key (TASKQ_TASK)
 ( task_env; eval "$ACT" && cd "$RUN_DIR" || exit 1
   export TASKQ_LIB=$HERE TASKQ_PROGRESS="$TASK_OUT/$TQ_PROGRESS_FILE" TASKQ_TASK="$TASK_KEY" PATH="$CORE/bin:$PATH"
   # Publish the actual session id before running user code. A dead wrapper can no

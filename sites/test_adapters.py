@@ -296,6 +296,12 @@ def machine_names():
     M.MACHINES["hub"]["label"] = "Slurm2"
     try:
         assert MN.key("Slurm2") == "Slurm2"
+        try:
+            MN.user_key("SLURM2")
+        except ValueError as e:
+            assert "key:hub" in str(e) and "key:site-slurm2" in str(e)
+        else:
+            raise AssertionError("a duplicated label cannot select a target")
     finally:
         M.MACHINES["hub"]["label"] = old
     try:
@@ -323,6 +329,9 @@ def machine_names():
                 raise AssertionError("ambiguous status target went to the relay")
             assert relay.main(["status", "key:site-slurm2"]) == 0
             assert observed.call_args.args[-1] == "site-slurm2"
+            with patch.object(relay.RT, "stage") as stage:
+                assert relay.main(["stage", "Slurm", "x", "--nice", "1"]) == 2
+                assert not stage.called
 
     finally:
         M.MACHINES["hub"]["label"] = old
@@ -624,6 +633,11 @@ def main():
     assert M.kinds("site-res") == ("gpu", "cpu") and M.kinds("site-slurm") == ("gpu",) and M.kinds("site-slurm2") == ("gpu",) \
         and M.kinds("hub") == () and M.workers("site-res", "cpu") == [cw]
     assert M.executors() == ["site-res", "site-slurm", "site-slurm2"] and not M.is_exec("hub")
+    from unittest.mock import patch
+    for broken in (dict(root=None), dict(scheduler="unknown")):
+        with patch.dict(M.MACHINES["site-res"], broken):
+            assert not M.is_exec("site-res") and not M.resident("site-res") and not M.workers("site-res")
+            assert "site-res" not in M.names("resident") and "site-res" not in M.probed()
     ok("mtab.kinds / executors: resident reads workers, Slurm reads jobs; an executor has root and scheduler")
 
     # ---- resident ----
@@ -762,8 +776,8 @@ def main():
     r = M.MACHINES["site-slurm"]["root"]
     assert R.q(r).startswith("~/") and os.path.basename(os.path.expanduser("~")) not in R.q(r)
     ok("remote.q: a leading ~ is left for the other side to expand, no user name in the command")
-    assert all(R.conf(n) == M.machine(n) and R.conf(n)["ready"] is not None for n in M.MACHINES)
-    ok("remote.conf: every machine in the table is found, defaults filled in")
+    assert all(M.machine(n)["ready"] is not None for n in M.MACHINES)
+    ok("mtab.machine fills defaults for every machine")
     print("all passed")
 
 

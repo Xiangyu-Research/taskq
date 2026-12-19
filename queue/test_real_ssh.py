@@ -99,8 +99,7 @@ ok("health.run_on: a script on stdin through bash -s", rc == 0 and out == "A|hi 
 NAME = next(n for n, m in RM.M.MACHINES.items() if m.get("scheduler") == "resident")
 ROOT = os.path.join(T, "root dir")  # a space in the root: quoting in prefix() and site_argv()
 fixture.store_bundle(ROOT)
-real_conf = RM.conf
-RM.conf = lambda n: dict(real_conf(n), ssh=HOST, root=ROOT, ssh_master=False) if n == NAME else real_conf(n)
+RM.M.MACHINES[NAME].update(ssh=HOST, root=ROOT, ssh_master=False)
 rc, out, err = RM.rsh(NAME, 'printf "%s|%s" "$(pwd)" "$PATH"', input="")
 ok("relay_remote.rsh: runs over ssh in the login dir", rc == 0 and out.split("|")[0] == home)
 copy = proto.WS_COPIES + "/ssh"

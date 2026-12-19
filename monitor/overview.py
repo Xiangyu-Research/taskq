@@ -27,14 +27,14 @@ M = H.M
 
 
 def relay_sources(now, st):
-    """Executor progress recorded by relay.py on each pass (hubstate.sites) -> {machine: dict(name, label, time, tasks, seglogs)}
+    """Executor progress recorded by relay.py on each pass (hubstate.sites) -> {machine: dict(name, time, tasks, seglogs)}
     (within proto.SITE_FRESH)."""
     out = {}
     for name, r in st.items():
         if TS.stale_observation(r, now):
             continue
         tasks = {k: dict(f, metrics={}, resumable=None) for k, f in (r.get("tasks") or {}).items()}
-        out[name] = dict(name=name, label=r.get("label") or name, time=r.get("time"), tasks=tasks, seglogs=r.get("seglogs") or [])
+        out[name] = dict(name=name, time=r.get("time"), tasks=tasks, seglogs=r.get("seglogs") or [])
     return out
 
 
@@ -106,7 +106,7 @@ def build(s, relay=None, *, progress_only=False):
                 if key != "@seglogs":
                     incomplete.setdefault(key, set()).add(name)
     sources = [dict(srcs[n], name=n, label=M.label(n), kind="machine", time=None) for n in seen if n in srcs]
-    sources.extend(dict(r, label=r.get("label") or name, kind="relay") for name, r in relay.items())
+    sources.extend(dict(r, label=M.label(r.get("name") or name), kind="relay") for name, r in relay.items())
     rows = TS.observe(queue, now, sites, (s.get("jobs") or {}).get(hub))
     if not progress_only:
         index = part_index(sources, {proto.safe(k) for k in rows})

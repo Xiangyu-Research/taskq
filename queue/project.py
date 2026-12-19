@@ -8,8 +8,8 @@ machines fields PROJECT_FIELDS; dirs relative to the project root), e.g.
     [auto]
     advance = false
 
-Lookup order: an explicit dir (--project; taskq passes it to child processes via TASKQ_PROJECT) > find .taskq.toml upwards from the
-current dir. Standard library only, no core modules imported.
+A bundle uses its own project. Otherwise, explicit project and account selections precede
+the account runtime and automatic discovery from the current working directory.
 
     python3 project.py sh [--project dir]   export statements for bash (TASKQ_REPO, TASKQ_PROJECT, TASKQ_CONFIG, TASKQ_PLUGINS; ones already set
                                             are not printed; with --project all are, and those it does not state are unset); no
@@ -27,16 +27,32 @@ import time
 from contextlib import ExitStack, contextmanager
 from tomllib import loads
 
+import proto
+
 NAME = ".taskq.toml"
+_CORE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EMBEDDED = _CORE.removesuffix(os.sep + proto.BUNDLE_CORE) if _CORE.endswith(os.sep + proto.BUNDLE_CORE) else None
+BUNDLED = bool(EMBEDDED and os.path.isfile(os.path.join(_CORE, "VERSION")) and os.path.isfile(os.path.join(EMBEDDED, NAME)))
+RUNTIME = proto.path("runtime") if os.path.isfile(proto.path("runtime", proto.SETTINGS_FILE)) else None
+
+
+def account_mode():
+    """An account runtime wins over implicit project discovery. Explicit roots keep their own settings."""
+    return not BUNDLED and (os.environ.get("TASKQ_STANDALONE") == "1" or (
+        RUNTIME is not None and not os.environ.get("TASKQ_PROJECT") and not os.environ.get("TASKQ_REPO")))
 
 
 def find(explicit=None, start=None):
     """The project root (absolute path); not found -> None."""
-    if not explicit and os.environ.get("TASKQ_STANDALONE") == "1":
+    if BUNDLED:
+        return EMBEDDED
+    if not explicit and account_mode():
         return None
-    for v in (explicit, os.environ.get("TASKQ_PROJECT")):
-        if v:
-            return os.path.abspath(os.path.expanduser(v))
+    if root := explicit or os.environ.get("TASKQ_PROJECT"):
+        return os.path.abspath(os.path.expanduser(root))
+    if repo := os.environ.get("TASKQ_REPO") or EMBEDDED:
+        root = os.path.abspath(os.path.expanduser(repo))
+        return root if os.path.isfile(os.path.join(root, NAME)) else None
     d = os.path.abspath(start or os.getcwd())
     while True:
         if os.path.isfile(os.path.join(d, NAME)):
@@ -310,7 +326,7 @@ def main(argv):
         if not explicit.strip():
             print("project.py sh: --project needs a nonempty directory", file=sys.stderr)
             return 2
-    force = explicit is not None
+    force = BUNDLED or explicit is not None
     root = find(explicit)
     if not root:
         print(f"project.py: no {NAME} above {os.getcwd()} and TASKQ_PROJECT is not set", file=sys.stderr)
@@ -319,6 +335,8 @@ def main(argv):
         print(f"project.py: {root} has no {NAME}", file=sys.stderr)
         return 1
     env = export(root, force=force)
+    if force and "TASKQ_STANDALONE" in os.environ:
+        print("unset TASKQ_STANDALONE")
     for k in sorted(set(ENV_VARS) - set(env)) if force else ():
         print(f"unset {k}")
     for k, v in env.items():

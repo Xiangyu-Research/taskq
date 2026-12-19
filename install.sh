@@ -7,8 +7,9 @@
 # TASKQ_ORIGIN: clone source (default the GitHub repo).
 set -euo pipefail
 DEST=${TASKQ_HOME:-$HOME/.taskq/core}
-if [[ -z ${TASKQ_HOME:-} && ! -L $DEST && ! -f $DEST/bin/taskq && -f $HOME/.local/share/taskq/bin/taskq ]]; then
-    DEST=$HOME/.local/share/taskq
+if [[ -z ${TASKQ_HOME:-} && ! -f $DEST/bin/taskq && -f $HOME/.local/share/taskq/bin/taskq ]]; then
+    echo "Existing installation in ~/.local/share/taskq. Run taskq self layout --apply or set TASKQ_HOME to that directory." >&2
+    exit 1
 fi
 DEST=$(python3 -c 'import os,sys;print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$DEST")
 ORIGIN=${TASKQ_ORIGIN:-git@github.com:Xiangyu-Research/taskq.git}

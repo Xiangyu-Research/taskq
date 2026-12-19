@@ -765,16 +765,34 @@ def cmd_next(a):
         deadline = int(deadline) if deadline.isdigit() else 0
     envs = set(e for e in a.envs.split(",") if e)
     me = here()
+    if cfg.on_executor() and not cfg.mtab().is_exec(me):
+        return _err("cannot identify this executor in the machine table", PAUSED)
+
+    @lru_cache(None)
+    def ready(names, versions):
+        """Check each pinned environment set once per scan. Launch checks it again."""
+        M = cfg.mtab()
+        pins = dict(versions)
+        if me not in M.MACHINES or M.managed_envs(me, names) != pins.keys():
+            return False
+        try:
+            M.pinned_activation(me, names[0], pins)
+        except ValueError:
+            return False
+        return True
 
     def pick(t):
         s = spec_of(t)
         if S.kind_of(s) != a.device or not S.places(s, [me]):
             return None
-        if not {e for e in S.envs_of(s) if not proto.is_ws_env(e)} <= envs:
+        names = S.envs_of(s)
+        if not {e for e in names if not proto.is_ws_env(e)} <= envs:
             return None
         if deadline is not None and S.uninterrupted_seconds(s) > max(0, deadline - time.time()):
             return None
         if not S.fits(s.get("res"), a.cpus, a.mem_mb, a.gpu_mem)[0]:
+            return None
+        if s.get("env_pins") and not ready(tuple(names), tuple(s["env_pins"].items())):
             return None
         return t["key"] + "\n" + " ".join(shlex.quote(x) for x in run_args(t))
     sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -1026,7 +1044,7 @@ def cmd_retry(a):
     if not keys:
         return _err("nothing to retry (give keys)", GONE)
     sites, summaries = {}, []
-    central = not cfg.on_executor() and here() == queue_host()
+    central = at_hub()
     if central:
         import events
         rows = [events._row("taskq", f"taskq retry {k}: automatic retries count from here",
@@ -1092,13 +1110,13 @@ def _retry_workers(targets):
     return bad
 
 
-def assignment_block(name):
+def assignment_block(name, spec):
     if _DB is None:
         return None
     import switches
     try:
-        return switches.assignment_block(_DB.conn(), name)
-    except (OSError, sqlite3.Error):
+        return switches.assignment_block(_DB.conn(), name, spec)
+    except (OSError, sqlite3.Error, ValueError):
         return "current placement controls could not be read"
 
 
@@ -1120,7 +1138,7 @@ def cmd_take(a):
             return NOTHING
         ci = claim_info(a.key)
         mine = bool(ci and ci.get("assigned")) and owns(ci, a)
-        if not mine and (why := assignment_block(a.worker)):
+        if not mine and (why := assignment_block(a.worker, t.get("spec"))):
             return _err(f"{a.key}: not assigning: {why}", PAUSED)
         if ci and ci.get("assigned") and not mine:
             print(f"{a.key}: already assigned to {ci['assigned']}")
@@ -1298,7 +1316,7 @@ def cmd_set_nice(a):
         print(f"{'would set ' if a.dry_run else ''}{k}: {old} -> {a.nice}")
     for k in sorted(keys - have.keys()):
         print(f"not in queue: {k}", file=sys.stderr)
-    if here() == queue_host():
+    if at_hub():
         for k in have:
             s = (claim_info(k) or {}).get("assigned")
             if s and cfg.mtab().is_exec(s):
@@ -1567,17 +1585,20 @@ def run(args):
 
 
 def queue_host():
-    """Host of the hub queue: hub from machines.py in the config dir; without a hub (a relay site's bundle) this host."""
-    M = cfg.mtab()
+    """The uniquely configured Hub, absent in a standalone executor bundle."""
     try:
-        return M.hub()
+        return cfg.mtab().hub()
     except LookupError:
-        return here()
+        return None
 
 
 def here():
-    M = cfg.mtab()
-    return os.environ.get("TASKQ_MACHINE") or M.whoami()  # TASKQ_MACHINE for tests only
+    return cfg.mtab().whoami()
+
+
+def at_hub():
+    hub = queue_host()
+    return hub is not None and not cfg.on_executor() and here() == hub
 
 
 def configured_hub():
@@ -1611,7 +1632,7 @@ def off_hub(words):
 
 def public_status():
     """The public status payload for the CLI and executor probes. Claim tokens stay local."""
-    if not (have_queue() or here() == queue_host()):
+    if not (have_queue() or at_hub()):
         raise DiskError("cannot read the queue")
     try:
         s = local_status()

@@ -652,7 +652,14 @@ ok("status: durable completion takes precedence over missing launch telemetry", 
 
 sys.path.insert(0, HERE)
 import tunnel  # noqa: E402
-ok("local is this machine or one without ssh", tunnel.local("hub") and not tunnel.local("site-res"))
+ok("the Hub cannot access a remote executor directly", tunnel.local("hub") and not tunnel.local("site-res"))
+with patch.dict(os.environ, TASKQ_MACHINE="site-res"):
+    assert tunnel.local("site-res") and not tunnel.local("hub")
+with patch.dict(os.environ, TASKQ_MACHINE="unknown"):
+    assert not tunnel.local("hub")
+with patch.dict(tunnel.machines().MACHINES["site-res"], ssh=None, agent=True):
+    ok("only peers on the Hub filesystem share files, even when commands require an agent",
+       tunnel.local("site-res") and tunnel.machines().via("site-res") == ("agent", "site-res"))
 try:
     tunnel.local("fake-res-host")
 except KeyError:

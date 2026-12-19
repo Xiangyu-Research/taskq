@@ -17,8 +17,7 @@ import mtab as M  # noqa: E402
 STEPS = {"train": "training", "relay_fetch": "fetch results", "relay_stage": "stage data",
          proto.ENV_BUILD: "build env"}
 QUIET = ["train"]  # core intermediate steps: not listed in progress reports (table steps set quiet)
-PLAN_TITLES = None  # plugin function: () -> {analysis id: title}
-cfg.extend(globals(), "labels")
+PLAN_TITLES = cfg.plan_titles()
 _plan = None
 
 
@@ -95,6 +94,8 @@ def problem(pid, p):
                 reason = d.get("reason") or "status unavailable"
                 return f"Cannot read {site} ({reason}). Progress of assigned tasks is unknown"
             if sub == "env":
+                if {proto.ENV_STATE["invalid"], proto.ENV_STATE["unobserved"]}.intersection((d.get("envs") or {}).values()):
+                    return p["msg"]
                 return (f"Envs on {site} are not ready ({', '.join(f'{k}: {v}' for k, v in (d.get('envs') or {}).items())}), so tasks using "
                         f"them are not sent there; build them with taskq site env {part[1]}")
             if sub == "worker" and key:

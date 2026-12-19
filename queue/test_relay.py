@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 import io
+import hashlib
 import json
 import os
 import shlex
@@ -260,7 +261,7 @@ def ops(acts):
 def RS(*ts, **kw):
     """Remote state (remote_status result): ts are tasks in the remote queue."""
     return dict(dict(taskq=dict(tasks=list(ts), paused=kw.pop("paused", False)), tasks=kw.pop("tasks", {}), free=500e9, out_used=0,
-                     envs_ok={}, bundle=None), **kw)
+                     envs_st={}, bundle=None), **kw)
 
 
 def test_plan():
@@ -872,7 +873,7 @@ def test_assign():
            "never go to one that skipped it (skipped_by); if all possible ones skipped it → alert tqblocked and assign nothing")
 
         def drains(*targets):
-            return patched(relay.switches, rows=lambda now=None: [dict(name="drain", target=t, why="away", until=None, t=0) for t in targets])
+            return patched(relay.switches, rows=lambda now=None, db=None: [dict(name="drain", target=t, why="away", until=None, t=0) for t in targets])
         urgent = mtask(K0, "free", None, nice=-100, order=5)
         for t in ("site-slurm", "site-slurm/gpu"):
             with drains(t):
@@ -2022,8 +2023,17 @@ def test_outputs_used():
 def test_env_remote():
     """End to end (fake ssh): status reads env marker files; a pre-build space check writes .building / .failed."""
     EV = relay.EV
+    for env in ("base", "alt"):
+        lock = dict(name=env, variant="cu128", format=proto.LOCK_FORMAT,
+                    spec_sha256=hashlib.sha256(Path(M.spec_path(env)).read_bytes()).hexdigest())
+        if env == "base":
+            lock["python"] = dict(fn="python.tar.gz", sha256="1" * 64, size=1)
+        else:
+            digest = hashlib.sha256(EV.lock_bytes(M.lock_path("base", "cu128"))).hexdigest()
+            lock["base"] = dict(name="base", variant="cu128", lock_sha256=digest)
+        Path(M.lock_path(env, "cu128")).write_text(json.dumps(lock))
     with mpatch(NAME, envs={"base": ("spec", "cu128")}):
-        h = EV.vhash("base", "cu128")
+        h = EV.spec_hash("base", "cu128")
         assert EV.mark(NAME, "base", h, "reserve", need=1).get("owner_required")
         owner = "e" * 32
         r = EV.mark(NAME, "base", h, "reserve", need=1, owner=owner)
@@ -2052,7 +2062,7 @@ def test_env_problem():
     now = 2_000_000_000
     with patched(relay.refill, add=lambda *a: (_ for _ in ()).throw(AssertionError(f"a pass started a hub job {a}"))), \
             mpatch(NAME, envs={"base": ("spec", "cu128"), "alt": "spec"}):
-        hb = EV.vhash("base", "cu128")
+        hb = EV.spec_hash("base", "cu128")
         ts = {"ok": {hub: True}, "taskq": {Q: {"tasks": []}}, "jobs": {hub: []}}
 
         def pass_(envs_st, dry=False):
@@ -2060,30 +2070,52 @@ def test_env_problem():
                          write_status=lambda *a: None, plan=lambda *a: ([], {})):
                 return relay.prepare(ts, NAME, dry)
         pid = proto.alert_id("site", NAME, "env")
-        c = pass_({})
+        assert set(pass_({})["envs"].values()) == {proto.ENV_STATE["unobserved"]}
+        empty = {"base": {}, "alt": {}}
+        c = pass_(empty)
         p = c["stuck"].get(pid)
         assert list(c["stuck"]) == [pid] and p["data"]["envs"] == {"base": "not built", "alt": "not built"}, c["stuck"]
         assert "base (not built), alt (not built)" in p["msg"] and p["msg"].endswith(f"taskq site env {NAME}") and "level" not in p, p
         import plain
         assert f"taskq site env {NAME}" in plain.problem(pid, p) and "base: not built" in plain.problem(pid, p), plain.problem(pid, p)
-        assert pass_({}, dry=True)["stuck"] == c["stuck"]
+        assert pass_(empty, dry=True)["stuck"] == c["stuck"]
         ok("not built: one problem site:<machine>:env listing each env (base first) with its state and the command; no hub job; a dry pass says the same")
-        c = pass_({"base": dict(ok=hb, active=True), "alt": dict(failed=f"{EV.vhash('alt', M.spec_variant(NAME, 'alt'))} {now - 60} rc 1")})
+        c = pass_({"base": dict(ok=hb, built=hb, active=True), "alt": dict(failed=f"{EV.spec_hash('alt', EV.spec_variant(NAME, 'alt'))} {now - 60} rc 1")})
         assert c["stuck"][pid]["data"]["envs"] == {"alt": "check failed"}, c["stuck"]
         c = pass_({"base": dict(failed=f"{hb} {now - 60} nospace 5000000000 1000000000"), "alt": dict(ok="0" * 64, active=True)})
         assert c["stuck"][pid]["data"]["envs"] == {"base": "no space", "alt": "spec changed"}, c["stuck"]
         c = pass_({"base": dict(building=f"{hb} {now - 60}"), "alt": dict(building=f"x {now - 60}")})
         assert c["stuck"][pid]["level"] == "info" and "building" in c["stuck"][pid]["msg"], c["stuck"]
-        c = pass_({"base": dict(ok=hb, active=True), "alt": dict(ok=EV.vhash("alt", M.spec_variant(NAME, "alt")), active=True)})
+        ha = EV.spec_hash("alt", "cu128")
+        c = pass_({"base": dict(ok=hb, built=hb, active=True), "alt": dict(ok=ha, built=ha, active=True)})
+        assert c["verified"] == {"base": hb, "alt": ha}
+        assert c["rs"]["environments"]["alt"] == {"state": "ok", "variant": "cu128"}
+        K = "exp/pinned"
+        task = mtask(K)
+        action = dict(op="stage", key=K, nice=5)
+        with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a: ([], {}),
+                     stall_events=lambda *a: None, plan_worker_start=lambda *a, **kw: ([], "", {}),
+                     log=lambda *a: None), patch.object(relay, "execute", return_value=[]) as run:
+            with patch.object(EV, "resolve", side_effect=AssertionError("re-resolved a selected version")):
+                relay.finish(S0([task]), NAME, c, [action], "", False)
+                sent = run.call_args.args[1][0]
+                cmd = shlex.split(relay.STAGE.command(NAME, K, sent))
+                pins = json.loads(cmd[cmd.index("--env-pins") + 1])
+                assert RT.remote_spec(task["spec"], NAME, pins)["env_pins"] == {"base": hb}
+                with TestCase().assertRaises(relay.RelayError):
+                    RT.remote_spec(task["spec"], NAME, {})
+            relay.finish(S0([task]), NAME, dict(c, verified={}), [action], "", False)
+            assert run.call_args.args[1] == []
+        ok("first placement passes only the selected task's verified versions, and waits without them")
         assert c["stuck"] == {}, c["stuck"]
         ok("check failed, no space, spec changed are listed; only building: recorded, not pushed (level info); all ready: no problem")
-        for row, ready in ((dict(ok=hb, active=True), True), (dict(ok=hb, active=False), False),
-                           (dict(ok=hb, active=True, building=f"{hb} {now - 60}"), False), (dict(ok=hb), False)):
+        for row, ready in ((dict(ok=hb, built=hb, active=True), True), (dict(ok=hb, built=hb, active=False), False),
+                           (dict(ok=hb, built=hb, active=True, building=f"{hb} {now - 60}"), False), (dict(ok=hb), False)):
             c = pass_({"base": row})
-            site = relay.site_for(NAME, RS(envs_ok={"base": hb}), {}, {}, states=c["envs"])
+            site = relay.site_for(NAME, RS(), {}, {}, states=c["envs"])
             assert ("base" in site.envs) == ready == ("base" not in c["stuck"][pid]["data"]["envs"]), c
-        assert "base" not in relay.site_for(NAME, RS(envs_ok={"base": hb}), {}, {}).envs
-        ok("placement and alerts agree on ready, building, missing activation and legacy hash-only status")
+        assert "base" not in relay.site_for(NAME, RS(), {}, {}).envs
+        ok("placement and alerts agree on ready, building, missing activation and incomplete status")
         M.MACHINES[NAME]["envs"] = {"base": ("spec", "cu128")}
         with patch.object(RM, "op", return_value=dict(freed=2e9, removed=["zz/old/b", "zz/new/a"], free=2e9)) as gc, \
                 patched(relay, remote_status=lambda n, ws=(), errors=None: dict(envs_st={}, now=now, bundle="bX", free=0), wanted_bundle=lambda: ("bX", "/nonexistent"),
@@ -2570,7 +2602,7 @@ def test_stall_events():
             assert not evs and mem() is None, evs
             ok("stall events: none on a dry pass, none from an executor whose status has no stall field (an older bundle)")
             one(task(K, 1000), task(K2))
-            L = RM.conf(NAME)["label"]
+            L = M.label(NAME)
             assert [(a[1], kw["kind"], kw["key"], kw["site"], kw["data"]) for a, kw in evs] == [
                 (f"{K} stalled on {L}: {why}; released to run again (a second stall within 7 d fails it)", proto.EV_STALL, K, NAME,
                  dict(t=1000, why=why))], evs

@@ -44,13 +44,33 @@ ok("fixed config: exit 0, every --quick group checked, no ERROR", rc == 0 and "E
 ok("--quick: does not run inputs, raw, bundle", not any(g in out for g in ("inputs ", "raw ", "bundle ")))
 rc, out, err = run("--only", "project")
 ok("--only: checks just that group", rc == 0 and out.splitlines()[0].startswith("project") and "machines" not in out)
+legacy = os.path.expanduser("~/.taskq/envs")
+os.makedirs(legacy)
+with open(os.path.join(legacy, "old.yml"), "w") as f:
+    f.write('python: "3.12"')
+account_config = os.path.expanduser("~/.taskq/config")
+shutil.copytree(os.environ["TASKQ_CONFIG"], account_config, ignore=shutil.ignore_patterns("__pycache__"))
+rc, _, err = run("--only", "machines", env=dict(TASKQ_STANDALONE="1", TASKQ_CONFIG=""))
+ok("default account: an old description outside the active directory is only a note",
+   rc == 0 and legacy in err and "outside the active directory" in err, err)
+rc, _, err = run("--only", "machines")
+ok("an explicit configuration ignores independent account environments", rc == 0 and legacy not in err, err)
+
+machines = C.cfg.mtab()
+with patch.dict(machines.MACHINES, invalid_env=dict(envs={"broken": ("venv", None)})):
+    try:
+        machines.ready_envs("invalid_env")
+    except ValueError as exc:
+        ok("a malformed venv cannot be treated as ready during scheduling", "env broken must be" in str(exc))
+    else:
+        ok("a malformed venv cannot be treated as ready during scheduling", False)
 workflow = os.path.expanduser("~/.taskq/runtime/settings.json")
 os.makedirs(os.path.dirname(workflow))
 with open(workflow, "w") as f:
     f.write('{"task_vars":{"nosuch":{"X":"1"}}}')
 rc, out, err = run("--only", "project", env={"TASKQ_STANDALONE": "1"})
 ok("standalone: validate workflow settings and point at the account file",
-   rc == 1 and "settings.json task_vars names 'nosuch'" in err, err)
+   rc == 1 and "settings.json" in err and "allowed settings are" in err, err)
 
 # broken config copies
 bad = fixture.tmpdir()
@@ -70,7 +90,7 @@ pdir = fixture.tmpdir()
 shutil.copy(os.path.join(fixture.FIX, ".taskq.toml"), pdir)
 edit(".taskq.toml", '["15 9-21/3 * * *", "report_demo"]', '["15 9-21/3 * * *", "report_demo", "nosuch"], ["0 * * * *", "x", "site-slurm"]', d=pdir)
 edit(".taskq.toml", 'name = "Demo"\n', 'name = "Demo"\norigin = "git@example.org:demo/demo.git"\n\n[auto]\nledger = true\nadvance = "yes"\n', d=pdir)
-edit(".taskq.toml", 'site-res = ["DEMO_UNSET"]\n', 'site-res = ["DEMO_UNSET", "1X"]\nnosuch = ["X"]\n\n[task_vars.nosuch2]\nY = "1"\n', d=pdir)
+edit(".taskq.toml", "name = ", 'state = "  "\ntask_vars = {}\ntask_unset = {}\nname = ', d=pdir)
 edit("machines.py", "dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),")
 edit("machines.py", 'dict(gpu="0"),', 'dict(gpu="0", window=("9:00", "17:00")),')
 edit("machines.py", 'dict(cpus=8)', 'dict(cpus=8, window=("23:00", "09:00"))')
@@ -127,11 +147,11 @@ ok("scheduler requires root", "MACHINES['loc3']: an executor (scheduler is set) 
 ok("root without scheduler: only store and hub may", "MACHINES['loc2']: root is set but scheduler is not" in err
    and "root of MACHINES['hub']" not in err)
 ok("worker_env not among envs; an env entry other than spec or venv", "MACHINES['site-res']: worker_env 'nope' is not among this machine's envs" in err
-   and "env old in MACHINES['site-res'] must be" in err)
+   and "MACHINES['site-res']: env old must be" in err)
 ok("cron setting: an entry on a machine not in the table, or on one without a repo",
    ".taskq.toml cron entry ['15 9-21/3 * * *', 'report_demo', 'nosuch'] runs on 'nosuch', not a machine" in err
    and ".taskq.toml cron entry ['0 * * * *', 'x', 'site-slurm'] runs on site-slurm, which has no repo" in err)
-ok("unknown pip placeholder in an env description, check.py does not compile", "['bogus']" in err and "env description alt2: SyntaxError" in err)
+ok("unknown pip placeholder in an env description, check.py does not compile", "unknown package placeholder(s): bogus" in err and "env description alt2: SyntaxError" in err)
 ok("ready: below 0 on an executor, set on a machine that is no executor", "MACHINES['site-slurm2']: ready must be 0 or more, got -1" in err
    and "MACHINES['hub']: ready is for executors" in err)
 ok("Slurm jobs: the wrong qos shape; a kind other than gpu (Slurm runs only GPU worker jobs)", "MACHINES['site-slurm2']: jobs gpu: gpu qos must be" in err
@@ -139,11 +159,8 @@ ok("Slurm jobs: the wrong qos shape; a kind other than gpu (Slurm runs only GPU 
 ok(".taskq.toml: a field not in the schema (origin comes from git now), [auto] parts that do not exist or are not true / false",
    ".taskq.toml: unknown field origin (taskq machines fields shows what may be written)" in err
    and ".taskq.toml [auto] ledger is not an automatic part" in err and ".taskq.toml [auto] advance must be true or false, got 'yes'" in err)
-ok(".taskq.toml task_vars / task_unset: a machine not in the machine table, a name that is not a shell variable name",
-   ".taskq.toml task_unset names 'nosuch', not a machine in the machine table" in err
-   and ".taskq.toml task_vars names 'nosuch2', not a machine in the machine table" in err
-   and ".taskq.toml task_unset site-res: not shell variable names (letters, digits and _, not starting with a digit): '1X'" in err
-   and "site-res, not a machine" not in err and "DEMO_UNSET'" not in err)
+ok("removed task settings and a blank state are reported together",
+   "unknown field task_vars" in err and "unknown field task_unset" in err and "state must be a non-empty path" in err, err)
 ok("problems on stderr, each group's result on stdout", "problems" in out and "ERROR [" not in out)
 
 # only one error: with no store the rest is still checked and the check itself does not fail
@@ -151,7 +168,7 @@ one = os.path.join(fixture.tmpdir(), "config")
 shutil.copytree(os.environ["TASKQ_CONFIG"], one, ignore=shutil.ignore_patterns("__pycache__"))
 edit("machines.py", 'roles=("hub", "store")', 'roles=("hub",)', d=one)
 rc, out, err = run("--only", "machines", env={"TASKQ_CONFIG": one})
-ok("no store: reported, the check itself does not fail", rc == 1 and "exactly one machine must have role store, now none" in err and "the check of this group failed" not in err)
+ok("no store: reported, the check itself does not fail", rc == 1 and "role store must match exactly one machine" in err and "the check of this group failed" not in err)
 
 # hub and store rules: one config copy per case, only machines
 HUB = 'roles=("hub", "store"), repo="~/auto/demo",\n                root="~/demo_root", data=DATA,'
@@ -166,6 +183,16 @@ def machines_err(*edits):
     rc, out, err = run("--only", "machines", env={"TASKQ_CONFIG": d})
     return rc, err
 
+
+rc, err = machines_err(('envs={"base": venv("w0"),', 'envs={"bad": ("venv", None), "old": ("spec", "gpu", "extra"), "bad/label": "spec", "base": venv("w0"),'),
+                       ('label="Slurm2"', 'label="SLURM"'), (TRANSFER, 'transfer=("https://example.org", "x:not-a-port")'))
+ok("bad environment entries, an ambiguous label and a malformed transfer listener are all reported",
+   rc == 1 and "env bad must be" in err and "env old must be" in err and "invalid environment name" in err
+   and "duplicate display label" in err and "transfer must listen" in err and "Traceback" not in err, err)
+rc, err = machines_err(('dict(gpu="1"),', 'None,'), ('envs=SLURM_ENVS', 'envs=["bad"]'),
+                       ('scheduler="resident", root=WS1_ROOT,', 'scheduler="resident",'))
+ok("an invalid environment table and worker list cannot suppress other diagnostics",
+   rc == 1 and "envs must be" in err and "workers must be" in err and "needs root" in err and "Traceback" not in err, err)
 
 rc, err = machines_err(('ssh=None, roles=("hub", "store")', 'ssh="fake-hub", roles=("hub", "store")'))
 ok("hub ssh is not None: reported", rc == 1 and "hub (hub) must have ssh None" in err and "the check of this group failed" not in err)

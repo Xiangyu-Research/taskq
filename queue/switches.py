@@ -6,14 +6,15 @@
     taskq switches [--json]
 
 Names, targets and values: proto.SWITCHES. Every change is one transaction with its event (source "switch"); an expired switch
-stops counting at once and the next pass removes it with an event. Reading never raises: no hub database (an executor, a
-test without TASKQ_DB) means none is set. Executors get their part (drain) from relay.push_switches. A worker outside its window
+stops counting at once and the next pass removes it with an event. Unavailable controls block new work.
+Executors get their part (drain) from relay.push_switches. A worker outside its window
 (WORKER_FIELDS) is drained by each pass until the window starts (window_drains)."""
 import argparse
 import getpass
 import json
 import os
 import socket
+import sqlite3
 import sys
 import time
 
@@ -24,131 +25,109 @@ import db as D  # noqa: E402
 import events  # noqa: E402
 
 COLS = proto.SWITCH_FIELDS
-VERB = dict(queue="queue off", drain="drain", pause="pause")
-PUSHED = "switches_pushed"  # meta key prefix: what relay.push_switches last wrote on each executor
-_cache = [0.0, None]
-TTL = 2
 
 
-def _off():
-    return bool((os.environ.get("TASKQ_DIR") or os.environ.get("TASKQ_ROOT")) and not os.environ.get("TASKQ_DB"))
-
-
-def fresh_rows():
-    """Return the current controls; a failed read is not an empty table."""
-    if _off():
+def fresh_rows(db=None, *, required=False):
+    """One snapshot. A new installation has no switches, an unreadable Hub cannot authorize work."""
+    sql = f"SELECT {','.join(COLS)} FROM switch ORDER BY name, target"
+    if db is not None:
+        return [dict(zip(COLS, r)) for r in db.execute(sql)]
+    if not required and (os.environ.get("TASKQ_DIR") or os.environ.get("TASKQ_ROOT")) and not os.environ.get("TASKQ_DB"):
         return []
     conn = D.connect(ro=True)
     if conn is None:
-        return []
+        if not required:
+            try:
+                os.stat(D.path())
+            except FileNotFoundError:
+                return []
+        raise OSError(f"cannot read Hub switches in {D.path()}")
     try:
-        return [dict(zip(COLS, r)) for r in conn.execute(f"SELECT {','.join(COLS)} FROM switch ORDER BY name, target")]
+        return fresh_rows(conn)
     finally:
         conn.close()
 
 
-def all_rows():
-    """Stored switches for display; do not cache failed reads."""
-    if _off():
-        return []
-    now = time.time()
-    if _cache[1] is not None and now - _cache[0] < TTL:
-        return _cache[1]
-    try:
-        rs = fresh_rows()
-    except Exception:  # noqa: BLE001
-        return _cache[1] or []
-    _cache[:] = [now, rs]
-    return rs
-
-
-def live(r, now=None):
-    return not r["until"] or r["until"] > (time.time() if now is None else now)
-
-
-def rows(now=None):
+def rows(now=None, *, db=None, required=False):
     """Switches in force now."""
-    return [r for r in all_rows() if live(r, now)]
+    now = time.time() if now is None else now
+    return [r for r in fresh_rows(db, required=required) if proto.switch_live(r["name"], r, now)]
+
+
+def _active(now=None, db=None):
+    return {(r["name"], r["target"]): r for r in rows(now, db=db)}
 
 
 def get(name, target="", now=None):
-    return next((r for r in rows(now) if r["name"] == name and r["target"] == target), None)
+    return _active(now).get((name, target))
 
 
 def when(t):
     return time.strftime("%m-%d %H:%M", time.localtime(t))
 
 
+def verb(name):
+    return "queue off" if name == "queue" else name
+
+
 def why(r):
     """One line for messages: its reason (or the command that set it), and until when."""
-    return (r["why"] or f"taskq {VERB.get(r['name'], r['name'])}") + (f", until {when(r['until'])}" if r["until"] else "")
+    return (r["why"] or f"taskq {verb(r['name'])}") + (f", until {when(r['until'])}" if r["until"] else "")
 
 
 # ---------------- what callers ask ----------------
 def paused(machine, now=None):
-    r = get("pause", machine, now)
+    try:
+        r = get("pause", machine, now)
+    except (OSError, sqlite3.Error, ValueError) as e:
+        return f"cannot confirm Hub switches: {e}"
     return why(r) if r else None
 
 
-def current_pause(machine):
-    """Fresh pause for a remote operation rather than the display cache."""
-    if _off():
-        return None
-    conn = D.connect(ro=True)
-    if conn is None:
-        return None
-    try:
-        row = conn.execute(f"SELECT {','.join(COLS)} FROM switch WHERE name='pause' AND target=?", (machine,)).fetchone()
-    finally:
-        conn.close()
-    r = dict(zip(COLS, row)) if row else None
-    return why(r) if r and live(r) else None
-
-
 def drained(machine, worker=None, now=None):
-    """The drain switch on machine/worker, else on the whole machine; none → None."""
-    return (get("drain", f"{machine}/{worker}", now) if worker else None) or get("drain", machine, now)
+    """Prefer the worker's control to the whole machine's for its stop mode."""
+    active = _active(now)
+    return (active.get(("drain", f"{machine}/{worker}")) if worker else None) or active.get(("drain", machine))
 
 
-def drain_rows(machine, workers=(), now=None):
-    """The drain switches that leave none of workers (names) on machine usable: the whole machine's, else one per worker when each
-    has one; else []."""
-    r = get("drain", machine, now)
-    if r or not workers:
-        return [r] if r else []
-    rs = [get("drain", f"{machine}/{w}", now) for w in workers]
+def drain_rows(machine, workers=(), now=None, *, active=None):
+    """Switches preventing any of the eligible workers from accepting a task."""
+    if active is None:
+        active = _active(now)
+    if r := active.get(("drain", machine)):
+        return [r]
+    rs = [active.get(("drain", f"{machine}/{w}")) for w in workers]
     return rs if all(rs) else []
 
 
-def machine_drained(machine, workers=(), now=None):
-    """The whole machine is drained, or each of its workers (names) is → the first of those switches; else None."""
-    return next(iter(drain_rows(machine, workers, now)), None)
+def queue_off(db=None):
+    return _active(db=db).get(("queue", ""))
 
 
-def queue_off():
-    return get("queue", "")
-
-
-def assignment_block(db, machine, now=None):
-    """Current placement controls without the monitor cache; usable in the assigning transaction."""
-    t = time.time() if now is None else now
-    result = db.execute(f"""SELECT {','.join(COLS)} FROM switch
-        WHERE ((name='queue' AND target='' AND value='off') OR (name='pause' AND target=?))
-            AND (until IS NULL OR until=0 OR until>?) ORDER BY name DESC LIMIT 1""", (machine, t)).fetchone()
-    if result:
-        row = dict(zip(COLS, result))
-        label = "hub queue is off" if row["name"] == "queue" else f"{machine} is paused"
-        return f"{label} ({why(row)})"
+def assignment_block(db, machine, spec):
+    """Recheck queue, pause and applicable drains together in the assigning transaction."""
+    active = _active(db=db)
+    if r := active.get(("queue", "")):
+        return f"hub queue is off ({why(r)})"
+    if r := active.get(("pause", machine)):
+        return f"{machine} is paused ({why(r)})"
+    if r := active.get(("drain", machine)):
+        return f"{machine} is drained ({why(r)})"
+    if any(name == "drain" and target.startswith(machine + "/") for name, target in active):
+        import refill
+        if not isinstance(spec, dict):
+            return "cannot determine eligible workers"
+        workers, _ = refill.eligible(machine, spec)
+        if blocked := drain_rows(machine, workers, active=active):
+            return f"{machine} is drained ({why(blocked[0])})"
     return None
 
 
-def site_doc(machine, worker_ids, now=None, *, current=False):
+def site_doc(machine, worker_ids, now=None):
     """What machine's workers read in <root>/ROOT["overrides"]: {"drain": {worker id or "*": {value, until, why, by}}}.
     worker_ids: {worker name: worker id} (mtab.workers)."""
     d = {}
-    for r in (fresh_rows() if current else all_rows()):
-        if not live(r, now):
-            continue
+    for r in rows(now, required=True):
         m, sep, w = r["target"].partition("/")
         if sep and not w:  # an old malformed target must never widen to all workers
             continue
@@ -163,22 +142,23 @@ def check(name, target, value):
     """→ the value as stored; a bad name, target or value raises ValueError."""
     if name not in proto.SWITCHES:
         raise ValueError(f"no switch {name!r} (switches: {', '.join(proto.SWITCHES)})")
-    tdesc, values, _ = proto.SWITCHES[name]
+    switch = proto.SWITCHES[name]
+    scope, values = switch["scope"], switch["values"]
     if value not in values:
         raise ValueError(f"{name}: the value is one of {', '.join(values)}, not {value!r}")
-    if not tdesc and target:
+    if not scope and target:
         raise ValueError(f"{name} has no target")
-    if tdesc and not target:
-        raise ValueError(f"{name} needs a target ({tdesc})")
+    if scope and not target:
+        raise ValueError(f"{name} needs a target ({scope})")
     import cfg
     M = cfg.mtab()
     m, sep, w = target.partition("/")
     if sep and not w:
         raise ValueError("a trailing slash needs a worker name")
-    if tdesc.startswith("machine"):
+    if scope:
         if m not in M.MACHINES:
             raise ValueError(f"no machine {m!r} (machines: {', '.join(M.MACHINES)})")
-        if w and "/" not in tdesc:
+        if w and scope != "worker":
             raise ValueError(f"{name} takes a whole machine, not {target!r}")
         if w and w not in [x["name"] for x in M.workers(m)]:
             raise ValueError(f"{m} has no worker {w!r} (workers: {', '.join(x['name'] for x in M.workers(m)) or 'none'})")
@@ -213,7 +193,6 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
                                          kind="set", site=target.partition("/")[0] or None, data=r, t=now)])
     finally:
         c.close()
-        _cache[1] = None
     return r
 
 
@@ -228,9 +207,9 @@ def drop(name, target="", reason="cleared", who=None, now=None, *, expected=None
             if got is None:
                 return None
             r = dict(zip(COLS, got))
-            # The cached snapshot used by prune may predate a renewal in another process.
+            # The snapshot used by prune may predate a renewal in another process.
             # BEGIN IMMEDIATE protects this comparison and delete as one operation.
-            if expected is not None and (r != expected or live(r, now)):
+            if expected is not None and (r != expected or proto.switch_live(name, r, now)):
                 return None
             if not c.execute("DELETE FROM switch WHERE name=? AND target=?", (name, target)).rowcount:
                 return None
@@ -239,7 +218,6 @@ def drop(name, target="", reason="cleared", who=None, now=None, *, expected=None
                                          t=time.time() if now is None else now)])
     finally:
         c.close()
-        _cache[1] = None
     return r
 
 
@@ -247,8 +225,8 @@ def prune(now=None):
     """Remove switches whose time is up, each with an event (a pass) → messages."""
     now = time.time() if now is None else now
     out = []
-    for r in all_rows():
-        if not live(r, now) and drop(r["name"], r["target"], reason="expired", who="scheduling pass", now=now, expected=r):
+    for r in fresh_rows():
+        if not proto.switch_live(r["name"], r, now) and drop(r["name"], r["target"], reason="expired", who="scheduling pass", now=now, expected=r):
             out.append(f"switch {r['name']} {r['target']} {r['value']} ended (set until {when(r['until'])})".replace("  ", " "))
     return out
 
@@ -319,23 +297,6 @@ def window_drains(dry=False, now=None, planned=None):
     return out
 
 
-def pushed(machine):
-    c = D.connect(ro=True) if not _off() else None
-    try:
-        return D.get_meta(c, f"{PUSHED}:{machine}") if c is not None else None
-    finally:
-        if c is not None:
-            c.close()
-
-
-def mark_pushed(machine, doc):
-    c = D.connect(create=True)
-    try:
-        D.set_meta(c, f"{PUSHED}:{machine}", doc)
-    finally:
-        c.close()
-
-
 # ---------------- command line ----------------
 def end_time(a, now=None):
     """--for 4h / 30m / 2d, or --until "YYYY-MM-DD HH:MM" / "HH:MM" (the next such time) → epoch seconds or None."""
@@ -360,15 +321,11 @@ def timing(p):
     p.add_argument("--why", default="", help="reason, shown wherever the switch is reported")
 
 
-def show(rs, now=None):
+def show(rs):
     if not rs:
         return ["no switches set"]
     return [f"{r['name']:8} {r['target'] or '-':22} {r['value']:5} {why(r)}; set {when(r['t'])} by {r['by']}"
             + ("; invalid target (ignored, clear using this exact target)" if r["target"].endswith("/") else "") for r in rs]
-
-
-CMDS = dict(drain="drain", pause="pause", queue="queue")
-TARGET = dict(drain="machine[/worker]", pause="machine")
 
 
 def parser(cmd):
@@ -377,13 +334,13 @@ def parser(cmd):
                                     "with reason, end time and who set them")
         p.add_argument("--json", action="store_true")
         return p
-    name = CMDS[cmd]
-    p = argparse.ArgumentParser(prog=f"taskq {cmd}", description=proto.SWITCHES[name][2])
-    if name == "queue":
-        p.add_argument("state", nargs="?", choices=("off",))
+    switch = proto.SWITCHES[cmd]
+    p = argparse.ArgumentParser(prog=f"taskq {cmd}", description=switch["help"])
+    if switch["scope"]:
+        p.add_argument("target", help="machine[/worker]" if switch["scope"] == "worker" else "machine")
     else:
-        p.add_argument("target", help=TARGET[name])
-    if name == "drain":
+        p.add_argument("state", nargs="?", choices=switch["values"])
+    if "soft" in switch["values"]:
         p.add_argument("--soft", action="store_true", help="let running tasks finish; claim nothing new")
     timing(p)
     p.add_argument("--clear", action="store_true", help="remove it")
@@ -391,39 +348,49 @@ def parser(cmd):
 
 
 def main(argv):
-    cmd = argv[0] if argv and argv[0] in (*CMDS, "switches") else None
-    if cmd is None:
-        print(f"usage: switches.py {{{','.join([*CMDS, 'switches'])}}} ...", file=sys.stderr)
+    cmds = (*proto.SWITCHES, "switches")
+    if not argv or argv[0] not in cmds:
+        print(f"usage: switches.py {{{','.join(cmds)}}} ...", file=sys.stderr)
         return 2
+    cmd = argv[0]
     p = parser(cmd)
     a = p.parse_args(argv[1:])
     if cmd == "switches":
-        rs = rows()
+        try:
+            rs = rows()
+        except (OSError, ValueError, sqlite3.Error) as e:
+            print(f"taskq switches: {e}", file=sys.stderr)
+            return 2
         if a.json:
             print(proto.JSON_MARK + json.dumps(dict(version=proto.VERSION, switches=rs), ensure_ascii=False))
         else:
             print("\n".join(show(rs)))
         return 0
-    name = CMDS[cmd]
     target = getattr(a, "target", "")
     if a.clear and (a.for_ or a.until or a.why or getattr(a, "soft", False) or getattr(a, "state", None)):
         p.error("--clear takes nothing but what to clear")
-    if not a.clear and name == "queue" and a.state is None:
+    if not a.clear and cmd == "queue" and a.state is None:
         p.error("give off, or --clear")
     try:
+        if target:
+            import cfg
+            cfg.mtab()
+            from machine_name import user_key
+            machine, sep, worker = target.partition("/")
+            target = user_key(machine) + sep + worker
         if a.clear:
-            r = drop(name, target)
-            print(f"{VERB[name]} {target} cleared".replace("  ", " ") if r else f"{VERB[name]} {target}: not set".replace("  ", " "))
-            if r and name == "drain":
+            r = drop(cmd, target)
+            print(f"{verb(cmd)} {target} cleared".replace("  ", " ") if r else f"{verb(cmd)} {target}: not set".replace("  ", " "))
+            if r and cmd == "drain":
                 print(f"the hub pushes this to {target.partition('/')[0]} at its next pass")
             return 0 if r else 1
-        value = "soft" if getattr(a, "soft", False) else proto.SWITCHES[name][1][0]
-        r = put(name, target, value, end_time(a), a.why)
+        value = "soft" if getattr(a, "soft", False) else proto.SWITCHES[cmd]["values"][0]
+        r = put(cmd, target, value, end_time(a), a.why)
         print(show([r])[0])
-        if name == "drain":
+        if cmd == "drain":
             print(f"the hub pushes this to {target.partition('/')[0]} at its next pass")
         return 0
-    except (ValueError, OSError) as e:
+    except (ValueError, OSError, sqlite3.Error) as e:
         print(f"{p.prog}: {e}", file=sys.stderr)
         return 2
 

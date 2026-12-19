@@ -7,6 +7,7 @@ a conda env is created by the micromamba in its lock. The env goes into <root>/<
 <name>.ok / .failed / .building / .log in the state dir; a new hash leaves the old env alone.
 """
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -28,11 +29,10 @@ sys.path.insert(0, os.path.join(CORE, "monitor"))
 import mtab as M  # noqa: E402
 
 from common import q as sh_path  # noqa: E402
-from mtab import DEACT, spec_hash as vhash  # noqa: E402
+from mtab import DEACT  # noqa: E402
 
 BUILD_MIN = proto.ENV_BUILD_MIN  # time limit for one build over there (minutes): on Slurm the job's limit (short jobs schedule sooner; a build takes a few minutes), elsewhere a timeout
 BUILD_TIMEOUT = proto.ENV_BUILD_TIMEOUT  # how long the hub waits for one build at most
-STALE_S = proto.ENV_STALE  # .building untouched this long counts as stopped
 SPACE_X = 2.5       # a built env is about this many times the lock's package bytes
 NAME_RE = re.compile(r"[A-Za-z0-9._+!-]+")
 SHA_RE = re.compile(r"[0-9a-f]{64}")
@@ -51,6 +51,14 @@ def read_spec(env):
     return parse_spec(env, yml), yml
 
 
+def placeholders(pkgs):
+    used = {x for p in pkgs for x in re.findall(r"\{(\w+)\}", p)}
+    unknown = used - {"torch_mm", "abi", "cp"}
+    if unknown:
+        raise EnvError("unknown package placeholder(s): " + ", ".join(sorted(unknown)))
+    return used
+
+
 def parse_spec(env, yml):
     try:
         import yaml  # the only package outside the standard library, needed only for env specs
@@ -64,7 +72,7 @@ def parse_spec(env, yml):
         raise EnvError(f"{env}.yml is not a table")
     bad = set(sp) - {"python", "channels", "conda", "base", "torch", "pip", "pip_no_deps"}
     if bad:
-        raise EnvError(f"unknown fields in {env}.yml: {', '.join(sorted(bad))}")
+        raise EnvError(f"unknown fields in {env}.yml: {', '.join(sorted(map(str, bad)))}")
     kinds = [k for k in ("base", "python", "conda") if k in sp]
     if len(kinds) != 1:
         raise EnvError(f"{env}.yml: write one of base (a venv on another spec env), python (a Python env) or conda (an env "
@@ -79,11 +87,24 @@ def parse_spec(env, yml):
         raise EnvError(f"{env}.yml: base must be a spec environment name")
     if "base" in sp and "torch" in sp:
         raise EnvError(f"{env}.yml: with base (a venv) there can be no torch (it comes from the base)")
-    torch = sp.get("torch")
-    if torch is not None and (not isinstance(torch, dict) or any(
-            not isinstance(name, str) or (row is not None and (not isinstance(row, dict)
-            or row.get("index_url") is not None and not isinstance(row["index_url"], str))) for name, row in torch.items())):
-        raise EnvError(f"{env}.yml: torch and its variants must be mappings with optional string index_url")
+
+    def packages(field, values):
+        if not isinstance(values, list) or not all(isinstance(x, str) and x.strip() for x in values):
+            raise EnvError(f"{env}.yml: {field} must be a list of non-empty strings")
+        if field not in ("channels", "conda"):
+            placeholders(values)
+
+    for field in ("channels", "conda", "pip", "pip_no_deps"):
+        if field in sp:
+            packages(field, sp[field])
+    torch = sp.get("torch", {})
+    if not isinstance(torch, dict):
+        raise EnvError(f"{env}.yml: torch must be a mapping of variants")
+    for variant, row in torch.items():
+        if (not M.base_label(variant) or not isinstance(row, dict) or set(row) != {"index_url", "packages"}
+                or not isinstance(row["index_url"], str) or not row["index_url"].strip() or not row["packages"]):
+            raise EnvError(f"{env}.yml: torch variant {variant!r} needs index_url and packages")
+        packages(f"torch.{variant}.packages", row["packages"])
     return sp
 
 
@@ -111,21 +132,142 @@ def heredoc(tag, text):
 
 
 # ---------------- lock files and wheelhouse ----------------
-def load_lock(env, v, *, yml=None, snapshots=None):
-    """<name>.<variant>.lock.json → dict; none → None; wrong format, or stale (mtab.lock_stale: the spec changed after
-    locking, or a venv's base was locked again) → EnvError: building from it would build the old env under the new hash."""
+def read_lock(path):
+    """One lock snapshot. Absent or malformed locks cannot establish readiness."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if isinstance(d, dict) and (d.get("base") is None or isinstance(d["base"], dict) and d["base"].get("name")):
+        return d
+
+
+def lock_bytes(path):
+    """Canonical bytes of a path or already parsed lock, excluding LOCK_UNHASHED keys."""
+    d = path if isinstance(path, dict) else read_lock(path)
+    if d is None:
+        return None
+    d = {k: v for k, v in d.items() if k not in proto.LOCK_UNHASHED}
+    return json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def lock_variants(env):
+    """The variants of env that have a lock (sorted)."""
+    import glob
+    out = []
+    for p in glob.glob(glob.escape(os.path.join(M.spec_dir(env), env)) + ".*" + proto.LOCK_SUFFIX):
+        lock = read_lock(p) or {}
+        v = lock.get("variant")
+        if lock.get("name") == env and M.base_label(v) and p == M.lock_path(env, v):
+            out.append(v)
+    return sorted(out)
+
+
+MAX_BASE_CHAIN = 64
+
+
+def locked_hash(yml, lock):
+    """A validated lock pins the spec and all its bases."""
+    # The child activation recipe changed: never overwrite the (older, unpinned) live prefix.
+    recipe = b"\0pinned-base-v1" if lock.get("base") else b""
+    return hashlib.sha256(yml + lock_bytes(lock) + recipe).hexdigest()
+
+
+def spec_hash(env, variant="default"):
+    """Digest of a buildable lock on the Hub. No valid lock means no version."""
+    try:
+        return resolve(None, env, variant)[1]
+    except EnvError:
+        return None
+
+
+def spec_variant(name, env, _seen=(), *, bases=None):
+    """Which variant of env this machine uses: ("spec", variant) in the entry is it; a venv (has base) follows the
+    base env's variant here, even if the matching child lock still needs to be made."""
+    envs = M.machine(name)["envs"] or {}
+    e = envs.get(env)
+    if env in _seen or len(_seen) >= MAX_BASE_CHAIN or not (M.is_spec(e) or proto.is_ws_env(env)):
+        return "default"
+    if isinstance(e, (tuple, list)) and len(e) > 1:
+        return e[1]
+    b = base_of(env) if bases is None else bases.get(env)
+    if b and M.is_spec(envs.get(b)):
+        return spec_variant(name, b, (*_seen, env), bases=bases)
+    return "default"
+
+
+def lock_chain(env, v, lock):
+    """Verify each layer once, returning the exact inputs from child to root."""
+    chain = {}
+    while True:
+        if not M.base_label(env) or not M.base_label(v):
+            raise EnvError("invalid environment name or variant")
+        fn = os.path.basename(M.lock_path(env, v))
+        again = f"lock it again: taskq env lock {env} --variant {v}"
+        validate_lock(env, v, lock, fn)
+        try:
+            sp, raw = read_spec(env)
+        except OSError as exc:
+            raise EnvError(f"cannot read {env}.yml: {exc}") from exc
+        if lock.get("spec_sha256") != hashlib.sha256(raw).hexdigest():
+            raise EnvError(f"{fn} is from an older {env}.yml ({env}.yml changed after locking); {again}")
+        if ("python" in sp) != bool(lock.get("python")):
+            raise EnvError(f"{env}: the lock and spec use different environment types")
+        chain[env, v] = raw, lock
+        base = lock.get("base") or {}
+        b, bv = base.get("name"), base.get("variant") or v
+        if base:
+            if not M.base_label(b) or not M.base_label(bv):
+                raise EnvError(f"{fn} has an invalid base name or variant; {again}")
+            if (b, bv) in chain:
+                raise EnvError(f"{fn} has a cycle in its base lock chain; {again}")
+            if len(chain) >= MAX_BASE_CHAIN:
+                raise EnvError(f"{fn} exceeds the {MAX_BASE_CHAIN}-environment base lock limit; {again}")
+        if b != sp.get("base"):
+            raise EnvError(f"{env}: its lock and spec name different base environments")
+        if not b:
+            return chain
+        lock = read_lock(M.lock_path(b, bv))
+        if lock is None or hashlib.sha256(lock_bytes(lock)).hexdigest() != base.get("lock_sha256"):
+            raise EnvError(f"{fn} was locked on another lock of its base {b}, {again}")
+        env, v = b, bv
+
+
+def load_lock(env, v, *, snapshots=None):
+    """An absent lock returns None. An unreadable, invalid or stale lock raises EnvError."""
+    if not M.base_label(env) or not M.base_label(v):
+        raise EnvError("invalid environment name or variant")
     p = M.lock_path(env, v)
     if not os.path.isfile(p):
         return None
-    fn = os.path.basename(p)
-    lk = M.read_lock(p)
+    lk = read_lock(p)
     if lk is None:
-        raise EnvError(f"cannot read {fn}")
-    validate_lock(env, v, lk, fn)
-    why = M.lock_stale(env, v, lock=lk, yml=yml, snapshots=snapshots)
-    if why:
-        raise EnvError(why)
+        raise EnvError(f"cannot read {os.path.basename(p)}")
+    chain = lock_chain(env, v, lk)
+    if snapshots is not None:
+        snapshots.update(chain)
     return lk
+
+
+def resolve(name, env, v=None):
+    """Resolve one version from a validated lock chain, including the machine's base variants."""
+    if not M.base_label(env):
+        raise EnvError("invalid environment name")
+    if v is None:
+        v = spec_variant(name, env) if name is not None else "default"
+    snapshots = {}
+    lk = load_lock(env, v, snapshots=snapshots)
+    if lk is None:
+        raise EnvError(f"{env} has no lock {os.path.basename(M.lock_path(env, v))}: taskq env lock {env} --variant {v}")
+    if name is not None:
+        bases = {k: (lock.get("base") or {}).get("name") for (k, _), (_, lock) in snapshots.items()}
+        for bn, bv in list(snapshots)[1:]:
+            expected = spec_variant(name, bn, bases=bases)
+            if bv != expected:
+                raise EnvError(f"{env} ({v}) requires base {bn} ({bv}), but {name} uses {expected}; "
+                               f"make a matching lock: taskq env lock {env} --variant {expected}")
+    return v, locked_hash(*snapshots[env, v]), snapshots
 
 
 def validate_lock(env, v, lk, fn):
@@ -211,25 +353,13 @@ def build_script(name, env, v=None, store=None, drop=False):
 def _prepare(name, env, v, store, drop, owner=None):
     """Keep package selection, the script and the reservation on one validated spec and lock."""
     m = M.machine(name)
-    v = v or M.spec_variant(name, env)
-    sp, yml = read_spec(env)
-    snapshots = {}
-    lk = load_lock(env, v, yml=yml, snapshots=snapshots)
-    if lk is None:
-        raise EnvError(f"{env} has no lock {os.path.basename(M.lock_path(env, v))}: taskq env lock {env} --variant {v}")
-    h = M.locked_hash(yml, lk)
+    v, h, snapshots = resolve(name, env, v)
+    _, lk = snapshots[env, v]
     base = lk.get("base")
-    if sp.get("base") != (base or {}).get("name"):
-        raise EnvError(f"{env}: its lock and spec name different base environments")
     if base:
         bn, bv = base["name"], base.get("variant") or v
-        expected_v = M.spec_variant(name, bn)
-        if bv != expected_v:
-            raise EnvError(f"{env} ({v}) requires base {bn} ({bv}), but {name} uses {expected_v}; "
-                           f"make a matching lock: taskq env lock {env} --variant {expected_v}")
-        byml, bl = snapshots[bn, bv]
-        bh = M.locked_hash(byml, bl)
-        bp = sh_path(os.path.join(M.env_root(name), f"{bn}-{bh[:12]}"))
+        bh = locked_hash(*snapshots[bn, bv])
+        bp = sh_path(proto.env_prefix(M.env_root(name), bn, bh))
     if store is None:
         raise EnvError(f"{env}: the package dir is needed")
     cf = check_file(env)
@@ -242,7 +372,8 @@ def _prepare(name, env, v, store, drop, owner=None):
            [f"wheels {x['sha256']} {wheel_name(x)} -" for x in lk.get("pip") or []]
     req = [f"{x['name']}=={x['version']} --hash=sha256:{x['sha256']}" for x in lk.get("pip") or []]
     L = ["#!/bin/bash", "set -euo pipefail", "export CUDA_VISIBLE_DEVICES=", f"ROOT={root}", f"SD={sd}",
-         f"N={shlex.quote(env)}", f"H={h}", 'P="$ROOT/$N-${H:0:12}"', "T=", 'mkdir -p "$ROOT" "$SD"',
+         f"N={shlex.quote(env)}", f"H={h}", f"P={sh_path(proto.env_prefix(M.env_root(name), env, h))}",
+         "T=", "fresh=0", 'mkdir -p "$ROOT" "$SD"',
          f'O="$SD/{proto.ENV_BUILD_OWNER}"', f'OWNER={shlex.quote(owner or "")}',
          f'exec 8>> "$SD/{proto.ENV_BUILD_GATE}"',
          f'flock -n 8 || {{ echo "another environment build holds this machine" >&2; exit {proto.EXIT["job_busy"]}; }}',
@@ -254,13 +385,19 @@ def _prepare(name, env, v, store, drop, owner=None):
          f'printf "$MB" "$H" "$(date +%s)" > "$SD/$N{MK["building"]}"',
          f'rm -f "$SD/$N{MK["ok"]}" "$SD/$N{MK["failed"]}"',
          f"trap 'rc=$?; if owns; then if [[ $rc != 0 ]]; then printf \"$MF\" \"$H\" \"$(date +%s)\" \"$rc\" > \"$SD/$N{MK['failed']}\"; fi; "
-         f"rm -f \"$SD/$N{MK['building']}\"; fi; if [[ -n $T ]]; then rm -rf \"$T\"; fi; exit $rc' EXIT",
-         f"BL={sh_path(store)}", 'T="$ROOT/.tmp-$N-${H:0:12}-$$"',
-         f'find "$ROOT" -maxdepth 1 -name ".tmp-$N-*" -mmin +{BUILD_MIN + 60} -exec rm -rf {{}} + 2>/dev/null || true',
-         'mkdir -p "$T/python" "$T/tools" "$T/pkgs" "$T/wheels"', 'echo "@EXPLICIT" > "$T/explicit.txt"',
-         'for v in ${!PIP_@} ${!PYTHON@}; do unset "$v"; done',
+         f"rm -f \"$SD/$N{MK['building']}\"; fi; "
+         "if [[ $fresh == 1 && ! -e $P/.built ]]; then rm -rf \"$P\"; fi; if [[ -n $T ]]; then rm -rf \"$T\"; fi; exit $rc' EXIT",
+         'clean_python() { for v in ${!PIP_@} ${!PYTHON@}; do unset "$v"; done',
          'unset __PYVENV_LAUNCHER__',
-         'export PYTHONNOUSERSITE=1 PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1',
+         'export PYTHONNOUSERSITE=1 PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1; }',
+         'clean_python',
+         # Existing versions may still be in use, even after their alias has moved.
+         'if [[ -e $P || -L $P ]]; then',
+         f'  [[ ! -L $P && -f $P/{proto.ENV_ACTIVATE} && $(cat "$P/.built") == "$H" ]] || '
+         '{ echo "incomplete or conflicting environment at $P; refusing to overwrite" >&2; exit 1; }',
+         'else',
+         f"BL={sh_path(store)}", 'T=$(mktemp -d "$ROOT/.tmp-$N-XXXXXXXX")',
+         'mkdir -p "$T/python" "$T/tools" "$T/pkgs" "$T/wheels"', 'echo "@EXPLICIT" > "$T/explicit.txt"',
          ': > "$T/used"',
          "while read -r k h fn md5; do\n"
          "  [[ -n $k ]] || continue\n"
@@ -276,43 +413,39 @@ def _prepare(name, env, v, store, drop, owner=None):
          '  if [[ $k == pkgs ]]; then echo "file://$T/pkgs/$fn#$md5" >> "$T/explicit.txt"; fi\n'
          "done " + heredoc("FILES_EOF", "\n".join(rows)),
          'cat > "$T/req.txt" ' + heredoc("REQ_EOF", "\n".join(req)),
-         'if [[ ! -e $P/.built && $(readlink "$ROOT/$N" || true) != "$(basename "$P")" ]]; then rm -rf "$P"; fi']
+         'mkdir "$P"', 'fresh=1']
     own = f'printf \'%s\\n\' {shlex.quote(DEACT)} "export PATH=\\"$P/bin:\\$PATH\\"" > "$P/{proto.ENV_ACTIVATE}"'
-    if sp.get("base"):
+    if base:
         act = (f"[[ $(cat {bp}/.built 2>/dev/null) == {bh} ]] || {{ "
                f"echo 'required base {bn} ({bv}) is not built at its locked version' >&2; return 1 2>/dev/null || exit 1; }}\n"
                f"{DEACT}\nsource {bp}/{proto.ENV_ACTIVATE}")
-        L += [act, 'if [[ ! -x $P/bin/python ]]; then python3 -m venv --system-site-packages "$P"; fi',
+        L += [act, 'python3 -m venv --system-site-packages "$P"',
               f'printf \'%s\\n\' {shlex.quote(act)} "source \'$P/bin/activate\'" > "$P/{proto.ENV_ACTIVATE}"']
     elif lk.get("python"):
-        L += [DEACT, f'if [[ ! -x $P/bin/python3 ]]; then mkdir -p "$P" && tar -xzf "$T/python/{lk["python"]["fn"]}" -C "$P" '
-                     f'--strip-components=1; fi',
+        L += [DEACT, f'tar -xzf "$T/python/{lk["python"]["fn"]}" -C "$P" --strip-components=1',
               'if [[ ! -e $P/bin/python ]]; then ln -s python3 "$P/bin/python"; fi', own]
     else:
         L += [DEACT, f'tar -xjf "$T/tools/{lk["micromamba"]["fn"]}" -C "$T/tools" bin/micromamba',
               'export MAMBA_ROOT_PREFIX="$T/mamba" CONDA_PKGS_DIRS="$T/pkgs"',
-              'if [[ ! -d $P/conda-meta ]]; then "$T/tools/bin/micromamba" create --offline -y -q -p "$P" -f "$T/explicit.txt" < /dev/null; fi',
+              '"$T/tools/bin/micromamba" create --offline -y -q -p "$P" -f "$T/explicit.txt" < /dev/null',
               own]
-    L += [f'source "$P/{proto.ENV_ACTIVATE}"',
-          'for v in ${!PIP_@} ${!PYTHON@}; do unset "$v"; done',
-          'unset __PYVENV_LAUNCHER__',
-          'export PYTHONNOUSERSITE=1 PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1']
+    L += ['fi', f'source "$P/{proto.ENV_ACTIVATE}"', 'clean_python']
     if lk.get("pip"):
-        L += ['python3 -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-build-isolation '
-              '--find-links "$T/wheels" -r "$T/req.txt"']
+        L += ['if (( fresh )); then python3 -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-build-isolation '
+              '--find-links "$T/wheels" -r "$T/req.txt"; fi']
     code = M.code(name)
     L += [f"python3 - {sh_path(code) if code else ''} {heredoc('CHECK_EOF', chk)}",
-          'echo "$H" > "$P/.built"',
+          'if (( fresh )); then echo "$H" > "$T/.built"; mv "$T/.built" "$P/.built"; fi',
           'ln -sfn "$(basename "$P")" "$ROOT/.$N.new"', 'mv -T "$ROOT/.$N.new" "$ROOT/$N"',
           f'echo "$H" > "$SD/$N{MK["ok"]}.tmp.$$"', f'mv -f "$SD/$N{MK["ok"]}.tmp.$$" "$SD/$N{MK["ok"]}"',
           'echo "== $(date "+%F %T") $N built and checked"']
     if drop:
-        L += ['xargs -r -d "\\n" rm -f -- < "$T/used" || echo "warning: could not remove some cached packages" >&2']
+        L += ['if (( fresh )); then xargs -r -d "\\n" rm -f -- < "$T/used" || echo "warning: could not remove some cached packages" >&2; fi']
     return "\n".join(L) + "\n", lk, h
 
 
 def runner(name):
-    """→ (the command to run on that machine, the machine: common.run_on runs it there as mtab.via says). The command saves stdin to a temp file in
+    """Return the build command. It saves stdin to a temp file in
     the state dir before running it (micromamba and pip in the build must not read the rest of the script), and runs on the
     CPU only: the executor type's env_launch (Slurm: the entry's env_job in a CPU-partition srun that queues and waits; the hub
     waits at most BUILD_TIMEOUT); anything else uses nice, sees no GPUs and stops after BUILD_MIN minutes."""
@@ -326,9 +459,8 @@ def runner(name):
     if launch is None:
         launch = f"timeout -k 60 {BUILD_MIN}m nice -n 10 env CUDA_VISIBLE_DEVICES="
     sd = sh_path(state_dir(m))
-    cmd = (f'mkdir -p {sd} && f=$(mktemp {sd}/.build.XXXXXX) && cat > "$f" && {{ {launch} bash "$f" < /dev/null; rc=$?; '
-           f'rm -f "$f"; exit $rc; }}')
-    return cmd, name
+    return (f'mkdir -p {sd} && f=$(mktemp {sd}/.build.XXXXXX) && cat > "$f" && {{ {launch} bash "$f" < /dev/null; rc=$?; '
+            f'rm -f "$f"; exit $rc; }}')
 
 
 def mark(name, env, h, mode, need=0, run_op=None, *, owner=None):
@@ -359,11 +491,10 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     store = RM.root(name) + "/" + ROOT["pkgs"] if relay else wheelhouse()
     owner = None if dry else secrets.token_hex(16)
     script, lk, h = _prepare(name, env, v, store, drop=relay, owner=owner)
-    files = lock_files(lk)
-    cmd, where = runner(name)
+    cmd = runner(name)
     if dry:
-        pre = f"first put {len(files)} packages into {store} from {M.hub()}'s wheelhouse\n" if relay else ""
-        return 0, pre + f"run on {where}: {cmd}\n" + script
+        pre = f"first put {len(lock_files(lk))} packages into {store} from {M.hub()}'s wheelhouse\n" if relay else ""
+        return 0, pre + f"run on {name}: {cmd}\n" + script
     why = RM.unreachable(name)
     if why:
         raise EnvError(f"{name} is not reachable now ({why}), not building this time")
@@ -371,11 +502,6 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     if relay and (not hm.get("root") or (m.get("ssh") and not hm.get("transfer"))):
         raise EnvError(f"the hub ({M.hub()}) needs root{' and transfer' if m.get('ssh') else ''} to put {env}'s packages on {name}")
     import common as C
-    run = run or C.run_on
-
-    def go():
-        rc, out, err = run(where, cmd, timeout, input=script)
-        return rc, "\n".join((out + err).strip().splitlines()[-15:])
     r = mark(name, env, h, "reserve", lock_need(lk), run_op, owner=owner)
     if r.get("busy"):
         return proto.EXIT["job_busy"], f"another environment build holds {name}"
@@ -383,7 +509,12 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
         raise EnvError(f"{name} did not acknowledge this build reservation; update its TaskQ bundle")
     if not r.get("ok"):
         return 1, f"{name} has no space, did not build {env}: needs {r['need'] / 1e9:.1f} GB, {r['free'] / 1e9:.1f} GB free"
-    if relay:
+    if relay and not r.get("reuse"):
+        try:
+            files = lock_files(lk)
+        except EnvError:
+            mark(name, env, h, "clear", run_op=run_op, owner=owner)
+            raise
         try:
             bad = (run_op or RM.op)(M.hub(), "push", dict(to=name, files=[[pkg_rel(k), p] for k, p in sorted(files.items())], into="pkgs"),
                                     timeout=proto.MOVE_TIMEOUT, say=say)
@@ -394,7 +525,8 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
             mark(name, env, h, "clear", run_op=run_op, owner=owner)
             msg = ", ".join(sorted(fns.get(r, r) for r in bad)[:5])
             raise EnvError(f"packages were not put on {name}: {len(bad)} of {len(files)} not transferred: {msg}")
-    rc, out = go()
+    rc, out, err = (run or C.run_on)(name, cmd, timeout, input=script)
+    out = "\n".join((out + err).strip().splitlines()[-15:])
     if 0 <= rc < 128 and rc != proto.EXIT["timeout"]:
         released = mark(name, env, h, "clear", run_op=run_op, owner=owner)
         if released.get("busy"):
@@ -405,28 +537,22 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
 
 
 # ---------------- states ----------------
-def classify(rows, want, now, *, machine=None):
-    """{env: the remote marker files} + {env: variant} → {env: state} (values in proto.ENV_STATE)."""
+def classify(rows, want, now, *, machine=None, verified=None, variants=None):
+    """Resolve each requested version once. Only matching ready versions enter verified."""
     out = {}
+    if variants is not None:
+        variants.update(want)
+    if not isinstance(rows, dict) or type(now) not in (int, float) or not 0 < now < 100_000_000_000:
+        return dict.fromkeys(want, ES["unobserved"])
     for k, v in want.items():
-        r = rows.get(k) or {}
-        h, bd, fl = vhash(k, v), (r.get("building") or "").split(), (r.get("failed") or "").split()
-        if bd:
-            stamp = int(bd[1]) if len(bd) == 2 and bd[1].isascii() and bd[1].isdigit() and len(bd[1]) <= 12 else None
-            out[k] = ES["building"] if stamp is not None and -60 <= now - stamp < STALE_S else ES["stopped"]
-        elif fl and fl[0] == h:
-            out[k] = ES["nospace"] if len(fl) > 2 and fl[2] == proto.ENV_NOSPACE else ES["failed"]
-        elif ((r.get("ok") or "").strip() == h and r.get("active")
-              and ("built" not in r or r["built"] == h)):
-            lock = M.read_lock(M.lock_path(k, v)) if machine is not None else None
-            base = (lock or {}).get("base")
-            matches_base = (not base or (M.base_label(base.get("name"))
-                                          and (base.get("variant") or v) == M.spec_variant(machine, base["name"])))
-            out[k] = ES["ok"] if matches_base else ES["changed"]
-        elif r.get("ok"):
-            out[k] = ES["changed"]
-        else:
-            out[k] = ES["missing"]
+        try:
+            _, digest, _ = resolve(machine, k, v)
+        except EnvError:
+            out[k] = ES["invalid"]
+            continue
+        out[k] = M.marker_state(rows.get(k), digest, now)
+        if verified is not None and out[k] == ES["ok"]:
+            verified[k] = digest
     return out
 
 
@@ -442,22 +568,16 @@ def read_rows(name, envs_, run_op=None):
         r = (run_op or RM.op)(name, "env_states", dict(env_root=M.env_root(name), envs=list(envs_)), timeout=120)
     except RuntimeError:
         return None
-    return r["envs_st"], r["now"]
+    return (r.get("envs_st"), r.get("now")) if isinstance(r, dict) else None
 
 
 def states(name, run_op=None):
-    """→ {env: state}, read only: the spec envs this machine needs (wanted, base envs first, then spec entries without a spec);
-    venv entries: not spec-built. Unreachable → None."""
-    m = M.machine(name)
-    envs = m.get("envs") or {}
-    out = {k: ES["not_spec"] for k, e in envs.items() if not M.is_spec(e)}
+    """Read the same managed environments as relay, plus manual venvs for display."""
     want = wanted(name)
-    want.update({k: M.spec_variant(name, k) for k, e in envs.items() if M.is_spec(e) and k not in want})
-    if not want:
-        return out
-    got = read_rows(name, list(want), run_op)
+    got = read_rows(name, want, run_op)
     if got is None:
         return None
+    out = {k: ES["not_spec"] for k, e in (M.machine(name).get("envs") or {}).items() if not M.is_spec(e)}
     out.update(classify(got[0], want, got[1], machine=name))
     return out
 
@@ -466,41 +586,41 @@ def base_of(env):
     """The env that env builds on (its spec's base); none → None."""
     try:
         return load(env).get("base")
-    except Exception:  # noqa: BLE001  a bad spec or lock: the build reports it
+    except (EnvError, OSError):
         return None
 
 
 def wanted(name):
-    """{env: variant} this machine needs built (base envs first): the entries' "spec" envs; a base also counts when it has a
-    spec. Envs without a spec do not."""
-    out = {}
-    todo = [(k, M.spec_variant(name, k)) for k, e in (M.machine(name).get("envs") or {}).items() if M.is_spec(e)]
+    """Declared managed environments, including broken declarations, with available bases first."""
+    bases = {}
 
-    def add(k, v, seen=()):
-        if k in out or k in seen or len(seen) >= M.MAX_BASE_CHAIN or not os.path.isfile(M.spec_path(k)):
+    def add(k, seen=()):
+        if k in bases or k in seen or len(seen) >= MAX_BASE_CHAIN:
             return
         b = base_of(k)
-        if b:
-            add(b, M.spec_variant(name, b), (*seen, k))
-        out[k] = v
-    for k, v in todo:
-        add(k, v)
-    return out
+        if b and os.path.isfile(M.spec_path(b)):
+            add(b, (*seen, k))
+        bases[k] = b
+    for k, entry in (M.machine(name).get("envs") or {}).items():
+        if M.is_spec(entry):
+            add(k)
+    return {k: spec_variant(name, k, bases=bases) for k in bases}
 
 
-def site_states(name, rs):
-    """Classify this status snapshot once for both alerts and placement. A hash alone cannot confirm activation."""
-    return classify(rs.get("envs_st") or {}, wanted(name), rs.get("now") or time.time(), machine=name)
+def site_states(name, rs, *, verified=None, variants=None):
+    """Classify this status snapshot once for alerts, placement and display."""
+    return classify(rs.get("envs_st") or {}, wanted(name), rs.get("now") or time.time(),
+                    machine=name, verified=verified, variants=variants)
 
 
 def todo(name, st, envs=None):
-    """→ [(env, variant)] one taskq site env builds, in order: the named envs (in wanted's order, base envs first), or with
-    none named every env this machine needs whose state (st: states) is not ok."""
+    """Build requested names in dependency order, or all declared managed environments still needing work."""
     want = wanted(name)
     if not envs:
         return [(k, v) for k, v in want.items() if st.get(k) != ES["ok"]]
-    order = list(want)
-    return [(k, want.get(k) or M.spec_variant(name, k)) for k in sorted(dict.fromkeys(envs), key=lambda k: order.index(k) if k in order else len(order))]
+    requested = dict.fromkeys(envs)
+    return ([(k, v) for k, v in want.items() if k in requested]
+            + [(k, spec_variant(name, k)) for k in requested if k not in want])
 
 
 # ---------------- envs from a workspace's env file ----------------
@@ -510,12 +630,9 @@ def ws_file(e):
 
 
 def ws_variants(env):
-    """The variants to lock for env: default, and for a venv each variant its base uses on an executor (mtab.spec_variant) that
-    has a lock of that base."""
-    b, vs = M.spec_base(env), {"default"}
-    if b:
-        vs |= {M.spec_variant(n, b) for n in M.executors() if M.is_spec((M.machine(n)["envs"] or {}).get(b))}
-    return sorted((v for v in vs if v == "default" or os.path.isfile(M.lock_path(b, v))), key=lambda v: (v != "default", v))
+    """Lock every variant the executors would select, reporting missing bases at submission."""
+    variants = {spec_variant(n, env) for n in M.executors()}
+    return ["default", *sorted(variants - {"default"})]
 
 
 def workspace_spec(ws, rel):
@@ -547,7 +664,7 @@ def pin_workspace(env, rel, b, say=None):
     lk = None
     for v in ws_variants(env):
         try:
-            with C.flock(M.lock_path(env, v) + ".solve"):
+            with envlock.solve_lock(env, v):
                 try:
                     if load_lock(env, v) is not None:
                         continue
@@ -568,29 +685,15 @@ def ws_of(tasks):
     return sorted({e for t in tasks or [] if t.get("state") != proto.S_DONE for e in S.envs_of(t.get("spec")) if proto.is_ws_env(e)})
 
 
-def ws_view(name, rs, envs, jobs_=()):
-    """The state on executor name of each env in envs made from a workspace env file → {env: dict(state (proto.ENV_STATE), why)}:
-    the marker files the status read (rs envs_st), except that the newest hub build job for name naming the env (jobs_: the hub's
-    jobs) counts while it runs (building) and when it failed since the env was last locked (failed, why: the end of its output)."""
-    import jobs
+def ws_view(name, rs, envs, jobs_=(), *, verified=None, variants=None):
+    """A running batch can delay another build. Only the version's own marker proves failure."""
+    running = {k for j in jobs_ or () if j.get("name") == f"{proto.ENV_BUILD}:{name}" and j["state"] == "running"
+               for k in j.get("envs") or ()}
     rs = rs or {}
-    want = {k: M.spec_variant(name, k) for k in envs if proto.is_ws_env(k) and os.path.isfile(M.spec_path(k))}
-    out = {}
-    for k, s in classify(rs.get("envs_st") or {}, want, rs.get("now") or time.time(), machine=name).items():
-        js = [j for j in jobs_ or () if j.get("name") == f"{proto.ENV_BUILD}:{name}" and k in (j.get("envs") or [])]
-        j, why = (js or [None])[-1], None
-        try:
-            since = os.path.getmtime(M.lock_path(k, want[k]))
-        except OSError:
-            since = 0
-        if j and s != ES["ok"] and j["state"] == "running":
-            s = ES["building"]
-        elif j and s != ES["ok"] and j["state"] in ("failed", "stopped") and j.get("started", 0) >= since:
-            s = s if s in (ES["failed"], ES["nospace"]) else ES["failed"]
-            lines = [x for x in jobs.tail(cfg.state(proto.JOBS), j["id"], 20).splitlines() if x.strip() and not x.startswith("== ")]
-            last = lines[-1].strip()[:200] if lines else f"exit {j.get('rc')}"
-            why = f"{last} (taskq jobs log {j['id']})"
-        elif s in (ES["failed"], ES["nospace"]):
-            why = s
-        out[k] = dict(state=s, why=why)
-    return out
+    want = {k: spec_variant(name, k) for k in envs if proto.is_ws_env(k)}
+    states = classify(rs.get("envs_st") or {}, want, rs.get("now") or time.time(),
+                      machine=name, verified=verified, variants=variants)
+    for k in running & states.keys():
+        if states[k] not in (ES["ok"], ES["invalid"], ES["unobserved"]):
+            states[k] = ES["building"]
+    return states

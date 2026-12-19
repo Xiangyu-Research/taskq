@@ -306,23 +306,15 @@ _r = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "shell", "--
                     capture_output=True, text=True)
 ok("spec.py shell --spec: a bad vars name -> exit 2, no shell lines", _r.returncode == 2 and not _r.stdout and not os.path.exists(_pw))
 _sv = dict(g, vars={"V": f"$(touch {_pw}) `id` ; x'y\"z"})
-_out = subprocess.run(["bash", "-c", S.shell_lines(_sv, "/d") + "\n" + S.env_function(_sv, "/d", machine="none") + '\ntask_env; printf "%s" "$V"'],
+_out = subprocess.run(["bash", "-c", S.shell_lines(_sv, "/d") + "\n" + S.env_function(_sv, "/d") + '\ntask_env; printf "%s" "$V"'],
                       capture_output=True, text=True).stdout
 ok("shell lines: vars values stay literal when run_task.sh evaluates them", _out == f"$(touch {_pw}) `id` ; x'y\"z" and not os.path.exists(_pw))
 _rv = dict(g, vars={"TASK_OUT": "/elsewhere", "TASK_SAFE": "../x", "TASK_CMD": "false", "PATH": "/nope", "DATA": "/d2"})
-_out = subprocess.run(["bash", "-c", S.shell_lines(_rv, "/d") + "\n" + S.env_function(_rv, "/d", machine="none")
+_out = subprocess.run(["bash", "-c", S.shell_lines(_rv, "/d") + "\n" + S.env_function(_rv, "/d")
                        + '\nprintf "%s|%s|%s|" "$TASK_OUT" "$TASK_SAFE" "${DATA:-}"; command -v python3 > /dev/null && echo ok\n'
                        + '(task_env; printf "%s|%s|%s" "$TASK_OUT" "$PATH" "$DATA")'], capture_output=True, text=True).stdout
 ok("vars named like run_task.sh's own variables (TASK_*, PATH, DATA) reach only the command's env, not run_task.sh's",
    _out.splitlines() == [f"/d/{g['out']}|{S.safe(g['key'])}||ok", "/elsewhere|/nope|/d2"])
-_ps = {"task_vars": {"m": {"OK": "a b", "A;B": "1"}, "o": {"O": "1"}}, "task_unset": {"m": ["Z", "X Y"], "o": "W"}}
-ok(".taskq.toml task_vars / task_unset: only the named machine's; names that are not shell variable names are left out; a workspace step gets neither",
-   S.machine_vars("m", settings=_ps) == ["unset Z", "[[ -n ${OK:-} ]] || export OK='a b'"]
-   and S.machine_vars("o", settings=_ps) == ["unset W", "[[ -n ${O:-} ]] || export O=1"]
-   and S.machine_vars("x", settings=_ps) == [] and S.machine_vars("m", ws=True, settings=_ps) == [])
-ok(".taskq.toml task_vars / task_unset: read from the project file for the machine named",
-   S.machine_vars("site-res") == ["unset DEMO_UNSET", "[[ -n ${DEMO_FAST:-} ]] || export DEMO_FAST=1",
-                                  "[[ -n ${DEMO_FAST_LOADER:-} ]] || export DEMO_FAST_LOADER=1"] and S.machine_vars("hub") == [])
 
 # ---------------- done check ----------------
 root = fixture.tmpdir()

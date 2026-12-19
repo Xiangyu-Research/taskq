@@ -129,7 +129,7 @@ def test_settings_from_commit(T):
     env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
     pf = os.path.join(d, B.PROJECT_FILE)
     with open(pf, "w") as f:
-        f.write('[task_vars.m1]\nX = "1"\n\n[task_unset]\nm2 = ["Y"]\n')
+        f.write('name = "committed"\n\n[auto]\nadvance = false\n')
     for a in (("init", "-q", "-b", "main"), ("add", "-A"), ("commit", "-qm", "c")):
         subprocess.run(["git", *a], cwd=d, env=env, check=True, capture_output=True)
     with open(pf, "w") as f:
@@ -142,9 +142,8 @@ def test_settings_from_commit(T):
     finally:
         B.REPO, os.environ["TASKQ_PROJECT"] = saved, proj
     pj = cfg._project()
-    assert pj.loads(text)["task_vars"] == {"m1": {"X": "1"}} \
-        and pj.loads(text)["task_unset"] == {"m2": ["Y"]}, text
-    ok("project environment settings come from the selected commit")
+    assert pj.loads(text) == {"name": "committed", "auto": {"advance": False}}, text
+    ok("project settings come from the selected commit")
 
 
 def test_secrets():
@@ -240,12 +239,9 @@ def test_bundle(T):
     conf = cfg._project().loads(toml)
     assert conf["config"] == B.conf_rel() and conf["plugins"] == [plug] and conf["name"] == "Demo" \
         and "state" not in conf, toml
-    assert conf["task_vars"] == cfg.setting("task_vars") == {"site-res": {"DEMO_FAST": "1", "DEMO_FAST_LOADER": "1"}} \
-        and conf["task_unset"] == cfg.setting("task_unset"), toml
     ok("bundle contents: worker zipapp with original sources and config, "
        "no symlinks or old entry points; all of RUNTIME is there (including site_ops.py); VERSION is the core commit; .taskq.toml records "
-       "the config dir, plugin locations and the settings that are not their default (paths relative to the bundle root; task_vars and "
-       "task_unset as [table.sub] tables)")
+       "the config dir, plugin locations and non-default settings relative to the bundle root")
     return bid, path
 
 
@@ -274,13 +270,14 @@ def test_in_bundle(T, bid, path):
     ok("mtab.py in the bundle: reads the machine table as packaged, recognizes this machine by TASKQ_MACHINE; a missing field is explained with exit 1")
 
     from testdata.sample import step
-    sp = json.dumps(S.sendable(step(dict(key="D999_abcdef/V_save/0",env="base",cmd="true",out="demo/test",done=["DONE"]))))
+    sp = json.dumps(S.sendable(step(dict(key="D999_abcdef/V_save/0", env="base", cmd="true", out="demo/test",
+                                         done=["DONE"], vars={"SAMPLE": "task value"}))))
     own = {k: v for k, v in bare_env(TASKQ_ROOT=R).items() if k not in ("TASKQ_PROJECT", "TASKQ_REPO")}
     sh = {m: subprocess.run(["python3", os.path.join(cur, BQ, "spec.py"), "shell", "--stdin"], input=sp, capture_output=True, text=True,
                             env=dict(own, TASKQ_MACHINE=m)) for m in ("site-res", NAME)}
     assert all(r.returncode == 0 for r in sh.values()), sh
-    assert all(not re.search("DEMO_FAST|DEMO_UNSET", r.stdout) for r in sh.values())
-    ok("workspace steps do not inherit project-specific variables from an executor")
+    assert all([s for s in r.stdout.splitlines() if s.startswith("export ")] == ["export SAMPLE='task value'"] for r in sh.values())
+    ok("each executor exports the workspace step's declared variables")
 
     tq = ["python3", os.path.join(cur, BQ, "taskq.py")]
 

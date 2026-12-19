@@ -72,19 +72,15 @@ def queue_error(result, n=150):
     return err_tail(result[1] if result else "ssh unreachable", n)
 
 
-def conf(name):
-    return M.machine(name)
-
-
 def root(name):
-    return conf(name)["root"].rstrip("/")
+    return M.machine(name)["root"].rstrip("/")
 
 
 def unreachable(name):
     """Why not to contact that machine now, None to go ahead: paused (taskq pause); its agent has not called lately (agent=True);
     its persistent ssh connection is down (ssh_master: opening another could fail its sign-in, and repeated failures lock the
     account). Other ways there count as reachable: a failed connection shows where it is used."""
-    m = conf(name)
+    m = M.machine(name)
     if M.paused(name):
         return "paused"
     if name == M.whoami():
@@ -227,25 +223,19 @@ def op(name, what, data=None, timeout=600, say=None):
     if rc == proto.EXIT["old_bundle"]:
         raise OldBundle(out.strip().splitlines()[-1] if out.strip() else None, "site_ops.py", what)
     if rc:
-        raise OperationError(f"{what} failed on {conf(name)['label']} ({rc}): {err_tail(err or out, own=(f'{what}: ',))}",
+        raise OperationError(f"{what} failed on {M.label(name)} ({rc}): {err_tail(err or out, own=(f'{what}: ',))}",
                              failure_reason(rc, err))
     try:
         return operation_reply(out)
     except ValueError as e:
-        raise OperationError(f"{what}: {conf(name)['label']} returned an invalid operation reply; outcome unknown",
+        raise OperationError(f"{what}: {M.label(name)} returned an invalid operation reply; outcome unknown",
                              "invalid executor reply") from e
 
 
 def store_op(what, data, timeout=600, say=None):
     """Run a store operation only while maintenance controls allow access."""
-    import sqlite3
-    import switches
     name = M.store()
-    try:
-        paused = switches.current_pause(name)
-    except (OSError, sqlite3.Error) as e:
-        raise RuntimeError(f"cannot confirm access to the store: {e}") from e
-    if paused:
+    if paused := M.paused(name):
         raise RuntimeError(f"store {name} is paused ({paused})")
     return op(name, what, dict(data, data=M.data()), timeout, say=say)
 

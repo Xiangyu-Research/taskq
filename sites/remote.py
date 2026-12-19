@@ -1,5 +1,4 @@
-"""Small helpers shared by executor adapters: one machine from the table, how many tasks to keep ready per machine,
-how to quote a root path for the shell (common.q), which python runs core scripts there, and worker kinds in messages and problem ids."""
+"""Worker kinds in messages and problem ids, and shell quoting for remote paths."""
 import os
 import sys
 
@@ -9,18 +8,7 @@ sys.path.insert(0, os.path.join(CORE, "queue"))
 import cfg  # noqa: E402
 cfg.use_config()
 import proto  # noqa: E402
-import mtab as M  # noqa: E402
 from common import q  # noqa: E402,F401
-
-
-def conf(name):
-    """One machine from the table (mtab.machine, defaults filled in)."""
-    return M.machine(name)
-
-
-def ready(name):
-    """How many unclaimed tasks to keep ready on the executor (per worker kind): the machine's ready."""
-    return M.machine(name)["ready"]
 
 
 def kname(kind):

@@ -68,8 +68,6 @@ PROJECT_FIELDS = {
     "glibc_floor": ("str?", None, "cap for env locks (micromamba solves and pip platforms); None = sites/envlock.py's GLIBC_FLOOR"),
     "auto": ("auto", {k: True for k in AUTO_SWITCHES}, "[auto] table: which automatic parts are on (each true unless set false): " + ", ".join(AUTO_SWITCHES)),
     "quiet_hours": ("hours?", (22, 8), "[start hour, end hour], hub time: in between only urgent problems are pushed, the rest when they end; [] = push at any hour"),
-    "task_vars": ("strmaps", {}, "[task_vars.<machine>] tables of NAME = \"value\": env vars set for this project's tasks run on that machine (a value already set is kept); never for workspace steps"),
-    "task_unset": ("strsmap", {}, "[task_unset] table of <machine> = [NAME, ...]: env vars dropped from this project's tasks run on that machine (set for the whole job, the task computes its own); never for workspace steps"),
 }
 PROJECT_PATHS = ("config", "plugins")  # relative to the dir holding .taskq.toml
 
@@ -115,6 +113,46 @@ PIPELINE_RESOURCE_FIELDS = {
     "vram_gb": ("int+", None, "minimum GPU memory in GB"),
 }
 
+
+def project_errors(conf):
+    """Invalid project controls must block both runtime settings and check."""
+    errors = []
+    if "state" in conf and (not isinstance(conf["state"], str) or not conf["state"].strip()):
+        errors.append("state must be a non-empty path")
+    auto = conf.get("auto", {})
+    if not isinstance(auto, dict):
+        errors.append("[auto] must be a table of name = true / false")
+    else:
+        for k, v in auto.items():
+            if k not in AUTO_SWITCHES:
+                errors.append(f"[auto] {k} is not an automatic part (may write: {', '.join(AUTO_SWITCHES)})")
+            elif not isinstance(v, bool):
+                errors.append(f"[auto] {k} must be true or false, got {v!r}")
+    return errors
+
+
+def env_label(value):
+    return isinstance(value, str) and value not in (".", "..") and bool(re.fullmatch(r"[A-Za-z0-9._+!-]+", value))
+
+
+def is_spec(entry):
+    return entry == "spec" or _tup(entry, 2) and entry[0] == "spec" and env_label(entry[1])
+
+
+def env_errors(envs):
+    """Yield per-entry errors before a malformed declaration can be used as a manual venv."""
+    if not isinstance(envs, dict):
+        yield "envs must be a dictionary"
+        return
+    for name, entry in envs.items():
+        if not env_label(name):
+            yield f"invalid environment name {name!r}"
+        if is_spec(entry):
+            continue
+        if not (_tup(entry, 2) and entry[0] == "venv" and isinstance(entry[1], str) and entry[1].strip()):
+            yield f'env {name} must be "spec", ("spec", variant) or ("venv", dir), got {entry!r}'
+
+
 def strings(v):
     """One string is one item, including when it contains path separators."""
     return [v] if isinstance(v, str) else list(v or ())
@@ -125,10 +163,8 @@ def defaults(table, entry):
     out = {**{k: v[1] for k, v in table.items() if v[1] is not REQUIRED}, **entry}
     for k, (kind, _, _) in table.items():
         v = out.get(k)
-        if kind in ("strs", "strs?") and is_strs(v):
+        if kind == "strs" and is_strs(v):
             out[k] = strings(v)
-        elif kind == "strsmap" and TYPES[kind][0](v):
-            out[k] = {name: strings(x) for name, x in v.items()}
     return out
 
 
@@ -190,16 +226,14 @@ TYPES = {  # type name -> (check, how to write it)
     "str": (lambda v: isinstance(v, str), "a string"),
     "str?": (lambda v: v is None or isinstance(v, str), "a string or None"),
     "strs": (is_strs, "a string or a list of strings"),
-    "strs?": (lambda v: v is None or is_strs(v), "a string, a list of strings or None"),
     "int": (lambda v: isinstance(v, int) and not isinstance(v, bool), "an integer"),
     "int+": (lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 1, "a positive integer"),
     "int?": (lambda v: v is None or isinstance(v, int) and not isinstance(v, bool), "an integer or None"),
     "num?": (lambda v: v is None or _num(v), "a number or None"),
     "bool": (lambda v: isinstance(v, bool), "True / False"),
-    "hours?": (lambda v: v is None or _tup(v, 0) or (_tup(v, 2) and all(isinstance(x, int) and 0 <= x < 24 for x in v)), "[start hour, end hour] or []"),
+    "hours?": (lambda v: v is None or _tup(v, 0) or (_tup(v, 2) and all(type(x) is int and 0 <= x < 24 for x in v)), "[start hour, end hour] or []"),
     "window?": (_window, '("HH:MM", "HH:MM") with two different times, or None'),
     "dict": (lambda v: isinstance(v, dict), "a dict"),
-    "dict?": (lambda v: v is None or isinstance(v, dict), "a dict or None"),
     "regex": (_regex, "a regex"),
     "pair": (lambda v: _tup(v, 2) and all(_num(x) for x in v), "a 2-number tuple"),
     "pair?": (lambda v: v is None or _tup(v, 2), "a 2-tuple or None"),
@@ -209,10 +243,7 @@ TYPES = {  # type name -> (check, how to write it)
     "roles": (lambda v: _tup(v) and is_strs(v) and set(v) <= {"hub", "store", "backup"}, "a tuple of hub, store, backup"),
     "sched?": (lambda v: v is None or v in _sched(), _Text(lambda: f"{', '.join(_sched())} or None")),
     "device": (lambda v: v in ("gpu", "cpu"), "gpu or cpu"),
-    "strmap": (lambda v: isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items()), "{string: string}"),
-    "strmaps": (lambda v: isinstance(v, dict) and all(TYPES["strmap"][0](x) for x in v.values()), "tables [<name>] of string = string"),
-    "strsmap": (lambda v: isinstance(v, dict) and all(is_strs(x) for x in v.values()), "a table of <name> = a string or a list of strings"),
-    "envs": (lambda v: isinstance(v, dict), "{env name: definition}"),
+    "envs": (lambda v: not any(env_errors(v)), "{env name: definition}"),
     "jobs": (lambda v: isinstance(v, dict) and set(v) <= {"gpu"} and all(isinstance(o, dict) for o in v.values())
              and all(o.get("slots") is None or (type(o["slots"]) is int and o["slots"] >= 1) for o in v.values()),
              "{gpu: dict(partition, gres, cpus, mem, slots=trainings at once, a positive int)}"),
@@ -221,12 +252,7 @@ TYPES = {  # type name -> (check, how to write it)
     "auto": (lambda v: isinstance(v, dict), "a table [auto] of name = true / false"),
     "cron": (lambda v: _tup(v) and all(_tup(x) and len(x) in (2, 3) and all(isinstance(y, str) for y in x) for x in v), "[[time, subcommand(, machine)], ...]"),
 }
-assert {t for tab in TABLES for t, _, _ in globals()[tab].values()} <= set(TYPES)
-
-
-def wrong_types(d, table):
-    """The fields of d (those in table) whose value is not of their type -> {field: what it must be}, in table order."""
-    return {k: TYPES[t][1] for k, (t, _, _) in table.items() if k in d and not TYPES[t][0](d[k])}
+assert {t for tab in TABLES for t, _, _ in globals()[tab].values()} == set(TYPES)
 
 
 def backup_rel(name, path):

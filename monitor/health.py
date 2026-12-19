@@ -341,7 +341,11 @@ def queue_problems(s, out):
         detail = (s.get("why") or {}).get("taskq")
         out[unread] = problem(f"{L(hub)} cannot read the hub queue ({taskq.tasks_path()})" + (f": {detail}" if detail else ""))
     elif current and not current.get("enabled"):
-        sw = switches.queue_off()
+        try:
+            sw = switches.queue_off()
+        except (OSError, sqlite3.Error, ValueError) as e:
+            out[unread] = problem(f"{L(hub)} cannot read the hub queue switches ({e})")
+            return
         off = (f"taskq queue off: {switches.why(sw)}; taskq queue --clear turns it back on" if sw else
                "its queue switch in the hub database is off")
         out[disabled] = problem(f"The hub queue on {L(hub)} is off ({off}); no tasks are sent to executors", after=60)

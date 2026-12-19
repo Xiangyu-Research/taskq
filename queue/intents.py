@@ -132,7 +132,7 @@ def _target(t, to, restart):
     """Can t be sent to executor to? -> None, or why not (printed, exit REFUSED)."""
     import refill
     M = cfg.mtab()
-    if to not in M.MACHINES or not M.is_exec(to):
+    if not M.is_exec(to):
         return f"{to} is not an executor (taskq machines names)"
     sp = taskq.spec_of(t)
     if sp is None:
@@ -362,6 +362,12 @@ def main(argv):
             return proto.EXIT["no_queue"]
         if not taskq.ST().db:
             return taskq._err(f"taskq {a.cmd}: requires the Hub database queue", proto.EXIT["no_queue"])
+    if a.cmd == "move":
+        import machine_name
+        try:
+            a.to = machine_name.user_key(a.to)
+        except ValueError as e:
+            ap.error(str(e))
     return dict(rm=cmd_rm, move=cmd_move, intents=cmd_list)[a.cmd](a)
 
 

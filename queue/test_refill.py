@@ -237,25 +237,36 @@ ok("progress: a task that failed to read (spec.collect errors) also counts as pr
 
 # an env made from a workspace env file: built on demand on the executor it is sent to
 WSE = R.proto.WS_ENV_PREFIX + "a" * R.proto.WS_ENV_HASH
-sr, ss = site("site-res", dict(gpu=1), ws={}), site("site-slurm", dict(gpu=1), ws={})
+ES = R.proto.ENV_STATE
+missing = {WSE: ES["missing"]}
+with patch.object(R.EV, "base_of", return_value="base"):
+    sr = site("site-res", dict(gpu=1), ws=missing)
+    got, res = pick([ctq("w/1", env=WSE)], [sr])
+    ok("a same-name manual venv cannot supply a workspace build's pinned base",
+       not got and not sr.builds and "managed base" in res["why"]["w/1"])
+for states in ({}, {WSE: ES["invalid"]}, {WSE: ES["unobserved"]}):
+    sr = site("site-res", dict(gpu=1), ws=states)
+    got, res = pick([ctq("w/1", env=WSE)], [sr])
+    ok("missing observations and invalid locks trigger neither dispatch nor a build", not got and not sr.builds)
+sr, ss = site("site-res", dict(gpu=1), ws=missing), site("site-slurm", dict(gpu=1), ws=missing)
 got, res = pick([ctq("w/1", env=WSE)], [sr, ss])
 ok("workspace env not built on the first that fits: not sent, a build is asked there only, the step says so",
    got == {} and sr.builds == {WSE} and ss.builds == set() and "not built here yet, building it" in res["why"]["w/1"], (res, sr.builds, ss.builds))
-sr = site("site-res", dict(gpu=1), ws={WSE: dict(state=R.proto.ENV_STATE["building"])})
+sr = site("site-res", dict(gpu=1), ws={WSE: ES["building"]})
 got, res = pick([ctq("w/1", env=WSE)], [sr])
 ok("being built there: waits, no second build", got == {} and sr.builds == set() and "being built here" in res["why"]["w/1"], res)
-sr = site("site-res", dict(gpu=1), ws={WSE: dict(state=R.proto.ENV_STATE["failed"], why="No matching distribution for six==99")})
-ss = site("site-slurm", dict(gpu=1), ws={})
+sr = site("site-res", dict(gpu=1), ws={WSE: ES["failed"]})
+ss = site("site-slurm", dict(gpu=1), ws=missing)
 got, res = pick([ctq("w/1", env=WSE)], [sr, ss])
 ok("its build failed on one: the reason is shown and the next executor builds it", got == {} and sr.builds == set() and ss.builds == {WSE}
-   and "failed to build here: No matching distribution" in res["why"]["w/1"], res)
-sr, ss = site("site-res", dict(gpu=1), ws={}), site("site-slurm", dict(gpu=1), envs=("base", WSE), ws={})
+   and "failed to build here: check failed" in res["why"]["w/1"], res)
+sr, ss = site("site-res", dict(gpu=1), ws=missing), site("site-slurm", dict(gpu=1), envs=("base", WSE), ws={WSE: ES["ok"]})
 got, res = pick([ctq("w/1", env=WSE)], [sr, ss])
 ok("built on one already: sent there, nothing built", got == {"w/1": "site-slurm"} and sr.builds == ss.builds == set(), res)
-sr = site("site-res", dict(gpu=0), ws={})
+sr = site("site-res", dict(gpu=0), ws=missing)
 got, res = pick([ctq("w/1", env=WSE)], [sr])
 ok("no free slot: no build asked", got == {} and sr.builds == set() and "full" in res["why"]["w/1"], res)
-sr = site("site-res", dict(gpu=1), ws={})
+sr = site("site-res", dict(gpu=1), ws=missing)
 got, res = pick([ctq("p/1", env="nosuch")], [sr])
 ok("a plain env name not ready: not sent, nothing built (as before)", got == {} and sr.builds == set() and "env nosuch not ready" in res["why"]["p/1"], res)
 

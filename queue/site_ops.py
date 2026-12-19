@@ -219,24 +219,10 @@ def op_states(A):
 
 
 def env_states(R, A):
-    """{env: dict(active, ok, failed, building)}: the marker files of the envs A names (A: env_root, envs)."""
-    ed = sub(R, "envs_ok")
-    st = {}
+    """Raw per-environment evidence. A read error is distinct from absent markers."""
+    sd = sub(R, "envs_ok")
     er = os.path.expanduser(A.get("env_root") or sub(R, "envs"))
-    for n in A.get("envs") or []:
-        active = os.path.realpath(os.path.join(er, n))
-        d = st[n] = dict(active=os.path.exists(os.path.join(active, proto.ENV_ACTIVATE)), built="")
-        try:
-            with open(os.path.join(active, ".built"), encoding="utf-8") as f:
-                d["built"] = f.readline(128).strip()
-        except (OSError, ValueError):
-            pass
-        for x in ("ok", "failed", "building"):
-            try:
-                d[x] = open(os.path.join(ed, n + proto.ENV_MARK[x])).readline().strip()
-            except OSError:
-                d[x] = ""
-    return st
+    return {n: C.env_markers(sd, er, n) for n in A.get("envs") or []}
 
 
 def op_env_states(A):
@@ -356,8 +342,6 @@ def op_status(A):
                 seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(R).st_dev,
                 overrides_digest=C.observed_controls(os.path.join(R, proto.ROOT["overrides"])),
                 envs_st=envs_st, now=int(time.time()), out_used=sum(out_used.values()), out_by_task=out_used,
-                envs_ok={n: d["ok"] for n, d in envs_st.items() if d["ok"] and d["active"] and not d["building"]
-                         and d["failed"].split()[:1] != [d["ok"]]},
                 bundle=os.path.basename(os.path.realpath(sub(R, "current"))))
 
 
@@ -425,18 +409,21 @@ def op_env_mark(A):
             p = parent
         free = shutil.disk_usage(p).free
         now = int(time.time())
-        ok = free >= A["need"]
+        built, active = C.env_prefix_state(E, n, A["hash"])
+        reuse = active and built == A["hash"]
+        need = 0 if reuse else A["need"]
+        ok = free >= need
         if ok and existing is None:
             C.atomic_write(path, owner + "\n", mode=0o600)
         target = mark if ok else os.path.join(SD, n + proto.ENV_MARK["failed"])
         C.atomic_write(target, (proto.ENV_BUILDING_FMT % (A["hash"], now) if ok else
-                               proto.ENV_NOSPACE_FMT % (A["hash"], now, A["need"], free)) + "\n")
+                               proto.ENV_NOSPACE_FMT % (A["hash"], now, need, free)) + "\n")
         # A forced rebuild cannot continue to advertise the older verdict.
         try:
             os.remove(os.path.join(SD, n + proto.ENV_MARK["ok"]))
         except FileNotFoundError:
             pass
-        return dict(ok=ok, free=free, need=A["need"], **({"owner":owner} if ok else {}))
+        return dict(ok=ok, free=free, need=need, reuse=reuse, **({"owner": owner} if ok else {}))
 
 
 # ---------------- store data dir ----------------
@@ -475,10 +462,9 @@ def reach(name):
     """From this machine to executor name: → its root. Machines with ssh=None all live on the hub machine and see each other
     as local (tunnel.local)."""
     M = mods()[0]
-    m, me = M.machine(name), M.whoami()
-    if name != me and m["ssh"] is None and (me is None or M.machine(me)["ssh"] is not None):
-        raise Bad(f"{name} is on the hub machine (ssh is None); {me} cannot reach it")
-    return m["root"].rstrip("/")
+    if M.local(name) and not M.shares_files(name):
+        raise Bad(f"{name} is on the hub machine (ssh is None); {M.whoami()} cannot reach it")
+    return M.machine(name)["root"].rstrip("/")
 
 
 def op_export(A):

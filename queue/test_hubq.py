@@ -150,6 +150,11 @@ for mode, ext in (("files", ""), ("db", ".db")):
             json.dump({"drain": {"site-gpu": {"value": "soft"}}}, f)
         ok("a logical Slurm drain also applies at launch without blocking unrelated workers",
            gate(token, "site-gpu") == proto.EXIT["refused"] and gate(token, "site-cpu") == 0)
+        with open(override_path, "w") as f:
+            f.write("{")
+        ok("unknown drain controls block launch without losing the lease", gate(token) == proto.EXIT["refused"])
+        os.unlink(override_path)
+        ok("launch can retry under that lease once controls are readable", gate(token) == 0)
 
 # ---- 2. half-made claim ----
 H = ("files", os.path.join(T, "q2"))

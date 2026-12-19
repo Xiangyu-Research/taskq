@@ -53,7 +53,6 @@ def cli(*a):
 
 # 1. no database, then set / clear / expiry
 ok("no database: no switches", SW.rows() == [] and SW.drained("site-res") is None)
-SW._cache[1] = None
 D.connect(create=True).close()
 now = time.time()
 r = SW.put("drain", "site-res", "soft", why_="testing")
@@ -97,7 +96,6 @@ try:
     c.execute("INSERT INTO switch(name,target,value,t,until,why,by) VALUES('drain','site-res/','on',?,NULL,'old typo','fixture')", (now,))
 finally:
     c.close()
-SW._cache[1] = None
 ok("a previously stored incomplete target is listed as invalid and never sent to the whole executor",
    SW.site_doc("site-res", {}) == {} and "invalid target" in SW.show([SW.get("drain", "site-res/")])[0])
 ok("an old incomplete target can still be cleared by its exact text", bool(SW.drop("drain", "site-res/")))
@@ -110,13 +108,13 @@ SW.put("pause", "site-slurm", "on", until=now + 60, why_="maintenance")
 ok("pause: mtab.paused says why and until", "maintenance" in (M.paused("site-slurm") or "") and "until" in M.paused("site-slurm"))
 ok("ended switch: not in force", SW.get("pause", "site-slurm", now + 120) is None)
 msgs = SW.prune(now + 120)
-ok("prune: removes what ended, with an event", len(msgs) == 1 and evs()[-1]["kind"] == "expired" and SW.all_rows() == [],
-   (msgs, SW.all_rows()))
+ok("prune: removes what ended, with an event", len(msgs) == 1 and evs()[-1]["kind"] == "expired" and SW.fresh_rows() == [],
+   (msgs, SW.fresh_rows()))
 
 stale = SW.put("pause", "site-slurm", "on", until=now + 20, now=now)
 replacement = SW.put("pause", "site-slurm", "on", until=now + 600, now=now + 10)
 n = len(evs())
-with patch.object(SW, "all_rows", return_value=[stale]):
+with patch.object(SW, "fresh_rows", return_value=[stale]):
     ok("prune: the same switch renewed after the snapshot survives", SW.prune(now + 25) == [])
 ok("no expiry event for a renewed switch", len(evs()) == n and SW.get("pause", "site-slurm", now + 25) == replacement)
 SW.drop("pause", "site-slurm")
@@ -139,7 +137,7 @@ SW.put("drain", "site-res/gpu0", "on", why_="someone needs the card")
 doc = SW.site_doc("site-res", {n: w["id"] for n, w in ws.items()})
 ok("site_doc: keyed by worker id", list(doc.get("drain", {})) == [g0["id"]] and doc["drain"][g0["id"]]["value"] == "on", doc)
 ok("site_doc: says who set it", doc["drain"][g0["id"]]["by"] == SW.get("drain", "site-res/gpu0")["by"] != "", doc)
-ok("one worker drained: machine not drained", SW.machine_drained("site-res", list(ws)) is None)
+ok("one worker drained: machine not drained", not SW.drain_rows("site-res", list(ws)))
 ok("drain_rows: one gpu worker of two drained leaves the kind usable; that worker alone is not",
    SW.drain_rows("site-res", ["gpu0", "gpu1"]) == [] and [r["target"] for r in SW.drain_rows("site-res", ["gpu0"])] == ["site-res/gpu0"])
 SW.put("drain", "site-res/gpu1", "soft", until=time.time() + 3600)
@@ -169,6 +167,21 @@ with patch.object(RM.M, "store", return_value="site-res"), patch.object(RM.M, "d
     ok("once remote store maintenance ends, the same operation can proceed", store_calls.call_count == 1)
 
 import taskq as TQ  # noqa: E402
+from testdata import sample  # noqa: E402
+
+key = sample.enqueue("control/take")
+take = ["take", "--worker", "site-res", "--token", "fixture", key]
+SW.put("drain", "site-res/gpu1", "soft")
+ok("final assignment refuses when the last matching worker was drained after planning",
+   TQ.run(take)[0] == TQ.PAUSED and TQ.claim_info(key) is None)
+SW.drop("drain", "site-res/gpu1")
+ok("one matching undrained worker still allows assignment", TQ.run(take)[0] == 0)
+SW.put("drain", "site-res", "soft")
+with patch.object(relay.RT, "meta_op", side_effect=AssertionError("unexpected transfer")):
+    ok("a drain committed after assignment blocks staging while preserving the claim",
+       relay.RT.stage("site-res", key, token="fixture") is None and TQ.claim_info(key)["token"] == "fixture")
+SW.drop("drain", "site-res")
+TQ.run(["release", "--worker", "site-res", "--token", "fixture", key])
 
 with (patch.object(RM.M, "store", return_value="site-res"), patch.object(RM.M, "data", return_value="/fixture/data"),
       patch.object(RM, "op", return_value={"pending": {}}) as store_calls, patch.object(TQ.cfg, "data_dir", return_value=None)):
@@ -210,7 +223,7 @@ ok("push: writes the executor's copy", len(wrote) == 1 and json.loads(wrote[0][1
 ok("push: stops the running drained worker's job", len(kills) == 1 and "jobs.py stop " in kills[0][0]
    and kills[0][0].endswith(f"/{proto.ROOT['jobs']} {g0['id']}"), sent)
 sent.clear()
-msgs, stuck = relay.push_switches("site-res", dict(jobs=[dict(wj, state="stopped", rc=0)]), dry=False, run=run)
+msgs, stuck = relay.push_switches("site-res", dict(jobs=[dict(wj, state="stopped", rc=0)], overrides_digest=relay.C.controls_digest(doc)), dry=False, run=run)
 ok("push again, nothing changed and the worker stopped: nothing sent", sent == [] and msgs == [], sent)
 
 with patch.object(RM, "unreachable", return_value=None):
@@ -232,7 +245,13 @@ with patch.object(RM, "unreachable", return_value=None):
     sent.clear()
 
 
-# A new status reading wins over an old successful acknowledgment, including when the expected state is empty.
+# A failed switch read never authorizes connections, launches or removal of previous controls.
+with patch.object(D, "connect", return_value=None):
+    rc, out = cli("switches", "--json")
+    ok("unavailable DB is reported, not shown as empty", rc != 0 and "cannot read Hub switches" in out)
+    ok("unavailable controls block remote connections", bool(M.paused("site-res")))
+    _, stuck = relay.push_switches("site-res", rs, dry=False, run=run)
+    ok("no DB connection never clears the executor's existing controls", stuck and not sent)
 with patch.object(SW, "fresh_rows", side_effect=OSError("fixture unavailable")):
     ok("unreadable Hub switches do not report the Hub queue enabled", not st.enabled())
     fixture_rs = dict(jobs=[wj], overrides_digest=relay.C.controls_digest(doc))
@@ -243,10 +262,9 @@ msgs, stuck = relay.push_switches("site-res", rs, dry=False, run=run)
 ok("lost remote controls are resent even if the previous write was acknowledged", bool(sent and msgs and not stuck), (sent, msgs, stuck))
 sent.clear()
 SW.drop("drain", "site-res/gpu0")
-SW.mark_pushed("site-res", {"doc": {}})
 rs["overrides_digest"] = relay.C.controls_digest(doc)
 msgs, stuck = relay.push_switches("site-res", rs, dry=False, run=run)
-ok("a restored older remote override is cleared even when the Hub remembers an empty document",
+ok("a restored older remote override is cleared using the observed digest",
    bool(sent and json.loads(sent[-1][1]) == {} and msgs and not stuck), (sent, msgs, stuck))
 sent.clear()
 rs["overrides_digest"] = relay.C.controls_digest({})
@@ -261,8 +279,7 @@ def fail(c, i=None):
 
 SW.put("drain", "site-slurm", "on")
 msgs, stuck = relay.push_switches("site-slurm", dict(), dry=False, run=fail)
-ok("push fails: one alert, not marked as pushed", list(stuck) == [proto.alert_id("site", "site-slurm", "switches")]
-   and not (SW.pushed("site-slurm") or {}).get("doc"), (stuck, SW.pushed("site-slurm")))
+ok("push fails: one alert", list(stuck) == [proto.alert_id("site", "site-slurm", "switches")], stuck)
 SW.drop("drain", "site-slurm")
 
 root = os.path.join(T, "root")
@@ -335,12 +352,25 @@ w2 = types.SimpleNamespace(W="other-worker", qdir=w.qdir)
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
     json.dump(doc, f)
 ok("plugin: another worker's entry does not count", DP.admit(w2) is None)
+control_file = os.path.join(root, proto.ROOT["overrides"])
+calls.clear()
+w.runs = {"running": True}
+for invalid in ("{", "[]", '{"drain": 1}', '{"drain":{"*":{"value":"invalid"}}}', '{"drain":{"*":{"value":"on","until":"bad"}}}'):
+    with open(control_file, "w") as f:
+        f.write(invalid)
+    DP.tick(w)
+    ok("unknown controls block admission while preserving current work", DP.admit(w) and not calls, invalid)
+os.unlink(control_file)
+ok("no executor control file allows work", DP.admit(w) is None)
 os.environ.pop("TASKQ_ROOT")
 SW.drop("drain", "site-res/gpu0")
 
 # 4. command line (an executor is never contacted: the hub's next pass pushes the change)
 pushed = []
 relay.push_switches = lambda name, rs, dry, now=False, run=None: (pushed.append(name) or [f"pushed {name}"], {})
+with patch.dict(M.MACHINES["site-res"], {"label": "Fixture Site"}):
+    ok("drain accepts the label but stores the machine key", cli("drain", "Fixture Site/gpu1")[0] == 0
+       and SW.get("drain", "site-res/gpu1") and cli("drain", "key:site-res/gpu1", "--clear")[0] == 0)
 rc, out = cli("drain", "site-res/gpu1", "--for", "2h", "--why", "card swap")
 r = SW.get("drain", "site-res/gpu1")
 ok("drain: set with an end about 2h away, left to the next pass", rc == 0 and r and abs(r["until"] - time.time() - 7200) < 60 and not pushed
@@ -438,25 +468,12 @@ ok("the drain ends at the window's start on the hub", SW.drained("site-res", "gp
 manual = SW.put("drain", "site-res", "on", why_="operator chose to hold it", who="fixture operator", now=at(9))
 events_before = len(evs())
 winning = {}
-original_rows = SW.rows
-try:
-    SW.rows = lambda now=None: []  # the planner may have seen an earlier snapshot
-    ok("automatic failure drain cannot replace a manual whole-site drain committed first",
-       SW.put("drain", "site-res", "soft", why_="automatic", who=proto.DRAIN_BY, now=at(12), automatic=True) is None)
-finally:
-    SW.rows = original_rows
-original_rows = SW.rows
-try:
-    calls = [0]
-    def stale_view(now=None):
-        calls[0] += 1
-        return [] if calls[0] == 1 else original_rows(now)
-    SW.rows = stale_view
+ok("automatic failure drain cannot replace a manual whole-site drain committed first",
+   SW.put("drain", "site-res", "soft", why_="automatic", who=proto.DRAIN_BY, now=at(12), automatic=True) is None)
+with patch.object(SW, "rows", side_effect=[[], SW.rows(at(12))]):
     ok("a manual site drain wins over a stale automatic window plan, with no additional switch event",
        SW.window_drains(now=at(12), planned=winning) == [] and winning.get("site-res") == manual and len(evs()) == events_before)
-finally:
-    SW.rows = original_rows
-    SW.drop("drain", "site-res")
+SW.drop("drain", "site-res")
 doc = SW.site_doc("site-res", {n: w["id"] for n, w in ws.items()}, now=at(12))
 os.environ["TASKQ_ROOT"] = root
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:

@@ -10,9 +10,7 @@ Exit code 0 = no problems, 1 = problems. Problems (and notes) go to stderr, each
 import argparse
 import ast
 import glob
-import json
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -28,7 +26,7 @@ import common as C  # noqa: E402
 import proto as PR  # noqa: E402
 cfg.use_config()
 import schema  # noqa: E402
-from schema import TYPES, wrong_types, _tup, _sched  # noqa: E402
+from schema import TYPES  # noqa: E402
 
 GROUPS = ("machines", "project", "plugins", "bundle")
 SLOW = ("bundle",)
@@ -48,28 +46,31 @@ class Report:
         self.counts[group] = self.counts.get(group, 0) + n
 
 
-def _etype(t):
-    """Executor type t's module; not one → None."""
-    return cfg.executors().get(t)
-
-
 def fields(r, g, where, d, table):
     """The fields of d: unknown, missing required and wrongly typed ones are all reported."""
     r.checked(g)
-    for k in sorted(set(d) - set(table)):
+    for k in sorted(set(d) - set(table), key=str):
         r.bad(g, f"{where}: unknown field {k} (taskq machines fields shows what may be written)")
-    bad = wrong_types(d, table)
-    for k, (_, df, _) in table.items():
-        if k not in d and df is schema.REQUIRED:
+    bad = set()
+    for k, (kind, default, _) in table.items():
+        valid, description = TYPES[kind]
+        if k not in d and default is schema.REQUIRED:
             r.bad(g, f"{where}: missing required field {k}")
-        elif k in bad:
-            r.bad(g, f"{where}: {k} must be {bad[k]}, got {d[k]!r}")
+        elif k in d and not valid(d[k]):
+            if kind == "envs":
+                for problem in schema.env_errors(d[k]):
+                    r.bad(g, f"{where}: {problem}")
+            else:
+                r.bad(g, f"{where}: {k} must be {description}, got {d[k]!r}")
+        else:
+            continue
+        bad.add(k)
+    return bad
 
 
 # ---------------- machine table ----------------
-def check_backup_paths(r, M, g):
+def check_backup_paths(r, M, g, local):
     """Inspect local sources only. Remote directories are checked before copying."""
-    local = M.whoami()
     try:
         host = M.backup_host()
         if local == M.store():
@@ -96,30 +97,81 @@ def check_machines(r):
     from agent import machine_id
     import machine_name
     g = "machines"
-    for owner, key, label in machine_name.cross_kind_conflicts():
-        r.bad(g, f"{owner}: label {label!r} is also the key of {key}; use a distinct display label")
+    invalid, labels, managed = {}, {}, {}
     for n, m in M.MACHINES.items():
         where = f"MACHINES[{n!r}]"
+        if not isinstance(n, str) or not n.strip() or not isinstance(m, dict):
+            r.bad(g, f"{where}: expected a machine name and a dictionary")
+            continue
+        bad = invalid[n] = fields(r, g, where, m, schema.MACHINE_FIELDS)
         if m.get("agent") and not machine_id(n):
             r.bad(g, f"{where}: an agent needs a single ASCII identifier of up to 64 characters; use label for display")
-        fields(r, g, where, m, schema.MACHINE_FIELDS)
-        for i, w in enumerate(m.get("workers") or ()):
-            if isinstance(w, dict):
+        if "label" not in bad:
+            other = labels.setdefault(m["label"].casefold(), n)
+            if n != other:
+                r.bad(g, f"{where}: duplicate display label {m['label']!r} with {other}")
+        if "workers" not in bad:
+            for i, w in enumerate(m.get("workers", ())):
                 fields(r, g, f"workers[{i}] of {where}", w, schema.WORKER_FIELDS)
-    for role in ("hub", "store"):
-        got = [n for n in M.MACHINES if role in (M.MACHINES[n].get("roles") or ())]
-        if len(got) != 1:
-            r.bad(g, f"exactly one machine must have role {role}, now {got or 'none'}")
+        envs = m.get("envs", {})
+        if isinstance(envs, dict) and "worker_env" not in bad and m.get("worker_env") is not None and m["worker_env"] not in envs:
+            r.bad(g, f"{where}: worker_env {m['worker_env']!r} is not among this machine's envs")
+        if "envs" not in bad and (names := [key for key, entry in envs.items() if M.is_spec(entry)]):
+            managed[n] = names
+        if m.get("scheduler") and not m.get("root"):
+            r.bad(g, f"{where}: an executor (scheduler is set) needs root")
+        if m.get("root") and not m.get("scheduler") and "roles" not in bad and not {"hub", "store"}.intersection(m.get("roles", ())):
+            r.bad(g, f"{where}: root is set but scheduler is not (only the store and hub may have just a root)")
+        adapter = None if "scheduler" in bad else cfg.executors().get(m.get("scheduler"))
+        if adapter and not bad.intersection(("workers", "jobs", "job_names")):
+            for p in adapter.check(n, m):
+                r.bad(g, f"{where}: {p}")
+        if not m.get("scheduler") and m.get("workers"):
+            r.bad(g, f"{where}: workers require a resident executor")
+        if M.capability(m):
+            ids = ([w["name"] for w in adapter.workers(n, schema.defaults(schema.MACHINE_FIELDS, m))]
+                   if adapter.RESIDENT and "workers" not in bad else [])
+            if len(set(ids)) != len(ids):
+                r.bad(g, f"{where}: duplicate worker names {ids} (one GPU written twice)")
+            if TYPES["int"][0](m.get("ready", 1)) and m.get("ready", 1) < 0:
+                r.bad(g, f"{where}: ready must be 0 or more, got {m['ready']}")
+        elif m.get("ready") is not None:
+            r.bad(g, f"{where}: ready is for executors")
+        if m.get("gpu_pad") and not m.get("worker_env"):
+            r.bad(g, f"{where}: gpu_pad needs worker_env (the pad runs in that env and needs torch)")
+        if m.get("transfer") and "transfer" not in bad:
+            url, bind = m["transfer"]
+            try:
+                valid = TU.url_ok(url)
+            except ValueError:
+                valid = False
+            if not valid:
+                r.bad(g, f"{where}: transfer's address {url!r} is not https (session tokens and files cross the network; plain http only to localhost)")
+            port = bind.rsplit(":", 1)[1] if isinstance(bind, str) and ":" in bind else ""
+            if not (port.isascii() and port.isdecimal() and len(port) <= 5 and 0 < int(port) <= 65535):
+                r.bad(g, f"{where}: transfer must listen on a host:port, got {bind!r}")
+
+    if len(invalid) != len(M.MACHINES) or any("roles" in bad for bad in invalid.values()):
+        return check_specs(r, M, managed)
+    for owner, key, label in machine_name.cross_kind_conflicts():
+        r.bad(g, f"{owner}: label {label!r} is also the key of {key}; use a distinct display label")
+
+    def role(get):
+        try:
+            return get()
+        except LookupError as e:
+            r.bad(g, str(e))
+
+    st, hub = role(M.store), role(M.hub)
     for n in M.names("backup"):
         if not M.MACHINES[n].get("backup"):
             r.bad(g, f"MACHINES[{n!r}] is backup but has no backup set (where backups go)")
-    check_backup_paths(r, M, g)
-    try:
-        st, hub = M.store(), M.hub()
-    except LookupError:
-        st = hub = None
-    remote = [n for n in M.executors() if M.MACHINES[n].get("ssh") and n != st]
-    locked = [n for n in M.executors() if any(M.is_spec(ev) for ev in (M.MACHINES[n].get("envs") or {}).values())]
+    local_host = M.whoami() if all("hostname" not in bad for bad in invalid.values()) else None
+    check_backup_paths(r, M, g, local_host)
+    executors = M.executors()
+    local = [n for n in executors if M.MACHINES[n].get("ssh") is None]
+    remote = [n for n in executors if M.MACHINES[n].get("ssh") and n != st]
+    locked = [n for n in executors if n in managed]
     if hub and M.MACHINES[hub].get("ssh") is not None:
         r.bad(g, f"hub ({hub}) must have ssh None: the hub is the machine that runs the scheduler")
     if hub and M.MACHINES[hub].get("agent"):
@@ -157,7 +209,6 @@ def check_machines(r):
                     plain = False
                 if not plain:
                     r.bad(g, f"{n}: ui_proxy {a!r} is not an IP address as the file service sees it (requests are matched by their source address)")
-        local = [n for n in M.executors() if M.MACHINES[n].get("ssh") is None]
         if local and sm.get("ssh") is not None:
             r.bad(g, f"{', '.join(local)} share the hub's machine (ssh is None); store ({st}) on another machine cannot reach it, so the store must also be here")
     if hub and locked:
@@ -165,48 +216,11 @@ def check_machines(r):
         for k in ("root", "transfer") if any(M.MACHINES[n].get("ssh") and n != hub for n in locked) else ("root",):
             if not hm.get(k):
                 r.bad(g, f"hub ({hub}) needs {k}: {', '.join(locked)} use locked envs, whose packages are in the hub's wheelhouse and sent by the hub")
-    for n, m in M.MACHINES.items():
-        where = f"MACHINES[{n!r}]"
-        if m.get("scheduler") and not m.get("root"):
-            r.bad(g, f"{where}: an executor (scheduler is set) needs root")
-        if m.get("root") and not m.get("scheduler") and n not in (st, hub):
-            r.bad(g, f"{where}: root is set but scheduler is not (only the store and hub may have just a root)")
-        t = _etype(m.get("scheduler"))
-        for p in t.check(n, m) if t else ():
-            r.bad(g, f"{where}: {p}")
-        if not getattr(t, "RESIDENT", False) and m.get("workers"):
-            r.bad(g, f"{where}: only a {' or '.join(x for x in _sched() if getattr(_etype(x), 'RESIDENT', False))} executor writes workers")
-        if M.is_exec(n):
-            ws = M.workers(n)
-            ids = [w["name"] for w in ws]
-            if len(set(ids)) != len(ids):
-                r.bad(g, f"{where}: duplicate worker names {ids} (one GPU written twice)")
-            if TYPES["int"][0](m.get("ready", 1)) and m.get("ready", 1) < 0:
-                r.bad(g, f"{where}: ready must be 0 or more, got {m['ready']}")
-        elif m.get("ready") is not None:
-            r.bad(g, f"{where}: ready is for executors")
-        for en, ev in (m.get("envs") or {}).items():
-            if M.is_spec(ev):
-                if M.spec_hash(en) is None:
-                    r.bad(g, f"env {en} in {where} is a spec but has no description {en}.yml")
-                elif not os.path.isfile(M.lock_path(en, M.spec_variant(n, en))):
-                    r.bad(g, f"env {en} in {where} has no lock {os.path.basename(M.lock_path(en, M.spec_variant(n, en)))}, so it "
-                             f"cannot be built (taskq env lock {en} --variant {M.spec_variant(n, en)})")
-            elif not (_tup(ev, 2) and ev[0] == "venv"):
-                r.bad(g, f"env {en} in {where} must be \"spec\", (\"spec\", variant) or (\"venv\", dir), got {ev!r}")
-        if m.get("worker_env") is not None and m["worker_env"] not in (m.get("envs") or {}):
-            r.bad(g, f"{where}: worker_env {m['worker_env']!r} is not among this machine's envs")
-        if m.get("gpu_pad") and not m.get("worker_env"):
-            r.bad(g, f"{where}: gpu_pad needs worker_env (the pad runs in that env and needs torch)")
-        if m.get("transfer") and _tup(m["transfer"], 2) and not TU.url_ok(m["transfer"][0]):
-            r.bad(g, f"{where}: transfer's address {m['transfer'][0]!r} is not https (session tokens and files cross the network; "
-                     f"plain http only to localhost)")
-    local = [n for n in M.executors() if M.MACHINES[n].get("ssh") is None]
     if len(local) > 1:
         r.bad(g, f"at most one executor may have ssh=None (same machine as the hub), now {local}")
-    if st and M.MACHINES[st].get("data"):
+    if st and M.MACHINES[st].get("data") and "data" not in invalid[st]:
         check_data_dirs(r, M, st)
-    check_specs(r, M)
+    check_specs(r, M, managed)
 
 
 def check_data_dirs(r, M, st):
@@ -223,7 +237,7 @@ def check_data_dirs(r, M, st):
 
     sd = where(st, M.MACHINES[st]["data"])
     for n in M.executors():
-        if n != st and ssh(n) != ssh(st):
+        if not isinstance(M.MACHINES[n].get("root"), str) or n != st and ssh(n) != ssh(st):
             continue
         root = M.MACHINES[n]["root"].rstrip("/")
         rd, ed = where(n, root), where(n, f"{root}/{PR.ROOT['data']}")
@@ -235,117 +249,91 @@ def check_data_dirs(r, M, st):
                      "deleted; give the store a data dir of its own")
 
 
-PLACEHOLDERS = {"torch_mm", "abi", "cp"}  # placeholders allowed in pip packages of an env description (sites/envlock.py fill)
-
-
-def check_specs(r, M):
-    """Every configured *.yml: readable, with a compilable <name>.check.py, only known placeholders in pip, and every torch variant
-    can generate an env build script on a fake executor. Counted in the machines group."""
+def check_specs(r, M, managed):
+    """Check every description and lock, then prepare the actual builds without executing them."""
+    import envs as EV
     g = "machines"
-    try:
-        import envs as EV
-    except ImportError as e:
-        r.note(g, f"cannot read env descriptions ({e}), not checking {M.SPECS}")
-        return
-    names = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(M.SPECS, "*.yml")))
+    old = os.path.expanduser(os.path.join(PR.BASE_DIR, "envs"))
+    if (not cfg._BUNDLED and not os.environ.get("TASKQ_CONFIG") and not (cfg.project_conf() or {}).get("config")
+            and os.path.realpath(old) != os.path.realpath(M.SPECS) and glob.glob(os.path.join(old, "*.yml"))):
+        r.note(g, f"{old} contains environment descriptions outside the active directory {M.SPECS}")
+    names = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(glob.escape(M.SPECS), "*.yml")))
     check_locks(r, M, names)
-    fake = "_check_specs"
-    for n in names:
+    for name in names:
         r.checked(g)
         try:
-            sp = EV.load(n)
-            p = EV.check_file(n)
-            compile(open(p, encoding="utf-8").read(), p, "exec")
-        except ImportError as e:
-            r.note(g, f"cannot read env descriptions ({e}), not checking {M.SPECS}")
-            return
-        except Exception as e:  # noqa: BLE001  EnvError, SyntaxError, yaml errors
-            r.bad(g, f"env description {n}: {type(e).__name__}: {e}")
-            continue
-        odd = sorted({x for pkg in (sp.get("pip") or []) + (sp.get("pip_no_deps") or []) for x in re.findall(r"\{(\w+)\}", str(pkg))}
-                     - PLACEHOLDERS)
-        if odd:
-            r.bad(g, f"env description {n}.yml has unknown pip placeholders {odd} (allowed: {sorted(PLACEHOLDERS)})")
-        for v in list(sp.get("torch") or {}) or ["default"]:
-            if not os.path.isfile(M.lock_path(n, v)) or M.lock_stale(n, v):  # a build script needs a current lock (check_locks)
-                continue
-            envs = {x: "spec" for x in names}
-            envs[n] = ("spec", v)
-            M.MACHINES[fake] = dict(label=fake, hostname=r"\A\Z", ssh="-", scheduler="resident", root="/check/root",
-                                    envs=envs, workers=[dict(cpus=1)])
+            if not M.base_label(name):
+                raise EV.EnvError("invalid environment name")
+            EV.load(name)
+            if path := EV.check_file(name):
+                with open(path, encoding="utf-8") as src:
+                    compile(src.read(), path, "exec")
+        except (OSError, ValueError, SyntaxError, EV.EnvError) as e:
+            r.bad(g, f"env description {name}: {type(e).__name__}: {e}")
+    for machine, envs in managed.items():
+        for env in envs:
             try:
-                EV.build_script(fake, n, store="/check/root/pkgs")
-            except Exception as e:  # noqa: BLE001
-                r.bad(g, f"env description {n} (torch variant {v}) cannot generate an env build script: {type(e).__name__}: {e}")
-            finally:
-                M.MACHINES.pop(fake, None)
+                if not os.path.isfile(M.spec_path(env)):
+                    raise EV.EnvError(f"no description {env}.yml")
+                if M.is_exec(machine) and isinstance(M.MACHINES[machine]["root"], str):
+                    EV.build_script(machine, env, store="/check/pkgs")
+                else:
+                    EV.resolve(machine, env)
+            except (EV.EnvError, OSError, ValueError, LookupError) as e:
+                r.bad(g, f"env {env} in MACHINES[{machine!r}]: {e}")
 
 
 def check_locks(r, M, names):
-    """<name>.<variant>.lock.json: the description exists and the lock is current (mtab.lock_stale: the recorded spec_sha256 is
-    the description's, a venv's base lock is the one it was locked on; relock after a change)."""
+    """Check even unused locks through the build path, including package metadata and base chains."""
+    import envs as EV
     g = "machines"
-    for p in sorted(glob.glob(os.path.join(M.SPECS, "*" + PR.LOCK_SUFFIX))):
+    for p in sorted(glob.glob(os.path.join(glob.escape(M.SPECS), "*" + PR.LOCK_SUFFIX))):
         r.checked(g)
         f = os.path.basename(p)
-        try:
-            with open(p, encoding="utf-8") as src:
-                d = json.load(src)
-        except (OSError, ValueError) as e:
-            r.bad(g, f"lock {f} is unreadable: {e}")
-            continue
-        if not isinstance(d, dict):
-            r.bad(g, f"lock {f} is unreadable: expected a JSON object")
+        d = EV.read_lock(p)
+        if d is None:
+            r.bad(g, f"lock {f} is unreadable: expected a JSON object with a valid base")
             continue
         n, v = d.get("name"), d.get("variant")
         if f != f"{n}.{v}{PR.LOCK_SUFFIX}" or n not in names:
             r.bad(g, f"lock {f} has name / variant ({n} / {v}) that do not match the filename, or has no description {n}.yml")
             continue
-        if d.get("format") != PR.LOCK_FORMAT:
-            r.bad(g, f"lock {f} has format {d.get('format')}, not {PR.LOCK_FORMAT}; lock it again: taskq env lock {n} --variant {v}")
-            continue
-        why = M.lock_stale(n, v)
-        if why:
-            r.bad(g, f"lock {why}")
+        try:
+            EV.load_lock(n, v)
+        except EV.EnvError as e:
+            r.bad(g, f"lock {e}")
 
 
 # ---------------- project file ----------------
 def check_project(r):
-    import spec as S
-    M = cfg.mtab()
     g = "project"
     source = ".taskq.toml"
     try:
         conf = cfg.project_conf()
         if conf is None:
             source = PR.SETTINGS_FILE
-            # Account-only file selections are validated by account_settings itself.
-            conf = {k: v for k, v in cfg.account_settings().items() if k in schema.PROJECT_FIELDS}
+            cfg.account_settings()
+            r.checked(g)
+            return
     except Exception as e:  # noqa: BLE001
         r.bad(g, f"cannot read {source}: {type(e).__name__}: {e}")
         return
-    fields(r, g, source, conf, schema.PROJECT_FIELDS)
-    auto = conf.get("auto")
-    for k, v in (auto if isinstance(auto, dict) else {}).items():
-        if k not in PR.AUTO_SWITCHES:
-            r.bad(g, f".taskq.toml [auto] {k} is not an automatic part (may write: {', '.join(PR.AUTO_SWITCHES)})")
-        elif not isinstance(v, bool):
-            r.bad(g, f".taskq.toml [auto] {k} must be true or false, got {v!r}")
-    every = set(M.MACHINES)
-    for e in conf.get("cron") or () if TYPES["cron"][0](conf.get("cron") or ()) else ():
-        mn = e[2] if len(e) > 2 else M.hub()
-        if mn not in every:
+    bad = fields(r, g, source, {k: v for k, v in conf.items() if k not in ("auto", "state")}, schema.PROJECT_FIELDS)
+    for issue in schema.project_errors(conf):
+        r.bad(g, f"{source} {issue}")
+    if "cron" in bad or not conf.get("cron"):
+        return
+    M = cfg.mtab()
+    for e in conf["cron"]:
+        try:
+            mn = e[2] if len(e) > 2 else M.hub()
+        except LookupError as err:
+            r.bad(g, f"{source} cron entry {list(e)!r}: {err}")
+            continue
+        if mn not in M.MACHINES:
             r.bad(g, f".taskq.toml cron entry {list(e)!r} runs on {mn!r}, not a machine")
         elif conf.get("entry") and not M.MACHINES[mn].get("repo"):
             r.bad(g, f".taskq.toml cron entry {list(e)!r} runs on {mn}, which has no repo to run entry from")
-    for k in ("task_vars", "task_unset"):
-        v = conf.get(k) or {}
-        for mn, names in sorted(v.items()) if TYPES[schema.PROJECT_FIELDS[k][0]][0](v) else ():
-            if mn not in every:
-                r.bad(g, f"{source} {k} names {mn!r}, not a machine in the machine table")
-            bad = [x for x in schema.strings(names) if not S.VAR_NAME.fullmatch(x)]
-            if bad:
-                r.bad(g, f"{source} {k} {mn}: not shell variable names (letters, digits and _, not starting with a digit): {', '.join(map(repr, bad))}")
 
 
 # ---------------- plugins ----------------
@@ -357,16 +345,15 @@ def core_modules():
 def check_labels(r):
     """The labels plugin (progress report wording): PLAN_TITLES() runs and returns {number: title}."""
     g = "plugins"
-    ns = {"PLAN_TITLES": None}
-    try:
-        cfg.extend(ns, "labels")
-    except Exception as e:  # noqa: BLE001
-        r.bad(g, f"merging the labels plugin into the core failed: {e}")
-        return
     r.checked(g)
-    if ns["PLAN_TITLES"]:
+    try:
+        titles = cfg.plan_titles()
+    except Exception as e:  # noqa: BLE001
+        r.bad(g, f"loading the labels plugin failed: {e}")
+        return
+    if titles is not None:
         try:
-            got = ns["PLAN_TITLES"]()
+            got = titles()
         except Exception as e:  # noqa: BLE001
             r.bad(g, f"PLAN_TITLES() in the labels plugin failed: {type(e).__name__}: {e}")
             return
@@ -377,7 +364,6 @@ def check_labels(r):
 def check_plugins(r):
     g = "plugins"
     core = core_modules() - {"taskq_api"}
-    r.checked(g, 2)
     check_labels(r)
     for d in cfg.plugin_dirs():
         for p in sorted(glob.glob(os.path.join(d, "*.py")) + glob.glob(os.path.join(d, "readers", "*.py"))):

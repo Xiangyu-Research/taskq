@@ -6,6 +6,7 @@ machine table) lives in a temp dir; ssh is a local bash -c and resident workers 
 or state is touched; the hub's own jobs (staging, fetches) run in-process.
 
     python3 sites/test_e2e.py (E2E_LAYOUT=together|store|slurm runs one layout; E2E_TMP dir; E2E_KEEP=1 keeps it)"""
+import argparse
 import glob
 import hashlib
 import json
@@ -330,7 +331,12 @@ def hub_start(d, name, cmd, cwd=None, env=None, **meta):
     token = meta.get("claim_token")
     assert not token or f"--token {token}" in cmd, cmd
     if meta["step"] == "relay_stage":
-        RT.stage(meta["to"], meta["key"], nice=int(re.search(r"--nice (-?\d+)", cmd).group(1)), say=LOG.append, token=token)
+        parser = argparse.ArgumentParser()
+        relay.STAGE.arguments(parser)
+        args = shlex.split(cmd)
+        a = parser.parse_args(args[args.index("stage") + 1:])
+        assert (a.name, a.key, a.token) == (meta["to"], meta["key"], token)
+        RT.stage(a.name, a.key, nice=a.nice, add=not a.no_add, say=LOG.append, token=token, env_pins=a.env_pins)
     elif meta["step"] == "relay_fetch":
         RT.fetch(meta["to"], meta["key"], say=LOG.append, token=token,
                  partial=meta.get("placement") if "--partial " in cmd else None,
@@ -558,7 +564,7 @@ def step_env_gate():
     rc, out = build_toy(NAME, run=run_local)
     okf = os.path.join(RROOT, "state/envs/toy.ok")
     step("how taskq site env builds (envs.build): built, checked, .ok written (= hash of the spec plus this machine's variant lock)",
-         rc == 0 and open(okf).read().strip() == M.spec_hash("toy", M.spec_variant(NAME, "toy")), out)
+         rc == 0 and open(okf).read().strip() == E.spec_hash("toy", E.spec_variant(NAME, "toy")), out)
     a = M.activate(NAME, "toy")
     r = subprocess.run(["bash", "-c", a + "\npython -c 'import numpy,sys; print(sys.prefix)'"], capture_output=True, text=True)
     step("after activation the built env is used and numpy imports", r.returncode == 0 and "/envs/toy-" in r.stdout, r.stdout + r.stderr)
@@ -721,7 +727,8 @@ def step_stop_in_transfer():
         return []
     RM.store_op = half
     try:
-        RT.stage(NAME, K8, nice=50, say=LOG.append, token=taskq.claim_info(K8)["token"])
+        RT.stage(NAME, K8, nice=50, say=LOG.append, token=taskq.claim_info(K8)["token"],
+                 env_pins={"toy": E.resolve(NAME, "toy")[1]} if M.is_spec(SITE["envs"]["toy"]) else {})
         err = None
     except RT.RelayError as e:
         err = str(e)

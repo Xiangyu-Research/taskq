@@ -130,22 +130,8 @@ python3 "$HERE/testdata/sample.py" run key=toy/l 'cmd=sleep 319 & echo $! > $TAS
 lp=$(cat "$T/toy/l/pid" 2> /dev/null)
 check "the command exits leaving a background process: it is stopped, done as usual" "(( rc == 0 )) && [[ -n '$lp' ]] && gone_in 5 $lp && grep -q 'left processes in its session' $T/logs/tasks/toy__l__test-1_part1.log"
 
-# .taskq.toml task_vars: exported to the project's tasks (not workspace steps) only on the machine named (TASKQ_MACHINE, set by bundles and workers); already set (non-empty) values are kept; task_unset: removed from the task env.
-# the test project file gives site-res task_vars DEMO_FAST, DEMO_FAST_LOADER and task_unset DEMO_UNSET
 is_machine() { [[ $(TASKQ_MACHINE=$1 python3 "$HERE/../sites/mtab.py" whoami) == "$1" ]]; }
-VC='cmd=echo "${DEMO_FAST:-none}/${DEMO_FAST_LOADER:-none}" > $TASKQ_DATA/toy/v.vars; echo "${DEMO_UNSET:-none}" > $TASKQ_DATA/toy/v.unset; touch $TASKQ_DATA/toy/v/DONE'
-tvrun() { rm -rf "$T/toy/v"; env -u DEMO_FAST -u DEMO_FAST_LOADER DEMO_UNSET=job TASKQ_MACHINE=$1 "${@:2}" python3 "$HERE/testdata/sample.py" run key=toy/v "$VC" env=base out=toy/v 'done=["DONE"]' > /dev/null; }
 check "test machine table: TASKQ_MACHINE resolves to site-res / hub / site-slurm" "is_machine site-res && is_machine hub && is_machine site-slurm"
-tvrun site-res; rc=$?
-check "workspace does not inherit project task_vars" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == none/none ]]"
-check "workspace ignores task_unset" "[[ \$(cat $T/toy/v.unset) == job ]]"
-tvrun site-res DEMO_FAST=0; rc=$?
-check "site-res: already set values kept" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 0/none ]]"
-tvrun hub; rc=$?
-check "hub (no task_vars): not exported" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == none/none ]]"
-check "hub (no task_unset): passed to the task as usual" "[[ \$(cat $T/toy/v.unset) == job ]]"
-tvrun site-slurm; rc=$?
-check "site-slurm (no task_vars): not exported" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == none/none ]]"
 
 # the task's command sees the core: TASKQ_LIB = the core's queue/, the core's bin/ first on PATH; TASKQ_PROGRESS = its progress file
 python3 "$HERE/testdata/sample.py" run key=toy/lib 'cmd=echo "$TASKQ_LIB|${PATH%%:*}" > $TASKQ_DATA/toy/lib.txt; echo "$TASKQ_PROGRESS" > $TASKQ_DATA/toy/lib.pf; echo "$TASKQ_TASK" > $TASKQ_DATA/toy/lib.key; touch $TASKQ_DATA/toy/lib/DONE' env=base out=toy/lib 'done=["DONE"]' > /dev/null; rc=$?
@@ -168,13 +154,13 @@ check "workspace step: runs its commands in its copy (TASK_OUT), not the repo; t
 SPW2=$(python3 -c 'import json, sys
 sys.path.insert(0, sys.argv[1])
 import pipeline
-st = [dict(command="echo \"${DEMO_FAST:-none}/${DEMO_UNSET:-none}/${DEMO_ACTIVE_VENV:-none}/$MINE/$WHERE\" > seen.txt", env=None, name=None, resources={"gpu":False})]
+st = [dict(command="echo \"${DEMO_JOB:-none}/${DEMO_ACTIVE_VENV:-none}/$MINE/$WHERE\" > seen.txt", env=None, name=None, resources={"gpu":False})]
 sp = pipeline.execution_spec("/nowhere/wsy", dict(steps=st, mounted=dict(virtual=False, mounts=[])), 1)
 sp["vars"] = {"MINE": "x y", "WHERE": "{data}/w"}
 print(json.dumps(sp))' "$HERE" "$T")
 W=$T/$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["out"])' "$SPW2")
 mkdir -p "$W"
-env -u DEMO_FAST -u DEMO_FAST_LOADER -u DEMO_ACTIVE_VENV DEMO_UNSET=job TASKQ_MACHINE=site-res $R --spec "$SPW2" > /dev/null; rc=$?
-check "workspace step on a machine with task_vars and task_unset: neither applies, its own vars ({data} expanded), no env: nothing activated" \
-  "(( rc == 0 )) && [[ \$(cat $W/seen.txt) == 'none/job/none/x y/$T/w' ]]"
+env -u DEMO_ACTIVE_VENV DEMO_JOB=job TASKQ_MACHINE=site-res $R --spec "$SPW2" > /dev/null; rc=$?
+check "workspace step inherits job variables, expands its own vars and activates nothing without an env" \
+  "(( rc == 0 )) && [[ \$(cat $W/seen.txt) == 'job/none/x y/$T/w' ]]"
 (( ok )) && echo "all pass" || { echo "failed"; exit 1; }

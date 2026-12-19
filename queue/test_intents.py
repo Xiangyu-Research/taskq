@@ -109,8 +109,8 @@ ok("move of a task whose hours exceed the target's job time limit: refused with 
    and I._target(dict(key="l/1", spec=dict(_long, resumable=True)), "site-slurm", False) is None)
 b = io.StringIO()
 with contextlib.redirect_stdout(b):
-    rc = cli("move", k, "--to", "site-slurm")
-ok("move: stopped in the hub queue only, its executor not contacted", rc == 0 and taskq.stopped_info(k) and not contacted
+    rc = cli("move", k, "--to", "Slurm")
+ok("move: labels resolve to keys before stopping in the hub queue, its executor not contacted", rc == 0 and taskq.stopped_info(k) and not contacted
    and f"{k}: stopped; the hub stops it on site-res at its next pass; sent only to site-slurm once released" in b.getvalue(), b.getvalue())
 ok("move: only() sends it only to the target", I.only() == {k: dict(to="site-slurm", restart=False)})
 ok("move while one is under way: refused", cli("move", k, "--to", "site-slurm2") == taskq.REFUSED)

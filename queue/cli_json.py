@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only JSON commands: tests and scripts read config-derived values without importing core modules.
-One JSON line with version; fields are proto MSHOW_* (add-only); --json is optional.
+One JSON line with version; fields are proto MSHOW_*; --json is optional.
 Errors: bad spec or plugin check exit 1 on stderr, bad args 2, not in a table 4 (proto.EXIT["gone"]).
 """
 import argparse
@@ -30,21 +30,19 @@ def _fail(msg, rc=1):
 # ---------------- taskq machines show ----------------
 def machine_json(n):
     import remote as R
-    import spec as S
     M = cfg.mtab()
     m = M.machine(n)
     ws = M.workers(n)
-    t = cfg.executors().get(m["scheduler"]) if m["root"] else None
+    t = M.capability(m)
     cmds = {w["id"]: c for w in ws if t and (c := t.worker_cmd(n, w))}
-    return dict(name=n, label=m["label"], scheduler=m["scheduler"], roles=list(M.roles(n)), executor=M.is_exec(n),
-                paused=M.paused(n), kinds=list(M.kinds(n)), workers=ws, worker_cmds=cmds,
-                root=m["root"], root_q=R.q(m["root"]) if m["root"] else None, ready_envs=sorted(M.ready_envs(n)),
-                activate={e: M.activate(n, e) for e in m["envs"] or {}}, task_sh=S.machine_vars(n))
+    return dict(name=n, label=M.label(n), scheduler=m["scheduler"], roles=list(M.roles(n)), executor=t is not None,
+                paused=M.paused(n), kinds=list(M.worker_kinds(ws)), workers=ws, worker_cmds=cmds,
+                root=m["root"], root_q=R.q(m["root"]) if m["root"] else None, manual_envs=sorted(M.ready_envs(n)),
+                activate={e: M.activate(n, e) for e in m["envs"] or {}})
 
 
 def spec_json(env):
     import envs as EV
-    M = cfg.mtab()
     errors, base, torch = [], None, {}
     try:
         sp = EV.load(env)
@@ -53,7 +51,7 @@ def spec_json(env):
     except Exception as e:  # noqa: BLE001  a description must not break unrelated environments
         errors.append(f"{type(e).__name__}: {e}")
     try:
-        digest = M.spec_hash(env)
+        digest = EV.spec_hash(env)
     except Exception as e:  # noqa: BLE001  hashes include transitive lock files
         digest = None
         errors.append(f"cannot calculate hash ({type(e).__name__})")
@@ -66,13 +64,18 @@ def machines_show(argv):
     ap.add_argument("--json", action="store_true", help="one JSON line (this is the default)")
     a = ap.parse_args(argv)
     import glob
+    import machine_name
     M = cfg.mtab()
     every = list(M.MACHINES)
+    try:
+        a.names = [machine_name.user_key(n) for n in a.names]
+    except ValueError as e:
+        ap.error(str(e))
     bad = [n for n in a.names if n not in every]
     if bad:
         return _fail(f"not in the machine table: {', '.join(bad)} (have: {', '.join(every)})", proto.EXIT["gone"])
     specs = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(M.SPECS, "*.yml")))
-    return dict(version=proto.VERSION, hub=M.hub(), machines={n: machine_json(n) for n in a.names or every},
+    return dict(version=proto.MSHOW_VERSION, hub=M.hub(), machines={n: machine_json(n) for n in a.names or every},
                 specs={s: spec_json(s) for s in specs})
 
 

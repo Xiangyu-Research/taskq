@@ -121,7 +121,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
   exit codes, field tables, alert formats and `TASKQ_*` env vars (`proto.ENV`) are defined only there; the rest of the core writes no literals
   (`test_protocol.py` checks); to change a value see "Changing formats" above.
 - **The core is general**: no specific project, model, training code, dataset, machine name, hostname or path (`test_core_clean.py` checks);
-  project-specific things go through config and plugins (`cfg.KINDS`), and plugins import only `taskq_api`. When an expression is missing,
+  project-specific things go through config and plugins (labels and progress readers), and plugins import only `taskq_api`. When an expression is missing,
   add a general mechanism to the core (place, condition, plugin kind) with tests, not a special path per step or machine.
 - **Where new things go**: a new command goes into `bin/taskq`'s `TREE` and `SECTIONS` and gets a row in README.md's command table
   (`test_readme.py` checks); a new executor difference is a consumer plugin in `queue/consumers/` (imported in

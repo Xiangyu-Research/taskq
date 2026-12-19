@@ -11,6 +11,7 @@ wheelhouse, then build them and a venv on the Python env offline.
 import copy
 import glob
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -86,6 +87,12 @@ ok("spec: channels only with conda; override_channels is gone (channels always o
    "only for a conda env" in spec_err('python: "3.12"\nchannels: [c]\n')
    and "unknown fields in x.yml: override_channels" in spec_err("channels: [c]\noverride_channels: true\nconda: [r-base]\n"))
 ok("spec: a venv (base) has no torch", "no torch" in spec_err("base: b\ntorch:\n  default: {index_url: u, packages: [torch]}\n"))
+for bad in ("pip: six", "pip_no_deps: [true]", "torch: {default: null}", "torch: {default: {packages: [torch]}}",
+            "torch: {default: {index_url: u, packages: torch}}", "torch: {default: {index_url: u, packages: [torch], pkg: 1}}"):
+    ok(f"reject malformed packages or torch variants before locking: {bad}", bool(spec_err('python: "3.12"\n' + bad)))
+ok("reject an unknown placeholder even in a torch package list",
+   "unknown package placeholder(s): bad" in spec_err('python: "3.12"\ntorch: {default: {index_url: u, packages: ["torch{bad}"]}}'))
+ok("conda and channels require lists", bool(spec_err("channels: c\nconda: [x]")) and bool(spec_err("channels: [c]\nconda: x")))
 M.SPECS = SAVE_SPECS
 
 # ---------- fake machines ----------
@@ -111,13 +118,43 @@ r2 = subprocess.run([sys.executable, os.path.join(HERE, "mtab.py"), "worker-acti
 ok("mtab.py worker-activate: the worker_env's activation; an unknown machine → exit 4", r.returncode == 0
    and r.stdout.strip().endswith("/venv/w0/bin/activate") and r2.returncode == proto.EXIT["gone"], r.stdout + r.stderr)
 ok("without .ok a spec env is not ready, a venv one always is", M.ready_envs("tsite") == {"old"})
-h = M.spec_hash("base", "cu128")  # tsite builds base's cu128 variant: without a lock that is not the default variant's hash
+# ---------- without a lock nothing is built; the runner ----------
+for what, f in (("build_script", lambda: E.build_script("tsite", "alt", store="/r/x1/pkgs")),
+                ("build (dry run)", lambda: E.build("tsite", "base", dry=True, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran"))))):
+    msg = env_error(f)
+    ok(f"no lock: {what} refuses, naming the lock command", "has no lock" in msg and "taskq env lock" in msg, msg)
+ok("an env not built from a spec → error", env_error(E.build_script, "tsite", "old"))
+
+
+def sha(p):
+    return hashlib.sha256(open(p, "rb").read()).hexdigest()
+
+
+def write_lock(specs, env, v, python=None, micromamba=None, conda=(), pip=(), base=None):
+    """A format-2 lock; base: the base env's name (its lock of the same variant must exist)."""
+    if base:
+        base = dict(name=base, variant=v, lock_sha256=hashlib.sha256(E.lock_bytes(f"{specs}/{base}.{v}.lock.json")).hexdigest())
+    lk = dict(format=proto.LOCK_FORMAT, name=env, variant=v, spec_sha256=sha(f"{specs}/{env}.yml"), platform={}, base=base,
+              python=python, micromamba=micromamba, conda=list(conda), pip=list(pip))
+    json.dump(lk, open(f"{specs}/{env}.{v}.lock.json", "w"))
+    return lk
+
+
+ok("no lock cannot produce a ready version", E.spec_hash("base", "cu128") is None)
+M.SPECS = fixture.tmpdir(prefix="locked-specs.")
+for env in ("base", "alt"):
+    shutil.copy(f"{SAVE_SPECS}/{env}.yml", M.SPECS)
+for variant in ("default", "cu128"):
+    write_lock(M.SPECS, "base", variant, python=dict(fn="python.tar.gz", sha256="1" * 64, size=1))
+write_lock(M.SPECS, "alt", "cu128", base="base")
+h = E.spec_hash("base", "cu128")
+
 
 def ready(oks):
-    return M.ready_envs("tsite", E.site_states("tsite", dict(envs_st={e: dict(ok=v, active=True) for e, v in (oks or {}).items()})))
+    return M.ready_envs("tsite", E.site_states("tsite", dict(envs_st={e: dict(ok=v, built=v, active=True) for e, v in (oks or {}).items()})))
 
 
-ok("ready only when .ok matches", ready({"base": h}) == {"old", "base"} and ready({"base": M.spec_hash("base")}) == {"old"})
+ok("ready only when .ok matches", ready({"base": h}) == {"old", "base"} and ready({"base": E.spec_hash("base")}) == {"old"})
 ok(".ok from an old spec → not ready", ready({"base": "0" * 64}) == {"old"})
 ok("all envs of the existing machine entries (venvs) are ready",
    all(M.ready_envs(n) == set(M.machine(n).get("envs") or {}) for n in SAVE_M))
@@ -137,15 +174,9 @@ ok("no .ok: only tasks for the venv env are sent", got(None) == ["b"])
 ok("base .ok matches: base tasks are sent too", got({"base": h}) == ["a", "b"])
 ok("alt .ok is old: not sent", got({"base": h, "alt": "x"}) == ["a", "b"])
 
-# ---------- without a lock nothing is built; the runner ----------
-for what, f in (("build_script", lambda: E.build_script("tsite", "alt", store="/r/x1/pkgs")),
-                ("build (dry run)", lambda: E.build("tsite", "base", dry=True, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran"))))):
-    msg = env_error(f)
-    ok(f"no lock: {what} refuses, naming the lock command", "has no lock" in msg and "taskq env lock" in msg, msg)
-ok("an env not built from a spec → error", env_error(E.build_script, "tsite", "old"))
-cmd, host = E.runner("tsite")
-ok("resident executor: nice, no GPUs visible, runs on that machine", host == "tsite" and "nice -n 10 env CUDA_VISIBLE_DEVICES=" in cmd and "srun" not in cmd)
-cmd, host = E.runner("tslurm")
+cmd = E.runner("tsite")
+ok("resident executor: nice, no GPUs visible, runs on that machine", "nice -n 10 env CUDA_VISIBLE_DEVICES=" in cmd and "srun" not in cmd)
+cmd = E.runner("tslurm")
 ok("Slurm: srun in the CPU partition, queue and wait (no -I)", cmd.count("srun -p cpu-x") == 1 and "gres" not in cmd and " -I" not in cmd)
 M.MACHINES["tslurm"]["env_job"] = "-p gpu-a --gres=gpu:1"
 ok("env_job asks for a GPU → error", env_error(E.runner, "tslurm"))
@@ -163,11 +194,11 @@ def failed(name, what, data, timeout=None):
 
 
 now = 2_000_000_000
-st = E.states("tsite", run_op=fake(dict(base=dict(ok=h, active=True), alt={})))
+st = E.states("tsite", run_op=fake(dict(base=dict(ok=h, built=h, active=True), alt={})))
 ok("states: ok, not built, a venv one is not spec-built", st == {"old": "not spec-built", "base": "ok", "alt": "not built"})
 st = E.states("tsite", run_op=fake(dict(base=dict(ok=h, failed=f"{h} {now} 3", active=True))))
 ok("a failed recheck beats a stale success for the same hash", st["base"] == "check failed" and "base" not in M.ready_envs("tsite", st))
-uh = M.spec_hash("alt", M.spec_variant("tsite", "alt"))
+uh = E.spec_hash("alt", E.spec_variant("tsite", "alt"))
 st = E.states("tsite", run_op=fake(dict(base=dict(ok="0" * 64, active=True), alt=dict(failed=uh))))
 ok("states: spec changed, check failed", st["base"] == "spec changed" and st["alt"] == "check failed")
 st = E.states("tsite", run_op=fake(dict(base=dict(building=f"{h} {now - 60}"), alt=dict(building=f"{uh} {now - 7 * 3600}"))))
@@ -177,6 +208,25 @@ for bad_building in ("digest", "digest never", "digest 1234567890123", "digest 9
     ok("an invalid or far-future build marker never looks active forever",
        bad_state["base"] == proto.ENV_STATE["stopped"], bad_building)
 ok("unreachable or the read failed → None", E.states("tsite", run_op=failed) is None)
+
+verified, variants = {}, {}
+observed = dict(envs_st={"base": dict(ok=h, built=h, active=True), "alt": dict(ok=uh, built=uh, active=True)})
+st = E.site_states("tsite", observed, verified=verified, variants=variants)
+ok("the same observation supplies the verified versions and inherited variants",
+   st == {"base": "ok", "alt": "ok"} and verified == {"base": h, "alt": uh} and variants == {"base": "cu128", "alt": "cu128"})
+for row in (None, dict(ok=h, active=True), dict(ok=h, built=h), dict(ok=h, built="0" * 64, active=True),
+            dict(ok=h, built=h, active=False), dict(ok=h, built=h, active=True, building=123)):
+    verified = {}
+    st = E.site_states("tsite", dict(envs_st={"base": row}), verified=verified)
+    ok("incomplete evidence cannot supply a placement pin", st["base"] != "ok" and not verified)
+with patch.dict(M.MACHINES["tsite"]["envs"], unavailable="spec"):
+    st = E.site_states("tsite", observed)
+    ok("a missing declared spec remains visible and prevents false all-ready output",
+       st["unavailable"] == proto.ENV_STATE["invalid"] and E.todo("tsite", st) == [("unavailable", "default")])
+for bad_remote in (dict(envs_st=["base"], now=now), dict(envs_st=observed["envs_st"], now="bad")):
+    ok("malformed remote observations cannot confirm readiness",
+       set(E.site_states("tsite", bad_remote).values()) == {proto.ENV_STATE["unobserved"]})
+M.SPECS = SAVE_SPECS
 
 # ---------- taskq site env: one hub job per machine; --wait builds here, base envs first ----------
 import envs_cli  # noqa: E402
@@ -200,10 +250,10 @@ adds = []
 rc, out = cli("env", "tsite", add=lambda *a, **k: adds.append(a) or 41)
 ok("taskq site env <machine>: starts one hub job (step env_build, key the machine) that runs --wait, prints its id and how to follow it, returns",
    rc == 0 and len(adds) == 1 and adds[0][:2] == (proto.ENV_BUILD, "tsite") and adds[0][3] == "tsite"
-   and adds[0][2].endswith("envs_cli.py env tsite --wait") and "job 41" in out and "taskq jobs" in out and "taskq site env tsite -n" in out, (adds, out))
+   and adds[0][2].endswith("envs_cli.py env key:tsite --wait") and "job 41" in out and "taskq jobs" in out and "taskq site env tsite -n" in out, (adds, out))
 adds.clear()
 rc, out = cli("env", "tsite", "alt", "base", add=lambda *a, **k: adds.append(a) or 42)
-ok("named envs go into the job's command", rc == 0 and adds[0][2].endswith("env tsite alt base --wait"), adds)
+ok("named envs go into the job's command", rc == 0 and adds[0][2].endswith("env key:tsite alt base --wait"), adds)
 
 
 def busy(*a, **k):
@@ -214,6 +264,10 @@ rc, out = cli("env", "tsite", add=busy)
 ok("a build of that machine is running: say so, exit non-zero, start nothing", rc == proto.EXIT["job_busy"] and "running already" in out, out)
 ok("--variant with more than one env, or an unknown env: refused before starting anything",
    cli("env", "tsite", "alt", "base", "--variant", "x")[0] == 2 and cli("env", "tsite", "nosuch")[0] == proto.EXIT["gone"])
+ok("manual environments without a spec cannot schedule a managed build",
+   cli("env", "tsite", "old")[0] == proto.EXIT["gone"])
+ok("an unobserved environment does not launch a default build",
+   cli("env", "tsite", "--wait", states={"base": "ok", "alt": proto.ENV_STATE["unobserved"]})[0] == 1)
 built = []
 
 
@@ -252,7 +306,6 @@ M.MACHINES.update(SAVE_M)
 SAVE_STATE = os.environ.get("TASKQ_STATE")
 os.environ["TASKQ_STATE"] = fixture.tmpdir(prefix="state.", dir=os.environ.get("TMPDIR"))
 import envlock  # noqa: E402
-import json  # noqa: E402
 import time  # noqa: E402
 locked, lock_fail = [], []
 
@@ -344,24 +397,28 @@ try:
        and M.activate("tsite", "nosuch") is None)
     tq_ = [dict(state="free", spec=dict(env=[e1, "base"])), dict(state=proto.S_DONE, spec=dict(env=e2)), dict(state="free", spec=dict(env="base"))]
     ok("ws_of: the workspace envs of tasks not done", E.ws_of(tq_) == [e1])
-    hv = M.spec_hash(e1)
+    hv = E.spec_hash(e1)
     jobs_ = [dict(id="j1", name=f"{proto.ENV_BUILD}:tsite", envs=[e1], state="running", started=time.time() + 5)]
     row = dict(ok="", failed="", building="", active=False)
     v = E.ws_view("tsite", dict(envs_st={e1: row}, now=time.time()), [e1], jobs_)
-    ok("ws_view: not built, a build job running → building", v[e1]["state"] == proto.ENV_STATE["building"], v)
-    v = E.ws_view("tsite", dict(envs_st={e1: dict(row, ok=hv, active=True)}, now=time.time()), [e1], jobs_)
-    ok("ws_view: built (.ok matches) → ok", v[e1]["state"] == proto.ENV_STATE["ok"], v)
-    save_tail = jobs.tail
-    jobs.tail = lambda d, jid, n=50: "== build\nERROR: No matching distribution found for six==99\n== exit 1\n"
-    try:
-        jf = [dict(jobs_[0], state="failed", rc=1)]
-        v = E.ws_view("tsite", dict(envs_st={e1: row}, now=time.time()), [e1], jf)
-        old = E.ws_view("tsite", dict(envs_st={e1: row}, now=time.time()), [e1], [dict(jf[0], started=0)])
-    finally:
-        jobs.tail = save_tail
-    ok("ws_view: the build job failed since the lock → failed, why = the end of its output and the log command",
-       v[e1]["state"] == proto.ENV_STATE["failed"] and "No matching distribution" in v[e1]["why"] and "taskq jobs log j1" in v[e1]["why"], v)
-    ok("ws_view: a failed job from before the lock does not count", old[e1]["state"] != proto.ENV_STATE["failed"], old)
+    ok("ws_view: not built, a build job running → building", v[e1] == proto.ENV_STATE["building"], v)
+    v = E.ws_view("tsite", dict(envs_st={e1: dict(row, ok=hv, active=True, built=hv)}, now=time.time()), [e1], jobs_)
+    ok("ws_view: built (.ok matches) → ok", v[e1] == proto.ENV_STATE["ok"], v)
+    failed_job = dict(jobs_[0], envs=[e1, e2], state="failed", rc=1, ended=time.time())
+    rows = {e1: dict(row, failed=f"{hv} 100 rc 1"), e2: dict(row, failed=f"{hv} 100 rc 1")}
+    v = E.ws_view("tsite", dict(envs_st=rows, now=time.time()), [e1, e2], [failed_job])
+    ok("batch failure is attributed only to the version carrying the failure marker",
+       v[e1] == proto.ENV_STATE["failed"] and v[e2] == proto.ENV_STATE["missing"], v)
+    builds = []
+    def schedule(*args, **kw):
+        builds.append((args, kw))
+        return 88
+    ok("a failed batch does not immediately trigger another automatic build",
+       envs_cli.submit("tsite", [e2], previous=[failed_job], add=schedule) is None and not builds)
+    expired = dict(failed_job, ended=time.time() - proto.PASS_EVERY - 1)
+    ok("automatic builds can retry after a pass and share manual job submission",
+       envs_cli.submit("tsite", [e2], previous=[expired], add=schedule) == 88
+       and builds[0][0][:2] == (proto.ENV_BUILD, "tsite") and builds[0][1] == {"envs": [e2]})
 finally:
     envlock.Locker = SAVE_LK
     if SAVE_STATE is None:
@@ -376,10 +433,6 @@ M.MACHINES.update(SAVE_M)
 import base64  # noqa: E402
 import zipfile  # noqa: E402
 import relay_remote as RM  # noqa: E402
-
-
-def sha(p):
-    return hashlib.sha256(open(p, "rb").read()).hexdigest()
 
 
 def md5(p):
@@ -408,16 +461,6 @@ def put(wh, p):
     os.makedirs(f"{wh}/{h[:2]}", exist_ok=True)
     shutil.copy(p, f"{wh}/{h[:2]}/{h}")
     return dict(fn=os.path.basename(p), size=os.path.getsize(p), sha256=h, url="file://" + p)
-
-
-def write_lock(specs, env, v, python=None, micromamba=None, conda=(), pip=(), base=None):
-    """A format-2 lock; base: the base env's name (its lock of the same variant must exist)."""
-    if base:
-        base = dict(name=base, variant=v, lock_sha256=hashlib.sha256(M.lock_bytes(f"{specs}/{base}.{v}.lock.json")).hexdigest())
-    lk = dict(format=proto.LOCK_FORMAT, name=env, variant=v, spec_sha256=sha(f"{specs}/{env}.yml"), platform={}, base=base,
-              python=python, micromamba=micromamba, conda=list(conda), pip=list(pip))
-    json.dump(lk, open(f"{specs}/{env}.{v}.lock.json", "w"))
-    return lk
 
 
 FAKE_PY = '#!/bin/bash\necho "fake python3 $* PIP_NO_INDEX=${PIP_NO_INDEX:-}"\nif [[ ${1:-} == - ]]; then cat > /dev/null; fi\n'
@@ -468,9 +511,9 @@ ok("Python env: pip offline (no index, no config, no cache), from local files on
    and 'python3 -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-build-isolation --find-links "$T/wheels" -r "$T/req.txt"' in s_
    and f"basepkg==1.0 --hash=sha256:{bpk['sha256']}" in s_ and f"wheels {bpk['sha256']} {bpk['fn']} -" in s_)
 ok("the GPUs are not visible; built as <name>-<hash> under the root; the check gets the code dir",
-   "export CUDA_VISIBLE_DEVICES=" in s_ and 'P="$ROOT/$N-${H:0:12}"' in s_ and "ROOT=/r/l/envs" in s_ and "python3 - /r/l/code/current" in s_)
+   "export CUDA_VISIBLE_DEVICES=" in s_ and f"P=/r/l/envs/pbase-{E.spec_hash('pbase')[:12]}" in s_ and "ROOT=/r/l/envs" in s_ and "python3 - /r/l/code/current" in s_)
 ok("write .built, switch the symlink and write .ok only after the check; the temp dir is removed in the trap",
-   s_.index("CHECK_EOF") < s_.index('> "$P/.built"') < s_.index("mv -T") < s_.index('.ok.tmp.$$') < s_.rindex('.ok"') and 'rm -rf "$T"' in s_)
+   s_.index("CHECK_EOF") < s_.index('mv "$T/.built" "$P/.built"') < s_.index("mv -T") < s_.index('.ok.tmp.$$') < s_.rindex('.ok"') and 'rm -rf "$T"' in s_)
 M.MACHINES["lsite"]["envs"]["pbase"] = ("spec", "cu128")
 s_ = E.build_script("lsite", "pbase", store="/r/l/pkgs")
 ok("the entry's variant picks the lock", f"basepkg==2.0 --hash=sha256:{bpk2['sha256']}" in s_ and bpk["sha256"] not in s_)
@@ -482,16 +525,21 @@ ok("a child missing the chosen base variant cannot fall back to default",
    "tiny.cu128.lock.json" in msgs["implicit"] and "uses cu128" in msgs["explicit"], msgs)
 write_lock(M.SPECS, "tiny", "cu128", pip=[wpk], base="pbase")
 s_ = E.build_script("lsite", "tiny", store="/r/l/pkgs")
-hash_gpu = E.vhash("pbase", "cu128")
+hash_gpu = E.spec_hash("pbase", "cu128")
 ok("a child with the chosen variant binds that immutable base", f"source /r/l/envs/pbase-{hash_gpu[:12]}/.activate" in s_)
 M.MACHINES["lsite"]["envs"]["tiny"] = ("spec", "default")
-h_old = E.vhash("tiny", "default")
+import check as CK  # noqa: E402
+check_report = CK.Report()
+CK.check_specs(check_report, M, {"lsite": ["tiny"]})
+ok("configuration check resolves the real child and base variants even when both locks exist",
+   len(check_report.problems) == 1 and "but lsite uses cu128" in check_report.problems[0][1], check_report.problems)
+h_old = E.spec_hash("tiny", "default")
 ok("an explicitly mismatched child is not ready even if its previous build hash matches",
    E.site_states("lsite", dict(envs_st={"tiny": dict(active=True, ok=h_old, built=h_old)}))["tiny"] != "ok")
 M.MACHINES["lsite"]["envs"]["tiny"] = "spec"
 M.MACHINES["lsite"]["envs"]["pbase"] = "spec"
 s_ = E.build_script("lsite", "tiny", store="/r/l/pkgs")
-hash_cpu = E.vhash("pbase", "default")
+hash_cpu = E.spec_hash("pbase", "default")
 ok("venv: the spec-built base is activated, then a venv on it with --system-site-packages; .activate does both",
    f"source /r/l/envs/pbase-{hash_cpu[:12]}/.activate" in s_ and hash_cpu in s_ and 'python3 -m venv --system-site-packages "$P"' in s_
    and "source '$P/bin/activate'" in s_ and "tar -x" not in s_ and f"tinypkg==0.1 --hash=sha256:{wpk['sha256']}" in s_)
@@ -549,10 +597,10 @@ os.rename(f"{LD}/specs/pbase.yml.off", f"{LD}/specs/pbase.yml")
 M.MACHINES["lsite"]["envs"] = {"pbase": "spec", "cbase": "spec", "tiny": "spec"}
 
 # states: the two forms of .failed
-hc, ht = E.vhash("cbase", "default"), E.vhash("tiny", "default")
+hc, ht = E.spec_hash("cbase", "default"), E.spec_hash("tiny", "default")
 now = 2_000_000_000
 rows = {"cbase": dict(failed=f"{hc} {now - 60} rc 1"), "tiny": dict(failed=f"{ht} {now - 60} nospace 900 100"),
-        "pbase": dict(ok=E.vhash("pbase", "default"), active=True)}
+        "pbase": dict(ok=hash_cpu, built=hash_cpu, active=True)}
 st = E.classify(rows, {"cbase": "default", "tiny": "default"}, now)
 ok("states: rc → check failed, nospace → no space", st == {"cbase": "check failed", "tiny": "no space"})
 ok("site states: classify every needed env", E.site_states("lsite", dict(envs_st=rows, now=now))
@@ -584,7 +632,7 @@ SAVE_UR = RM.unreachable
 RM.unreachable = lambda name: None
 rel = f"{wpk['sha256'][:2]}/{wpk['sha256']}"
 PK = f"/r/l/{proto.ROOT['pkgs']}"
-with patch.object(M, "read_lock", wraps=M.read_lock) as reads:
+with patch.object(E, "read_lock", wraps=E.read_lock) as reads:
     rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
     ok("a build reads each lock once for the reservation, packages and generated script",
        [call.args[0] for call in reads.call_args_list] == [M.lock_path("tiny"), M.lock_path("pbase")], reads.call_args_list)
@@ -656,7 +704,7 @@ for x, data in ((mme, None), (cpk, b"other bytes")):
     else:
         open(f"{BADS}/{r_}", "wb").write(data)
 fl_ = f"{LD}/pkroot/{proto.ROOT['envs_ok']}/cbase"
-P_ = f"{LD}/pkroot/envs/cbase-{E.vhash('cbase', 'default')[:12]}"
+P_ = f"{LD}/pkroot/envs/cbase-{E.spec_hash('cbase', 'default')[:12]}"
 for store, bad in ((WH, False), (BADS, True)):
     r = subprocess.run(["bash"], input=E.build_script("lpk", "cbase", store=store), capture_output=True, text=True)
     msg = f"package {cpk['fn']} does not match its sha256"
@@ -672,9 +720,9 @@ okp = f"{LD}/pkroot/{proto.ROOT['envs_ok']}/pbase{proto.ENV_MARK['ok']}"
 ok("build script, Python env: unpacked, pip called offline with the lock's wheels by hash, check run, .ok written",
    r.returncode == 0 and "fake python3 -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes" in r.stdout
    and "PIP_NO_INDEX=1" in r.stdout and "fake python3 - " in r.stdout and os.path.isfile(okp)
-   and open(okp).read().strip() == E.vhash("pbase", "default"), r.stdout + r.stderr)
+   and open(okp).read().strip() == E.spec_hash("pbase", "default"), r.stdout + r.stderr)
 r = subprocess.run(["bash", "-c", M.activate("lpk", "pbase") + "\ncommand -v python3; command -v python"], capture_output=True, text=True)
-pp = f"{LD}/pkroot/envs/pbase-{E.vhash('pbase', 'default')[:12]}/bin"
+pp = f"{LD}/pkroot/envs/pbase-{E.spec_hash('pbase', 'default')[:12]}/bin"
 ok("Python env: after activation python3 and python are the env's", r.returncode == 0 and r.stdout.split() == [f"{pp}/python3", f"{pp}/python"],
    r.stdout + r.stderr)
 del M.MACHINES["lpk"]
@@ -713,6 +761,32 @@ with tempfile.TemporaryDirectory(prefix="env-machine-gate-") as gate_root:
        and os.path.exists(mark_path))
     ok("no reservation from a peer that cannot confirm ownership",
        SO.op_env_mark(dict(args, owner=None)).get("owner_required") is True)
+
+with tempfile.TemporaryDirectory(prefix="env-read-") as root:
+    sd = os.path.join(root, proto.ROOT["envs_ok"])
+    er = os.path.join(root, "envs")
+    digest = "c" * 64
+    prefix = proto.env_prefix(er, "tiny", digest)
+    os.makedirs(sd)
+    os.makedirs(prefix)
+    fixture.write(f"{sd}/tiny.ok", digest + "\n")
+    fixture.write(f"{prefix}/.built", digest + "\n")
+    fixture.write(f"{prefix}/.activate", "true\n")
+    os.symlink("stale-alias", f"{er}/tiny")
+    with open(f"{sd}/bad.ok", "wb") as f:
+        f.write(b"\xff")
+    rows = SO.env_states(root, dict(env_root=er, envs=["tiny", "bad", "empty"]))
+    ok("check the pinned prefix, isolated from stale aliases and unreadable peer records",
+       rows["bad"] is None and M.marker_state(rows["bad"], digest, now) == proto.ENV_STATE["unobserved"]
+       and M.marker_state(rows["empty"], digest, now) == proto.ENV_STATE["missing"]
+       and M.marker_state(rows["tiny"], digest, now) == proto.ENV_STATE["ok"])
+    request = dict(env_root=er, sd=sd, env="tiny", hash=digest, need=10**20, mode="reserve", owner=owner_a)
+    reuse = SO.op_env_mark(request)
+    ok("a complete original prefix rechecks with no package reservation", reuse["reuse"] and reuse["ok"] and reuse["need"] == 0)
+    SO.op_env_mark(dict(request, mode="clear"))
+    fixture.write(f"{prefix}/.built", digest[:12] + "d" * 52 + "\n")
+    incomplete = SO.op_env_mark(request)
+    ok("a matching prefix name cannot substitute for the full version", not incomplete["reuse"] and not incomplete["ok"])
 
 ops_run = []
 
@@ -784,7 +858,7 @@ ok("a local executor takes the executor path: env_mark here, then push on the hu
 ok("local executor: once built, the packages it used are gone from this machine's pkgs, the wheelhouse keeps them",
    not os.path.exists(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}") and os.path.isfile(f"{WH}/{rel}"))
 okf = f"{LD}/root/state/envs/tiny.ok"
-ok("offline build on this machine: .ok holds the hash, state ok, no temp dir left", os.path.isfile(okf) and open(okf).read().strip() == E.vhash("tiny", "default")
+ok("offline build on this machine: .ok holds the hash, state ok, no temp dir left", os.path.isfile(okf) and open(okf).read().strip() == E.spec_hash("tiny", "default")
    and E.states("toff")["tiny"] == "ok" and not glob.glob(f"{LD}/root/envs/.tmp-*"))
 r = subprocess.run(["bash", "-c", M.activate("toff", "tiny") + "\npython -c 'import tinypkg; print(tinypkg.__file__)'"],
                    capture_output=True, text=True)
@@ -796,11 +870,21 @@ pinned = subprocess.run(["bash", "-c", M.activate("toff", "tiny") + "\ncommand -
 ok("switching the base alias leaves an already-built child bound to its original base",
    pinned.returncode == 0 and pinned.stdout.strip() == f"{base_prefix}/bin/taskq-fixture-base", pinned)
 child_built = f"{LD}/root/envs/tiny/.built"
-child_hash = E.vhash("tiny", "default")
+child_hash = E.spec_hash("tiny", "default")
 fixture.write(child_built, "0" * 64 + "\n")
 ok("matching state .ok but different active .built cannot mark the child ready", E.states("toff")["tiny"] != "ok")
+rc, out = E.build("toff", "tiny")
+ok("a conflicting version directory cannot be overwritten",
+   rc != 0 and "refusing to overwrite" in out and open(child_built).read().strip() == "0" * 64, out)
 fixture.write(child_built, child_hash + "\n")
-pins = M.environment_pins("toff", ["tiny"])
+ops_run.clear()
+tracked = (child_built, f"{LD}/root/envs/tiny/.activate")
+before = [os.stat(path).st_mtime_ns for path in tracked]
+with patch.object(E, "lock_files", side_effect=AssertionError("recheck requested packages")):
+    rc, out = E.build("toff", "tiny")
+ok("rechecking a published version neither requests packages nor rewrites the environment",
+   rc == 0 and ops_run == [("toff", "env_mark")] * 2 and [os.stat(path).st_mtime_ns for path in tracked] == before, (ops_run, out))
+pins = {"tiny": E.resolve("toff", "tiny")[1]}
 activation = M.pinned_activation("toff", "tiny", pins)
 ok("a newly staged managed environment pins its full immutable prefix and avoids the active alias",
    pins == {"tiny": child_hash} and f"tiny-{child_hash[:12]}/.activate" in activation)
@@ -816,15 +900,22 @@ ok("the original digest becomes launchable after rollback without re-resolving i
    M.pinned_activation("toff", "tiny", pins) == activation)
 SAVE_CHECK = open(f"{LD}/specs/tiny.check.py").read()
 open(f"{LD}/specs/tiny.check.py", "w").write("raise SystemExit(3)\n")
-assert open(okf).read().strip() == E.vhash("tiny", "default")
+assert open(okf).read().strip() == E.spec_hash("tiny", "default")
 write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
 rc, out = E.build("toff", "tiny")
 fl = open(f"{LD}/root/state/envs/tiny{proto.ENV_MARK['failed']}").read() if os.path.isfile(f"{LD}/root/state/envs/tiny.failed") else ""
 ok("failed check on this machine: .failed is one line in proto.ENV_FAILED_FMT (hash, time, rc), .building removed, state check failed, "
    "the old env stays in use", rc == 3 and len(fl.split()) > 1 and fl.split()[1].isdigit()
-   and fl == proto.ENV_FAILED_FMT % (E.vhash("tiny", "default"), int(fl.split()[1]), 3) + "\n"
+   and fl == proto.ENV_FAILED_FMT % (E.spec_hash("tiny", "default"), int(fl.split()[1]), 3) + "\n"
    and not os.path.exists(okf) and not os.path.exists(f"{LD}/root/state/envs/tiny.building")
    and E.states("toff")["tiny"] == proto.ENV_STATE["failed"] and os.path.isfile(f"{LD}/root/envs/tiny/.activate"), (rc, fl, out))
+ok("failed recheck preserves the published environment",
+   [os.stat(path).st_mtime_ns for path in tracked] == before)
+open(f"{LD}/specs/tiny.yml", "a").write("# second version\n")
+write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
+rc, out = E.build("toff", "tiny")
+ok("a failed fresh install leaves the active alias on the previous version",
+   rc == 3 and open(child_built).read().strip() == child_hash, out)
 ok("failed build: the packages stay in this machine's pkgs, hard links of the wheelhouse's (same machine)",
    os.path.samefile(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}", f"{WH}/{rel}"))
 open(f"{LD}/specs/tiny.check.py", "w").write(SAVE_CHECK)
@@ -844,6 +935,8 @@ with patch.dict(os.environ, PYTHONPATH=host, PIP_TARGET=f"{host}/target", PIP_US
        and not os.path.exists(f"{host}/target") and E.states("toff")["tiny"] == "ok", (rc, out))
     # The succeeding build cleans used packages. Admit a new source cache, independent of the wheelhouse bytes.
     os.makedirs(os.path.dirname(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}"), exist_ok=True)
+open(f"{LD}/specs/tiny.yml", "a").write("# third version\n")
+write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
 # A cache entry with valid size and modification time but different content must not be reused forever.
 cached = f"{LD}/root/{proto.ROOT['pkgs']}/{rel}"
 source = f"{WH}/{rel}"
@@ -861,6 +954,8 @@ ok("a rejected executor cache entry with unchanged metadata is discarded but its
 rc, out = E.build("toff", "tiny")
 ok("the next ordinary build retransfers the discarded package and succeeds", rc == 0
    and E.states("toff")["tiny"] == "ok", (rc, out))
+open(f"{LD}/specs/tiny.yml", "a").write("# fourth version\n")
+write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
 # Replacing just the cleanup command leaves the complete generated build and publish path in use.
 script = E.build_script("toff", "tiny", store=WH, drop=True)
 script = script.replace('xargs -r -d', 'false -r -d')
@@ -878,7 +973,7 @@ rc, out = E.build("toff", "tiny")
 st = E.states("toff")["tiny"]
 ok("package hash mismatch → the build stops at that package's sha256 check, nothing built or installed, the old env stays in use",
    rc == 1 and f"package {wpk['fn']} does not match its sha256" in out and st == proto.ENV_STATE["failed"]
-   and not glob.glob(f"{LD}/root/envs/tiny-{E.vhash('tiny', 'default')[:12]}") and os.path.isfile(f"{LD}/root/envs/tiny/.activate"), (rc, st, out))
+   and not glob.glob(f"{LD}/root/envs/tiny-{E.spec_hash('tiny', 'default')[:12]}") and os.path.isfile(f"{LD}/root/envs/tiny/.activate"), (rc, st, out))
 ok("a damaged source wheelhouse entry is not removed by the executor's verification",
    os.path.isfile(f"{WH}/00/{hb}") and not os.path.exists(f"{LD}/root/{proto.ROOT['pkgs']}/00/{hb}"))
 restore(PX)

@@ -122,7 +122,7 @@ def index(now):
     return cut(P.API_INDEX, dict(version=P.API_VERSION, documents=docs))
 
 
-def machine_info(name, snapshot):
+def machine_info(name, snapshot, stale):
     import cfg
     M = cfg.mtab()
     env = (M.machine(name).get("envs") or {})
@@ -131,10 +131,15 @@ def machine_info(name, snapshot):
     states = states if isinstance(states, dict) else {}
     environments = []
     for k in sorted(env.keys() | states.keys()):
-        external = k in env and not M.is_spec(env[k])
-        state = P.ENV_STATE["not_spec"] if external else states.get(k)
-        variant = env[k][1] if not external and isinstance(env.get(k), (list, tuple)) and len(env[k]) > 1 else None
-        environments.append(dict(name=k, state=state, variant=variant))
+        observation = states[k] if isinstance(states.get(k), dict) else {}
+        variant = observation.get("variant")
+        if k in env and not M.is_spec(env[k]):
+            state, variant = P.ENV_STATE["not_spec"], None
+        elif stale or not isinstance(variant, str) or observation.get("state") not in P.ENV_STATE.values():
+            state = P.ENV_STATE["unobserved"]
+        else:
+            state = observation["state"]
+        environments.append(dict(name=k, state=state, variant=variant if isinstance(variant, str) else None))
     workers = [{k: w.get(k) for k in ("id", "kind", "slots", "cpus", "gpu")} for w in M.workers(name)]
     return dict(workers=workers, environments=environments, worker_jobs=snapshot.get("worker_jobs"), bundle=snapshot.get("bundle"))
 
@@ -146,7 +151,7 @@ def summary(now, d=None, built=None):
     o = built if built is not None else SU.build(d, now)
     row = rower(d)
     machines = [cut(P.API_MACHINE, dict(
-        m, **machine_info(m["name"], d["relay"].get(m["name"]) or {}), read=epoch(m["read"]), count=count(m["count"]),
+        m, **machine_info(m["name"], d["relay"].get(m["name"]) or {}, m["stale"]), read=epoch(m["read"]), count=count(m["count"]),
         jobs=dict(running=m["jobs"][0], queued=m["jobs"][1]) if m["jobs"] is not None else None,
         held=[cut(P.API_HELD, dict(h, since=epoch(h["since"]))) for h in m["held"]],
         running=[row(t) for t in sorted(m["running"], key=lambda t: t["key"])])) for m in o["machines"]]

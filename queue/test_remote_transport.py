@@ -24,7 +24,7 @@ def main():
     fixture.passed("mixed diagnostic bytes cannot discard a valid escaped UTF-8 reply or its exit status")
     for malformed in (P.JSON_MARK + '{"msg":"�"}', frame + frame, "ordinary output"):
         with (patch.object(R, "code_dir", return_value="/fixture"), patch.object(R, "prefix", return_value=""),
-              patch.object(R, "site_argv", return_value=[]), patch.object(R, "conf", return_value=dict(label="fixture")),
+              patch.object(R, "site_argv", return_value=[]),
               patch.object(C, "run", return_value=(0, malformed, ""))):
             try:
                 R.op("fixture", "status")

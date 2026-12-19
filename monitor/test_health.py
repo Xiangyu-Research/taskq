@@ -98,6 +98,10 @@ INF = "infer/D103_alpha_one/x/frag_2"
 
 ok("hub queue unreadable -> reported", "taskq:hub" in H.check(snap(taskq={"hub": None})))
 ok("hub queue off (queue switch) -> reported after 60 minutes", H.check(snap(taskq={"hub": dict(enabled=False, tasks=[])})).get("tqoff:hub", {}).get("after") == 60)
+with patch.object(SW, "queue_off", side_effect=OSError("controls unavailable")):
+    report = H.check(snap(taskq={"hub": dict(enabled=False, tasks=[])}))
+    ok("unreadable Hub switches preserve the pass and report an unknown queue",
+       "tqoff:hub" not in report and "controls unavailable" in report["taskq:hub"]["msg"])
 bq = [dict(key=INF, state="blocked", note="waiting for x, failed 2 times"), dict(key=MET2, state="claimed", assigned=PH)]
 P = H.check(snap(taskq={"hub": dict(enabled=True, paused=False, tasks=bq)}))
 ok("blocked tasks in the hub queue are not reported by a pass (relay reports tqblocked when all executors skipped it)", f"tqblocked:{INF}" not in P)

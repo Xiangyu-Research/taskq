@@ -17,6 +17,7 @@ from proto import UNCLAIMED  # noqa: E402
 cfg.use_config()
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(CORE, "sites"))
+import envs as EV  # noqa: E402
 import mtab as M  # noqa: E402
 import spec as S  # noqa: E402
 from spec import kind_of  # noqa: E402
@@ -93,9 +94,9 @@ def environment(name, sp, available):
         return ws, f"env {', '.join(sorted(miss - ws))} not ready"
     have = (M.MACHINES.get(name) or {}).get("envs") or {}
     for e in sorted(ws):
-        base = M.spec_base(e)
-        if base and base not in have:
-            return ws, f"env {e} builds on {base}, which is not among its envs"
+        base = EV.base_of(e)
+        if base and not M.is_spec(have.get(base)):
+            return ws, f"env {e} needs a managed base {base}"
     return ws, ""
 
 
@@ -172,7 +173,7 @@ class Site:
     to make room for a more important task; busy: this executor holds tasks of its own (queued, running or not yet fetched),
     whose space comes back when they finish, so too little space is a wait ("disk"), not "noroom" (waiting will not help);
     drained {worker name: why}: workers drained there, which take no task;
-    ws {env: dict(state, why)}: envs made from workspace env files there (envs.ws_view), which any
+    ws {env: state}: envs made from workspace env files there (envs.ws_view), which any
     executor may take: one not ready is built there (builds) before a task needing it is sent, unless its build failed."""
 
     def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, block=None, idle=None, busy=False, drained=None,
@@ -189,11 +190,14 @@ class Site:
         """Envs made from workspace env files that are not ready here → Why: a failed build (envfail), else building or to be
         built (envbuild, recorded in builds)."""
         ES = proto.ENV_STATE
-        st = {e: self.ws.get(e) or {} for e in sorted(ws)}
-        bad = {e: d.get("why") or d.get("state") for e, d in st.items() if d.get("state") in (ES["failed"], ES["nospace"])}
+        st = {e: self.ws.get(e, ES["unobserved"]) for e in sorted(ws)}
+        unavailable = [f"env {e}: {v}" for e, v in st.items() if v in (ES["invalid"], ES["unobserved"])]
+        if unavailable:
+            return Why("env", "; ".join(unavailable))
+        bad = [f"env {e} failed to build here: {v}" for e, v in st.items() if v in (ES["failed"], ES["nospace"])]
         if bad:
-            return Why("envfail", "; ".join(f"env {e} failed to build here: {w}" for e, w in bad.items()))
-        todo = {e for e, d in st.items() if d.get("state") != ES["building"]}
+            return Why("envfail", "; ".join(bad))
+        todo = {e for e, v in st.items() if v != ES["building"]}
         self.builds |= todo
         return Why("envbuild", f"env {', '.join(st)} " + ("not built here yet, building it" if todo else "being built here") + " (taskq jobs)")
 
