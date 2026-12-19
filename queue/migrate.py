@@ -283,7 +283,7 @@ def read_root(name):
     import remote as R
     r = R.q(RM.root(name))
     f = f"{r}/{proto.ROOT['format']}"
-    rc, out, err = RM.rsh(name, f"if [ -e {f} ]; then cat {f}; elif [ -d {r}/{proto.ROOT['queue']} ] || [ -d {r}/{proto.ROOT['code']} ]; "
+    rc, out, err = C.run_on(name, f"if [ -e {f} ]; then cat {f}; elif [ -d {r}/{proto.ROOT['queue']} ] || [ -d {r}/{proto.ROOT['code']} ]; "
                                 "then echo 0; else echo -; fi", timeout=60)
     s = out.strip()
     if rc:

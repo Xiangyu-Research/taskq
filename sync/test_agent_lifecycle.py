@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """A caller, mailbox and agent command using local fake transports. No service required."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
@@ -50,6 +51,61 @@ def lifecycle(tmp):
     fixture.passed("stdin read failure cancels the request without publishing a false EOF")
 
 
+def mailbox_races(tmp):
+    name, box = "test-box", B.Box(tmp)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        keys = list(pool.map(lambda _: B.make_key(tmp, name), range(20)))
+        assert len(set(keys)) == 1 and keys[0] == B.read_key(tmp, name)
+        key = B.mailbox(tmp, name, "key")
+        assert os.stat(key).st_mode & 0o077 == 0
+        call = B.Call(tmp, name, "true")
+        B.touch(call.run_ + ".json")
+        B.touch(call.run_ + ".alive")
+        assert set(pool.map(lambda _: box.result(name, call.id, "out", b"first"), range(20))) == {200}
+    assert box.result(name, call.id, "out", b"other") == 409
+    assert box.result(name, call.id, "out", b"gap", 6) == 409
+    assert box.result(name, call.id, "out", b"!", 5) == 200
+    assert box.result(name, call.id, "rc", b"1") == box.result(name, call.id, "rc", b"1") == 200
+    assert box.result(name, call.id, "rc", b"0") == box.result(name, call.id, "err", b"late") == 409
+    with open(call.run_ + ".out", "rb") as f:
+        assert f.read() == b"first!"
+    fixture.passed("concurrent output retries append once, only matching bytes succeed and completion is immutable")
+
+    os.mkdir(os.path.join(B.mailbox(tmp), "bad name"))
+    os.symlink(tmp, B.mailbox(tmp, "linked"))
+    assert "linked" not in B.mailboxes(tmp) and box.prune()
+    B.write_atomic(key, b"broken")
+    try:
+        B.make_key(tmp, name)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("a damaged secret cannot silently rotate")
+    with open(key, "rb") as f:
+        assert f.read() == b"broken"
+    with patch.object(B, "tunnel") as tunnel:
+        tunnel.return_value.srv_dir.return_value = tmp
+        rows = B.observations([name, "local-test"], now=time.time())
+        tunnel.return_value.srv_dir.assert_called_once_with(create=False)
+        assert rows[name]["error"] and not rows["local-test"]["error"] and rows["local-test"]["installed"]
+    fixture.passed("one private key wins first installation and an invalid mailbox cannot disrupt others or rotate keys")
+
+
+def staging(tmp):
+    with patch.dict(os.environ, {"TASKQ_AGENT_HOME": tmp}):
+        with patch.object(A, "process_start", return_value=None):
+            assert A.main(["selftest"]) != 0
+        with A.stage(A.path("code"), B.code_bytes()) as tmp_code:
+            assert os.path.exists(tmp_code)
+            try:
+                with A.stage(A.path("code"), B.code_bytes()):
+                    raise AssertionError("a second writer obtained the installation lock")
+            except BlockingIOError:
+                pass
+        assert not os.path.exists(tmp_code)
+        fixture.passed("candidate startup is checked offline and simultaneous installation and update cannot replace each other")
+
+
 def transfer():
     http = Mock()
     owner = SimpleNamespace(m="test", key="local", http=http, forget=Mock())
@@ -59,11 +115,11 @@ def transfer():
     c.p = Mock()
     c.p.poll.return_value = None
     c.p.stdin.fileno.return_value = 123
-    c.kill = Mock()
-    c.feed()
+    with patch.object(A.os, "killpg", side_effect=ProcessLookupError):
+        c.feed()
     c.p.wait.return_value = 0
     c.finish([])
-    assert c.kill.called and c.input_failed and http.call.call_args.args[1].endswith("rc=255")
+    assert "incomplete stdin" in c.reason and http.call.call_args.args[1].endswith("rc=255")
     fixture.passed("a broken transport cannot turn a truncated stdin into a successful command")
 
     requests, sent = [], bytearray()
@@ -81,10 +137,12 @@ def transfer():
         return min(2, len(data))
 
     http.call.side_effect = get
-    c.input_failed = False
+    c = A.Command(owner, dict(id=c.id, cmd=c.cmd))
+    c.p = Mock()
+    c.p.poll.return_value = None
     with patch.object(A.os, "write", side_effect=write), patch.object(A.time, "sleep"):
         c.feed()
-    assert requests[1] == requests[2] and sent == b"startend" and not c.input_failed
+    assert requests[1] == requests[2] and sent == b"startend" and not c.reason
     fixture.passed("transient errors resume from the same offset and short writes preserve all bytes")
 
 
@@ -114,6 +172,12 @@ def cooperative_drain(tmp):
         with patch.object(A.threading, "Thread"), patch.object(A.time, "sleep", side_effect=lambda _: agent.running.clear()):
             agent.loop()
         assert not agent.http.call.called and not agent.running
+        cid, ts = "1" * 24, str(int(time.time()))
+        command = dict(id=cid, ts=ts, cmd="true", sig=A.sign(agent.key, "cmd", m, cid, ts, "true"))
+        with patch.object(A.Command, "confirmed") as confirm, patch.object(A.Command, "start") as start:
+            agent.accept(command)
+            assert not confirm.called and not start.called and not agent.running
+            agent.http.call.assert_called_once_with("POST", "/done/%s?rc=255" % cid, timeout=4)
         agent.instance = dict(instance, id="next-instance")
         assert not agent.stop_requested()
         fixture.passed("a verified stop drains foreground work without polling new work or affecting the next instance")
@@ -202,7 +266,7 @@ def machine_ids():
 def initialized_install(tmp):
     name, instance, blob = "fixture", "a" * 32, b"fixture code"
     sha = A.sha256(blob)
-    machine = SimpleNamespace(MACHINES={name: {}}, whoami=lambda: "hub",
+    machine = SimpleNamespace(MACHINES={name: {}}, whoami=lambda: "hub", store=lambda: "hub",
                               machine=lambda _: dict(transfer=["https://localhost.test"]))
     seen = Mock(side_effect=[dict(instance="b" * 32, sha=sha), dict(instance=instance, sha="different"),
                              dict(instance=instance, sha=sha)])
@@ -231,13 +295,13 @@ def bounded_output():
     f = Mock()
     c.p = Mock()
     c.p.wait.return_value = 0
-    c.kill = Mock()
     with patch.object(A.os, "read", return_value=b"x"), patch.object(A.select, "select", side_effect=[([6], [], []), ([], [], [])]):
         c.drain(f, "out")
     c.finish([])
-    assert f.close.called and c.kill.called and c.output_failed and owner.forget.called
+    assert f.close.called and "incomplete output" in c.reason and owner.forget.called
     assert http.call.call_args.args[1].endswith("rc=255")
     fixture.passed("a definitive output gap reports incomplete output rather than success")
+    c = A.Command(owner, dict(id=c.id, cmd=c.cmd))
     http.call.side_effect = [(503, {}, b"")]
     with patch.object(A.time, "monotonic", side_effect=[0, 0, A.OUTPUT_IDLE, A.OUTPUT_IDLE]), patch.object(c.interrupted, "wait",
                                                                                                     return_value=False):
@@ -310,6 +374,8 @@ def recover_control_channel(tmp):
 
 with tempfile.TemporaryDirectory() as tmp:
     lifecycle(tmp)
+    mailbox_races(tmp)
+    staging(tmp)
     recover_control_channel(tmp)
     cooperative_drain(tmp)
     drain_entrypoint(tmp)

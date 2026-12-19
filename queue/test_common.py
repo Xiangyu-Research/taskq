@@ -6,6 +6,7 @@
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 from testdata import fixture  # noqa: E402
 T = fixture.tmpdir()
@@ -17,17 +18,15 @@ ok = fixture.ok
 
 
 # commands on another machine are time-limited there too: after this side times out, no stuck process is left there
-_sp = __import__("subprocess")
-_run = _sp.run
-seen = []
-_sp.run = lambda cmd, **kw: (seen.append((cmd, kw.get("timeout"))), _run(["true"]))[1]
-try:
-    C.run("cat ~/x | wc -l", "fake-slurm-login", timeout=120)
-finally:
-    _sp.run = _run
-cmd, to = seen[0]
-ok("run: with host -> wrapped in timeout -k there, 15 seconds earlier, command passed to bash -c unchanged", cmd[-1] == "timeout -k 10 105 bash -c 'cat ~/x | wc -l'"
-   and cmd[-2] == "fake-slurm-login" and to == 120)
+with patch.object(C, "_cfg") as config:
+    machines = config.return_value.mtab.return_value
+    machines.via.return_value = ("ssh", "fake-slurm-login")
+    machines.machine.return_value = {"ssh_master": True}
+    cmd = C.argv_on("fake", "cat ~/x | wc -l", 120)
+    ok("run_on: limit remote shell lifetime and forbid reconnect when a master is required",
+       cmd[-2:] == ["fake-slurm-login", "timeout -k 10 105 bash -c 'cat ~/x | wc -l'"] and "ProxyCommand=false" in cmd)
+    machines.machine.return_value = {}
+    ok("run_on: direct ssh remains available on ordinary machines", "ProxyCommand=false" not in C.argv_on("fake", "true"))
 ok("run: local commands are not wrapped", C.run("echo hi")[1] == "hi\n")
 
 # private_dir: node-local dirs with predictable names (shared temp dirs) are used only when they are this account's real dirs

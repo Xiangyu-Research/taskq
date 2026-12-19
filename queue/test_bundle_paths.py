@@ -32,26 +32,26 @@ def child():
     remote = {}
 
     got = []
-    keep = RM.site_argv, RM.C.run
-    RM.site_argv = lambda name, cmd, timeout=300: got.append(cmd) or ["true"]
+    keep = RM.C.argv_on, RM.C.run
+    RM.C.argv_on = lambda name, cmd, timeout=300: got.append(cmd) or ["true"]
     RM.C.run = lambda *a, **kw: (0, proto.JSON_MARK + "1", "")
     try:
         assert RM.op("site-slurm", "states") == 1
         RM.store_op("done", dict(items={}))
         assert RM.edit("site-res", "stop", "k", added=1).status == "unknown"
     finally:
-        RM.site_argv, RM.C.run = keep
+        RM.C.argv_on, RM.C.run = keep
     remote["site_ops"], remote["store site_ops"], remote["queue edit"] = got
     assert got[-1].endswith("site_ops.py queue")
     assert all(f"{BC}/queue/site_ops.py" in c and f"/{proto.ROOT['current']} &&" in c for c in got), got
 
     got = []
-    keep = RM.rsh
-    RM.rsh = lambda name, cmd, **kw: got.append(cmd) or (0, "123\n", "")
+    keep = RM.C.run_on
+    RM.C.run_on = lambda name, cmd, **kw: got.append(cmd) or (0, "123\n", "")
     try:
         relay.submit("site-slurm", [("normal", "1:00:00", 1, "gpu")])
     finally:
-        RM.rsh = keep
+        RM.C.run_on = keep
     remote["submit GPU job"], = got
     cur = f'"$R"/{proto.ROOT["current"]}'
     assert f"{cur}/{BC}/queue/worker.sbatch {cur}/{BC}/queue/worker_start.sh" in got[0], got

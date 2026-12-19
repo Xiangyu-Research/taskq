@@ -65,6 +65,7 @@ if [[ $1 == -l ]]; then if [[ -f $f ]]; then cat "$f"; else echo "no crontab for
 # fake ssh: record the args, run the command here (swapping the bundle's core for this checkout)
 FAKE_SSH = """#!/bin/bash
 printf "%s\\n" "$@" > "$HOME/ssh.argv"
+while [[ $1 == -o ]]; do shift 2; done
 exec bash -c "${2//$SETUP_CODE/$SETUP_CORE}"
 """
 # fake relay.py bundle (TASKQ_TEST_SETUP_BUNDLE): record the machine; fail or report unchanged on cue
@@ -201,8 +202,9 @@ def setup():
     r, cron = run("hub", "site-res")
     assert r.returncode == 0, r.stdout + r.stderr
     a = open(os.path.join(home, "ssh.argv")).read().splitlines()
-    assert a[0] == "fake-res-host" and "TASKQ_MACHINE='site-res'" in a[1] and "SETUP_GPU_LOG='1'" in a[1] \
-        and f"{M.code('site-res')}/{QR}/setup.sh" in a[1], a
+    command = shlex.split(a[-1])[-1]
+    assert a[-2] == "fake-res-host" and a[-1].startswith("timeout -k ") and "TASKQ_MACHINE='site-res'" in command and "SETUP_GPU_LOG='1'" in command \
+        and f"{M.code('site-res')}/{QR}/setup.sh" in command, a
     assert [x[0] for x in clock("site-res")] == ["@reboot"], clock("site-res")
     bundled = open(os.path.join(home, "bundle.argv")).read().split()
     assert bundled == ["site-res"] and "site-res switched to code b2" in r.stdout, (bundled, r.stdout)

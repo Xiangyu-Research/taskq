@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue", "testdata"))
@@ -49,12 +49,8 @@ os.makedirs(HOME)
 FAKE = os.path.join(T, "fake_ssh")
 with open(FAKE, "w") as f:
     f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nshift\n[ -n "$TUNNEL_TEST_SSH_SLEEP" ] && sleep "$TUNNEL_TEST_SSH_SLEEP"\n'
-            'if [[ -e "$HOME/no_receipt" && "$*" == *results.v2.jsonl* ]]; then echo ===; exit; fi\ncd "$HOME" && exec bash -c "$*"\n')
+            'if [[ -e "$HOME/no_receipt" && "$*" == *results.jsonl* ]]; then echo ===; exit; fi\ncd "$HOME" && exec bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
-os.makedirs(os.path.join(T, "bin"))
-with open(os.path.join(T, "bin", "curl"), "w") as f:
-    f.write(f'#!/bin/bash\nexec {shutil.which("curl")} --retry-delay 1 "$@"\n')
-os.chmod(os.path.join(T, "bin", "curl"), 0o755)
 HOST, HOST2 = "plainhost", "plainhost2"  # machines with no root (like a backup machine; sitecustomize adds them to the machine table in child processes)
 with open(os.path.join(T, "sitecustomize.py"), "w") as f:
     f.write(f"import sys\nsys.path.insert(0, {fixture.CONFIG!r})\nimport machines\n"
@@ -63,7 +59,7 @@ with open(os.path.join(T, "sitecustomize.py"), "w") as f:
 PORT = fixture.free_port(26000, 29000)  # not from bind(0): see fixture.free_port
 ENV = dict(os.environ, HOME=HOME, TASKQ_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}",
            TUNNEL_BIND=f"127.0.0.1:{PORT}", TUNNEL_POLL="0.1", TUNNEL_CHUNK=str(1 << 20),
-           TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_TEST_REQUIRE_UA="1", TUNNEL_IDLE="1.5", TUNNEL_RETRY="0.2", PATH=os.path.join(T, "bin") + ":" + os.environ["PATH"], PYTHONPATH=T)
+           TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_TEST_REQUIRE_UA="1", TUNNEL_IDLE="1.5", TUNNEL_RETRY="0.2", PYTHONPATH=T)
 
 
 ok = fixture.ok
@@ -135,10 +131,10 @@ ok("push again: existing files skipped, still all match", r.returncode == 0 and 
 os.symlink("top.pth", os.path.join(src, "alias"))
 os.link(os.path.join(src, "top.pth"), os.path.join(src, "second"))
 rc = subprocess.run([sys.executable, "-c", "import tunnel,sys; assert not tunnel.push(sys.argv[1],sys.argv[2],sys.argv[3],"
-                     "['top.pth','alias','second'], inputs=True)", HOST, src, "st/aliases"], cwd=HERE, env=ENV, capture_output=True, text=True)
+                     "['top.pth','alias','second'], link=False)", HOST, src, "st/aliases"], cwd=HERE, env=ENV, capture_output=True, text=True)
 al = Path(HOME, "st/aliases")
-ok("two aliases of a task input cross the tunnel once, retaining three independent names",
-   rc.returncode == 0 and "transfer of 1 files" in rc.stdout and same(src, al, ["top.pth","alias","second"])
+ok("writable task input aliases arrive as three independent files",
+   rc.returncode == 0 and "transfer of 3 files" in rc.stdout and same(src, al, ["top.pth","alias","second"])
    and len({p.stat().st_ino for p in al.iterdir()}) == 3, rc.stdout + rc.stderr)
 os.unlink(os.path.join(src, "alias"))
 os.unlink(os.path.join(src, "second"))
@@ -232,13 +228,24 @@ os.environ.update({k: ENV[k] for k in ("TUNNEL_URL", "TUNNEL_BIND", "TUNNEL_LOCK
 import tunnel  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import proto  # noqa: E402
+for background, attempts in [(False, 5), (True, 1)]:
+    request_spy = Mock(side_effect=ConnectionResetError)
+    with patch.object(time, "sleep") as sleep:
+        try:
+            tunnel.retry(dict(background=background), request_spy)
+        except ConnectionResetError:
+            pass
+        else:
+            raise AssertionError("persistent transfer failure went unreported")
+        assert request_spy.call_count == attempts and sleep.call_count == attempts - 1
 _p = os.path.join(T, "res_probe")
 open(_p, "w").write("abc")
 os.utime(_p, ns=(1700000000000000000, 1700000000000000000))
-ok("same size, mtime equal to the whole second (a scratch filesystem keeps whole seconds) → already there; another second → "
-   "not; the tunnel's copy of the resolution is proto's",
-   tunnel.MTIME_RES == proto.MTIME_RES and tunnel.same(_p, 3, 1700000000123456789) and not tunnel.same(_p, 3, 1700000001000000000))
-sv = tunnel.Session({"a/x.bin": (5,)}, dst=os.path.join(T, "srv"))
+with tunnel.owned_parent(T, "res_probe") as (fd, leaf):
+    ok("skip only the same size and whole-second mtime, with the same resolution as proto",
+       tunnel.MTIME_RES == proto.MTIME_RES and tunnel.matches_at(fd, leaf, 3, 1700000000123456789, tunnel.MTIME_RES)
+       and not tunnel.matches_at(fd, leaf, 3, 1700000001000000000, tunnel.MTIME_RES))
+sv = tunnel.Session({"a/x.bin": (5, 1_700_000_000_000_000_000)}, dst=os.path.join(T, "srv"))
 url, tok = sv.open(), sv.token
 
 
@@ -269,6 +276,13 @@ ok("good token and chunk: accepted", code("PUT", "/a/x.bin?off=0", b"xxxxx", tok
 q = urllib.parse.urlencode(dict(md5=hashlib.md5(b"xxxxx").hexdigest(), mtime=1_700_000_000_000_000_000, mode=0o6755))
 ok("a received file never gets setuid / setgid from the mode the other side sends (0o6755 -> 0o755)",
    code("POST", f"/a/x.bin?{q}", b"", tok) == 200 and os.stat(os.path.join(T, "srv", "a/x.bin")).st_mode & 0o7777 == 0o755)
+sv.poll()
+ok("lost commit response: identical replay is accepted, conflicting replay and further chunks rejected",
+   code("POST", f"/a/x.bin?{q}", b"", tok) == 200 and code("POST", f"/a/x.bin?{q.replace('md5=', 'md5=0')}", b"", tok) == 409
+   and code("PUT", "/a/x.bin?off=0", b"yyyyy", tok) == 409)
+pos = sv.off
+sv.poll()
+ok("only one successful receipt", sv.off == pos and sv.done == {"a/x.bin": True})
 nonce = "n" * 24
 c_ = urllib.request.urlopen(urllib.request.Request(url + "/", headers=dict(tunnel.UA, **{tunnel.CHALLENGE_HEADER: nonce})))
 key = open(os.path.join(SRV, tunnel.KEY_FILE)).read().strip()
@@ -460,12 +474,6 @@ ok("mirror: a file whose new version does not arrive keeps the old one there (no
 r, res = mirror()
 ok("mirror run again: that file goes over now", res is not None and res["bad"] == [] and same(bsrc, bdst, ["a/x.bin"]), res)
 
-r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import tunnel; "
-                    "print(tunnel.push(sys.argv[2], sys.argv[3], sys.argv[4], ['gone.bin', 'top.json'], backup=True))",
-                    HERE, HOST, bsrc, os.path.join(T, "pushgone")], capture_output=True, text=True, env=ENV)
-ok("push backup=True: a source file gone meanwhile is left out, the rest go over", r.returncode == 0 and r.stdout.strip().endswith("[]")
-   and same(bsrc, os.path.join(T, "pushgone"), ["top.json"]), r.stdout + r.stderr)
-
 SITE_OPS = os.path.join(os.path.dirname(HERE), "queue", "site_ops.py")
 migrated = Path(bk, "hub", bsrc.lstrip("/"))
 migrated.parent.mkdir(parents=True)
@@ -489,6 +497,19 @@ r = site_backup(os.path.join(T, "nosuch"), bws)
 ok("site_ops.py backup: a missing directory fails the batch before copying",
    r.returncode != 0 and "nosuch is not a dir here" in r.stderr and "@@JSON" not in r.stdout, r.stdout + r.stderr)
 
+
+wide = Path(T, "wide")
+user_files = {"first": 1, "second": 2, "third": 3, "last.tunnelpart": 4, "d/a.tunnelpart": 5, "e/last": 6}
+make(wide, {**user_files, tunnel.part_path("first", "owner"): 7})
+ok("listing retains user .tunnelpart files while excluding staging", tunnel.scan(wide)[1].keys() == user_files.keys())
+namespace = {}
+exec(tunnel.remote_source(tunnel.scan), namespace)
+remaining, found = [""], {}
+while remaining:
+    remaining, page = namespace["scan"](wide, pending=json.loads(json.dumps(remaining)), limit=2)
+    assert len(page) <= 2 and not page.keys() & found.keys()
+    found.update(page)
+ok("remote pages resume inside a wide directory without duplicates or omitted files", found.keys() == user_files.keys())
 
 # Mirroring an unchanged tree scans the local source, not the remote namespace.
 snap = Path(T) / "inventory.json"
@@ -647,7 +668,7 @@ cmd = subprocess.run([sys.executable, "-c", f"import tunnel; print(tunnel.status
 st = lambda: subprocess.run(["bash", "-c", cmd], env=ENV,  # noqa: E731
                             capture_output=True, text=True).stdout.split("\n")[0]
 ok("status: unconfirmed launch is starting, not dead", st() == "@@TQ_TUNNEL_STATUS starting")
-open(os.path.join(wd, "done"), "w").close()
+Path(wd, "done.json").write_text(json.dumps({"ok": True}))
 ok("status: durable completion takes precedence over missing launch telemetry", st() == "@@TQ_TUNNEL_STATUS done")
 
 sys.path.insert(0, HERE)
@@ -728,7 +749,7 @@ ok("two transfers to the same machine: queue, one starts after the other ends", 
 shutil.rmtree(dst)
 stale = os.path.join(SRV, "Z" * 32 + ".json")
 with open(stale, "w") as f:
-    tunnel.json.dump(dict(files={}, pid=fixture.dead_pid()), f)
+    tunnel.json.dump(dict(files={}), f)
 p = start("push", HOST, src, "st/pushed", lst)
 for _ in range(600):  # wait for the work dir there (server is up, session recognized)
     if server_pid() and os.listdir(RWD):
@@ -983,7 +1004,7 @@ with patch.dict(os.environ, TASKQ_STATE=HS_DIR), subprocess.Popen(cmd, stdin=sub
        and not os.path.exists(os.path.join(gone, "serve.pid")))
     with patch.dict(os.environ, TUNNEL_BIND=f"127.0.0.1:{free}", TUNNEL_URL=f"http://127.0.0.1:{free}"), patch.object(time, "sleep"):
         try:
-            tunnel.Session({"a/x.bin": (5,)}, dst=gone).open()
+            tunnel.Session({"a/x.bin": (5, 1_700_000_000_000_000_000)}, dst=gone).open()
             err = ""
         except RuntimeError as e:
             err = str(e)

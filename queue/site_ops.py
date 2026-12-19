@@ -574,7 +574,7 @@ def op_send(A):
                 if rel in versions and os.stat(path).st_ctime_ns != versions[rel]:
                     raise Bad(f"read-only source changed during staging: {path}")
         check_versions()
-        failed = T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels), link=A["into"] == "pkgs", inputs=A["into"] == "data")
+        failed = T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels), link=A["into"] == "pkgs")
         check_versions()
         return failed
     finally:

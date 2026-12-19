@@ -225,7 +225,9 @@ def gather(remote=True, observe=False, *, gpu=None, worker_jobs=True):
         sys.path.insert(0, os.path.join(CORE, "sync"))
         import agent_box
         configured = {n for n in M.MACHINES if M.machine(n).get("agent")}
-        s["agents"], s["agent_turns"] = agent_box.ages(), agent_box.turns()
+        rows = agent_box.observations(configured)
+        s["agents"] = {n: r["seen"] for n, r in rows.items() if not r.get("error")}
+        s["agent_turns"] = {n: r["turns"] for n, r in rows.items() if r.get("turns") and n in s["agents"]}
         s["agents_unknown"] = configured - set(s["agents"])
         if configured or M.machine(M.hub()).get("ui_proxy"):
             s["agents_err"] = server_down()
@@ -278,7 +280,7 @@ def revive_agents(s, dry=False):
         a = old[name]
         try:
             # Never boot an uninstalled or newly recovered agent, nor a later-paused machine.
-            recent = agent_box.ages().get(name) if not dry else a
+            recent = agent_box.observations([name]).get(name, {}).get("seen") if not dry else a
             if recent is None or recent <= proto.AGENT_REVIVE or M.paused(name):
                 continue
             budget = end - time.monotonic()
@@ -298,7 +300,7 @@ def revive_agents(s, dry=False):
             if rc:
                 still[name] = f"starting it again over ssh failed (exit {rc})"
                 continue
-            seen = agent_box.ages().get(name)
+            seen = agent_box.observations([name]).get(name, {}).get("seen")
             if seen is not None and seen <= time.monotonic() - at + 1:
                 messages[name] = f"{L(name)} agent had not called for {int(a // 60)} minutes; started again automatically"
                 import events as EV
@@ -307,7 +309,7 @@ def revive_agents(s, dry=False):
                 still[name] = "restart requested; waiting for a fresh callback on the next pass"
         except subprocess.TimeoutExpired:
             still[name] = "automatic restart timed out; other machines are still checked"
-        except (OSError, RuntimeError, agent_box.NoBootstrap):
+        except (OSError, RuntimeError):
             still[name] = "automatic restart could not be started; other machines are still checked"
     if attempted and not dry:
         try:

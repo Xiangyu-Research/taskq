@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for backup.py (scheduled backups of backup_paths to backup machines), contacting no machine:
-  1. plan: which backups are due from the hub's job records (none yet, running, done recently / long ago, failed or stopped
-     → a problem, lost ones left out), paused or unreachable machines and machines without backup_paths skipped, no job
+  1. plan: which backups are due from the hub's job records (none yet, running, done recently / long ago, failed → a problem,
+     stopped → wait for the next interval, lost ones left out), paused or unreachable machines and machines without backup_paths skipped, no job
      list → nothing;
   2. run_due: dry run, jobs started through jobs.add (step, key, command), one already running, a start that fails;
   3. taskq internal backup (backup.py run): --help, usage and a machine that is not a backup target exit 2.
@@ -60,8 +60,9 @@ ok("failed recently → not due, one problem", due == [] and list(stuck) == [aid
 txt = str(stuck.get(aid))
 ok("the problem names paths, target, job and its log", all(w in txt for w in
    ("/srv/demo/extra", "Slurm:~/st", "hub job 7", "exit 1", "taskq jobs log 7")), txt)
-due, stuck = plan([job("stopped", NOW - DAY - 1)])
-ok("stopped a day ago → due again, still a problem", due == [BK] and "stopped by hand" in str(stuck.get(aid)), (due, stuck))
+ok("an intentional stop retains the schedule without a failure alert", plan([job("stopped", NOW - 1, rc=143)]) == ([], {}))
+ok("a stopped job becomes due on the next day", plan([job("stopped", NOW - DAY - 1)]) == ([BK], {}))
+ok("an unexpected termination still alerts", aid in plan([job("failed", NOW - 1, rc=143)])[1])
 ok("a later success clears the problem", plan([job("failed", NOW - 2 * DAY, rc=1), job("done", NOW - 60, rc=0, jid="8")]) == ([], {}))
 ok("unreachable this pass → not due", plan(ok_=False) == ([], {}))
 real_paused = M.paused

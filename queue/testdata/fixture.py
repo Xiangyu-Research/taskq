@@ -197,10 +197,10 @@ def site_op(what, root, data=None, env=None, **kw):
     import json
     if os.path.dirname(FIX) not in sys.path:
         sys.path.insert(0, os.path.dirname(FIX))
-    import spec
+    import common
     r = run(os.path.join(os.path.dirname(FIX), "site_ops.py"), what, input=json.dumps(data),
             env=dict(os.environ, TASKQ_ROOT=root, **(env or {})), **kw)
-    return r.returncode, spec.json_in(r.stdout), r.stderr
+    return r.returncode, common.json_frame(r.stdout) if not r.returncode else None, r.stderr
 
 
 def store_bundle(root, plugins=(), config=None):

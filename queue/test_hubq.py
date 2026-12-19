@@ -8,6 +8,7 @@
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -29,7 +30,7 @@ os.environ["TASKQ_DB"] = os.path.join(T, "hub-fixture.db")
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 from testdata import sample  # noqa: E402
-import spec as S  # noqa: E402
+import common as C  # noqa: E402
 import taskq  # noqa: E402
 
 ok = fixture.ok
@@ -48,7 +49,7 @@ def tq(where, *a):
 
 def status(where):
     rc, out = tq(where, "status", "--json")
-    return S.json_in(out) if rc == 0 else out
+    return C.json_frame(out) if rc == 0 else out
 
 
 VARIABLE = ("since", "beat", "input_since", "added", "log_age", "task_log_age", "out_age")
@@ -136,6 +137,15 @@ for mode, ext in (("files", ""), ("db", ".db")):
 
     ok("the final launch gate allows only the original active lease",
        gate(token) == 0 and gate("older-fixture-token") == proto.EXIT["lost"])
+    if mode == "files":
+        interrupt = """
+import os, signal, taskq
+with taskq.launch_lock():
+    os.kill(os.getpid(), signal.SIGTERM)
+"""
+        child = subprocess.run([sys.executable, "-c", interrupt], cwd=HERE, env=dict(os.environ, TASKQ_DIR=q[1], TASKQ_QSTORE=mode))
+        ok("termination during the launch check releases the queue before exiting",
+           child.returncode == -signal.SIGTERM and not os.path.exists(os.path.join(q[1], taskq.Q["lock"])))
     tq(q, "stop", key)
     ok("a stop persisted under the queue lock is checked before launch", gate(token) == proto.EXIT["refused"])
     tq(q, "resume", key)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Registry invariants without starting a file server or connecting to a peer."""
+import fcntl
 import json
 import os
 import secrets
@@ -22,8 +23,11 @@ with tempfile.TemporaryDirectory() as d:
         client = tunnel.Session.__new__(tunnel.Session)
         client.token = secrets.token_urlsafe(24)
         client.base = os.path.join(d, client.token)
-        with open(client.base + ".json", "w") as f:
-            json.dump({"pid": os.getpid(), "files": {"fixture": [1, 2]}}, f)
+        client.owner = open(client.base + ".json", "w")
+        fcntl.flock(client.owner, fcntl.LOCK_EX)
+        json.dump({"files": {"fixture": [1, 2]}}, client.owner)
+        client.owner.flush()
+        open(client.base + ".out", "w").close()
         entry = reg.get(client.token)
         entry.sent["fixture"] = "computed-locally"
         return client, entry
@@ -44,6 +48,11 @@ with tempfile.TemporaryDirectory() as d:
         reg.prune()
     fixture.ok("a newly opened session absent from an older directory listing is not evicted", reg.get(late.token) is alive)
     late.close()
+    alive.emit("M", 1, 1)
+    fixture.ok("late writes cannot resurrect closed sessions", not os.path.exists(alive.out))
+    orphan, stale = opened()
+    orphan.owner.close()
+    fixture.ok("released owner lock identifies an orphan even while the PID lives", reg.prune() == 1 and not os.path.exists(stale.path))
     early.close()
     fixture.ok("once all the clients close, prune empties the cache", reg.prune() == 0 and not reg.cache)
 

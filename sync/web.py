@@ -388,11 +388,6 @@ def read_front_record(d):
     return [], None
 
 
-def read_front(d):
-    """Addresses as handed to the file service; authorization also requires a matching live policy."""
-    return read_front_record(d)[0]
-
-
 def record(d, proxies, *, epoch=None):
     """In each pass: hand the hub's front proxy addresses to the file service in d (none: take the record away) -> whether
     that changed the record."""

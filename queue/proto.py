@@ -250,7 +250,7 @@ def task_log(key, job, part=1, kind="part"):
 
 
 # ---------------- JSON read back over ssh ----------------
-JSON_MARK = "@@JSON "  # only the line starting with it is read (spec.json_out / common.json_in)
+JSON_MARK = "@@JSON "  # only the line starting with it is read (spec.json_out / common.json_frame)
 
 # ---------------- time (seconds) ----------------
 STALE_BEAT = 20 * 60   # a claim whose heartbeat has not been renewed for this long is stale
@@ -692,8 +692,7 @@ ENV = dict(
     TASKQ_AGENT_HOME=("test", "home dir of the agent's files instead of ~ (tests only)"),
     TASKQ_AGENT_CODE=("test", "the agent.py the hub serves instead of sync/agent.py (tests only)"),
     TASKQ_AGENT_URL=("test", "the hub address taskq site agent install gives the agent instead of the store's transfer (tests only)"),
-    TASKQ_REAL_SSH=("test", "the ssh xssh runs for machines without an agent (default ssh; tests point it at a fake)"),
-    TASKQ_SSH=("test", "replaces xssh as the ssh command for machines without an agent (common.ssh_argv; tests point it at a fake ssh)"),
+    TASKQ_SSH=("test", "the SSH executable used for direct and bootstrap connections (defaults to ssh)"),
     TASKQ_DATA=("run", "this process's data dir (run_task.sh, worker_start.sh set it from cfg.data_dir for the task's command); when unset cfg.data_dir derives it from TASKQ_ROOT or the store's data"),
     TASKQ_ROOT=("run", "process on an executor: this machine's root (set by resident worker commands, Slurm job submission, relay_remote.prefix); queue, state and data dir derive from it (cfg.state, cfg.data_dir)"),
     TASKQ_DIR=("test", "queue dir (tests only); when unset cfg.state('taskq'); when set the on-disk format stamp is not checked (common.format_problem)"),
@@ -755,7 +754,7 @@ ENV["TASKQ_AT"] = ("run", "the commit of the checkout a command was typed in, se
 ENV["TASKQ_SEEN"] = ("run", "the paths a command names, as {real path: \"<device>:<inode>\"} where it was typed, set by bin/taskq when it runs the command in the hub's container: the container refuses a path that is not the same file or dir there")
 ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for the read commands of HUB_COMMANDS and by taskq plan): a missing hub database is made, and one older than this code upgraded, in a private copy, never in place (db.dry_path)")
 # local executor (a machine in machines.py with ssh=None that is also the hub): the hub process's own variables are not passed to it (as when
-# sshing elsewhere), otherwise its worker and taskq.py would use the hub's config, data dir and queue. relay_remote.site_argv and sites/resident.py worker commands strip them
+# sshing elsewhere), otherwise its worker and taskq.py would use the hub's config, data dir and queue. common.argv_on and sites/resident.py worker commands strip them
 HUB_ONLY_ENV = ("TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_STANDALONE", "TASKQ_DATA", "TASKQ_DIR", "TASKQ_STATE",
                 "TASKQ_LIB", "TASKQ_ENVS", "TASKQ_MACHINE", "TASKQ_LAST", "TASKQ_TASK")
 ENV["TASKQ_TEST_SETUP_BUNDLE"] = ("test", "the command taskq site setup <name> runs instead of relay.py bundle, given the name (tests that cannot push a bundle)")
@@ -1163,15 +1162,15 @@ UI_SNAPSHOT = "serve.queue"  # atomic {repo, summary, tasks} from the last sched
 # waits for it (hub-run.json git), up to GIT_WAIT
 HUB_EXEC = ("docker", "exec", "-i")
 HUB_COMMANDS = {
-    **{w: "read" for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "switches", "hub get",
+    **{w: "read" for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "site agent", "switches", "hub get",
                            "events", "intents", "wait", "self repath")},
     **{w: "change" for w in ("nice", "stop", "resume", "retry", "rm", "move", "drain", "pause",
                              "submit", "note", "notify", "plan", "hub poke", "queue", "site bundle",
-                             "site resend", "site env", "site agent", "site eta", "site setup", "self migrate",
+                             "site resend", "site env", "site eta", "site setup", "self migrate",
                              "internal stage", "internal fetch", "internal backup", "internal pass")},
 }
 HUB_RAISES = {"intents": ("--drop",), "self repath": ("--apply",)}
-HUB_ACTIONS = {"jobs": ("stop",), "problems": ("post", "clear")}  # only the first argument selects a subcommand
+HUB_ACTIONS = {"site agent": ("install", "start"), "jobs": ("stop",), "problems": ("post", "clear")}  # only the first argument selects a subcommand
 HUB_BARE = ("site setup",)  # commands of HUB_COMMANDS that run where they are typed when given no arguments
 GIT_WAIT = 600  # seconds a command waits for the hub's clone to have the caller's commit (TASKQ_AT)
 

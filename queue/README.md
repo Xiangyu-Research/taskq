@@ -707,7 +707,7 @@ operations is at the top of site_ops.py.
   When a container is the store, set its `backup_host` to the machine sharing that mount.
   The store validates sources and destinations before copying. Missing, nested, conflicting or unsafe roots fail the job.
   A paused or unreachable machine delays the batch. Remote sources transfer in batches through the store.
-  The hub runs a job per target every `BACKUP_EVERY`. A source scan still runs each time. An index on the store lets
+  The hub runs a job per target every `BACKUP_EVERY`. A manual stop stays in job history and waits for the next interval. Unexpected failures still alert. A source scan still runs each time. An index on the store lets
   unchanged files skip destination checks until `BACKUP_VERIFY_EVERY`. Run `taskq internal backup <machine> --full`
   to check destination sizes and mtimes immediately, for example after restoring a disk. This does not compare file hashes.
   The transfer uses `BACKUP_LIST` entries per check and adaptive batches capped at `BACKUP_FILES` files and `BACKUP_BATCH` bytes (except a larger single file) per push. Each batch yields to queued task transfers. Missing source files leave the existing destination intact. Links to copied paths
@@ -719,8 +719,8 @@ Bulk files between the store and executors go through `sync/tunnel.py`: the stor
 `transfer` address, and all connections are initiated by the other side. Sending to a machine with ssh is a push (the other side
 downloads), fetching from it a pull (the other side uploads in chunks); `taskq check` asks for the store's `transfer` when any
 executor has ssh. A file already at the target as a regular file with the source's size and mtime is skipped without being read;
-any other is written to `<name>.tunnelpart`, checked against the size and MD5 of the bytes sent, flushed to disk, renamed into place
-and given the source's mtime. Failed uploads discard their temporary files and report the error. A missing receipt never deletes a prior copy. Transfers on the same
+any other is written to a session-specific staging file, checked against the size and MD5 of the bytes sent, flushed to disk, renamed into place
+and given the source's mtime. The sender holds a lock on the session until close. A repeated upload commit checks the original receipt and the destination and cannot overwrite an accepted file. Failed uploads discard their temporary files and report the error. A missing receipt never deletes a prior copy. Transfers on the same
 machine (such as a store that is also an executor, or an executor with `ssh=None`) copy directly: a push hard-links when both sides
 share a filesystem (checking inode and size), anything else is copied and its MD5 compared with the source's. `taskq copy` copies a
 file or a tree by relative path to or from a machine the same way (one side `<machine or ssh name>:<path>`; `-n` lists, `-u` keeps
@@ -736,13 +736,11 @@ is stopped and replaced.
 
 #### Agents
 
-Every command the hub runs on another machine (reading status, adding tasks, starting workers, submitting Slurm jobs, starting and
-polling transfers, scheduled backups) goes through `sync/xssh`, an ssh stand-in that takes a machine name where ssh takes a host
-(`xssh <machine> <command>`; `--machine <machine>` and plain ssh names work too; `taskq check`
-reports a machine name that is also another machine's ssh name). For a machine with `agent=True` in the machine table it goes to
-that machine's resident agent (`sync/agent.py`) instead of ssh; for every other machine it runs the real ssh at the machine's `ssh`.
-Only the store can use agents (they call its file service); elsewhere xssh goes to the machine's `ssh`, and to a machine without
-ssh exits 255.
+The hub uses machine names for commands. `common.argv_on` uses the route from `mtab.via`. Local commands run in the
+account's home with Hub-only variables removed. Agent routes use `sync/xssh --machine <machine>`, and SSH routes invoke
+the configured SSH destination directly. A machine with `ssh_master` requires a live control socket. Losing the socket
+between the check and the command cannot open a second login. Agent routes require the store's file service.
+External programs such as rsync can use `sync/xssh` with the SSH destination as well.
 The agent only connects out, to the same file server and public address as transfers (a VPN or inbound ssh is not needed once it
 runs): it long-polls `/agent/<machine>/next` for commands, runs each in bash in the home dir as an ssh login would (`~/.bashrc`
 first, a clean environment however the agent was started), streams stdin in and stdout / stderr back while the command runs, and

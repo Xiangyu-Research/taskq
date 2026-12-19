@@ -10,6 +10,7 @@ Commands:
   mtab.py whoami                 this machine's name (exit 1 when unrecognised)
   mtab.py via <name>             how this machine runs commands there: here, agent <name> or ssh <host> (via()); exit 1
                                  when it cannot, 4 when the machine is unknown
+  mtab.py run <name> <command>   run one shell command through that route
   mtab.py get <name|.> <field>   field value (defaults filled in); tuples and lists joined by spaces; on this machine
                                  the path fields expand ~ (EXPAND); also code (<root>/code/current) and core (the
                                  scheduler code's root).
@@ -421,8 +422,8 @@ def main(argv):
         if name in (".", None):
             return err("cannot tell which machine this is", 1)
         return err(f"no {name} in the machine table (have: {', '.join(MACHINES)}; this machine: {me or 'unrecognised'})", EXIT["gone"])
-    usage = {"via": "<name>", "get": "<name|.> <field>", "activate": "<env> [name|.]", "pinned-activate": "<env> <versions>", "worker-activate": "[name|.]", "names": "[role|scheduler]"}
-    nargs = {"whoami": (0, 0), "via": (1, 1), "get": (2, 2), "names": (0, 1), "backups": (0, 0), "activate": (1, 2), "pinned-activate": (2, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES))}
+    usage = {"run": "<name> <command>", "via": "<name>", "get": "<name|.> <field>", "activate": "<env> [name|.]", "pinned-activate": "<env> <versions>", "worker-activate": "[name|.]", "names": "[role|scheduler]"}
+    nargs = {"run": (2, 2), "whoami": (0, 0), "via": (1, 1), "get": (2, 2), "names": (0, 1), "backups": (0, 0), "activate": (1, 2), "pinned-activate": (2, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES))}
     if cmd not in nargs:
         return err(f"unknown command ({prog} --help)", 2)
     lo, hi = nargs[cmd]
@@ -433,6 +434,14 @@ def main(argv):
         if not me:
             return 1
         print(me)
+    elif cmd == "run":
+        import common
+        if args[0] not in MACHINES:
+            return gone(args[0])
+        rc, out, diagnostic = common.run_on(*args, timeout=900)
+        sys.stdout.write(out)
+        sys.stderr.write(diagnostic)
+        return rc
     elif cmd == "via":
         if args[0] not in MACHINES:
             return gone(args[0])

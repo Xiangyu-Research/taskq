@@ -51,7 +51,7 @@ def run(*args):
     def local(name, cmd, timeout):
         r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout, r.stderr
-    with patch("relay_remote.rsh", local):
+    with patch("common.run_on", local):
         return fixture.capture(MG.main, list(args))
 
 

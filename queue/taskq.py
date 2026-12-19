@@ -837,6 +837,17 @@ def _edit_leases(keys, effect, *, tries=None, timeout=None):
     return 0
 
 
+@contextmanager
+def launch_lock():
+    """A worker stopping its process group can interrupt this final check. Release the queue before taking TERM."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
+    try:
+        with Lock(timeout=proto.STOP_WAIT / 2):
+            yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
 def cmd_launch_check(a):
     """Return success only when this worker's exact lease is still eligible to start."""
     from types import SimpleNamespace
@@ -859,7 +870,7 @@ def cmd_launch_check(a):
         identity = SimpleNamespace(worker=data["worker"], token=data["token"])
         if S.bad_key(a.key):
             return _err("invalid task name", REFUSED)
-        with Lock():
+        with launch_lock():
             store = ST()
             lease = claim_info(a.key)
             if not owns(lease, identity) or lease.get("assigned"):

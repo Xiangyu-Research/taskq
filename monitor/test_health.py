@@ -938,16 +938,16 @@ _fake_ssh = os.path.join(fixture.tmpdir(), "ssh")
 with open(_fake_ssh, "w") as f:
     f.write('#!/bin/bash\n[[ $1 == -O && -f "$0.up" ]]\n')
 os.chmod(_fake_ssh, 0o755)
-with (patch.dict(os.environ, TASKQ_REAL_SSH=_fake_ssh), patch.object(_ab, "start", return_value=0) as start,
-      patch.object(_ab, "ages", return_value={PH: 3600.0, "site-slurm": 3600.0}) as ages, patch("events.add") as logged):
+with (patch.dict(os.environ, TASKQ_SSH=_fake_ssh), patch.object(_ab, "start", return_value=0) as start,
+      patch.object(_ab, "observations", return_value={PH: dict(seen=3600.0), "site-slurm": dict(seen=3600.0)}) as ages, patch("events.add") as logged):
     agents = dict(agents={PH: 3600.0, "site-slurm": 3600.0, "hub": 10.0, "site-slurm2": None})
     auto("revive", False)
     ok("revive_agents: switch off does nothing", H.revive_agents(agents) == ({}, {}) and not start.called)
     auto("revive", True)
     ev, still = H.revive_agents(agents, dry=True)
     ok("dry only announces the restart", not start.called and list(ev) == [PH] and "will be started again" in ev[PH])
-    def refreshed():
-        return {PH: 0.0 if start.called else 3600.0, "site-slurm": 3600.0}
+    def refreshed(names):
+        return {n: dict(seen=0.0 if n == PH and start.called else 3600.0) for n in names}
     ages.side_effect = refreshed
     ev, still = H.revive_agents(agents)
     ok("only the silent agent is restarted and logged; a down SSH master is left alone",
@@ -966,7 +966,7 @@ with (patch.dict(os.environ, TASKQ_REAL_SSH=_fake_ssh), patch.object(_ab, "start
 with (patch.dict(H.M.MACHINES[PH], agent=True), patch.dict(H.M.MACHINES[H.M.hub()], ui_proxy=None),
       patch.object(H.M, "probed", return_value=[]), patch.object(H.JB, "jobs", return_value=[]),
       patch.object(H, "runs_here", return_value=True), patch.object(H.taskq, "local_status", return_value=dict(tasks=[])),
-      patch.object(_ab, "ages", return_value={}), patch.object(_ab, "turns", return_value={}),
+      patch.object(_ab, "observations", return_value={}),
       patch.object(H.RM, "store_op", return_value={}), patch.object(H, "server_down", return_value="fixture service unavailable") as check_server,
       patch.object(_ab, "start") as never):
     s = _observe_health()
@@ -992,13 +992,13 @@ def attempted(name, *, timeout):
     return 0
 
 
-def live_ages():
-    return {n: (0 if n in ready_names else 3600) for n in names}
+def live_ages(names):
+    return {n: dict(seen=0 if n in ready_names else 3600) for n in names}
 
 
 with (patch.object(H.time, "monotonic", side_effect=lambda: mono[0]),
       patch.object(_ab, "no_bootstrap", return_value=None), patch.object(_ab, "start", side_effect=attempted),
-      patch.object(_ab, "ages", side_effect=live_ages), patch.object(H, "REVIVE_BUDGET", 11),
+      patch.object(_ab, "observations", side_effect=live_ages), patch.object(H, "REVIVE_BUDGET", 11),
       patch.object(H.cfg, "state", return_value=os.path.join(fixture.tmpdir(), "revive.cursor")), patch("events.add")):
     ev, still = H.revive_agents(pretend)
     ok("a timed-out agent cannot block the second; total bootstrap stays under the shared deadline",
@@ -1059,7 +1059,7 @@ try:
     import web as _WEB  # noqa: E402
     _front = os.path.join(_TU.srv_dir(), H.proto.UI_FRONT)
     ok("web_front: writes the hub's front proxies for the file service, readable only by this account",
-       _err is None and _WEB.read_front(_TU.srv_dir()) == ["172.18.255.10", "fd00::1"] and os.stat(_front).st_mode & 0o077 == 0)
+       _err is None and _WEB.read_front_record(_TU.srv_dir())[0] == ["172.18.255.10", "fd00::1"] and os.stat(_front).st_mode & 0o077 == 0)
     with patch.object(H.taskq, "facts", side_effect=AssertionError("repeated store scan")):
         H.web_snapshot(snap(taskq={"hub": {"tasks": []}}))
     with open(os.path.join(_TU.srv_dir(), H.proto.UI_SNAPSHOT)) as f:
@@ -1080,7 +1080,7 @@ try:
        [t["word"] for t in _snapshot["tasks"]["tasks"]] == ["unobserved"]
        and _snapshot["summary"]["steps"][0]["count"] == {"unobserved": 1})
     _hubm["ui_proxy"] = "172.18.255.10"
-    ok("web_front: one address given as a string is one address", H.web_front() is None and _WEB.read_front(_TU.srv_dir()) == ["172.18.255.10"])
+    ok("web_front: one address given as a string is one address", H.web_front() is None and _WEB.read_front_record(_TU.srv_dir())[0] == ["172.18.255.10"])
     _hubm.pop("ui_proxy")
     ok("web_front: no ui_proxy takes the record away (the web side is off)", H.web_front() is None and not os.path.lexists(_front))
     _real_srv = _TU.srv_dir

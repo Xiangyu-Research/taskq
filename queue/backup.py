@@ -29,7 +29,7 @@ def what(M, n):
 def plan(s, now=None):
     """→ (machines whose backup is due, problems {id: alert}). Due: no backup job to it on the hub yet, or the newest one (lost
     ones left out: the hub restarted under them) has ended and started BACKUP_EVERY ago; not while the machine is paused or this
-    pass found it unreachable. A newest one that failed or was stopped is a problem until a later one succeeds."""
+    pass found it unreachable. A manual stop remains in job history and keeps the normal interval. Only a failure raises a problem."""
     M = cfg.mtab()
     now = now or time.time()
     hub = M.hub()
@@ -42,10 +42,9 @@ def plan(s, now=None):
         j = got[-1] if got else None
         if j and j["state"] == "running":
             continue
-        if j and j["state"] in ("failed", "stopped"):
-            how = "stopped by hand" if j["state"] == "stopped" else f"exit {j['rc']}"
+        if j and j["state"] == "failed":
             stuck[P.alert_id("backup", "failed", n)] = P.alert(
-                f"the {what(M, n)} failed ({hub} job {j['id']}, {how}); it runs again {P.span(P.BACKUP_EVERY)} after that one "
+                f"the {what(M, n)} failed ({hub} job {j['id']}, exit {j['rc']}); it runs again {P.span(P.BACKUP_EVERY)} after that one "
                 f"started. Its output: taskq jobs log {j['id']}", machine=n, job=j["id"], rc=j["rc"])
         if j and now - j["started"] < P.BACKUP_EVERY:
             continue

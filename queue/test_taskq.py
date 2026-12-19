@@ -27,6 +27,7 @@ ENV.update({k: os.environ[k] for k in ("TASKQ_PROJECT", "TASKQ_REPO", "TASKQ_CON
 os.environ.update(TASKQ_DIR=TQ, TASKQ_DATA=DATA, TASKQ_LOCK_WAIT="0.05")  # lock retry interval in this process (try_lock cases that must not get it)
 import taskq  # noqa: E402
 from common import write_json  # noqa: E402
+import common as C  # noqa: E402
 import spec as S  # noqa: E402
 from testdata.sample import parse_kv, step, row as sample_row  # noqa: E402
 
@@ -57,7 +58,7 @@ def runner(base, out="joined"):
 
 
 def status(env, rows=False):
-    result = S.json_in(runner(env, "stdout")("status", "--json")[1])
+    result = C.json_frame(runner(env, "stdout")("status", "--json")[1])
     return {t["key"]: t if rows else (t["state"], t["note"]) for t in result["tasks"]}
 
 
@@ -271,10 +272,10 @@ rc, out = tq2("take", "--worker", "res-host", "D116_gamma/V_save/4")
 check("take on a done task: cannot claim", rc == 10 and "done" in out)
 rc, out = tq2("next", "--worker", "502", "--envs", ALL)
 check("kind any: claims any kind (gets V_s)", rc == 0 and out.startswith("D101_alpha/V_s/0"))
-s2 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
+s2 = C.json_frame(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
 row = next(t for t in s2["tasks"] if t["key"] == UM)
 rc, _ = tq2("release", "--worker", "res-host", SWK, "--skip", "training job 5 Failed (1)")
-s3 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
+s3 = C.json_frame(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
 row3 = next(t for t in s3["tasks"] if t["key"] == SWK)
 check("release --skip: recorded in skips/, not a failure; status --json has skipped_by and the 24-hour count",
       rc == 0 and row3["skipped_by"] == ["res-host"] and row3["failures"] == 0
@@ -296,7 +297,7 @@ tq2("release", "--worker", "other-host", SWK, "--skip", "does not fit")
 
 
 def skipped_by(k):
-    s = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2,
+    s = C.json_frame(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2,
                                        capture_output=True, text=True).stdout)
     return next(t for t in s["tasks"] if t["key"] == k)["skipped_by"]
 
@@ -595,7 +596,7 @@ for what, line in (("broken JSON", '{"order": 9, "nice": 0, "key": "guest/alice/
           rc == 0 and "guest/alice/toy" in out and "line 4 cannot be read" in err)
     rc, out, err = tqf("status", "--json")
     check(f"unreadable line ({what}): JSON explicitly marks the observation incomplete",
-          rc == 0 and S.json_in(out)["unreadable_rows"] == 1)
+          rc == 0 and C.json_frame(out)["unreadable_rows"] == 1)
     rc, _, err = tqf("next", "--worker", "safe-worker", "--envs", ALL)
     check(f"unreadable line ({what}): a new consumer does not claim tasks from an incomplete queue",
           rc == taskq.PAUSED and "incomplete queue" in err)
@@ -1036,7 +1037,7 @@ tql("release", "--worker", "fixture", "l/blocked")
 tql("remove", "l/blocked")
 rc, out = tql("status", "--json")
 lines = out.splitlines()
-js = taskq.S.json_in(out)
+js = C.json_frame(out)
 rows = {t["key"]: t for t in js["tasks"]}
 rc_old, _ = tql("--json-status")
 check("status --json: one @@JSON line with version and local_status's top-level fields; task_log_age found by the log field; no --json-status",

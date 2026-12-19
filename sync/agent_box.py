@@ -22,7 +22,9 @@ import secrets
 import select
 import shlex
 import signal
+import stat
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -51,20 +53,36 @@ def mailbox(d, m=None, *parts):
 
 def read_key(d, m):
     try:
-        with open(mailbox(d, m, "key")) as f:
-            return f.read().strip()
-    except OSError:
+        fd = os.open(mailbox(d, m, "key"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise PermissionError(f"{m}: agent key is not a private file")
+        key = f.read(66).strip()
+        if not re.fullmatch(rb"[0-9a-f]{64}", key):
+            raise OSError(f"{m}: malformed agent key")
+        return key.decode()
 
 
 def make_key(d, m):
-    k = read_key(d, m)
-    if k:
-        return k
     for sub in ("inbox", "run"):
         os.makedirs(mailbox(d, m, sub), mode=0o700, exist_ok=True)
-    write_atomic(mailbox(d, m, "key"), secrets.token_hex(32).encode())
-    return read_key(d, m)
+    key = read_key(d, m)
+    if key is None:
+        # Publish the complete secret once. Concurrent installers must all use the winner.
+        with tempfile.NamedTemporaryFile(dir=mailbox(d, m)) as f:
+            f.write(secrets.token_hex(32).encode())
+            f.flush()
+            try:
+                os.link(f.name, mailbox(d, m, "key"))
+            except FileExistsError:
+                pass
+        key = read_key(d, m)
+        if not key:
+            raise OSError(f"{m}: agent key disappeared")
+    return key
 
 
 def age(path):
@@ -92,17 +110,19 @@ def read_info(d, m):
     try:
         with open(mailbox(d, m, "info.json")) as f:
             info = json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return info if isinstance(info, dict) else {}
+    if not isinstance(info, dict):
+        raise ValueError("invalid agent info")
+    return info
 
 
-def resident(d):
-    """The file server stays up while any machine has a mailbox (an agent may call at any time)."""
+def mailboxes(d):
     try:
-        return any(os.path.isfile(mailbox(d, m, "key")) for m in os.listdir(mailbox(d)))
-    except OSError:
-        return False
+        with os.scandir(mailbox(d)) as entries:
+            return {e.name for e in entries if A.machine_id(e.name) and e.is_dir(follow_symlinks=False)}
+    except FileNotFoundError:
+        return set()
 
 
 def code_bytes():
@@ -115,6 +135,7 @@ def code_bytes():
 class Box:
     def __init__(self, d):
         self.d, self.nonces, self.lock, self.info_lock = d, {}, threading.Lock(), threading.Lock()
+        self.results = [threading.Lock() for _ in range(64)]
         self.code = (None, None, None)  # (mtime, bytes, sha)
 
     def agent_code(self):
@@ -145,7 +166,10 @@ class Box:
         if len(seg) < 4 or not A.machine_id(seg[2]):
             return send(h, 404)
         m = seg[2]
-        key = read_key(self.d, m)
+        try:
+            key = read_key(self.d, m)
+        except OSError:
+            return send(h, 503)
         ts, nonce, sig = (h.headers.get(x, "") for x in (A.H_TS, A.H_NONCE, A.H_SIG))
         now = time.time()
         if not key or not ts.isdigit() or abs(now - int(ts)) > P.AGENT_SKEW or not re.fullmatch(r"[0-9a-f]{32}", nonce) or \
@@ -160,8 +184,8 @@ class Box:
             except ValueError:
                 pass
         op, cid = seg[3], (seg[4] if len(seg) > 4 else "")
-        code, sha = self.agent_code()
         if op == "next" and method == "GET":
+            _, sha = self.agent_code()
             # An older agent must update before it can take work: without
             # start confirmation, a queued cancellation could run anyway.
             if q.get("confirm") != "1":
@@ -194,6 +218,7 @@ class Box:
                     return send(h, 204, b"", {A.H_CODE: sha})
                 time.sleep(0.05)
         if op == "code" and method == "GET":
+            code, sha = self.agent_code()
             return send(h, 200, code, {A.H_DATA_SIG: A.sign(key, "code", m, sha)})
         if op == "alive" and method == "POST":
             try:
@@ -235,25 +260,51 @@ class Box:
             return send(h, 200, b, {A.H_EOF: str(last), A.H_CANCEL: str(int(cancel)),
                                     A.H_DATA_SIG: A.sign(key, "in", m, cid, off, A.sha256(b), last)})
         if op == "out" and method == "POST" and q.get("s") in ("out", "err"):
-            p, off = mb("run", f"{cid}.{q['s']}"), int(q.get("off", "-1"))
-            size = os.path.getsize(p) if os.path.exists(p) else 0
-            if off == size:
-                with open(p, "ab") as fh:
-                    fh.write(body)
-            elif off < 0 or off + len(body) > size:  # a gap: the agent lost track
+            off = q.get("off", "")
+            if not re.fullmatch(r"[0-9]{1,19}", off):
                 return send(h, 409)
-            return send(h, 200)
-        if op == "done" and method == "POST" and re.fullmatch(r"-?\d+", q.get("rc", "")):
-            write_atomic(mb("run", cid + ".rc"), q["rc"].encode())
-            return send(h, 200)
+            return send(h, self.result(m, cid, q["s"], body, int(off)))
+        if op == "done" and method == "POST" and re.fullmatch(r"-?[0-9]{1,10}", q.get("rc", "")):
+            return send(h, self.result(m, cid, "rc", q["rc"].encode()))
         return send(h, 404)
+
+    def result(self, m, cid, stream, body, off=0):
+        """A retry must match committed bytes. Completion seals both streams and the exit code."""
+        base = mailbox(self.d, m, "run", cid)
+        rc = base + ".rc"
+        with self.results[hash(base) % len(self.results)]:
+            if not os.path.isfile(base + ".json"):
+                return 410
+            done = os.path.exists(rc)
+            if stream == "rc":
+                if done:
+                    with open(rc, "rb") as f:
+                        return 200 if f.read() == body else 409
+                write_atomic(rc, body)
+                return 200
+            if done:
+                return 409
+            with open(base + "." + stream, "a+b") as f:
+                size = f.tell()
+                if off == size:
+                    f.write(body)
+                    return 200
+                if off < 0 or off + len(body) > size:
+                    return 409
+                f.seek(off)
+                return 200 if f.read(len(body)) == body else 409
 
     def note(self, m, info, now):
         """info.json: what the agent reported, with pairs."""
         if not isinstance(info, dict):
             return
         with self.info_lock:
-            pairs = read_info(self.d, m).get("pairs") or []
+            try:
+                pairs = read_info(self.d, m).get("pairs") or []
+                if not isinstance(pairs, list) or any(not isinstance(p, list) or len(p) != 3 for p in pairs):
+                    pairs = []
+            except ValueError:
+                pairs = []
             me = [info.get("pid"), info.get("host")]
             if pairs and pairs[-1][:2] == me:
                 pairs[-1][2] = now
@@ -281,32 +332,42 @@ class Box:
             return not self.cancelled(m, cid)
 
     def prune(self):
-        """Drop finished or abandoned commands' files (their caller is gone for an hour), and inbox entries nobody claimed."""
+        """Sweep each mailbox once and keep the server alive while agents may still call."""
         try:
-            ms = os.listdir(mailbox(self.d))
+            machines = mailboxes(self.d)
         except OSError:
-            return
-        for m in ms:
+            return True
+        resident = False
+        for m in machines:
+            root = mailbox(self.d, m)
+            try:
+                os.lstat(os.path.join(root, "key"))
+                resident = True
+            except FileNotFoundError:
+                pass
+            except OSError:
+                resident = True
             for sub, limit in (("inbox", 2 * CLAIM), ("run", 3600)):
+                directory = os.path.join(root, sub)
                 try:
-                    names = os.listdir(mailbox(self.d, m, sub))
+                    if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                        continue
+                    groups = {}
+                    for f in os.listdir(directory):
+                        cid = f.partition(".")[0]
+                        if ID_RE.fullmatch(cid):
+                            groups.setdefault(cid, []).append(os.path.join(directory, f))
                 except OSError:
                     continue
-                ids = {f.split(".", 1)[0] for f in names if ID_RE.fullmatch(f.split(".", 1)[0])}
-                for i in ids:
-                    base = mailbox(self.d, m, sub, i)
-                    if sub == "run":
-                        a = age(base + ".alive")
-                    else:  # the newest of its files: a command still being written has only its temp file (write_atomic)
-                        a = min((x for x in (age(mailbox(self.d, m, sub, f)) for f in names if f.split(".", 1)[0] == i) if x is not None),
-                                default=None)
+                for cid, files in groups.items():
+                    a = age(os.path.join(directory, cid + ".alive")) if sub == "run" else min(age(f) or 0 for f in files)
                     if a is None or a > limit:
-                        for f in names:
-                            if f.split(".", 1)[0] == i:
-                                try:
-                                    os.unlink(mailbox(self.d, m, sub, f))
-                                except OSError:
-                                    pass
+                        for f in files:
+                            try:
+                                os.unlink(f)
+                            except OSError:
+                                pass
+        return resident
 
 
 def send(h, code, body=b"", headers=None):
@@ -375,10 +436,12 @@ def parse_ssh(argv):
     return opts, rest[0], rest[1:]
 
 
-def real_ssh(argv):
+def real_ssh(argv, entry=None):
     import common as C
-    p = C.real_ssh_argv()[0]
-    os.execvp(p, [p, *argv])
+    cmd = C.real_ssh_argv(entry)
+    if not entry or not entry.get("ssh_master"):
+        cmd = cmd[:1]
+    os.execvp(cmd[0], [*cmd, *argv])
 
 
 def xssh_main(argv):
@@ -418,19 +481,20 @@ def xssh_main(argv):
                 return refused(f"{name} has no configured SSH destination")
             pre = argv[:len(argv) - len(words) - (host is not None)]
             k = pre.index("--machine") if "--machine" in pre else len(pre)
-            return real_ssh(pre[:k] + pre[k + 2:] + [to] + words)
+            return real_ssh(pre[:k] + pre[k + 2:] + [to] + words, entry)
         store = M.store()
         if M.whoami() != store:
             return refused(f"{name} is reached through its agent, which only the store ({store}) can use")
         unsupported = set(opts) - {"machine", "O", "n"}
         if unsupported:
             return refused("SSH options cannot be applied to an agent; use a configured SSH destination explicitly")
+        if "O" in opts:
+            if opts["O"] != ["check"] or words:
+                return refused("agent supports only -O check")
+            return 0 if observations([name])[name]["up"] else 255
         d = server()
     except Exception as e:  # noqa: BLE001
         return refused(e)
-    if "O" in opts:  # -O check / exit (an ssh master): the agent stands for it
-        a = age(mailbox(d, name, "seen"))
-        return 0 if a is not None and a < STALE else 255
     return Call(d, name, " ".join(words), stdin=not opts.get("n")).run()
 
 
@@ -500,7 +564,10 @@ class Call:
         os._exit(255)
 
     def run(self):
-        key = read_key(self.d, self.m)
+        try:
+            key = read_key(self.d, self.m)
+        except OSError as e:
+            return self.fail(e)
         if not key:
             return self.fail("no agent key on the hub (taskq site agent install)")
         if not self.wait_seen():
@@ -564,45 +631,24 @@ class Call:
 # ---------------- taskq site agent ----------------
 
 BOOT = r'''
-import json, os, subprocess, sys
+import json, os, sys
 if sys.version_info < (3, 6):
     sys.exit("python %s is too old for the agent (3.6+)" % sys.version.split()[0])
 d = json.load(sys.stdin)
 h = os.environ.get("TASKQ_AGENT_HOME") or os.path.expanduser("~")
-def path(key):
-    new, old = (os.path.join(h, rel) for rel in d["paths"][key])
-    return old if not os.path.exists(new) and os.path.exists(old) else new
-p, py = path("code"), sys.executable
+new, old = (os.path.join(h, rel) for rel in d["paths"])
+p = old if not os.path.exists(new) and os.path.exists(old) else new
 if "code" not in d:
-    os.execv(py, [py, p, "ensure", d["machine"]])
-cf = path("config")
-os.makedirs(os.path.dirname(p), exist_ok=True)
-os.makedirs(os.path.dirname(cf), mode=0o700, exist_ok=True)
-with open(p + ".tmp", "w") as f:
-    f.write(d["code"])
-try:
-    if subprocess.call([py, p + ".tmp", "selftest"]) or subprocess.call([py, p + ".tmp", "stop", d["machine"]]):
-        sys.exit("the previous agent could not be drained; the installed files were left unchanged")
-    os.replace(p + ".tmp", p)
-finally:
-    if os.path.exists(p + ".tmp"):
-        os.remove(p + ".tmp")
-fd = os.open(cf + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-os.write(fd, json.dumps(d["conf"]).encode())
-os.close(fd)
-os.replace(cf + ".tmp", cf)
-r1 = subprocess.call([py, p, "cron", d["machine"], py]) if d["cron"] else 0
-r2 = subprocess.call([py, p, "ensure", d["machine"]])
-r3 = subprocess.call([py, p, "ready", d["machine"]]) if not r2 else 1
-print("crontab %s, agent %s, python %s %s" % ("FAILED" if r1 else "ok" if d["cron"] else "skipped",
-      "FAILED" if r2 or r3 else "started", py, sys.version.split()[0]))
-print("agent log: %s" % path("log"))
-sys.exit(1 if r1 or r2 or r3 else 0)
+    os.execv(sys.executable, [sys.executable, p, "ensure", d["machine"]])
+import tempfile, runpy
+with tempfile.TemporaryDirectory() as td:
+    candidate = os.path.join(td, "agent.py")
+    code = d["code"].encode()
+    with open(candidate, "wb") as f:
+        f.write(code)
+    agent = runpy.run_path(candidate)
+    sys.exit(agent["install"](d["machine"], code, d["conf"], d["cron"]))
 '''
-
-
-class NoBootstrap(Exception):
-    """The real ssh cannot put that machine's agent there or start it now (no_bootstrap says why)."""
 
 
 def no_bootstrap(name, timeout=30):
@@ -620,26 +666,13 @@ def no_bootstrap(name, timeout=30):
     return None
 
 
-def on(name, script, inp, timeout=120):
-    """Run a bash line on that machine over the real ssh to put its agent there or start it (bootstrap only); NoBootstrap when
-    no_bootstrap says it cannot."""
-    deadline = time.monotonic() + timeout
-    why = no_bootstrap(name, timeout=min(30, timeout))
-    if why:
-        raise NoBootstrap(why)
-    import common as C
-    cmd = [*C.real_ssh_argv(), tunnel().machines().machine(name)["ssh"], f"bash -c {shlex.quote(script)}"]
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise subprocess.TimeoutExpired(cmd, timeout)
-    return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=left)
-
-
 def bootstrap(name, *, timeout=120, **kwargs):
-    """Send both locations. Only the target account knows which files already exist."""
-    script = f"py=$(command -v python3) || {{ echo 'no python3 on PATH' >&2; exit 1; }}; exec \"$py\" -c {shlex.quote(BOOT)}"
-    paths = {k: A.file_paths(k, name) for k in ("code", "config", "log")}
-    return on(name, script, json.dumps(dict(machine=name, paths=paths, **kwargs)), timeout=timeout)
+    """Use only the checked SSH destination and send both possible code locations."""
+    import common as C
+    entry = tunnel().machines().machine(name)
+    cmd = [*C.real_ssh_argv(entry), entry["ssh"], f"python3 -c {shlex.quote(BOOT)}"]
+    inp = json.dumps(dict(machine=name, paths=A.file_paths("code"), **kwargs))
+    return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
 
 
 def install(name, cron=True):
@@ -651,7 +684,7 @@ def install(name, cron=True):
         print(f"{name}: not in the machine table", file=sys.stderr)
         return 2
     me = M.whoami()
-    transfer = me and M.machine(me).get("transfer")
+    transfer = me and me == M.store() and M.machine(me).get("transfer")
     if not transfer:
         print("run on the hub (the machine with the file server, transfer in the machine table)", file=sys.stderr)
         return 2
@@ -659,14 +692,14 @@ def install(name, cron=True):
     if why:
         print(f"{name}: {why}", file=sys.stderr)
         return 2
-    d = server()
-    key = make_key(d, name)
     url = os.environ.get("TASKQ_AGENT_URL", transfer[0])
     blob = code_bytes()
     expected_sha = A.sha256(blob)
     try:
+        d = server()
+        key = make_key(d, name)
         r = bootstrap(name, code=blob.decode(), cron=cron, conf=dict(machine=name, url=url, key=key))
-    except NoBootstrap as e:
+    except (OSError, RuntimeError) as e:
         print(f"{name}: {e}", file=sys.stderr)
         return 2
     lines = r.stdout.splitlines()
@@ -694,67 +727,81 @@ def start(name, timeout=120):
     if not A.machine_id(name):
         print("invalid agent machine identifier", file=sys.stderr)
         return 2
-    try:
-        r = bootstrap(name, timeout=timeout)
-    except NoBootstrap as e:
-        print(f"{name}: {e}", file=sys.stderr)
+    if name not in tunnel().machines().MACHINES:
+        print(f"{name}: not in the machine table", file=sys.stderr)
         return 2
+    deadline = time.monotonic() + timeout
+    why = no_bootstrap(name, timeout=min(30, timeout))
+    if why:
+        print(f"{name}: {why}", file=sys.stderr)
+        return 2
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(name, timeout)
+    r = bootstrap(name, timeout=remaining)
     print(f"{name}: {'started (or already running)' if r.returncode == 0 else 'FAILED: ' + (r.stdout + r.stderr).strip()}")
     return r.returncode
 
 
-def ages():
-    """Machines with agent=True → seconds since their agent last called (None: never). For the pass and hub run."""
-    try:
-        _, ag = agent_machines()
-        try:
-            d = tunnel().srv_dir(create=False)
-        except FileNotFoundError:
-            return dict.fromkeys(ag)
-    except Exception:  # noqa: BLE001
-        return {}
-    return {n: age(mailbox(d, n, "seen")) for n in ag}
-
-
-def turns(now=None):
-    """Machines with agent=True whose agents take turns calling the hub (a shared home on several login nodes, where the agent's
-    lock does not hold): the process that called last also called before another one did, within AGENT_DOWN -> {machine: the
-    processes seen within AGENT_DOWN, in words}. For the pass."""
+def observations(names=None, now=None):
+    """Read the same agent snapshot for health, xssh checks and status. No server startup or directory creation."""
+    M, ag = agent_machines()
     now = time.time() if now is None else now
+    d, error, boxed = None, None, set()
     try:
-        _, ag = agent_machines()
         d = tunnel().srv_dir(create=False)
-    except Exception:  # noqa: BLE001
-        return {}
-    out = {}
-    for n in ag:
-        pairs = read_info(d, n).get("pairs") or []
-        if any(p[:2] == pairs[-1][:2] and now - p[2] < P.AGENT_DOWN for p in pairs[:-1]):
-            out[n] = ", ".join(sorted({f"{h} pid {p}" for p, h, t in pairs if now - t < P.AGENT_DOWN}))
-    return out
+        if names is None:
+            boxed = mailboxes(d) & M.MACHINES.keys()
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError) as e:
+        error = str(e)
+    try:
+        want = A.sha256(code_bytes())
+    except OSError:
+        want = None
+    rows = {}
+    for n in sorted(set(ag) | boxed) if names is None else names:
+        row = rows[n] = dict(machine=n, enabled=n in ag, installed=False, seen=None, up=False, host=None, pid=None,
+                             python=None, running=None, current=False, turns=None, error=error)
+        if not A.machine_id(n):
+            row["error"] = "invalid agent machine identifier"
+        if d is None or row["error"]:
+            continue
+        try:
+            row["installed"] = read_key(d, n) is not None
+            if not row["installed"]:
+                continue
+            try:
+                row["seen"] = now - os.stat(mailbox(d, n, "seen")).st_mtime
+            except FileNotFoundError:
+                pass
+            info = read_info(d, n)
+            row.update(host=info.get("host"), pid=info.get("pid"), python=info.get("py"),
+                       running=info.get("running"), current=bool(want and info.get("sha") == want))
+            pairs = info.get("pairs") or []
+            if any(p[:2] == pairs[-1][:2] and now - p[2] < P.AGENT_DOWN for p in pairs[:-1]):
+                row["turns"] = ", ".join(sorted({f"{h} pid {pid}" for pid, h, t in pairs if now - t < P.AGENT_DOWN}))
+            row["up"] = row["seen"] is not None and row["seen"] < STALE
+        except (OSError, ValueError, IndexError, TypeError, KeyError) as e:
+            row["error"] = str(e)
+    return rows
 
 
 def status(names, as_json=False):
-    M, ag = agent_machines()
-    d = tunnel().srv_dir()
-    try:
-        boxed = set(os.listdir(mailbox(d)))
-    except OSError:
-        boxed = set()
-    want = A.sha256(code_bytes())
-    rows = []
-    for n in names or sorted(set(ag) | (boxed & set(M.MACHINES))):
-        info = read_info(d, n)
-        a = age(mailbox(d, n, "seen"))
-        rows.append(dict(machine=n, enabled=n in ag, installed=read_key(d, n) is not None, seen=None if a is None else round(a),
-                         up=a is not None and a < STALE, host=info.get("host"), pid=info.get("pid"), python=info.get("py"),
-                         running=info.get("running"), current=info.get("sha") == want))
+    rows = list(observations(names or None).values())
+    for r in rows:
+        if r["seen"] is not None:
+            r["seen"] = round(r["seen"])
     if as_json:
         print(json.dumps(rows))
         return 0
     for r in rows:
+        if r["error"]:
+            print(f"{r['machine']}: unknown ({r['error']})")
+            continue
         st = "never called" if r["seen"] is None else (f"up (seen {r['seen']}s ago)" if r["up"] else f"DOWN (seen {r['seen']}s ago)")
-        extra = f", {r['host']} pid {r['pid']}, python {r['python']}, {r['running']} running" if r["host"] else ""
+        extra = f", {r['host']} pid {r['pid']}, python {r['python']}, {r['running']} commands running" if r["host"] else ""
         print(f"{r['machine']}: {st}{extra}{'' if r['current'] or not r['host'] else ', older agent (updates itself when idle)'}"
               f"{'' if r['enabled'] else ', not used yet (agent=True not in the machine table)'}"
               f"{'' if r['installed'] else ', not installed'}")
@@ -766,12 +813,16 @@ taskq site agent start <machine>...                  start it again over ssh (wh
 taskq site agent status [<machine>...] [--json]      when each agent last called the hub, its host, python and version"""
 
 
-def main(argv, prog="taskq site agent"):
+def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(USAGE)
         return 0 if argv else 2
     cmd, rest = argv[0], argv[1:]
-    names = [a for a in rest if not a.startswith("-")]
+    flags = {a for a in rest if a.startswith("-")}
+    if flags - {"install": {"--no-cron"}, "status": {"--json"}}.get(cmd, set()):
+        print(USAGE, file=sys.stderr)
+        return 2
+    names = [a for a in rest if a not in flags]
     if cmd == "install" and names:
         return max(install(n, cron="--no-cron" not in rest) for n in names)
     if cmd == "start" and names:

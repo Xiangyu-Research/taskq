@@ -302,14 +302,16 @@ def q(path):
     return shlex.quote(path)
 
 
-def json_in(out):
-    """The proto.JSON_MARK line in a command's output -> object; no such line or cannot parse -> None."""
-    mark = _proto().JSON_MARK
-    line = next((ln[len(mark):] for ln in out.splitlines() if ln.startswith(mark)), None)
-    try:
-        return json.loads(line) if line is not None else None
-    except ValueError:
-        return None
+def json_frame(out, marker=None):
+    """Require exactly one valid reply. Escaped replacement characters are data, raw ones may be decoding loss."""
+    marker = marker or _proto().JSON_MARK
+    frames = [line for line in out.splitlines() if line.startswith(marker)]
+    if len(frames) != 1 or "\ufffd" in frames[0]:
+        raise ValueError("missing, ambiguous or invalid UTF-8 reply")
+    value = json.loads(frames[0][len(marker):])
+    if value is None:
+        raise ValueError("empty reply")
+    return value
 
 
 def inside(path, base):
@@ -518,20 +520,15 @@ XSSH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
 
 
-def ssh_argv():
-    """The ssh command line for machines reached over ssh: xssh, or the fake ssh TASKQ_SSH names (tests only)."""
-    return [os.environ.get("TASKQ_SSH") or XSSH, *SSH_OPTS]
-
-
-def real_ssh_argv():
-    """The real ssh's command line, past xssh (xssh's way out, an agent's bootstrap): TASKQ_REAL_SSH (tests only) or ssh."""
-    return [os.environ.get("TASKQ_REAL_SSH") or "ssh", *SSH_OPTS]
+def real_ssh_argv(entry=None):
+    """ssh, optionally restricted to the existing ControlPath. Never reconnect if the master disappears after a check."""
+    opts = ["-o", "ControlMaster=no", "-o", "ProxyCommand=false"] if entry and entry.get("ssh_master") else []
+    return [os.environ.get("TASKQ_SSH") or "ssh", *SSH_OPTS, *opts]
 
 
 def master_up(to, timeout=30):
     """Whether the persistent ssh connection (ssh_master) to ssh name to is up: the real ssh's -O check, which never signs in."""
-    import subprocess
-    return subprocess.run(real_ssh_argv()[:1] + ["-O", "check", to], capture_output=True, timeout=timeout).returncode == 0
+    return run([real_ssh_argv()[0], "-O", "check", to], timeout=timeout)[0] == 0
 
 
 def remote_timeout(cmd, timeout):
@@ -539,49 +536,91 @@ def remote_timeout(cmd, timeout):
     return f"timeout -k 10 {max(int(timeout) - 15, 10)} {cmd}"
 
 
-def run(cmd, host=None, timeout=120, input=None):
-    """Run a command -> (exit code, stdout, stderr). A list runs locally; a string runs via bash -c locally, or on host (ssh name)
-    when given. Timeout returns 124; an OS start error returns 255. Remote commands are also limited there
-    (remote_timeout), so no stuck process is left behind."""
-    import shlex
+def run(cmd, *, timeout=120, input=None, say=None):
+    """Run local argv or a bash command. Return (code, stdout, stderr), optionally forwarding stderr lines as they arrive."""
+    import signal
     import subprocess
+    import threading
+    from contextlib import suppress
     if isinstance(cmd, str):
-        cmd = ["bash", "-c", cmd] if host is None else ssh_argv() + [host, remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)]
-    elif host is not None:
-        raise ValueError("list commands run locally only")
+        cmd = ["bash", "-c", cmd]
+    if isinstance(input, str):
+        input = input.encode()
     try:
-        r = subprocess.run(cmd, input=input, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
-        return r.returncode, r.stdout, r.stderr
-    except subprocess.TimeoutExpired as e:
-        def partial(data):
-            return data.decode("utf-8", "replace") if isinstance(data, bytes) else data or ""
-        return _proto().EXIT["timeout"], partial(e.stdout), partial(e.stderr) + f"\ntimed out after {timeout} s"
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     except OSError as e:
         return 255, "", f"could not start command: {e}"
+
+    lines, observer = [], []
+
+    def pump(stream):
+        with stream:
+            for raw in stream:
+                line = raw.decode("utf-8", "replace")
+                lines.append(line)
+                if not observer:
+                    try:
+                        say(line.rstrip("\n"))
+                    except Exception as e:  # progress must never stop pipe drainage
+                        observer.append(type(e).__name__)
+
+    if say is not None:
+        reader = threading.Thread(target=pump, args=(p.stderr,), daemon=True)
+        p.stderr = None  # only the reader owns stderr, communicate drains stdout while feeding stdin
+        reader.start()
+    try:
+        out, err = p.communicate(input, timeout=timeout)
+        rc = p.returncode
+    except BaseException as e:
+        # Give xssh a chance to cancel its agent request, then reap even a stuck shell and its children.
+        if p.stdin:
+            p.stdin.close()
+        with suppress(ProcessLookupError, subprocess.TimeoutExpired):
+            os.killpg(p.pid, signal.SIGTERM)
+            p.communicate(timeout=1)  # wait for descendants holding the pipes, even if their shell exited
+        with suppress(ProcessLookupError, subprocess.TimeoutExpired):
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait(timeout=1)
+        p.stdout.close()
+        if p.stderr:
+            p.stderr.close()
+        if not isinstance(e, subprocess.TimeoutExpired):
+            raise
+        out, err, rc = e.stdout, e.stderr, _proto().EXIT["timeout"]
+        lines.append(f"\ntimed out after {timeout} s")
+    if say is not None:
+        reader.join(1 if rc else 10)
+        if reader.is_alive() and not rc:
+            rc = 255
+            lines.append("\ncommand exited but its output did not close")
+        if observer:
+            lines.append(f"\nprogress callback stopped ({observer[0]}); remote diagnostics were still collected")
+    return rc, (out or b"").decode("utf-8", "replace"), (err or b"").decode("utf-8", "replace") + "".join(lines)
 
 
 def argv_on(name, cmd, timeout=300):
     """Argument list that runs one shell command on machine name, as mtab.via says: here in the home dir with the hub-only
-    variables removed (proto.HUB_ONLY_ENV), as a login over ssh has it; through its agent; or over ssh (ssh_argv). Away from
+    variables removed (proto.HUB_ONLY_ENV), as a login over ssh has it; through its agent; or over ssh. Away from
     here the command is also limited there (remote_timeout). mtab.Unreachable propagates."""
     import shlex
-    how, to = _cfg().mtab().via(name)
+    machines = _cfg().mtab()
+    how, to = machines.via(name)
     if how == "here":
         return ["env", *[a for v in _proto().HUB_ONLY_ENV for a in ("-u", v)], "bash", "-c", f"cd ~ && {cmd}"]
     wrapped = remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)
     if how == "agent":
         return [XSSH, "--machine", to, wrapped]
-    direct = ([os.environ["TASKQ_SSH"], *SSH_OPTS] if os.environ.get("TASKQ_SSH") else real_ssh_argv())
-    return direct + [to, wrapped]
+    return real_ssh_argv(machines.machine(name)) + [to, wrapped]
 
 
-def run_on(name, cmd, timeout=120, input=None):
+def run_on(name, cmd, timeout=120, input=None, say=None):
     """Run one shell command on machine name (argv_on) -> (exit code, stdout, stderr) as run(); no way there -> (255, "", why)."""
     try:
         argv = argv_on(name, cmd, timeout)
     except LookupError as e:
         return 255, "", str(e)
-    return run(argv, None, timeout, input=input)
+    return run(argv, timeout=timeout, input=input, say=say)
 
 
 # ---------------- Skip the log when nothing changed ----------------

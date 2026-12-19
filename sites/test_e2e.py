@@ -1126,7 +1126,7 @@ def sjobs():
 
 def sprobe():
     """The hub's probe over the fake ssh → sites/slurm.parse's result."""
-    rc, out, err = RM.rsh(NAME, SL.probe(SL.qos_of(NAME)))
+    rc, out, err = C.run_on(NAME, SL.probe(SL.qos_of(NAME)))
     return SL.parse(out + err) if rc == 0 else None
 
 
@@ -1372,7 +1372,7 @@ def step_slurm_interrupt(number, cause):
     if cause == "lost":
         # Reserve the short job before a pass can refill all available QOS slots.
         cmd = SL.submit_cmd(NAME, "gpu", "00:10:00", "gpu")  # 10 min < MIN_LEFT
-        rc, output, err = RM.rsh(NAME, cmd)
+        rc, output, err = C.run_on(NAME, cmd)
         step("a job with a short time limit is submitted by hand", rc == 0 and output.strip().isdigit(), (rc, output, err))
         jid = int(output.strip().splitlines()[-1])
     check()
@@ -1499,7 +1499,7 @@ def main_store():
     step_deploy(bid)
     r = subprocess.run([sys.executable, os.path.join(CORE, "queue", "taskq.py"), "status", "--json"], capture_output=True, text=True)
     step("the hub is not the store and has no data dir: the hub queue state is computed on the store (site_ops facts) and readable (taskq status --json)",
-         r.returncode == 0 and S.json_in(r.stdout) is not None, (r.stdout + r.stderr).strip()[-300:])
+         r.returncode == 0 and C.json_frame(r.stdout) is not None, (r.stdout + r.stderr).strip()[-300:])
     M.MACHINES[NAME]["envs"] = ENVS
     try:
         E.build(NAME, "toy", run=run_local)

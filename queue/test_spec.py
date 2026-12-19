@@ -14,6 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from testdata import fixture  # noqa: E402
 fixture.use()
+import common as C  # noqa: E402
 import spec as S  # noqa: E402
 import proto  # noqa: E402
 import cfg  # noqa: E402
@@ -476,7 +477,7 @@ rc = S.collect([{k: ns.get(k) for k in S.COLLECT_FIELDS}], rr)
 # spec.py collect --json: site_ops on the store and executors read progress through it
 _r = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "collect", "--json"], capture_output=True, text=True,
                     input=json.dumps({"specs": [{k: ns.get(k) for k in S.COLLECT_FIELDS}], "root": rr, "wait": 30}))
-_cj = S.json_in(_r.stdout)
+_cj = C.json_frame(_r.stdout)
 ok("spec.py collect --json: stdin spec and data dir -> one @@JSON line with version, otherwise same as collect()",
    _r.returncode == 0 and len(_r.stdout.strip().splitlines()) == 1 and _cj["version"] == S.P.VERSION
    and {k: v for k, v in _cj.items() if k != "version"} == rc)

@@ -64,7 +64,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 21  # 21: task detail includes its pipeline, hub API 7
+SERVER_VERSION = 22  # 22: locked sessions and idempotent uploads, hub API 7
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -138,28 +138,6 @@ def md5_of(path):
         while b := f.read(1 << 20):
             m.update(b)
     return m.hexdigest()
-
-
-def same(path, size, mtime, resolution=MTIME_RES):
-    """Match a regular file by size and mtime. Use whole seconds for scratch caches, exact nanoseconds for taskq copy."""
-    if resolution is None:  # mirror already compared both sides, including the source ctime
-        return False
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode) and st.st_size == int(size) and st.st_mtime_ns // resolution == int(mtime) // resolution
-
-
-def settle(part, path, mode=None, mtime=None):
-    """Move a fully received file into place, flushed to disk first: after a power cut the name never points at data
-    that was not written yet (results are marked done on the strength of these files)."""
-    if mode is not None:  # a hard link already has the right metadata, changing it would change the source
-        os.chmod(part, mode & MODE_BITS)
-        os.utime(part, ns=(mtime, mtime))
-    with open(part, "rb") as f:
-        os.fsync(f.fileno())
-    os.replace(part, path)
 
 
 PART_SUFFIX = ".tunnelpart"
@@ -257,15 +235,6 @@ def clear_owned_part(root, rel, owner):
         clear_at(fd, part_path(leaf, owner))
 
 
-def clear_part(part):
-    with suppress(FileNotFoundError):
-        os.unlink(part)
-
-
-def prepare_part(part):
-    os.makedirs(os.path.dirname(part), exist_ok=True)
-    clear_part(part)
-
 # ---------------- file server on this machine ----------------
 # All transfers share one file server process on bind (_serve): the first transfer starts it, another starts it again if
 # it died, and it exits after IDLE seconds without sessions (never while a hub run is up: that one alone starts it then).
@@ -287,7 +256,7 @@ def server_key(d, *, create=True):
     ours with it. Made on first use (written to a temp name, then linked into place: readers never see it half-written)."""
     p = os.path.join(d, KEY_FILE)
     if create and not os.path.lexists(p):
-        tmp = f"{p}.{os.getpid()}.tmp"
+        tmp = f"{p}.{secrets.token_hex(12)}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(secrets.token_hex(32))
@@ -347,12 +316,10 @@ def probe(bind, d, key):
 
 def alive(pid):
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
+        row = core().proc_stat(pid, strict=True)
+        return bool(row and row[0] not in ("Z", "X"))
+    except (OSError, ValueError):
+        return True
 
 
 class Served:
@@ -364,13 +331,29 @@ class Served:
         self.path = path
         self.owner = os.path.basename(path)[:-len(".json")]
         self.part_locks = tuple(threading.Lock() for _ in range(64))
-        self.src, self.dst, self.chunk, self.pid = d.get("src"), d.get("dst"), d.get("chunk", CHUNK), d["pid"]
+        self.src, self.dst, self.chunk = d.get("src"), d.get("dst"), d.get("chunk", CHUNK)
         self.out = path[:-len(".json")] + ".out"
         self.lock = threading.Lock()
         self.pending, self.flushed, self.sent = 0, time.time(), {}
 
-    def part_of(self, rel):
-        return part_path(os.path.join(self.dst, rel), self.owner)
+        self.committed = {}
+        if self.dst:
+            with open(self.out) as events:
+                for line in events:
+                    kind, rel, value = json.loads(line)
+                    if kind == "D":
+                        self.committed[rel] = value
+
+    def active(self):
+        """The client holds this lock even across file server restarts."""
+        try:
+            with open(self.path) as f:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # held, or we cannot prove the owner has exited
+        return False
 
     def part_lock(self, rel):
         return self.part_locks[hash(rel) % len(self.part_locks)]
@@ -386,9 +369,14 @@ class Served:
                         lock.release()
 
     def emit(self, *ev):
-        fd = os.open(self.out, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(fd, (json.dumps(ev) + "\n").encode())
+            fd = os.open(self.out, os.O_WRONLY | os.O_APPEND)
+        except FileNotFoundError:
+            return  # a late response must never recreate a closed session
+        try:
+            data = (json.dumps(ev) + "\n").encode()
+            if os.write(fd, data) != len(data):
+                raise OSError("short transfer receipt")
         finally:
             os.close(fd)
 
@@ -445,7 +433,7 @@ class Registry:
             t = f[:-len(".json")]
             with self.lock:
                 s = self._get(t)
-                if s and alive(s.pid):
+                if s and s.active():
                     n += 1
                     continue
                 if s:
@@ -518,7 +506,7 @@ def handler(reg, key, box=None, web=None):
                 if web and CHALLENGE_HEADER not in self.headers and web.front(self):
                     return  # a browser at the public address, sent on to the console
                 n = self.headers.get(CHALLENGE_HEADER) or ""
-                return self.reply(200, f"ok {LEVEL} {proof(key, n)}".encode() if NONCE_RE.fullmatch(n) else b"ok")
+                return self.reply(200, f"ok {2 * SERVER_VERSION + int(web is not None)} {proof(key, n)}".encode() if NONCE_RE.fullmatch(n) else b"ok")
             S, rel, q = self.session()
             if S is not None and rel == "":
                 return self.reply(200, b"ok")  # the transfer process checks that the server knows this session
@@ -582,21 +570,32 @@ def handler(reg, key, box=None, web=None):
 
         def receive_in(self, S, rel, q, method, directory, leaf):
             part = part_path(leaf, S.owner)
-            size = S.files[rel][0]
+            size, mtime = S.files[rel]
             if method == "POST":
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                g = {k: v[0] for k, v in q.items()}
                 try:
-                    st = file_at(directory, part)
-                    ok = stat.S_ISREG(st.st_mode) and st.st_size == size and digest_at(directory, part) == g.get("md5")
-                except FileNotFoundError:
-                    ok = False
-                if ok:
-                    place_at(directory, part, leaf, int(g["mode"]), int(g["mtime"]))
-                else:
+                    digest, mode = q["md5"][0], int(q["mode"][0]) & MODE_BITS
+                    if int(q["mtime"][0]) != mtime:
+                        return self.reply(409)
+                except (KeyError, ValueError):
+                    return self.reply(400)
+                receipt = [digest, mode]
+                if rel in S.committed:
+                    # Lost POST reply. Check the destination again, without publishing twice.
+                    ok = (S.committed[rel] == receipt and matches_at(directory, leaf, size, mtime, 1)
+                          and stat.S_IMODE(file_at(directory, leaf).st_mode) == mode and digest_at(directory, leaf) == digest)
+                    return self.reply(200 if ok else 409)
+                st = file_at(directory, part)
+                if not stat.S_ISREG(st.st_mode) or st.st_size != size or digest_at(directory, part) != digest:
                     clear_at(directory, part)
-                S.emit("D", rel, ok)
-                return self.reply(200 if ok else 409)
+                    return self.reply(409)
+                place_at(directory, part, leaf, mode, mtime)
+                S.emit("D", rel, receipt)
+                S.committed[rel] = receipt
+                return self.reply(200)
+            if rel in S.committed:
+                self.close_connection = True
+                return self.reply(409)
             n = int(self.headers.get("Content-Length", -1))
             off = int((q.get("off") or ["-1"])[0])
             if n < 0 or (size > 0 and n == 0) or off < 0 or off + n > size or n > S.chunk:
@@ -621,12 +620,12 @@ def serve_main(bind, d):
     """Shared file server (tunnel.py _serve); exits if bind already has one."""
     import agent_box
     box = agent_box.Box(d)
-    try:
+    gate = None
+    if os.path.isfile(os.path.join(HERE, "web.py")):
         import web
         gate = web.Gateway(d, log=log)
-    except Exception as e:  # noqa: BLE001  a bundle copy (it has no web files): files and agents only
-        log(f"no hub API or web console ({e})")
-        gate = None
+    else:
+        log("executor bundle: no hub API or web console")
     reg = Registry(d)
     key = server_key(d)
     host, port = bind.rsplit(":", 1)
@@ -649,8 +648,8 @@ def serve_main(bind, d):
         n = reg.prune()
         if n is None:
             break
-        box.prune()
-        if n or (gate and gate.wanted()) or agent_box.resident(d) or hub_run():  # the web side, like an agent, may be called at any time
+        resident = box.prune()
+        if n or (gate and gate.wanted()) or resident or hub_run():  # the web side, like an agent, may be called at any time
             last = time.time()
         elif time.time() - last >= IDLE:
             break
@@ -686,7 +685,21 @@ def hub_run():
 def may_start():
     """Whether this process may start or replace the file server: never in a dry run (TASKQ_DRY); where a hub run is up
     only that process (which then keeps the server up: it does not exit when idle)."""
-    return not os.environ.get("TASKQ_DRY") and hub_run() in (None, os.getpid())
+    import cfg
+    if os.environ.get("TASKQ_DRY"):
+        return False
+    pid = hub_run()
+    if pid is not None:
+        return pid == os.getpid()
+    # A store with its own TASKQ_STATE still shares the account's server.
+    try:
+        with open(cfg.account_lock_path()) as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return True
 
 
 def ensure_server(bind, d, key, start=None):
@@ -741,9 +754,17 @@ class Session:
         self.key = server_key(self.dir)
         self.base = os.path.join(self.dir, self.token)
         tmp = os.path.join(self.dir, f".{self.token}.tmp")
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-            json.dump(dict(files=files, src=src and os.path.abspath(src), dst=dst and os.path.abspath(dst), chunk=CHUNK, pid=os.getpid()), f)
-        os.replace(tmp, self.base + ".json")
+        self.owner = os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w")
+        try:
+            fcntl.flock(self.owner, fcntl.LOCK_EX)
+            json.dump(dict(files=files, src=src and os.path.abspath(src), dst=dst and os.path.abspath(dst), chunk=CHUNK), self.owner)
+            self.owner.flush()
+            os.close(os.open(self.base + ".out", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            os.replace(tmp, self.base + ".json")
+        except BaseException:
+            self.close()
+            os.unlink(tmp)
+            raise
 
     def ensure(self):
         return ensure_server(self.bind, self.dir, self.key)
@@ -780,7 +801,7 @@ class Session:
                     elif k == "S":
                         self.sent[a] = c
                     elif k == "D":
-                        self.done[a] = c
+                        self.done[a] = True
                     self.off += len(line)
         except FileNotFoundError:
             return
@@ -791,6 +812,7 @@ class Session:
                 os.unlink(self.base + ext)
             except FileNotFoundError:
                 pass
+        self.owner.close()
 
 
 def local(name):
@@ -848,11 +870,8 @@ PROGRESS_MARK = "@@TQ_TUNNEL_PROGRESS "
 
 
 def control_reply(text):
-    rows = [line[len(CONTROL_MARK):] for line in text.splitlines() if line.startswith(CONTROL_MARK)]
-    if len(rows) != 1 or "\ufffd" in rows[0]:
-        raise RuntimeError("the remote helper did not return one valid control reply")
     try:
-        return json.loads(rows[0])
+        return core().json_frame(text, CONTROL_MARK)
     except ValueError:
         raise RuntimeError("the remote helper returned an invalid control reply") from None
 
@@ -860,7 +879,7 @@ def control_reply(text):
 def transfer_state(text):
     rows = [line[len(STATUS_MARK):] for line in text.splitlines() if line.startswith(STATUS_MARK)]
     progress = [line[len(PROGRESS_MARK):] for line in text.splitlines() if line.startswith(PROGRESS_MARK)]
-    if len(rows) != 1 or rows[0] not in ("done", "run", "dead", "starting", "unknown"):
+    if len(rows) != 1 or rows[0] not in ("done", "failed", "run", "dead", "starting", "unknown"):
         raise RuntimeError("the remote transfer status was not confirmed")
     return rows[0], progress[-1] if progress else ""
 
@@ -872,7 +891,8 @@ def boot():
  except OSError: return None
 def started(pid):
  try:
-  with open('/proc/%d/stat' % pid) as f: return f.read().rpartition(') ')[2].split()[19]
+  with open('/proc/%d/stat' % pid) as f: fields = f.read().rpartition(') ')[2].split()
+  return None if fields[0] == 'Z' else fields[19]
  except (FileNotFoundError, ProcessLookupError): return None
 """
 
@@ -882,7 +902,7 @@ def remote_identity_source():
     return f"BOOT_PATH = {proto.BOOT_ID!r}\n" + REMOTE_IDENTITY
 
 
-def receipt_rows(rows, planned):
+def receipt_rows(rows, planned, *, allow_skip=True):
     """Never accept a duplicate, unknown or unverified acknowledgement."""
     if not isinstance(rows, list):
         raise RuntimeError("invalid file acknowledgement")
@@ -891,32 +911,32 @@ def receipt_rows(rows, planned):
     for row in rows:
         if (not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str)
                 or row[0] not in expected or row[0] in received or not isinstance(row[1], str)
-                or row[1] != "=" and re.fullmatch(r"[0-9a-f]{32}", row[1]) is None):
+                or not (allow_skip and row[1] == "=" or re.fullmatch(r"[0-9a-f]{32}", row[1]))):
             raise RuntimeError("invalid, unexpected or repeated file acknowledgement")
         received[row[0]] = row[1]
     return received
 
 
 def status_cmd(wd):
-    """Use the exact child process recorded by this work directory, not a path pattern."""
+    """A peer on another login node can observe completion, but cannot inspect the worker PID."""
     status = remote_identity_source() + f"""
-wd = sys.argv[1]
-done = os.path.join(wd, 'done')
+os.chdir(sys.argv[1])
 state = 'starting'
-if os.path.exists(done): state = 'done'
-else:
- try:
-  with open(os.path.join(wd, 'launch.json')) as f: row = json.load(f)
-  if not row.get('boot') or row['boot'] != boot() or row.get('host') != socket.gethostname():
-   state = 'unknown'
-  else:
-   state = 'run' if row.get('start') and row['start'] == started(row['pid']) else 'dead'
- except FileNotFoundError: pass
- except (KeyError, TypeError, ValueError, IndexError, OSError): state = 'unknown'
- if os.path.exists(done): state = 'done'
+try:
+ with open('launch.json') as f: row = json.load(f)
+ if not row.get('boot') or row['boot'] != boot() or row.get('host') != socket.gethostname() or not row.get('start'):
+  state = 'unknown'
+ else:
+  state = 'run' if row['start'] == started(row['pid']) else 'dead'
+except FileNotFoundError: pass
+except (KeyError, TypeError, ValueError, IndexError, OSError, AttributeError): state = 'unknown'
+try:
+ with open('done.json') as f: ok = json.load(f)['ok']
+ state = 'done' if ok is True else 'failed' if ok is False else 'unknown'
+except FileNotFoundError: pass
 print({STATUS_MARK!r} + state)
 try:
- with open(os.path.join(wd, 'log'), 'rb') as f:
+ with open('log', 'rb') as f:
   f.seek(max(0, f.seek(0, os.SEEK_END) - 65536))
   at = [line for line in f.read().decode('utf-8', 'replace').splitlines() if line.startswith('at ')]
   if at: print({PROGRESS_MARK!r} + at[-1])
@@ -925,102 +945,141 @@ except OSError: pass
     return f"python3 -c {shlex.quote(status)} {shlex.quote(wd)}"
 
 
+def launch_remote(name, base, mode, plan):
+    """One SSH request stages and starts a detached Python worker. Never replay an uncertain start."""
+    seed = secrets.token_hex(16)
+    worker = remote_identity_source() + """
+def publish(name, **data):
+ with open(name + '.tmp', 'w') as f: json.dump(data, f)
+ os.replace(name + '.tmp', name + '.json')
+ok = False
+try:
+ pid = os.getpid()
+ publish('launch', pid=pid, host=socket.gethostname(), boot=boot(), start=started(pid))
+ import runpy
+ ok = runpy.run_path('xfer.py')['main'](sys.argv[1:]) == 0
+except Exception:
+ import traceback
+ traceback.print_exc()
+finally:
+ sys.stdout.flush()
+ sys.stderr.flush()
+ publish('done', ok=ok)
+sys.exit(0 if ok else 1)
+"""
+    launch = f"""import json, os, shutil, subprocess, sys
+base = os.path.realpath(sys.argv[1])
+wd = os.path.join(base, sys.argv[2])
+if len(sys.argv) > 3:
+ source, plan, worker = json.load(sys.stdin)
+ os.makedirs(base, exist_ok=True)
+ os.mkdir(wd, 0o700)
+ st = os.lstat(wd)
+ allocation = [base, wd, st.st_dev, st.st_ino]
+ child = None
+ try:
+  with open(wd + '/xfer.py', 'w', encoding='utf-8') as f: f.write(source)
+  with open(wd + '/plan.json', 'w') as f: json.dump(plan, f)
+  with open(wd + '/allocation.json', 'w') as f: json.dump(allocation, f)
+  with open(wd + '/log', 'w') as log:
+   child = subprocess.Popen([sys.executable, '-c', worker, sys.argv[3], 'plan.json'], cwd=wd,
+                            start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+ except Exception:
+  if child is None and os.path.samestat(st, os.lstat(wd)): shutil.rmtree(wd)
+  raise
+else:
+ with open(wd + '/allocation.json') as f: allocation = json.load(f)
+print({CONTROL_MARK!r} + json.dumps(allocation))
+"""
+    def allocation(reply):
+        picked = control_reply(reply)
+        if not isinstance(picked, list) or len(picked) != 4:
+            raise RuntimeError("the remote work directory was not confirmed")
+        parent, wd, dev, ino = picked
+        if (not isinstance(parent, str) or not os.path.isabs(parent)
+                or wd != os.path.join(parent, seed) or any(type(n) is not int for n in (dev, ino))):
+            raise RuntimeError("the remote work directory did not match this transfer")
+        return wd, dev, ino
+
+    cmd = f"python3 -c {shlex.quote(launch)} {core().q(base)} {seed}"
+    try:
+        return allocation(ssh(name, f"{cmd} {shlex.quote(mode)}", input=json.dumps([_SOURCE, plan, worker])))
+    except RuntimeError as error:
+        try:
+            return allocation(ssh(name, cmd))
+        except RuntimeError:
+            raise error from None
+
+
 def run_remote(name, mode, plan, serve, total):
-    """Run a transfer under its own remote tmp directory, tracked by exact path and allocation identity."""
+    """Track the remote process to a confirmed terminal state before reclaiming its work directory."""
     import proto
     m = machines().machine(name)
     base = m["root"].rstrip("/") + "/" + proto.ROOT["tmp"] if m.get("root") else proto.path("tmp", "tunnel", expand=False)
-    seed = secrets.token_hex(6)
-    make = ("import json, os, sys\n"
-            "base=os.path.realpath(sys.argv[1]); os.makedirs(base, exist_ok=True)\n"
-            "wd=os.path.join(base, sys.argv[2]); os.mkdir(wd, 0o700); st=os.stat(wd)\n"
-            f"print({CONTROL_MARK!r}+json.dumps([base,wd,st.st_dev,st.st_ino]))")
-    picked = control_reply(ssh(name, f"python3 -c {shlex.quote(make)} {core().q(base)} {seed}"))
-    if not isinstance(picked, list) or len(picked) != 4:
-        raise RuntimeError("the remote work directory was not confirmed")
-    parent, wd, dev, ino = picked
-    if (not isinstance(parent, str) or not isinstance(wd, str) or not os.path.isabs(parent)
-            or wd != os.path.join(parent, seed) or any(type(n) is not int for n in (dev, ino))):
-        raise RuntimeError("the remote work directory did not match this transfer")
-    path = lambda leaf: shlex.quote(os.path.join(wd, leaf))  # noqa: E731
-    launched, finished = False, False
-    try:
-        script = "xfer.py"
-        ssh(name, f"cat > {path(script)}", input=_SOURCE)
-        ssh(name, f"cat > {path('plan.json')}", input=json.dumps(dict(plan, receipt_format=2)))
-        record = remote_identity_source() + """
-pid = int(sys.argv[1])
-with open('launch.tmp', 'w') as f:
- json.dump(dict(pid=pid, host=socket.gethostname(), boot=boot(), start=started(pid)), f)
-os.replace('launch.tmp','launch.json')
-"""
-        ssh(name, f"cat > {path('run.sh')}", input=(
-            f"cd {shlex.quote(wd)} || exit 1\n"
-            f"python3 -c {shlex.quote(record)} \"$$\" || exit 1\n"
-            f"python3 {script} {shlex.quote(mode)} plan.json >> log 2>&1\ntouch done\n"))
+    serve.ensure()
+    round_start, t0 = serve.moved, time.monotonic()
+    if plan.get("round"):
+        transfer_event(proto.XFER_ROUND.format(round=plan["round"], moved=round_start))
+    wd, dev, ino = launch_remote(name, base, mode, plan)
+    status = status_cmd(wd)
+    seen, where, wait = time.time(), "", 2
+    while True:
+        time.sleep(min(wait, POLL))
+        wait *= 2
+        try:
+            state, progress = transfer_state(ssh(name, status))
+            if state not in ("starting", "unknown"):
+                seen = time.time()
+        except RuntimeError:
+            state, progress = "", ""
+        if progress and progress != where:
+            where = progress
+            log(f"remote {where}")
+        if state in ("done", "dead", "failed"):
+            break
         serve.ensure()
-        round_start, t0 = serve.moved, time.monotonic()
-        if plan.get("round"):
-            transfer_event(proto.XFER_ROUND.format(round=plan["round"], moved=round_start))
-        launched = True
-        ssh(name, f"nohup bash {path('run.sh')} > /dev/null 2>&1 < /dev/null &")
-        seen, where, wait = time.time(), "", 2
-        while True:
-            time.sleep(min(wait, POLL))
-            wait *= 2
-            try:
-                state, progress = transfer_state(ssh(name, status_cmd(wd)))
-                if state not in ("starting", "unknown"):
-                    seen = time.time()
-            except RuntimeError:
-                state, progress = "", ""
-            serve.ensure()
-            serve.poll()
-            if progress and progress != where:
-                where = progress
-                log(f"remote {where}")
-            if state == "done":
-                finished = True
-                break
-            if state == "dead":
-                finished = True
-                raise RuntimeError("the transfer process on the other side is gone without writing done: " +
-                                   ssh(name, f"tail -5 -- {path('log')}", check=False))
-            if time.time() - seen > STALL:
-                raise RuntimeError(f"cannot reach {name} for {STALL // 60} minutes")
-            if time.time() - serve.last > STALL:
-                raise RuntimeError(f"no data through the tunnel for {STALL // 60} minutes")
-            if wait >= POLL:
-                transfer_event(round_progress(serve.moved, round_start, total, time.monotonic() - t0))
-        read = ("import json, os, sys\n"
-                "def read(name, prefix=''):\n"
-                " try:\n"
-                "  with open(os.path.join(sys.argv[1],name),encoding='utf-8') as f:\n"
-                "   return [l.rstrip('\\n') for l in f if l.startswith(prefix)]\n"
-                " except FileNotFoundError: return []\n"
-                f"print({CONTROL_MARK!r}+json.dumps([read('results.v2.jsonl'), read('log', 'failed')]))")
+        serve.poll()
+        if time.time() - seen > STALL:
+            raise RuntimeError(f"cannot reach {name} for {STALL // 60} minutes")
+        if time.time() - serve.last > STALL:
+            raise RuntimeError(f"no data through the tunnel for {STALL // 60} minutes")
+        if wait >= POLL:
+            transfer_event(round_progress(serve.moved, round_start, total, time.monotonic() - t0))
+    try:
+        if state != "done":
+            detail = ssh(name, f"tail -n 5 -- {shlex.quote(os.path.join(wd, 'log'))}", check=False)
+            raise RuntimeError(f"remote transfer process {state}: {detail}")
+        serve.ensure()
+        serve.poll()
+        read = f"""import json, os, sys
+os.chdir(sys.argv[1])
+def lines(name, prefix=''):
+ try:
+  with open(name, encoding='utf-8') as f: return [line.rstrip('\\n') for line in f if line.startswith(prefix)]
+ except FileNotFoundError: return []
+print({CONTROL_MARK!r} + json.dumps([lines('results.jsonl'), lines('log', 'failed')]))
+"""
         try:
             result = control_reply(ssh(name, f"python3 -c {shlex.quote(read)} {shlex.quote(wd)}"))
             if (not isinstance(result, list) or len(result) != 2
                     or any(not isinstance(values, list) or any(not isinstance(v, str) for v in values) for values in result)):
                 return {}
             rows, failures = result
-        except RuntimeError:
-            return {}
-        for line in failures:
-            log(line)
-        try:
-            return receipt_rows([json.loads(line) for line in rows], plan.get("files") or [])
+            for line in failures:
+                log(line)
+            return receipt_rows([json.loads(line) for line in rows], plan.get("files") or [],
+                                allow_skip=plan.get("resolution", MTIME_RES) is not None)
         except (ValueError, RuntimeError):
             return {}
     finally:
-        if not launched or finished:
-            cleanup = ("import os, shutil, stat, sys\n"
-                       "wd,base,dev,ino=sys.argv[1:]\n"
-                       "st=os.lstat(wd)\n"
-                       "if (os.path.dirname(wd)==base and stat.S_ISDIR(st.st_mode) "
-                       "and (st.st_dev,st.st_ino)==(int(dev),int(ino))): shutil.rmtree(wd)")
-            ssh(name, f"python3 -c {shlex.quote(cleanup)} {shlex.quote(wd)} {shlex.quote(parent)} {dev} {ino}", check=False)
+        cleanup = """import os, shutil, stat, sys
+base, wd, dev, ino = sys.argv[1:]
+st = os.lstat(wd)
+if (os.path.dirname(wd) == os.path.realpath(base) and stat.S_ISDIR(st.st_mode)
+    and (st.st_dev, st.st_ino) == (int(dev), int(ino))):
+ shutil.rmtree(wd)
+"""
+        ssh(name, f"python3 -c {shlex.quote(cleanup)} {core().q(base)} {shlex.quote(wd)} {dev} {ino}", check=False)
 
 
 def home_path(p):
@@ -1070,14 +1129,6 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
             log(f"failed {r}: {e}")
             bad.append(r)
     return bad
-
-
-def hard_link(a, b):
-    try:
-        os.link(a, b)
-        return True
-    except OSError:
-        return False
 
 
 def round_progress(moved, round_start, total, duration):
@@ -1170,78 +1221,27 @@ def rounds(name, serve, plan):
         if serve.src is None:
             bad = [r for r in bad if not got.get(r)]
         else:
-            bad = [r for r in bad if not (res.get(r) == "=" or r in res and res[r] == (got.get(r) or md5_of(os.path.join(serve.src, r))))]
+            bad = [r for r in bad if not (
+                (res.get(r) == "=" and plan.get("resolution") is not None)
+                or (r in res and res[r] != "=" and res[r] == (got.get(r) or md5_of(os.path.join(serve.src, r))))
+            )]
         if not bad or stop:
             break
     return bad
 
 
-def copy_aliases(top, aliases, resolution):
-    """Materialize verified aliases as independent copies within known target parents."""
-    transfer_names(row[0] for row in aliases)
-    for row in aliases:
-        transfer_names([row[1]])
-    bad = []
-    for name, original, size, mtime in aliases:
-        try:
-            with owned_parent(top, original) as (src_fd, src_leaf):
-                with owned_parent(top, name, create=True) as (dst_fd, dst_leaf):
-                    part = part_path(dst_leaf, secrets.token_hex(16))
-                    try:
-                        source = os.open(src_leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_fd)
-                        with os.fdopen(source, "rb") as inp:
-                            st = os.fstat(inp.fileno())
-                            if (not stat.S_ISREG(st.st_mode) or st.st_size != size
-                                    or st.st_mtime_ns // resolution != mtime // resolution):
-                                bad.append(name)
-                                continue
-                            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                            with os.fdopen(os.open(part, flags, 0o600, dir_fd=dst_fd), "wb") as out:
-                                shutil.copyfileobj(inp, out, 1 << 20)
-                            if file_at(dst_fd, part).st_size != size or os.fstat(inp.fileno()).st_ctime_ns != st.st_ctime_ns:
-                                bad.append(name)
-                                continue
-                            place_at(dst_fd, part, dst_leaf, st.st_mode, mtime)
-                    finally:
-                        clear_at(dst_fd, part)
-        except OSError:
-            bad.append(name)
-    return bad
-
-
-def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES, inputs=False, *, force_remote=False):
-    """This machine's src/<rel> (a symlink is followed) → dst/<rel> on machine name (dst relative to its home, or absolute).
-    A file there with the source's size and mtime is skipped without reading. Retry files that did not arrive or do not
-    match a few times (ROUNDS); return the ones still bad. A missing receipt never deletes a destination file.
-    link: on the same machine, hard links where possible. backup: a source file gone meanwhile is left out."""
+def push(name, src, dst, rels, *, link=True, resolution=MTIME_RES):
+    """Push named regular files, following source aliases. Return any files still missing after retries."""
     rels = tuple(rels)
     transfer_names(rels)
-    files, sources, aliases = {}, {}, []
-    # The caller already filtered writable workspace inputs; an existing file
-    # with matching timestamps may still be a link to another task's input.
-    if inputs and not link:
-        resolution = None
-    dedup = inputs and link and (force_remote or not local(name))
+    files = {}
     for r in rels:
-        try:
-            st = os.stat(os.path.join(src, r))
-        except FileNotFoundError:
-            if backup:
-                continue
-            raise
+        st = os.stat(os.path.join(src, r))
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"{r}: the transfer source is not a regular file")
         files[r] = (st.st_size, st.st_mtime_ns, st.st_mode & MODE_BITS)
-        if dedup:
-            original = sources.setdefault((st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size, st.st_mtime_ns), r)
-            if original != r:
-                aliases.append([r, original, st.st_size, st.st_mtime_ns])
-                del files[r]
-    bad = transfer(name, src, dst, files, sending=True, resolution=resolution, link=link, force_remote=force_remote)
-    if aliases and not bad:
-        log(f"reusing {len(aliases)} input aliases on {name}, {sum(a[2] for a in aliases) / 1e9:.2f} GB saved")
-        bad = remote(name, copy_aliases, dst, aliases, resolution or 1, timeout=3600, force_remote=force_remote)
-    return bad
+    # Writable workspace inputs must replace even a matching hard link to another task.
+    return transfer(name, src, dst, files, sending=True, resolution=resolution if link else None, link=link)
 
 
 def pull(name, src, dst, items, resolution=MTIME_RES):
@@ -1257,13 +1257,18 @@ def pull(name, src, dst, items, resolution=MTIME_RES):
 
 def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
     """Stat an inventory, or one paged source inventory with ctime and mode. Also sent over SSH."""
+    import heapq
     import os
+    import re
     import stat
 
     page = pending is not None
     entries = {}
+    staging = re.compile(r"\.tq-[0-9a-f]{40}\.tunnelpart")
 
-    def entry(rel, st=None, required=False):
+    def entry(rel, required=False):
+        if rels is None and staging.fullmatch(os.path.basename(rel)):
+            return
         path = os.path.join(top, rel) if rel or rels is not None else top
         try:
             if regular and rel:
@@ -1272,8 +1277,8 @@ def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
                     if os.path.islink(os.path.join(top, ancestor)):
                         return
                     ancestor = os.path.dirname(ancestor)
-            st = st or os.stat(path, follow_symlinks=not (links or page or regular))
-            if stat.S_ISREG(st.st_mode) and (not page or not rel.endswith(".tunnelpart")):
+            st = os.stat(path, follow_symlinks=not (links or page or regular))
+            if stat.S_ISREG(st.st_mode):
                 row = [st.st_size, st.st_mtime_ns]
                 entries[rel] = row + [st.st_ctime_ns, st.st_mode & 0o777] if page else row
             elif (links or page) and stat.S_ISLNK(st.st_mode):
@@ -1298,16 +1303,21 @@ def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
                     parent = os.path.dirname(parent)
             entry(rel)
     elif page:
-        while pending and len(entries) < limit:
-            d = pending.pop()
+        # Resume by name: directory iteration order can change between SSH calls.
+        # Count directories too, so a wide tree cannot inflate the returned stack.
+        while pending and limit > 0:
+            cursor = pending.pop()
+            d, after = cursor if isinstance(cursor, list) else (cursor, "")
             if d and os.path.islink(os.path.join(top, d)):
                 raise RuntimeError(f"backup source directory changed: {d}")
             with os.scandir(os.path.join(top, d)) as it:
-                for e in it:
-                    try:
-                        entry(os.path.join(d, e.name), e.stat(follow_symlinks=False))
-                    except FileNotFoundError:
-                        continue
+                names = heapq.nsmallest(limit + 1, (e.name for e in it if e.name > after))
+            if len(names) > limit:
+                names.pop()
+                pending.append([d, names[-1]])
+            for name in names:
+                entry(os.path.join(d, name))
+            limit -= len(names)
     elif not os.path.isdir(top):
         entry("")
         return ("file" if entries else "none"), entries
@@ -1318,8 +1328,7 @@ def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
         for d, _, names in os.walk(top, onerror=failed):
             top_rel = os.path.relpath(d, top)
             for name in names:
-                if not name.endswith(".tunnelpart"):
-                    entry(name if top_rel == "." else os.path.join(top_rel, name), required=True)
+                entry(name if top_rel == "." else os.path.join(top_rel, name), required=True)
     return (pending if page else "dir"), entries
 
 
@@ -1330,10 +1339,10 @@ def remote_source(fn):
             return "".join(inspect.getblock(_SOURCE.splitlines(keepends=True)[f.__code__.co_firstlineno - 1:]))
         return inspect.getsource(f)
     plain = source(fn)
-    if fn in (copy_aliases, put_links):
-        prefix = ("import hashlib, os, secrets, shutil, stat\nfrom contextlib import contextmanager, suppress\n"
-                  f"PART_SUFFIX = {PART_SUFFIX!r}\nMODE_BITS = {MODE_BITS!r}\n")
-        helpers = (transfer_names, part_path, owned_parent, file_at, place_at, clear_at)
+    if fn is put_links:
+        prefix = ("import hashlib, os, secrets, stat\nfrom contextlib import contextmanager, suppress\n"
+                  f"PART_SUFFIX = {PART_SUFFIX!r}\n")
+        helpers = (transfer_names, part_path, owned_parent, file_at, clear_at)
         plain = prefix + "\n".join(source(f) for f in helpers) + "\n" + plain
     return plain
 
@@ -1347,21 +1356,21 @@ def remote(name, fn, top, *args, timeout=300, force_remote=False):
     return control_reply(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout))
 
 
-def listing(name, path, rels=None, *, force_remote=False, regular=False):
+def listing(name, path, rels=None, *, regular=False):
     """scan(path, rels) on machine name (path relative to its home, or absolute), with one ssh command → (kind, {rel: (size,
     mtime_ns)})."""
     if rels is not None:
         rels = list(rels)
         transfer_names(rels)
-    kind, got = remote(name, scan, path or ".", rels, False, None, 0, regular, force_remote=force_remote)
+    kind, got = remote(name, scan, path or ".", rels, False, None, 0, regular)
     return kind, {r: tuple(v) for r, v in got.items()}
 
 
-def check(name, here_dir, there, rels, *, force_remote=False):
+def check(name, here_dir, there, rels):
     """The rels whose file at there/<rel> on machine name is missing or differs in size or mtime (to the whole second) from
     here_dir/<rel>."""
     _, mine = scan(here_dir, rels)
-    _, theirs = listing(name, there, rels, force_remote=force_remote, regular=True)
+    _, theirs = listing(name, there, rels, regular=True)
 
     def key(v):
         return v and (v[0], v[1] // MTIME_RES)
@@ -1631,18 +1640,17 @@ def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed)
 
 # ---------------- remote side ----------------
 
-def retry(f, what, attempts=5):
-    for i in range(attempts):
+def retry(plan, request):
+    """Retry one transient request; backups leave recovery to the missing-file rounds."""
+    attempts = 1 if plan.get("background") else 5
+    for attempt in range(1, attempts):
         try:
-            return f()
+            return request()
         except FileNotFoundError:
-            return None
-        except Exception as e:
-            err = e
-            if i + 1 < attempts:
-                time.sleep(RETRY * (i + 1))
-    print(f"failed {what}: {getattr(err, 'stderr', '') or err}", flush=True)
-    return None
+            raise
+        except (OSError, http.client.HTTPException, subprocess.CalledProcessError):
+            time.sleep(RETRY * attempt)
+    return request()
 
 
 def visit_bounded(items, visit, workers):
@@ -1673,12 +1681,10 @@ def copy_batch(plan, copy_one):
 
 
 def remote_fetch(plan):
-    """Download the plan's files. One already there with the same size and mtime is not read ("=" in results.tsv); any other is
-    put in place only when its size and MD5 match what the server sent. New plans use JSON file receipts."""
+    """Report '=' for an existing match, otherwise install only fully verified downloads."""
     transfer_names(row[0] for row in plan["files"])
     root = home_path(plan["root"])
     lock = threading.Lock()
-    structured = plan.get("receipt_format") == 2
     bad = os.environ.get("TUNNEL_TEST_BADMD5")
 
     def curl(rel, query, output=None):
@@ -1686,8 +1692,7 @@ def remote_fetch(plan):
         if plan.get("token"):
             cfg["header"] = f"{TOKEN_HEADER}: {plan['token']}"
         cfg = "".join(f'{k} = "{v.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"\n' for k, v in cfg.items())
-        retries = [] if plan.get("background") else ["--retry", "5", "--retry-all-errors"]
-        p = subprocess.run(["curl", "-sSf", *retries, "--speed-limit", "1024", "--speed-time", "180", "-K", "-"],
+        p = subprocess.run(["curl", "-sSf", "--speed-limit", "1024", "--speed-time", "180", "-K", "-"],
                            input=cfg, text=True, stdout=output if output is not None else subprocess.PIPE, stderr=subprocess.PIPE)
         if p.returncode == 22 and "410" in p.stderr:
             raise FileNotFoundError(rel)
@@ -1715,10 +1720,7 @@ def remote_fetch(plan):
                         return digest_at(fd, part), curl(rel, "md5=1").strip()
 
                     try:
-                        got = retry(get, rel, 1 if plan.get("background") else 5)
-                        if got is None:
-                            return
-                        digest, sent = got
+                        digest, sent = retry(plan, get)
                         if rel == bad:
                             digest = "0" * 32
                         if expected and digest != expected[0]:
@@ -1730,14 +1732,14 @@ def remote_fetch(plan):
                         place_at(fd, part, leaf, mode, mtime)
                     finally:
                         clear_at(fd, part)
-        except OSError as e:
-            print(f"failed {rel}: cannot write its target directory ({e})", flush=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            print(f"failed {rel}: {getattr(e, 'stderr', '') or e}", flush=True)
             return
         with lock:
-            out.write((json.dumps([rel, digest]) if structured else f"{rel}\t{digest}") + "\n")
+            out.write(json.dumps([rel, digest]) + "\n")
             out.flush()
 
-    with open("results.v2.jsonl" if structured else "results.tsv", "a", encoding="utf-8") as out:
+    with open("results.jsonl", "a", encoding="utf-8") as out:
         copy_batch(plan, one)
 
 
@@ -1754,7 +1756,7 @@ def remote_send(plan):
         headers[TOKEN_HEADER] = plan["token"]
 
     def req(method, path, f=None, off=0, n=0, h=None):
-        def body():
+        def body(hh):
             f.seek(off)
             count = 0
             for count, block in read_chunks(f.read, n):
@@ -1763,22 +1765,23 @@ def remote_send(plan):
             if count != n:
                 raise IOError("file shrank")
 
-        for i in range(5):
+        def request():
+            c = getattr(local, "c", None)
+            if c is None:
+                cls = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
+                c = local.c = cls(base.netloc, timeout=300)
             try:
-                c = getattr(local, "c", None)
-                if c is None:
-                    cls = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
-                    c = local.c = cls(base.netloc, timeout=300)
                 hh = h.copy() if h else None
-                c.request(method, base.path + "/" + path, body() if f else None, {**headers, "Content-Length": str(n)})
+                c.request(method, base.path + "/" + path, body(hh) if f else None, {**headers, "Content-Length": str(n)})
                 r = c.getresponse()
                 r.read()
                 return r.status, hh
-            except Exception as e:
-                err = e
+            except Exception:
                 local.c = None
-                time.sleep(RETRY * (i + 1))
-        raise IOError(err)
+                c.close()
+                raise
+
+        return retry(plan, request)
 
     def one(item):
         rel, size, mtime = item
@@ -1891,7 +1894,8 @@ def main(argv):
         return serve_main(*a)
     if cmd in ("_fetch", "_send"):
         print(f"at {os.uname().nodename}: {'download' if cmd == '_fetch' else 'upload'}", flush=True)
-        plan = json.load(open(a[0]))
+        with open(a[0]) as f:
+            plan = json.load(f)
         (remote_fetch if cmd == "_fetch" else remote_send)(plan)
         return 0
     if cmd in ("push", "pull", "check") and len(a) == 4:

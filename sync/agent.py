@@ -6,12 +6,11 @@ protocol is in the README ("Agents").
 
     agent.py ensure <machine>        start the agent in the background unless one already runs (cron, every minute)
     agent.py run <machine>           the agent itself (foreground; holds the lock)
-    agent.py cron <machine> <python> [<agent.py>]  the one crontab line that keeps the agent running (marked "# taskq-agent
-                                     <machine>"; replaces older lines with that mark); <agent.py> defaults to the installed one
+    agent.py cron <machine> <python> refresh the crontab line that keeps the installed agent running
     agent.py path                    print where the agent is installed (~/.taskq/agent/agent.py)
     agent.py clock <machine>         set this machine's clock from stdin: JSON [[when, shell command], ...]
     agent.py stop <machine>          stop the running agent
-    agent.py selftest                exit 0 (an update is checked with it before it is installed)
+    agent.py selftest                check startup and the wire format offline before installing
 
 Clock: besides running the hub's commands, the agent runs this machine's own timed commands (taskq site setup writes them:
 the project's cron entries in .taskq.toml, @reboot boot steps), so nothing else is in crontab.
@@ -24,6 +23,7 @@ Config: ~/.taskq/config/agent-<machine>.json {machine, url, key} (0600, written 
 overrides ~ (tests). Every request is signed with the machine's key (sign()); commands and code from the hub carry the hub's
 signature and are refused without it. Standard library only and Python 3.6 compatible: it runs on login nodes with an old python.
 """
+from contextlib import contextmanager
 import errno
 import fcntl
 import hashlib
@@ -127,6 +127,8 @@ class Http:
         self.https, self.host, self.port = u.scheme == "https", u.hostname, u.port
         if not machine_id(m):
             raise ValueError("invalid agent machine identifier")
+        if not self.host or u.scheme not in ("http", "https"):
+            raise ValueError("invalid agent URL")
         self.prefix = u.path.rstrip("/") + "/agent/" + m
         self.m, self.key, self.local = m, key, threading.local()
 
@@ -162,7 +164,7 @@ class Http:
                 return r.status, {k.lower(): v for k, v in r.getheaders()}, data
             except (OSError, http.client.HTTPException):
                 self.drop()
-                if attempt:
+                if attempt or path.startswith("/next?"):
                     raise
 
 
@@ -172,32 +174,39 @@ class Command:
     def __init__(self, agent, spec):
         self.a, self.id, self.cmd = agent, spec["id"], spec["cmd"]
         self.p = None
-        self.cancelled = False
-        self.input_failed = self.output_failed = False
+        self.guard = threading.Lock()
+        self.reason = None
         self.interrupted = threading.Event()
 
     def confirmed(self):
         """Only the still-live caller for this exact command may authorize launch."""
         attempt = uuid.uuid4().hex
         try:
-            st, h, _ = self.a.http.call("POST", "/start/%s" % self.id, body=attempt.encode())
+            st, h, _ = self.a.http.call("POST", "/start/%s" % self.id, body=attempt.encode(), timeout=10)
         except (OSError, http.client.HTTPException):
             return False
         expected = sign(self.a.key, "start", self.a.m, self.id, attempt)
-        return st == 200 and hmac.compare_digest(h.get(H_DATA_SIG.lower(), ""), expected) and not self.cancelled
+        return st == 200 and hmac.compare_digest(h.get(H_DATA_SIG.lower(), ""), expected) and not self.interrupted.is_set()
 
     def start(self):
-        self.p = subprocess.Popen(["bash", "-c", "unset BASH_ENV; cd ~ && " + self.cmd], cwd=home(), env=ssh_env(self.a.env),
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        with self.guard:
+            if self.reason:
+                raise OSError(self.reason)
+            self.p = subprocess.Popen(["bash", "-c", "unset BASH_ENV; cd ~ && " + self.cmd], cwd=home(), env=ssh_env(self.a.env),
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         threads = [threading.Thread(target=self.feed, daemon=True)]
         threads += [threading.Thread(target=self.drain, args=(f, s), daemon=True) for f, s in ((self.p.stdout, "out"), (self.p.stderr, "err"))]
         for t in threads:
             t.start()
         threading.Thread(target=self.finish, args=(threads[1:],), daemon=True).start()
 
-    def kill(self):
-        self.cancelled = True
-        self.interrupted.set()
+    def kill(self, reason="caller cancelled"):
+        with self.guard:
+            if self.reason:
+                return
+            self.reason = reason
+            self.interrupted.set()
+        log("%s: %s" % (self.id, reason))
         if self.p is None or self.p.poll() is not None:
             return
         for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 0)):
@@ -213,7 +222,7 @@ class Command:
         """stdin from the hub, as it arrives (the caller may still be writing)."""
         off, fd, failures = 0, self.p.stdin.fileno(), 0
         try:
-            while self.p.poll() is None and not self.cancelled:
+            while self.p.poll() is None and not self.interrupted.is_set():
                 try:
                     st, h, b = self.a.http.call("GET", "/in/%s?off=%d" % (self.id, off))
                 except (OSError, http.client.HTTPException):
@@ -227,8 +236,7 @@ class Command:
                 failures = 0
                 eof = h.get(H_EOF.lower()) == "1"
                 if not hmac.compare_digest(h.get(H_DATA_SIG.lower(), ""), sign(self.a.key, "in", self.a.m, self.id, off, sha256(b), int(eof))):
-                    log("%s: stdin chunk with a bad signature, stopping the command" % self.id)
-                    self.kill()
+                    self.kill("bad stdin signature")
                     return
                 if h.get(H_CANCEL.lower()) == "1":
                     self.kill()
@@ -243,9 +251,7 @@ class Command:
                     return
         except OSError as e:
             if e.errno not in (errno.EPIPE, errno.EBADF) or self.p.poll() is None:
-                self.input_failed = True
-                log("%s: incomplete stdin: %s" % (self.id, e))
-                self.kill()
+                self.kill("incomplete stdin: %s" % e)
         finally:
             try:
                 self.p.stdin.close()
@@ -255,7 +261,7 @@ class Command:
     def send_output(self, stream, off, data):
         """Retry only the same unacknowledged chunk; never turn a gap into success."""
         until = time.monotonic() + OUTPUT_IDLE
-        while not self.cancelled:
+        while not self.interrupted.is_set():
             remaining = until - time.monotonic()
             if remaining <= 0:
                 break
@@ -277,7 +283,7 @@ class Command:
     def drain(self, f, stream):
         fd, off = f.fileno(), 0
         try:
-            while not self.cancelled:
+            while not self.interrupted.is_set():
                 if not select.select([fd], [], [], 0.2)[0]:
                     continue
                 b = bytearray(os.read(fd, 1 << 16))
@@ -291,9 +297,7 @@ class Command:
                 self.send_output(stream, off, b)
                 off += len(b)
         except OSError as e:
-            self.output_failed = True
-            log("%s: %s" % (self.id, e))
-            self.kill()
+            self.kill("%s: %s" % (stream, e))
         finally:
             f.close()
 
@@ -302,7 +306,7 @@ class Command:
             for t in drains:
                 t.join()
             rc = self.p.wait()
-            if self.input_failed or self.output_failed or self.cancelled:
+            if self.interrupted.is_set():
                 rc = 255
             rc = 128 - rc if rc < 0 else rc  # killed by a signal: like a shell reports it
             until = time.monotonic() + RESULT_IDLE
@@ -313,7 +317,7 @@ class Command:
                 try:
                     st, _, _ = self.a.http.call("POST", "/done/%s?rc=%d" % (self.id, rc),
                                                 timeout=min(4, remaining / 2))
-                    if st in (200, 404, 410):
+                    if st in (200, 404, 409, 410):
                         break
                 except (OSError, http.client.HTTPException):
                     pass
@@ -323,13 +327,10 @@ class Command:
 
 
 class Agent:
-    def __init__(self, m):
+    def __init__(self, m, c=None):
         config = path("config", m)
-        try:
-            with open(config) as f:
-                c = json.load(f)
-        except (OSError, ValueError):
-            raise ValueError("cannot read agent configuration: " + config) from None
+        if c is None:
+            c = read_json(config, None)
         if (not isinstance(c, dict) or c.get("machine") != m
                 or any(not isinstance(c.get(k), str) or not c[k].strip() for k in ("url", "key"))):
             raise ValueError("invalid configuration or machine mismatch: " + config)
@@ -360,9 +361,8 @@ class Agent:
         if not isinstance(cancel, list) or any(not isinstance(cid, str) for cid in cancel):
             raise ValueError("invalid heartbeat acknowledgement")
         with self.lock:
-            commands = [(cid, self.running[cid]) for cid in set(cancel) if cid in self.running]
-        for cid, c in commands:
-            log("%s: the hub side gave up, stopping it" % cid)
+            commands = [self.running[cid] for cid in set(cancel) if cid in self.running]
+        for c in commands:
             threading.Thread(target=c.kill, daemon=True).start()
 
     def alive_loop(self):
@@ -390,9 +390,15 @@ class Agent:
         c = Command(self, spec)
         with self.lock:
             self.running[cid] = c
-        if not c.confirmed():
+        # A drain request can arrive during either long poll or launch confirmation.
+        draining = self.stop_requested()
+        if not draining and not c.confirmed():
             self.forget(cid)
             log("%s: launch not confirmed; not starting" % cid)
+            return
+        if draining or self.stop_requested():
+            self.forget(cid)
+            self.http.call("POST", "/done/%s?rc=255" % cid, timeout=4)
             return
         try:
             c.start()
@@ -403,24 +409,22 @@ class Agent:
 
     def update(self, want):
         """The hub has another agent.py (sha want): fetch it, check it, install it (code_path) and exec it. Only when idle."""
-        st, h, b = self.http.call("GET", "/code", timeout=120)
+        st, h, b = self.http.call("GET", "/code", timeout=15)
         if st in (408, 425, 429) or st >= 500:
             raise OSError("agent update temporarily unavailable (HTTP %s)" % st)
         if st != 200 or sha256(b) != want or not hmac.compare_digest(h.get(H_DATA_SIG.lower(), ""), sign(self.key, "code", self.m, want)):
             log("update to %s refused (status %s, digest or signature wrong)" % (want[:12], st))
             return False
         me = path("code")
-        tmp = me + ".new"
-        os.makedirs(os.path.dirname(me), exist_ok=True)
-        with open(tmp, "wb") as f:
-            f.write(b)
-        if subprocess.call([sys.executable, tmp, "selftest"]) != 0:
-            log("update to %s failed its selftest, keeping this version" % want[:12])
-            return False
-        os.replace(tmp, me)
-        log("updated to %s, restarting" % want[:12])
-        sys.stdout.flush()
-        os.execv(sys.executable, [sys.executable, me, "run", self.m])
+        with stage(me, b) as tmp:
+            if not tmp:
+                log("update to %s failed its selftest, keeping this version" % want[:12])
+                return False
+            if self.stop_requested() or self.running:
+                return
+            os.replace(tmp, me)
+            log("updated to %s, restarting" % want[:12])
+            os.execv(sys.executable, [sys.executable, me, "run", self.m])
 
     def stop_requested(self):
         if self.instance is None:
@@ -448,24 +452,21 @@ class Agent:
                 time.sleep(0.2)
                 continue
             try:
-                st, h, b = self.http.call("GET", "/next?confirm=1&wait=%d" % WAIT, headers={H_INFO: self.info()})
-            except (OSError, http.client.HTTPException) as e:
-                log("hub unreachable (%s), retrying in %ds" % (e, pause))
-                time.sleep(pause)
-                pause = min(2 * pause, 30)
-                continue
-            if st == 403:
-                log("the hub refused this agent's signature (key changed?), retrying in 60s")
-                time.sleep(60)
-                continue
-            try:
+                st, h, b = self.http.call("GET", "/next?confirm=1&wait=%d" % WAIT, timeout=WAIT + 10,
+                                          headers={H_INFO: self.info()})
+                if st == 403:
+                    pause = 60
+                    raise OSError("the hub refused this agent's signature (key changed?)")
                 if st == 200:
                     self.accept(json.loads(b.decode()))
                 elif st != 204:
                     raise OSError("unexpected poll response (HTTP %s)" % st)
             except (OSError, http.client.HTTPException, ValueError) as e:
                 log("agent control reply unavailable (%s), retrying in %ds" % (e, pause))
-                time.sleep(pause)
+                for _ in range(pause):
+                    if self.stop_requested():
+                        break
+                    time.sleep(1)
                 pause = min(2 * pause, 30)
                 continue
             pause = 1
@@ -536,12 +537,12 @@ def read_json(p, default):
     except FileNotFoundError:
         return default
     except (OSError, ValueError):
-        raise ValueError("clock state unavailable: " + os.path.basename(p)) from None
+        raise ValueError("agent state unavailable: " + os.path.basename(p)) from None
 
 
 def write_json(p, d, mode=0o600):
     directory = os.path.dirname(p)
-    os.makedirs(directory, exist_ok=True)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".clock.", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -710,7 +711,7 @@ def ensure(m):
     logfile = path("log", m)
     os.makedirs(os.path.dirname(logfile), exist_ok=True)
     with open(logfile, "ab") as lf:
-        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "run", m], cwd=home(), env=clean_env(),
+        p = subprocess.Popen([sys.executable, path("code"), "run", m], cwd=home(), env=clean_env(),
                              stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(50):
         ready = local_instance(m)
@@ -723,8 +724,8 @@ def ensure(m):
     return 1
 
 
-def cron(m, py, me=None):
-    me = me or path("code")
+def cron(m, py):
+    me = path("code")
     tag = "%s %s" % (MARK, m)
     r = subprocess.Popen(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out, err = r.communicate()
@@ -806,16 +807,57 @@ def stop(m):
     return 1
 
 
+@contextmanager
+def stage(me, code):
+    """One writer for the installed file, shared by all machines using this home."""
+    directory = os.path.dirname(me)
+    os.makedirs(directory, exist_ok=True)
+    with open(me + ".install.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fd, tmp = tempfile.mkstemp(dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(code)
+            yield tmp if subprocess.call([sys.executable, tmp, "selftest"]) == 0 else None
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+
+
+def install(m, code, conf, use_cron):
+    me, py = path("code"), sys.executable
+    with stage(me, code) as tmp:
+        if not tmp:
+            sys.exit("candidate agent failed selftest")
+        Agent(m, conf)  # validate the actual configuration before asking the owner to drain
+        if stop(m):
+            sys.exit("the previous agent could not be drained; the installed files were left unchanged")
+        write_json(path("config", m), conf)
+        os.replace(tmp, me)
+        r1 = cron(m, py) if use_cron else 0
+        r2 = ensure(m) or main(["ready", m])
+        print("crontab %s, agent %s, python %s %s" % ("FAILED" if r1 else "ok" if use_cron else "skipped",
+              "FAILED" if r2 else "started", py, sys.version.split()[0]))
+        print("agent log: %s" % path("log", m))
+        return r1 or r2
+
+
 def main(argv):
-    if argv[:1] == ["selftest"]:
-        return 0
+    if argv == ["selftest"]:
+        agent = Agent("test", dict(machine="test", url="https://example.invalid/base", key="fixture"))
+        info = json.loads(agent.info())
+        check_clock([["* * * * *", "true"]])
+        return int(agent.http.prefix != "/base/agent/test" or info["sha"] != code_sha() or info["running"] != 0
+                   or len(sign(agent.key, "code", agent.m, info["sha"])) != 64 or not process_start(os.getpid()))
     if argv == ["path"]:
         print(path("code"))
         return 0
     if len(argv) >= 2 and argv[0] in ("run", "ready", "ensure", "stop", "cron", "clock") and not machine_id(argv[1]):
         sys.stderr.write("invalid agent machine identifier\n")
         return 2
-    if len(argv) >= 2 and argv[0] == "run":
+    if len(argv) == 2 and argv[0] == "run":
         if hold_lock(argv[1]) is None:
             return 0  # another agent for this machine already runs here
         try:
@@ -836,10 +878,13 @@ def main(argv):
             return 0
         return 1
     if len(argv) == 2 and argv[0] == "ensure":
-        return ensure(argv[1])
+        # A minute cron tick must not start the old agent between drain and publish.
+        with open(path("code") + ".install.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            return ensure(argv[1])
     if len(argv) == 2 and argv[0] == "stop":
         return stop(argv[1])
-    if len(argv) in (3, 4) and argv[0] == "cron":
+    if len(argv) == 3 and argv[0] == "cron":
         return cron(*argv[1:])
     if len(argv) == 2 and argv[0] == "clock":
         try:

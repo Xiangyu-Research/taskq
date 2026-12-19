@@ -70,7 +70,7 @@ cd / && exec env {UNSET} bash -c "$*"''')
 BIN = os.path.join(T, "bin")
 os.makedirs(BIN)
 PORT = fixture.free_port(14000, 20000)  # not from bind(0): see fixture.free_port
-os.environ.update(TASKQ_SSH=FAKE, TASKQ_REAL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}", TUNNEL_BIND=f"127.0.0.1:{PORT}",
+os.environ.update(TASKQ_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}", TUNNEL_BIND=f"127.0.0.1:{PORT}",
                   TUNNEL_POLL="0.1", TUNNEL_LOCK=os.path.join(T, "lock"),
                   TASKQ_LAST=os.path.join(T, "last"),
                   PATH=BIN + ":" + os.environ["PATH"])
@@ -1702,7 +1702,7 @@ def test_adapters_in_relay():
     rs = relay.parse_sched(NAME, dict(sched_raw="101|w|RUNNING|1:00|long|n1\n"))
     assert rs["jobs"] is None and rs["squeue"] == [["101", "w", "RUNNING", "1:00", "long", "n1"]]
     seen = []
-    with patched(RM, rsh=lambda name, cmd, input=None, timeout=300: (seen.append((name, cmd)), (0, "4870\n", "scheduler warning" if "sbatch" in cmd else ""))[1]):
+    with patched(C, run_on=lambda name, cmd, input=None, timeout=300: (seen.append((name, cmd)), (0, "4870\n", "scheduler warning" if "sbatch" in cmd else ""))[1]):
         msgs, stuck = relay.submit(NAME, [("long", "1:00:00", 2, "gpu")])
         assert "4870, 4870" in msgs[0] and "scheduler warning" not in msgs[0]
         assert not stuck and len(seen) == 2 and all(re.search(r"sbatch --parsable -J \S+ --qos=long --time=1:00:00 --chdir=", c) for _, c in seen), seen
@@ -1712,10 +1712,10 @@ def test_adapters_in_relay():
         msgs, stuck = relay.submit("site-res", [g1, cw])
         assert not stuck and len(seen) == 2 and all(re.search(rf"/jobs\.py start \S+ --name {re.escape(w['id'])} -- ", c) for w, (_, c) in zip((g1, cw), seen)) \
             and "job 4870" in msgs[0], (seen, msgs)
-    with patched(RM, rsh=lambda name, cmd, input=None, timeout=300: (0 if "jobs.py" not in cmd else proto.EXIT["job_busy"], "", "already running")):
+    with patched(C, run_on=lambda name, cmd, input=None, timeout=300: (0 if "jobs.py" not in cmd else proto.EXIT["job_busy"], "", "already running")):
         msgs, stuck = relay.submit("site-res", [g1])
         assert not stuck and g1["id"] in msgs[0], (msgs, stuck)
-    with patched(RM, rsh=lambda name, cmd, input=None, timeout=300: (1, "boom", "")):
+    with patched(C, run_on=lambda name, cmd, input=None, timeout=300: (1, "boom", "")):
         _, stuck = relay.submit("site-res", [g1, cw])
         assert list(stuck) == [f"site:site-res:worker:{g1['id']}", f"site:site-res:worker:{cw['id']}"], stuck
         _, stuck = relay.submit(NAME, [("long", "1:00:00", 1, "gpu")])
@@ -2187,19 +2187,19 @@ def test_env_problem():
         ok("with the ssh master down: unreadable, no env problem from it, no new connection")
 
 
-def test_run_lines():
+def test_stream_progress():
     """Stream stderr while running: every line goes to say and into the returned stderr (no racing with the stdout reader);
     stdin is fed and stdout is complete; timeout → 124."""
     prog = ("import sys\nd = sys.stdin.read()\nfor i in range(3000):\n    print(f'progress {i}', file=sys.stderr, flush=True)\n"
             "print('pull: last line', file=sys.stderr)\nprint(d * 2)\nsys.exit(3)\n")
     for _ in range(5):
         said = []
-        rc, out, err = RM.run_lines([sys.executable, "-c", prog], "ab", 60, said.append)
+        rc, out, err = C.run([sys.executable, "-c", prog], input="ab", timeout=60, say=said.append)
         lines = err.splitlines()
         assert rc == 3 and out == "abab\n" and len(lines) == 3001 and lines[-1] == "pull: last line" and said == lines, (rc, out, len(lines))
-    rc, out, err = RM.run_lines([sys.executable, "-c", "import time; time.sleep(30)"], "", 1, lambda m: None)
+    rc, out, err = C.run([sys.executable, "-c", "import time; time.sleep(30)"], input="", timeout=1, say=lambda m: None)
     assert rc == 124 and "timed out after 1 s" in err, (rc, err)
-    ok("run_lines: no stderr line is lost (say gets the same as the return value), stdin is fed, stdout is complete; timeout → 124")
+    ok("stream_progress: no stderr line is lost (say gets the same as the return value), stdin is fed, stdout is complete; timeout → 124")
 
 
 def test_err_tail():
@@ -2274,7 +2274,7 @@ def test_place_lock():
     waited = p.poll() is None and blocked_on_lock(p.pid)
     fcntl.flock(lk, fcntl.LOCK_UN)
     lk.close()
-    out = S.json_in(p.stdout.read())
+    out = C.json_frame(p.stdout.read())
     p.wait(timeout=30)
     assert waited and p.returncode == 0 and out["missing"] == [root + "/b.dat"] and out["free"] >= 0, (waited, p.returncode, out)
     ok("prepare_copy waits for the data lock and reports incomplete files")
@@ -2669,7 +2669,7 @@ def test_deploy_safety():
     tb = subprocess.run(["tar", "-C", src, "-cf", "-", "."], capture_output=True, check=True).stdout
     at = tarfile.open(fileobj=io.BytesIO(tb)).getmembers()[100].offset  # break between two files: tar does not complain
     cut = fake_ssh("cut_ssh", f'head -c {at} | {FAKE} "$@"')
-    r = fixture.tmpdir(dir=T, prefix="ds_")
+    r = fixture.tmpdir(dir=T, prefix="deploy it's here ")
     with mpatch(NAME, root=r):
         stamp = Path(r) / proto.ROOT["format"]
         tq = Path(r) / proto.ROOT["queue"] / proto.QUEUE["tasks"]
@@ -2756,7 +2756,7 @@ if __name__ == "__main__":
     test_tilde_root()
     test_restricted_nodes()
     test_adapters_in_relay()
-    test_run_lines()
+    test_stream_progress()
     test_err_tail()
     # The transfer fixtures share the runner's temporary disk, with small local inputs and outputs.
     with mpatch(NAME, budget=(0, 0)), patch.object(proto, "OUT_GB", .01):

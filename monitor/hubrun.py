@@ -47,11 +47,6 @@ def paths():
     return cfg.hub_run_path(), cfg.state(P.HUB_RUN + ".lock")
 
 
-def account_lock_path():
-    """The live project and clock belong to the account, independent of TASKQ_STATE."""
-    return os.path.join(os.path.expanduser(P.BASE_DIR), P.HUB_RUN + ".account.lock")
-
-
 def _run_lock(path):
     """The caller holds this descriptor for the lifetime of the process."""
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -355,7 +350,7 @@ def run():
         print(f"taskq hub run: runs with the project {cfg.REPO}, but {me}'s repo in the machine table is {repo} (the clone its "
               f"timed commands use and keep up to date): run it with --project {repo}", file=sys.stderr)
         return 1
-    account = _run_lock(account_lock_path())
+    account = _run_lock(cfg.account_lock_path())
     try:
         try:
             fcntl.flock(account, fcntl.LOCK_EX | fcntl.LOCK_NB)

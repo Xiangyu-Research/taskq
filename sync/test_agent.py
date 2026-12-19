@@ -46,7 +46,7 @@ PORT = fixture.free_port(32000, 32700)
 CODE = os.path.join(T, "agent.py")  # the agent.py the hub serves (a copy: the update test changes it)
 shutil.copy(os.path.join(HERE, "agent.py"), CODE)
 ENV = dict(os.environ, HOME=HOME, PYTHONPATH=T, TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_BIND=f"127.0.0.1:{PORT}",
-           TASKQ_AGENT_URL=f"http://127.0.0.1:{PORT}", TASKQ_REAL_SSH=FAKE, TASKQ_AGENT_HOME=HOME, TASKQ_AGENT_CODE=CODE, TASKQ_AGENT_GONE="1.5",
+           TASKQ_AGENT_URL=f"http://127.0.0.1:{PORT}", TASKQ_SSH=FAKE, TASKQ_AGENT_HOME=HOME, TASKQ_AGENT_CODE=CODE, TASKQ_AGENT_GONE="1.5",
            TASKQ_AGENT_ALIVE="1", TASKQ_AGENT_WAIT="5", TASKQ_AGENT_CLAIM="4", TASKQ_AGENT_STALE="8", TUNNEL_IDLE="3")
 
 
@@ -210,27 +210,27 @@ def clock_tests():
         os.chmod(os.path.join(fb, "crontab"), 0o755)
         with open(os.path.join(h, "crontab.txt"), "w") as f:
             f.write("0 3 * * * backup\n@reboot py old ensure m > /dev/null 2>&1 # taskq-agent m\n*/10 * * * * py old ensure m > /dev/null 2>&1 # taskq-agent m\n")
-        r = subprocess.run([sys.executable, CODE, "cron", "m", "/usr/bin/python3", "/x/agent.py"], capture_output=True, text=True,
+        inst = os.path.join(h, ".taskq", "agent", "agent.py")
+        r = subprocess.run([sys.executable, CODE, "cron", "m", "/usr/bin/python3"], capture_output=True, text=True,
                            env=dict(env, PATH=fb + os.pathsep + os.environ["PATH"]))
         ok("agent.py cron: one line every minute replaces the earlier ones with the mark, other lines stay",
            open(os.path.join(h, "crontab.txt")).read().splitlines() == [
-               "0 3 * * * backup", "* * * * * /usr/bin/python3 /x/agent.py ensure m > /dev/null 2>&1 # taskq-agent m"], r.stdout + r.stderr)
+               "0 3 * * * backup", f"* * * * * /usr/bin/python3 {inst} ensure m > /dev/null 2>&1 # taskq-agent m"], r.stdout + r.stderr)
         before = open(os.path.join(h, "crontab.txt")).read()
         for why, rc_ok in (("crontab: cannot open spool", False), ("no crontab for me", True)):
             with open(os.path.join(fb, "crontab"), "w") as f:
                 f.write(f'#!/bin/bash\nf={h}/crontab.txt\nif [[ $1 == -l ]]; then echo "{why}" >&2; exit 1; else cat > "$f"; fi\n')
             with open(os.path.join(h, "crontab.txt"), "w") as f:
                 f.write(before)
-            r = subprocess.run([sys.executable, CODE, "cron", "m", "/usr/bin/python3", "/x/agent.py"], capture_output=True, text=True,
+            r = subprocess.run([sys.executable, CODE, "cron", "m", "/usr/bin/python3"], capture_output=True, text=True,
                                env=dict(env, PATH=fb + os.pathsep + os.environ["PATH"]))
             after = open(os.path.join(h, "crontab.txt")).read()
             if rc_ok:
                 ok("agent.py cron: no crontab yet -> just the agent line", r.returncode == 0 and after.splitlines() == [
-                    "* * * * * /usr/bin/python3 /x/agent.py ensure m > /dev/null 2>&1 # taskq-agent m"], r.stderr)
+                    f"* * * * * /usr/bin/python3 {inst} ensure m > /dev/null 2>&1 # taskq-agent m"], r.stderr)
             else:
                 ok("agent.py cron: crontab -l failing otherwise -> exit 1, the crontab is left as it was",
                    r.returncode == 1 and after == before and "left unchanged" in r.stderr, r.stderr)
-        inst = os.path.join(h, ".taskq", "agent", "agent.py")
         p = subprocess.run([sys.executable, CODE, "path"], capture_output=True, text=True, env=env)
         r = subprocess.run([sys.executable, CODE, "cron", "m", "/usr/bin/python3"], capture_output=True, text=True,
                            env=dict(env, PATH=fb + os.pathsep + os.environ["PATH"]))
@@ -286,7 +286,7 @@ def main():
     clock_tests()
     # before install: no agent, so site-res (agent=True) has no mailbox -> 255 at once, without falling back to ssh
     r = box("status")
-    ok("status before install lists the enabled machine as not installed", "not installed" in r.stdout, r.stdout + r.stderr)
+    ok("status before install lists the enabled machine as not installed", "not installed" in r.stdout and not os.path.exists(SRV), r.stdout + r.stderr)
 
     r = box("install", "site-res", "--no-cron")
     ok("install starts the agent and sees it call", r.returncode == 0 and "calling the hub" in r.stdout, r.stdout + r.stderr)
@@ -326,7 +326,7 @@ def main():
     same = r.returncode == 0 and subprocess.run(["diff", "-r", src, dst]).returncode == 0
     ok("rsync -e xssh works through the agent (both directions at once)", same, r.stderr)
 
-    ok("-O check answers for the agent", x("-O", "check", HOST).returncode == 0)
+    ok("only -O check answers for the agent", x("-O", "check", HOST).returncode == 0 and x("-O", "exit", HOST).returncode == 255)
 
     # signatures: wrong key, replayed nonce, old timestamp are refused; a good one passes
     st, n = signed("POST", "/alive", b"[]")
@@ -374,7 +374,7 @@ def main():
     pid0 = pid_of(LOCK)
     i = wait_info(lambda i: i.get("pairs"))
     ok("info.json keeps the process that called (pid, host, time); one process: no turns",
-       i and [p[0] for p in i["pairs"]] == [pid0] and i["pairs"][0][1] and bx("B.turns()") == {}, (i, bx("B.turns()")))
+       i and [p[0] for p in i["pairs"]] == [pid0] and i["pairs"][0][1] and bx("B.observations()['site-res']['turns']") is None, (i, bx("B.observations()['site-res']['turns']")))
     host = i["pairs"][0][1] if i else ""
 
     def as_agent(pid, h):
@@ -385,12 +385,11 @@ def main():
     st = as_agent(1, "other")
     i = wait_info(lambda i: i["pairs"][-1][:2] == [1, "other"], 3) or wait_info(bool, 1)
     ok("another process calls: kept after the first; a new process is no turns yet", st == 200 and [p[0] for p in i["pairs"]][:2] == [pid0, 1]
-       and bx("B.turns()") == {}, (st, i))
+       and bx("B.observations()['site-res']['turns']") is None, (st, i))
     as_agent(pid0, host)
-    tn = bx("B.turns()")
-    ok("the first one calls again: the two take turns, named for the pass", isinstance(tn, dict) and list(tn) == ["site-res"]
-       and set(tn["site-res"].split(", ")) == {f"{host} pid {pid0}", "other pid 1"},
-       (bx("B.turns()"), wait_info(bool, 1)))
+    tn = bx("B.observations()['site-res']['turns']")
+    ok("the first one calls again: the two take turns, named for the pass", tn and set(tn.split(", ")) == {f"{host} pid {pid0}", "other pid 1"},
+       (bx("B.observations()['site-res']['turns']"), wait_info(bool, 1)))
     os.kill(pid0, signal.SIGCONT)
 
     # self-update: the hub's agent.py changes -> the agent fetches, checks and restarts on it
@@ -454,7 +453,7 @@ def main():
         f.write(f'#!/bin/bash\necho "$*" >> {calls}\n[[ $1 != -O ]]\n')
     os.chmod(down, 0o755)
     r = [subprocess.run([sys.executable, os.path.join(HERE, "agent_box.py"), *a, "site-slurm"], capture_output=True, text=True,
-                        env=dict(ENV, TASKQ_REAL_SSH=down), timeout=60) for a in (["start"], ["install", "--no-cron"])]
+                        env=dict(ENV, TASKQ_SSH=down), timeout=60) for a in (["start"], ["install", "--no-cron"])]
     seen = open(calls).read().splitlines() if os.path.exists(calls) else []
     ok("start and install with the ssh_master connection down: refused, no ssh opened (only -O check), no mailbox made",
        all(x.returncode == 2 and "persistent ssh connection" in x.stderr for x in r) and seen == ["-O check fake-slurm-login"] * 2
@@ -468,24 +467,25 @@ def main():
         f.write(f'#!/bin/bash\necho "$*" >> {rcalls}\n')
     os.chmod(rec, 0o755)
     for a in (["site-slurm", "true"], ["--machine", "site-slurm", "true"]):
-        subprocess.run([XSSH, "-o", "BatchMode=yes", *a], env=dict(ENV, TASKQ_REAL_SSH=rec), timeout=60)
+        subprocess.run([XSSH, "-o", "BatchMode=yes", *a], env=dict(ENV, TASKQ_SSH=rec), timeout=60)
     r = x("site-res", "echo by-name")
     seen = open(rcalls).read().splitlines() if os.path.exists(rcalls) else []
     ok("machines by name: one with agent=True through its agent, another to the real ssh at its ssh entry (options kept)",
-       r.stdout == "by-name\n" and seen == ["-o BatchMode=yes fake-slurm-login true"] * 2, (repr(r), seen))
+       r.stdout == "by-name\n" and len(seen) == 2 and all("ProxyCommand=false" in line
+        and line.endswith("-o BatchMode=yes fake-slurm-login true") for line in seen), (repr(r), seen))
 
-    # relay_remote.site_argv: a machine without ssh but with agent=True goes through its agent with --machine, except from itself
+    # common.argv_on: a machine without ssh but with agent=True goes through its agent with --machine, except from itself
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import relay_remote as RM
     RM.M.MACHINES["boxy"] = dict(RM.M.MACHINES["site-res"], hostname=r"(?!)", ssh=None, agent=True)
     was = os.environ.get("TASKQ_MACHINE")
     os.environ["TASKQ_MACHINE"] = "site-res"
-    away = RM.site_argv("boxy", "true")
+    away = RM.C.argv_on("boxy", "true")
     os.environ["TASKQ_MACHINE"] = "boxy"
-    here = RM.site_argv("boxy", "true")
+    here = RM.C.argv_on("boxy", "true")
     os.environ.pop("TASKQ_MACHINE") if was is None else os.environ.update(TASKQ_MACHINE=was)
     del RM.M.MACHINES["boxy"]
-    ok("site_argv: ssh=None with agent=True -> xssh --machine from elsewhere, runs here on itself",
+    ok("argv_on: ssh=None with agent=True -> xssh --machine from elsewhere, runs here on itself",
        away[:3] == [RM.C.XSSH, "--machine", "boxy"] and here[0] == "env" and here[-1] == "cd ~ && true", (away, here))
 
     # store operations run from the hub machine's bundle (TASKQ_ROOT set) use the same file server dir as the hub's commands

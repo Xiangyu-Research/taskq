@@ -37,11 +37,10 @@ if [[ -n ${1:-} ]]; then
             out=$("${bundle[@]}" "$1") || { echo "$PROG: $1 not set up: its bundle could not be brought up to date (see above)" >&2; exit 1; }
             [[ $out == unchanged ]] || echo "$out"
         fi
-        [[ $how == agent* ]] && to=(--machine "${how#agent }") || to=("${how#ssh }")
         printf -v script %q "$core/queue/setup.sh"
         [[ $core != "~/"* ]] || script="~/${script#*/}"  # expand only the remote account home
         printf -v origin %q "$(project_origin)"
-        exec "$CORE/sync/xssh" "${to[@]}" "TASKQ_MACHINE='$1' SETUP_GPU_LOG='$("${M[@]}" get "$1" gpu_log)' SETUP_ORIGIN=$origin bash $script"
+        exec "${M[@]}" run "$1" "TASKQ_MACHINE='$1' SETUP_GPU_LOG='$("${M[@]}" get "$1" gpu_log)' SETUP_ORIGIN=$origin bash $script"
     fi
 fi
 me=$("${M[@]}" whoami) || { echo "this machine ($(hostname -s)) is not in the machine table (machines.py)" >&2; exit 1; }

@@ -1,4 +1,4 @@
-"""Remote operations for executors and the store: rsh (one shell command), edit (remote queue), op (one site_ops.py
+"""Remote operations for executors and the store: edit (remote queue), op (one site_ops.py
 operation) and store_op. Hub-side bookkeeping is in relay_store.py, staging and fetching in relay_transfer.py, planning in
 relay.py.
 The remote root R layout, marker files and timing constants are in proto.py (ROOT, MKDIRS, QUEUE, claim_alive); operations
@@ -99,19 +99,8 @@ def current_bundle(name):
     if unreachable(name):
         return None
     cur = f"{R.q(root(name))}/{proto.ROOT['current']}"
-    rc, out, _ = rsh(name, f'if [ -e {cur} ]; then basename "$(readlink -f {cur})"; fi', timeout=30)
+    rc, out, _ = C.run_on(name, f'if [ -e {cur} ]; then basename "$(readlink -f {cur})"; fi', timeout=30)
     return out.strip() if rc == 0 else None
-
-
-def site_argv(name, cmd, timeout=300):
-    """Argument list for running one shell command on an executor, the way mtab.via says (common.argv_on): here in the home dir
-    with hub-only variables removed (proto.HUB_ONLY_ENV), the same as when logging in over ssh; through its resident agent
-    (agent=True, xssh, sync/agent_box.py); or over ssh, with a remote timeout too. No way there: mtab.Unreachable."""
-    return C.argv_on(name, cmd, timeout)
-
-
-def rsh(name, cmd, input=None, timeout=300):
-    return C.run_on(name, cmd, timeout, input=input)
 
 
 def prefix(name, guard=None):
@@ -166,74 +155,6 @@ def verify(name, specs):
     return _edits(name, "verify", {spec["key"]: dict(spec=spec) for spec in specs})
 
 
-def run_lines(argv, input, timeout, say):
-    """Run a command → (exit code, stdout, stderr); pass stderr to say line by line (long transfers and backups show progress
-    while running). Timeout → 124. stdin, stdout and stderr each get their own thread (communicate also reads stderr and drops
-    lines when competing with the line-by-line reader)."""
-    import subprocess
-    import threading
-    try:
-        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             encoding="utf-8", errors="replace")
-    except OSError as e:
-        return 255, "", f"could not start command: {e}"
-    err, out, observer = [], [], []
-
-    def pump():
-        with p.stderr:
-            for ln in p.stderr:
-                err.append(ln)
-                if not observer:
-                    try:
-                        say(ln.rstrip("\n"))
-                    except Exception as e:  # the presentation callback must not stop pipe drainage
-                        observer.append(type(e).__name__)
-
-    def feed():
-        try:
-            with p.stdin:
-                p.stdin.write(input or "")
-        except (BrokenPipeError, OSError):
-            pass
-
-    def read():
-        with p.stdout:
-            out.append(p.stdout.read())
-
-    ths = [threading.Thread(target=f, daemon=True) for f in (pump, feed, read)]
-    for th in ths:
-        th.start()
-    rc = None
-    try:
-        rc = p.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            p.kill()
-            p.wait(timeout=1)
-        except (ProcessLookupError, subprocess.TimeoutExpired):
-            pass
-    for th in ths:
-        th.join(1 if rc is None else 10)
-    if rc is None:
-        return proto.EXIT["timeout"], "".join(out), "".join(err) + f"\ntimed out after {timeout} s"
-    if any(th.is_alive() for th in ths):
-        return 255, "".join(out), "".join(err) + "\ncommand exited but its output did not close"
-    if observer:
-        err.append(f"\nprogress callback stopped ({observer[0]}); remote diagnostics were still collected")
-    return rc, "".join(out), "".join(err)
-
-
-def operation_reply(out):
-    """An escaped replacement character is legal data; a lossy decoded raw frame is not."""
-    frames = [line for line in out.splitlines() if line.startswith(proto.JSON_MARK)]
-    if len(frames) != 1 or "\ufffd" in frames[0]:
-        raise ValueError("missing, ambiguous or invalid UTF-8 operation reply")
-    value = json.loads(frames[0][len(proto.JSON_MARK):])
-    if value is None:
-        raise ValueError("empty operation reply")
-    return value
-
-
 def op(name, what, data=None, timeout=600, say=None):
     """Run one site_ops.py operation in the bundle in use on that machine (data as JSON on stdin) → its result.
     Failure → RuntimeError; the bundle there has no such script, or there is none → OldBundle. Local machines
@@ -243,15 +164,14 @@ def op(name, what, data=None, timeout=600, say=None):
     cd = code_dir(name)
     guard = f"[ -f {shlex.quote(sh)} ] || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
     cmd = f"{prefix(name, guard)} python3 {sh} {what}"
-    argv, inp = site_argv(name, cmd, timeout), json.dumps(data)
-    rc, out, err = run_lines(argv, inp, timeout, say) if say else C.run(argv, None, timeout, input=inp)
+    rc, out, err = C.run_on(name, cmd, timeout=timeout, input=json.dumps(data), say=say)
     if rc == proto.EXIT["old_bundle"]:
         raise OldBundle(out.strip().splitlines()[-1] if out.strip() else None, "site_ops.py", what)
     if rc:
         raise OperationError(f"{what} failed on {M.label(name)} ({rc}): {err_tail(err or out, own=(f'{what}: ',))}",
                              failure_reason(rc, err))
     try:
-        return operation_reply(out)
+        return C.json_frame(out)
     except ValueError as e:
         raise OperationError(f"{what}: {M.label(name)} returned an invalid operation reply; outcome unknown",
                              "invalid executor reply") from e

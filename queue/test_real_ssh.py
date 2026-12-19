@@ -7,10 +7,10 @@ local sshd on 127.0.0.1 (CI's ssh job starts one). Set but unusable (unreachable
   common.run       quoting ($, quotes, newlines; ~ expanded on the other side), stdin, exit codes, ssh failure 255, the remote
                    timeout ends a stuck command over there by itself
   health.run_on    a script on stdin through bash -s
-  relay_remote     rsh, op (prepare_copy and queue edits in a temporary bundle, including an unsupported operation)
+  relay_remote     op (prepare_copy and queue edits in a temporary bundle, including an unsupported operation)
   tunnel.listing   the size and mtime of files there through one ssh command (names with spaces and quotes)
 
-Uses the production ssh command line (common.ssh_argv; TASKQ_SSH unset), not test options. Writes only
+Uses the production ssh command line (common.argv_on; TASKQ_SSH unset), not test options. Writes only
 temp dirs on this machine (also reached through ssh); kills nothing.
     TQTEST_SSH_HOST=<destination> python3 queue/test_real_ssh.py
 """
@@ -21,6 +21,7 @@ import shlex
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -53,36 +54,56 @@ ok = fixture.ok
 
 
 # ---------------- the destination is this machine ----------------
+NAME = next(n for n, m in RM.M.MACHINES.items() if m.get("scheduler") == "resident")
+ROOT = os.path.join(T, "root dir")
+RM.M.MACHINES[NAME].update(ssh=HOST, root=ROOT, ssh_master=False, agent=False)
 mark = os.path.join(T, "this machine")
 token = secrets.token_hex(16)
 with open(mark, "w") as f:
     f.write(token)
-rc, out, err = C.run(f"cat {shlex.quote(mark)}", HOST, timeout=60)
+rc, out, err = C.run_on(NAME, f"cat {shlex.quote(mark)}", timeout=60)
 if rc != 0 or out != token:
     print(f"FAIL:TQTEST_SSH_HOST={HOST} must log into this machine as this user without a prompt "
           f"(exit {rc}: {(err or out).strip()[-300:]})")
     sys.exit(1)
 ok(f"{HOST} reaches this machine (reads a file just written here) with the production ssh options {C.SSH_OPTS}", True)
 
+# Use an isolated ControlPath, so this check cannot reuse or terminate a pre-existing master.
+socket_path = os.path.join(T, "control")
+with patch.object(C, "SSH_OPTS", [*C.SSH_OPTS, "-S", socket_path]), patch.dict(RM.M.MACHINES[NAME], ssh_master=True):
+    master = subprocess.Popen([*C.real_ssh_argv(), "-M", "-N", "-o", "ControlPersist=no", HOST], stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 15
+        while not os.path.exists(socket_path) and master.poll() is None and time.monotonic() < deadline:
+            time.sleep(.05)
+        rc, out, err = C.run_on(NAME, "echo reused", timeout=10)
+        ok("ssh_master: commands can reuse the configured master", rc == 0 and out == "reused\n")
+    finally:
+        master.terminate()
+        master.wait(timeout=10)
+    rc, out, err = C.run_on(NAME, "echo unexpected", timeout=10)
+    ok("ssh_master: a lost master cannot trigger a new login", rc == 255 and not out)
+
 # ---------------- common.run ----------------
 tricky = "x='a b'; printf '%s|' \"$x\" '$HOME' \"it's\" \"$((6*7))\"\necho\necho line2"
-lo, rem = C.run(tricky), C.run(tricky, HOST)
-ok("common.run: quotes, $ and newlines come out the same as running locally", rem[0] == 0 and rem[1] == lo[1] == "a b|$HOME|it's|42|\nline2\n")
-rc, home, _ = C.run('printf %s "$HOME"', HOST)
-rc2, out, _ = C.run("printf %s " + R.q("~/a b"), HOST)
-ok("common.run: a leading ~ (remote.q) is expanded by the other side, the rest stays quoted", rc == rc2 == 0 and home.startswith("/")
+lo, rem = C.run(tricky), C.run_on(NAME, tricky)
+ok("common.run_on: quotes, $ and newlines come out the same as running locally", rem[0] == 0 and rem[1] == lo[1] == "a b|$HOME|it's|42|\nline2\n")
+rc, home, _ = C.run_on(NAME, 'printf %s "$HOME"')
+rc2, out, _ = C.run_on(NAME, "printf %s " + R.q("~/a b"))
+ok("common.run_on: a leading ~ (remote.q) is expanded by the other side, the rest stays quoted", rc == rc2 == 0 and home.startswith("/")
    and out == home + "/a b")
 data = "".join(f"line {i} ü\n" for i in range(20000))
-rc, out, _ = C.run("sha256sum", HOST, input=data)
-ok("common.run: stdin reaches the other side whole", rc == 0 and out.split()[0] == hashlib.sha256(data.encode()).hexdigest())
-ok("common.run: exit codes pass through", [C.run(f"exit {n}", HOST)[0] for n in (0, 1, 7)] == [0, 1, 7])
-ok("common.run: an ssh destination that does not resolve -> 255", C.run("true", "taskq-no-such-host.invalid", timeout=60)[0] == 255)
+rc, out, _ = C.run_on(NAME, "sha256sum", input=data)
+ok("common.run_on: stdin reaches the other side whole", rc == 0 and out.split()[0] == hashlib.sha256(data.encode()).hexdigest())
+ok("common.run_on: exit codes pass through", [C.run_on(NAME, f"exit {n}")[0] for n in (0, 1, 7)] == [0, 1, 7])
+with patch.dict(RM.M.MACHINES[NAME], ssh="taskq-no-such-host.invalid"):
+    ok("common.run_on: an ssh destination that does not resolve -> 255", C.run_on(NAME, "true", timeout=60)[0] == 255)
 nap = f"sleep 300.{os.getpid()}"  # a command line only this test runs
 t0 = time.time()
-rc, out, _ = C.run(f"{nap}; echo late", HOST, timeout=25)
+rc, out, _ = C.run_on(NAME, f"{nap}; echo late", timeout=25)
 took = time.time() - t0
 left = subprocess.run(["pgrep", "-f", "-x", nap], capture_output=True, text=True).stdout.split()
-ok(f"common.run: the remote timeout ends a stuck command over there ({int(took)} s, exit 124), nothing left running",
+ok(f"common.run_on: the remote timeout ends a stuck command over there ({int(took)} s, exit 124), nothing left running",
    rc == proto.EXIT["timeout"] and "late" not in out and took < 24 and not left)
 
 # ---------------- health.run_on ----------------
@@ -93,13 +114,14 @@ H.M.MACHINES[_pm] = dict(H.M.MACHINES[_pm], ssh=HOST, agent=False)  # reached ov
 rc, out = H.run_on(_pm, 'a=$(echo "hi there")\necho "A|$a"\necho "B|$((6*7))"\n', timeout=60)
 ok("health.run_on: a script on stdin through bash -s", rc == 0 and out == "A|hi there\nB|42\n")
 
-# ---------------- relay_remote: a hand-built bundle under a temp root, reached over ssh ----------------
-NAME = next(n for n, m in RM.M.MACHINES.items() if m.get("scheduler") == "resident")
-ROOT = os.path.join(T, "root dir")  # a space in the root: quoting in prefix() and site_argv()
-fixture.store_bundle(ROOT)
-RM.M.MACHINES[NAME].update(ssh=HOST, root=ROOT, ssh_master=False)
-rc, out, err = RM.rsh(NAME, 'printf "%s|%s" "$(pwd)" "$PATH"', input="")
-ok("relay_remote.rsh: runs over ssh in the login dir", rc == 0 and out.split("|")[0] == home)
+# ---------------- deploy and operate a bundle in a remote root with spaces ----------------
+import relay  # noqa: E402
+
+source = os.path.join(T, "bundle")
+fixture.store_bundle(source)
+relay.deploy(NAME, "a" * 16, os.path.join(source, proto.ROOT["current"]))
+rc, out, err = C.run_on(NAME, 'printf "%s|%s" "$(pwd)" "$PATH"', input="")
+ok("common.run_on: runs over ssh in the login dir", rc == 0 and out.split("|")[0] == home)
 copy = proto.WS_COPIES + "/" + hashlib.sha256(b"ssh/a").hexdigest()
 path = os.path.join(ROOT, proto.ROOT["data"], copy, "a.txt")
 os.makedirs(os.path.dirname(path))
@@ -116,8 +138,6 @@ try:
 except RuntimeError as e:
     got = e
 ok("relay_remote.op: an operation the bundle there lacks -> RuntimeError with site_ops' usage line", got is not None and "usage: site_ops.py" in str(got))
-os.makedirs(os.path.join(ROOT, proto.ROOT["queue"]))
-open(os.path.join(ROOT, proto.ROOT["queue"], "tasks.jsonl"), "w").close()
 from testdata.sample import step  # noqa: E402
 sp = S.sendable(step(dict(key="ssh/a", cmd="echo 'hi there' > out.txt", env="base", out="out/ssh", done="out.txt",
                                           device="cpu")))

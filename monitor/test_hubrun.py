@@ -64,7 +64,7 @@ os.close(held)
 ok("one already up here (its lock): refused, naming its pid", rc == 1 and "another one is up here (pid 4242)" in err, (rc, err))
 
 # Even distinct writable state directories contend before publishing or starting.
-account = HR._run_lock(HR.account_lock_path())
+account = HR._run_lock(HR.cfg.account_lock_path())
 fcntl.flock(account, fcntl.LOCK_EX)
 os.write(account, b"4247\n")
 other_state = fixture.tmpdir()

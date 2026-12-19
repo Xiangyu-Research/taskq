@@ -41,9 +41,6 @@ def json_out(obj):
     print(JSON_MARK + json.dumps(obj), flush=True)
 
 
-json_in = _C.json_in
-
-
 # ---------------- resolving ----------------
 class SpecError(ValueError):
     pass

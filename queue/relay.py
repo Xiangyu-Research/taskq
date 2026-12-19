@@ -147,15 +147,16 @@ def deploy(name, bid, path, claims=None):
     b = shlex.quote(bid)
     tar, sha = bundle_archive(path)
     cur = os.path.relpath(ROOT["current"], ROOT["code"])  # name under code/
-    tq = f"$R/{ROOT['queue']}/{proto.QUEUE['tasks']}"
-    mf, fm = f"$R/{ROOT['machine']}", f"$R/{ROOT['format']}"
-    cmd = (f"set -e; R={r}; mkdir -p {' '.join('$R/' + d for d in proto.MKDIRS)}; "
-           f"exec 9> $R/{ROOT['deploy_lock']}; flock -w 300 9; "
+    base = '"$R"'
+    tq = f"{base}/{ROOT['queue']}/{proto.QUEUE['tasks']}"
+    mf, fm = f"{base}/{ROOT['machine']}", f"{base}/{ROOT['format']}"
+    cmd = (f"set -e; R={r}; mkdir -p {' '.join(base + '/' + d for d in proto.MKDIRS)}; "
+           f"exec 9> {base}/{ROOT['deploy_lock']}; flock -w 300 9; "
            # The empty queue is the commit point. Never relabel a pre-existing (possibly older) queue or stamp.
            f"if [ ! -e {tq} ]; then "
            f"[ -e {fm} ] || {{ echo {proto.FORMAT} > {fm}.tmp.$$; mv -f {fm}.tmp.$$ {fm}; }}; "
            f": > {tq}.tmp.$$; mv -f {tq}.tmp.$$ {tq}; fi; "
-           f"echo {shlex.quote(name)} > {mf}.tmp.$$; mv -f {mf}.tmp.$$ {mf}; cd $R/{ROOT['code']}; "
+           f"echo {shlex.quote(name)} > {mf}.tmp.$$; mv -f {mf}.tmp.$$ {mf}; cd {base}/{ROOT['code']}; "
            "find . -maxdepth 1 -name '*.tmp.*' -mtime +0 -exec rm -rf {} + || true; "  # left by earlier interrupted deploys (nobody else pushes under the lock)
            f"t={b}.tmp.$$; rm -rf $t $t.tar; cat > $t.tar; "
            f"if [ \"$(sha256sum < $t.tar | cut -d' ' -f1)\" != {sha} ]; then rm -f $t.tar; echo 'bundle transfer incomplete' >&2; exit 3; fi; "
@@ -165,9 +166,9 @@ def deploy(name, bid, path, claims=None):
         floor = int(min([time.time() - proto.CODE_KEEP_S] + [c - proto.CODE_CLAIM_SLACK for c in claims]))
         cmd += (f"; ls -1t | grep -vx {cur} | grep -v '\\.tmp' | tail -n +{proto.CODE_KEEP + 1} | "
                 f"while read -r d; do if [ \"$d\" != {b} ] && [ \"$(stat -c %Y \"$d\")\" -lt {floor} ]; then rm -rf \"$d\"; fi; done")
-    r2 = subprocess.run(RM.site_argv(name, cmd, 600), input=tar, capture_output=True, timeout=600)
-    if r2.returncode:
-        raise RuntimeError(f"could not push bundle {bid} to {M.label(name)}: {RM.err_tail(r2.stderr.decode(errors='replace'))}")
+    rc, _, err = C.run_on(name, cmd, timeout=600, input=tar)
+    if rc:
+        raise RuntimeError(f"could not push bundle {bid} to {M.label(name)}: {RM.err_tail(err)}")
 
 
 BUNDLE_REF = "origin/main"  # commit to build bundles from (pinned in tests; pushing main elsewhere does not change it)
@@ -811,7 +812,7 @@ def stranded(s, ctxs, now=None):
 def topup(name, rs, run=None, *, drains=None):
     """Ask this executor's adapter which workers to start."""
     def probe(cmd):
-        rc, out, err = (run or RM.rsh)(name, cmd)
+        rc, out, err = run(name, cmd) if run else C.run_on(name, cmd, timeout=300)
         return rc, out + err
     return EX.of(name).plan(name, rs, probe, drains=drains)
 
@@ -1058,7 +1059,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
 
 def submit(name, subs):
     """Start workers as topup decided (the executor type's start) → (messages, failures {problem id: text})."""
-    return EX.of(name).start(name, subs, lambda c: RM.rsh(name, c))
+    return EX.of(name).start(name, subs, lambda c: C.run_on(name, c, timeout=300))
 
 
 def site_view(name, rs, st, *, rt=None):
@@ -1405,7 +1406,7 @@ def push_switches(name, rs, dry, now=False, run=None):
         if fallback:
             return [], {aid: alert(f"Cannot enforce drain on {L} ({why}). Will retry next pass", level="urgent")}
         return [f"{L}: not contacted now ({why}); the next pass pushes it"], {}
-    run = run or (lambda c, i=None: RM.rsh(name, c, input=i))
+    run = run or (lambda c, i=None: C.run_on(name, c, timeout=300, input=i))
     msgs, stuck = [], {}
     if write:
         r, f = R.q(RM.root(name)), proto.ROOT["overrides"]
@@ -1437,7 +1438,7 @@ def job_fate(s, name, rs, st, dry, now=None, run=None, *, view=None):
     if not dry and rs is not None:
         hub = index_queue(s)["by_key"]
         def rsh(c):
-            r = RM.rsh(name, c, timeout=120)
+            r = C.run_on(name, c, timeout=120)
             return r[0], r[1] + r[2]
         try:
             r = EX.of(name).job_ends(name, rs, rec.get("known") or {}, run or rsh, now)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise quoted remote workdir operations via a local bash double, no network."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -15,15 +16,20 @@ import fixture  # noqa: E402
 
 fixture.use()
 import tunnel as T  # noqa: E402
+import proto  # noqa: E402
 
-SOURCE = r"""import json, pathlib, sys, time
-print('at fixture: upload', flush=True)
-end = time.monotonic() + 5
-while not pathlib.Path('fixture-go').exists() and time.monotonic() < end:
-    time.sleep(.03)
-plan=json.loads(pathlib.Path(sys.argv[2]).read_text())
-name='results.v2.jsonl' if plan.get('receipt_format') == 2 else 'results.tsv'
-pathlib.Path(name).write_text(''.join(json.dumps([item[0], 'a' * 32]) + '\n' for item in plan['files']))
+SOURCE = r"""import json, os, pathlib, time
+def main(argv):
+    print('at fixture: upload', flush=True)
+    pathlib.Path("worker").write_text(str(os.getpid()))
+    end = time.monotonic() + 5
+    while not pathlib.Path('fixture-go').exists() and time.monotonic() < end:
+        time.sleep(.03)
+    plan=json.loads(pathlib.Path(argv[1]).read_text())
+    if plan.get("fail"):
+        raise RuntimeError("fixture worker stopped")
+    pathlib.Path("results.jsonl").write_text(''.join(json.dumps([item[0], 'a' * 32]) + '\n' for item in plan['files']))
+    return 0
 """
 
 
@@ -31,16 +37,19 @@ def independent_staging(tmp):
     root = Path(tmp)
     dest = root / "existing.txt"
     dest.write_text("old")
-    item = {"files": {dest.name: [6, 0, 0o600]}, "dst": str(root), "pid": os.getpid()}
+    item = {"files": {dest.name: [6, 0, 0o600]}, "dst": str(root)}
+    (root / "first-fixture.out").touch()
+    (root / "other-fixture.out").touch()
     first = T.Served(str(root / "first-fixture.json"), item)
     other = T.Served(str(root / "other-fixture.json"), item)
-    a, b = Path(first.part_of(dest.name)), Path(other.part_of(dest.name))
+    a, b = [Path(T.part_path(str(dest), served.owner)) for served in (first, other)]
     assert a != b and a.parent == b.parent == root
     a.write_text("unused")
     b.write_text("result")
     first.clear_parts()
     assert not a.exists() and b.read_text() == "result" and dest.read_text() == "old"
-    T.settle(b, dest, 0o600, 0)
+    with T.owned_parent(str(root), dest.name) as (fd, leaf):
+        T.place_at(fd, b.name, leaf, 0o600, 0)
     assert dest.read_text() == "result"
     fixture.passed("two normal transfers to the same destination own separate partials and only publish complete data")
     for invalid in (["ordinary", ""], ["ordinary", "./legacy"], ["ordinary", "ordinary"]):
@@ -54,24 +63,14 @@ def independent_staging(tmp):
     fixture.passed("whole inventory validation rejects empty, noncanonical and repeated names without invalidating normal files")
 
 
-def regular_aliases():
+def leaf_links():
     with tempfile.TemporaryDirectory(prefix="tunnel-aliases-") as tmp:
         root = Path(tmp)
         orig = root / "original"
         orig.write_text("words")
-        st = orig.stat()
-        args = [["new/alias", "original", 5, st.st_mtime_ns]]
-        ns = {}
-        # Exercise the exact source sent to the remote helper, with no SSH involved.
-        exec(T.remote_source(T.copy_aliases), ns)
-        assert ns["copy_aliases"](str(root), args, 1) == []
-        copied = root / "new" / "alias"
-        assert copied.read_text() == "words" and copied.stat().st_ino != st.st_ino
+        (root / "new").mkdir()
         (root / "sibling").mkdir()
         (root / "shortcut").symlink_to(root / "sibling")
-        bad = ns["copy_aliases"](str(root), [["shortcut/alias", "original", 5, st.st_mtime_ns]], 1)
-        assert bad == ["shortcut/alias"] and not (root / "sibling" / "alias").exists()
-        fixture.passed("the generated alias helper keeps independent copies and refuses a directory alias")
         ns = {}
         exec(T.remote_source(T.put_links), ns)
         assert ns["put_links"](str(root), {"new/link": "../original"}) == []
@@ -79,7 +78,6 @@ def regular_aliases():
         assert ns["put_links"](str(root), {"shortcut/link": "../original"}) == ["shortcut/link"]
         assert not (root / "sibling" / "link").is_symlink()
         fixture.passed("explicit mirror leaf links stay supported while their directory boundaries remain fixed")
-
 
 
 def target_type():
@@ -119,10 +117,29 @@ def target_type():
         fixture.passed("a real target subdirectory remains writable; a directory alias is neither followed nor changed")
 
 
+def identity(tmp):
+    wd = Path(tmp) / "identity"
+    wd.mkdir()
+
+    def state(**changes):
+        row = dict(host=os.uname().nodename, boot=Path(proto.BOOT_ID).read_text().strip(),
+                   pid=os.getpid(), start="invalid")
+        row.update(changes)
+        (wd / "launch.json").write_text(json.dumps(row))
+        return T.transfer_state(subprocess.check_output(["bash", "-c", T.status_cmd(str(wd))], text=True))[0]
+
+    assert state() == "dead"
+    assert state(host="a-different-login-node") == state(boot="another-boot") == state(start=None) == "unknown"
+    (wd / "done.json").write_text(json.dumps({"ok": True}))
+    assert state(host="a-different-login-node") == "done"
+    fixture.passed("PID reuse is terminal only for the same host and boot, peers can read a durable result")
+
+
 def main():
     target_type()
-    regular_aliases()
+    leaf_links()
     with tempfile.TemporaryDirectory(prefix="taskq-local-paths-") as tmp:
+        identity(tmp)
         independent_staging(tmp)
         root = Path(tmp) / "build team's 结果"
         m = SimpleNamespace(machine=lambda _: {"root": str(root)})
@@ -131,41 +148,72 @@ def main():
         record = sibling / "note.txt"
         record.write_text("unrelated fixture data")
         serve = SimpleNamespace(ensure=lambda: None, poll=lambda: None, moved=0, last=time.time())
-        fail_setup = [False]
+        fault = ""
+        starts = []
         observed = []
 
         def ssh(name, cmd, check=True, input=None, timeout=5):
-            if fail_setup[0] and cmd.startswith("cat > ") and "plan.json" in cmd:
-                raise RuntimeError("fixture stopped before launch")
+            if input is not None:
+                starts.append(cmd)
+                if fault == "setup":
+                    input = json.dumps([None, {}, ""])
             r = subprocess.run(["bash", "-c", cmd], input=input, capture_output=True,
                                text=True, env=dict(os.environ, HOME=tmp), timeout=timeout)
             if r.returncode and check:
                 raise RuntimeError(r.stderr)
+            if fault == "lost" and input is not None:
+                raise RuntimeError("fixture lost launch reply")
             text = "ordinary login banner\n" + r.stdout
             if T.STATUS_MARK in text:
                 observed.append(T.transfer_state(text)[0])
                 if observed[-1] == "run":
                     for current in sibling.parent.iterdir():
-                        if current != sibling:
+                        if current != sibling and (current / "worker").exists():
+                            launch = json.loads((current / "launch.json").read_text())
+                            assert launch["pid"] == int((current / "worker").read_text())
                             (current / "fixture-go").touch()
+            if fault == "replaced" and "results.jsonl" in cmd:
+                wd, = (d for d in sibling.parent.iterdir() if d != sibling)
+                wd.rename(root / "moved")
+                wd.mkdir()
+                (wd / "note").write_text("other owner")
             return text
 
         with (patch.object(T, "ssh", ssh), patch.object(T, "machines", return_value=m),
-              patch.object(T, "_SOURCE", SOURCE), patch.object(T, "POLL", .04), patch.object(T, "transfer_event")):
+              patch.object(T, "_SOURCE", SOURCE), patch.object(T, "POLL", .04),
+              patch.object(T, "STALL", 10), patch.object(T, "transfer_event")):
             files = [["report with tab\t and section 分.txt", 10], ["ordinary-file.txt", 3]]
             reply = T.run_remote("fixture", "_fetch", {"files": files}, serve, 13)
             assert reply == {row[0]: "a" * 32 for row in files} and "run" in observed and observed[-1] == "done", (reply, observed)
             assert list(sibling.parent.iterdir()) == [sibling] and record.read_text() == "unrelated fixture data"
             fixture.passed("a normal transfer survives an apostrophe, spaces and Unicode in its root and login banners")
-            fail_setup[0] = True
+            fault = "lost"
+            recovered = T.run_remote("fixture", "_fetch", {"files": files}, serve, 13)
+            assert reply == recovered and len(starts) == 2 and list(sibling.parent.iterdir()) == [sibling]
+            fixture.passed("a lost launch reply reattaches to the same Python worker without starting another")
+            fault = ""
+            try:
+                T.run_remote("fixture", "_send", {"fail": True}, serve, 13)
+            except RuntimeError as e:
+                assert "fixture worker stopped" in str(e)
+            else:
+                raise AssertionError("failed worker cannot publish success")
+            assert observed[-1] == "failed" and list(sibling.parent.iterdir()) == [sibling]
+            fixture.passed("a failed transfer reports its exit and its log before cleanup")
+            fault = "setup"
             try:
                 T.run_remote("fixture", "_fetch", {}, serve, 10)
             except RuntimeError as e:
-                assert "fixture stopped" in str(e)
+                assert "TypeError" in str(e)
             else:
                 raise AssertionError("expected failed pre-launch setup")
             assert list(sibling.parent.iterdir()) == [sibling] and record.read_text() == "unrelated fixture data"
             fixture.passed("failure while staging reclaims only the allocated workdir, not its neighbour")
+            fault = "replaced"
+            assert T.run_remote("fixture", "_fetch", {"files": files}, serve, 13) == reply
+            replacement, = (d for d in sibling.parent.iterdir() if d != sibling)
+            assert (replacement / "note").read_text() == "other owner"
+            fixture.passed("cleanup refuses a replacement directory even at the original path")
             try:
                 T.control_reply(T.CONTROL_MARK + "{}\n" + T.CONTROL_MARK + "{}\n")
             except RuntimeError:
@@ -180,6 +228,13 @@ def main():
                     pass
                 else:
                     raise AssertionError("unexpected or repeated transfer acknowledgement")
+            assert T.receipt_rows([["ordinary-file.txt", "="]], files) == {"ordinary-file.txt": "="}
+            try:
+                T.receipt_rows([["ordinary-file.txt", "="]], files, allow_skip=False)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("a forced transfer cannot silently skip files")
             fixture.passed("structured receipts round-trip exact names and reject unknown or repeated acknowledgements")
 
 

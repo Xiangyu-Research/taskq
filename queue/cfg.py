@@ -285,6 +285,11 @@ def data_dir():
     return M.expand(M.machine(me)["data"]) if me and M.machine(me).get("data") else ""
 
 
+def account_lock_path():
+    """The live project and clock belong to the account, independent of TASKQ_STATE."""
+    return os.path.join(os.path.expanduser(P.BASE_DIR), P.HUB_RUN + ".account.lock")
+
+
 def hub_run_path():
     """hub-run.json in the state dir: taskq hub run's heartbeat and loop state (monitor/hubrun.py writes it)."""
     return state(P.HUB_RUN + ".json")
