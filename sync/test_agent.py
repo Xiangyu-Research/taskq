@@ -41,7 +41,8 @@ with open(FAKE, "w") as f:  # drop ssh options, then the host; run the rest in H
             'cd "$HOME" && exec bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
 with open(os.path.join(T, "sitecustomize.py"), "w") as f:  # site-res goes through its agent in child processes
-    f.write(f"import sys\nsys.path.insert(0, {fixture.CONFIG!r})\nimport machines\nmachines.MACHINES['site-res']['agent'] = True\n")
+    f.write(f"import sys\nsys.path.insert(0, {fixture.CONFIG!r})\nimport machines\n"
+            "machines.MACHINES['site-res'].update(agent=True, root='~/agent hint')\n")
 PORT = fixture.free_port(32000, 32700)
 CODE = os.path.join(T, "agent.py")  # the agent.py the hub serves (a copy: the update test changes it)
 shutil.copy(os.path.join(HERE, "agent.py"), CODE)
@@ -281,12 +282,16 @@ def clock_tests():
 
 def main():
     import tunnel
+    import proto
     ok("agent.py's copy of tunnel.py's User-Agent is the same (tunnel.py runs alone on the other side, it cannot import agent.py)",
        A.UA == tunnel.UA["User-Agent"], (A.UA, tunnel.UA))
     clock_tests()
     # before install: no agent, so site-res (agent=True) has no mailbox -> 255 at once, without falling back to ssh
     r = box("status")
     ok("status before install lists the enabled machine as not installed", "not installed" in r.stdout and not os.path.exists(SRV), r.stdout + r.stderr)
+    ok("reading hints cannot start a server or create a mailbox", bx("B.change_hints()") == {} and not os.path.exists(SRV))
+    claims = os.path.join(HOME, "agent hint", proto.ROOT["queue"], proto.QUEUE["claims"])
+    os.makedirs(claims)
 
     r = box("install", "site-res", "--no-cron")
     ok("install starts the agent and sees it call", r.returncode == 0 and "calling the hub" in r.stdout, r.stdout + r.stderr)
@@ -300,6 +305,14 @@ def main():
     r = x(HOST, "echo out; echo err >&2; exit 7")
     ok("command runs through the agent: stdout, stderr, exit code", (r.stdout, r.stderr, r.returncode) == ("out\n", "err\n", 7), repr(r))
     ok("the real ssh is not used for an agent machine", not os.path.exists(os.path.join(HOME, "used_ssh")))
+    first = A.claim_hint(claims)
+    ok("the signed heartbeat watches the machine table's executor path",
+       wait_info(lambda i: (i.get("change") or [None])[-1] == first, 6) and bx("B.change_hints()") == {"site-res": first})
+    os.mkdir(os.path.join(claims, "new-task"))
+    second = A.claim_hint(claims)
+    ok("creating a claim updates the hint without a new command",
+       second != first and wait_info(lambda i: (i.get("change") or [None])[-1] == second, 6)
+       and bx("B.change_hints()") == {"site-res": second})
 
     r = x(HOST, "pwd; echo $USER; echo $BASH_ENV")
     lines = r.stdout.splitlines()

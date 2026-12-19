@@ -264,6 +264,9 @@ class Loop:
         self.last_start = self.last_end = self.retry_at = 0.0
         self.last_success = self.lock_since = None
         self.waiting = {}
+        self.hints = {}
+        self.next_hints = {}
+        self.progress_sites = []
         self.fails, self.running = 0, 0
         self.spawn_failures, self.spawn_after = 0, 0.0
         self.maintenance_retry = {}
@@ -356,6 +359,8 @@ class Loop:
             reasons, names = dict(self.dirty), sorted(set(self.wakes) | set(self.carried))
             why = ", ".join(sorted(reasons, key=reasons.get))[:600] or f"{P.PASS_EVERY // 60} min since the last pass"
         args = self.pass_cmd + ["--why", why] + ([f"--{mode}"] if mode != "schedule" else [])
+        if mode == "progress":
+            args.extend(self.progress_sites)
         try:
             p = subprocess.Popen(args, stdin=subprocess.DEVNULL, start_new_session=True, env=env())
         except OSError as e:
@@ -417,7 +422,10 @@ class Loop:
             else:
                 self.maintenance_retry.pop(mode, None)
                 self.waiting.pop(mode, None)
-                self.timers[mode] = pr["start"]
+                if mode == "progress":
+                    self.hints = self.next_hints
+                if mode != "progress" or not self.progress_sites:
+                    self.timers[mode] = pr["start"]
         else:
             if pr["mode"] == "schedule":
                 self.last_start = 0  # also retry periodic passes with no wake files
@@ -463,21 +471,37 @@ class Loop:
         can_schedule = now >= self.retry_at or poke
         # A user change can run on the next poll, even just after a successful pass.
         # A busy pass lock still needs the gap, including under a stream of new commands.
-        busy = (self.beat["last_pass"] or {}).get("rc") == P.EXIT["pass_busy"]
-        due = [mode for mode, every in (("housekeep", P.HOUSEKEEP_EVERY), ("progress", P.PROGRESS_EVERY))
-               if (mode != "progress" or self.running) and self.due_timer(mode, every, now)]
-        self.waiting = {mode: self.waiting.get(mode, now) for mode in due}
+        due = ["housekeep"] if self.due_timer("housekeep", P.HOUSEKEEP_EVERY, now) else []
         urgent = poke or "cmd" in self.wakes.values()
-        if (busy or not urgent) and now - self.last_end < P.PASS_GAP:
+        last = self.beat["last_pass"] or {}
+        gap = now - self.last_end
+        if last.get("rc") == P.EXIT["pass_busy"] and gap < P.PASS_GAP:
             return
-        eligible = (m for m in self.waiting if self.maintenance_retry.get(m, (0, 0))[1] <= now)
+        if self.running and "progress" in self.enabled:
+            import agent_box
+            self.next_hints = agent_box.change_hints()
+            self.progress_sites = sorted(n for n, value in self.next_hints.items() if self.hints.get(n) != value)
+            if self.due_timer("progress", P.PROGRESS_EVERY, now):
+                self.progress_sites = []
+                due.append("progress")
+            elif self.progress_sites:
+                due.append("progress")
+            else:
+                self.hints = self.next_hints
+        self.waiting = {mode: self.waiting.get(mode, now) for mode in due}
+        # A short observation must not delay a pending schedule, nor can it consume its wakes.
+        schedule_due = can_schedule and (urgent or (self.dirty and now - min(self.dirty.values()) >= P.DEBOUNCE)
+                                         or now - self.last_start >= P.PASS_EVERY)
+        if schedule_due and not urgent and last.get("mode") != "progress" and gap < P.PASS_GAP:
+            return
+        eligible = (m for m in self.waiting if self.maintenance_retry.get(m, (0, 0))[1] <= now
+                    and gap >= (min(P.PASS_GAP, P.PROGRESS_GAP) if m == "progress" else P.PASS_GAP))
         oldest = min(eligible, key=self.waiting.get, default=None)
         # Alternate overdue maintenance with scheduling under sustained load.
         if (oldest and now - self.waiting[oldest] >= P.PASS_EVERY
                 and (self.beat["last_pass"] or {}).get("mode") == "schedule"):
             self.start(oldest, now)
-        elif can_schedule and (urgent or (self.dirty and now - min(self.dirty.values()) >= P.DEBOUNCE)
-                               or now - self.last_start >= P.PASS_EVERY):
+        elif schedule_due:
             self.start("schedule", now)
         elif oldest:
             self.start(oldest, now)

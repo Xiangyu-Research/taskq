@@ -64,7 +64,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 22  # 22: locked sessions and idempotent uploads, hub API 7
+SERVER_VERSION = 23  # 23: independent transfer samples, hub API 7
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -83,17 +83,65 @@ def log(msg):
     print(f"{time.strftime('%F %T')} {msg}", flush=True)
 
 
-def transfer_line(msg, at=None):
-    """An absolute-clock annotation plus the byte-compatible human line."""
-    import proto
-    at = time.time() if at is None else at
-    readable = f"{time.strftime('%F %T', time.localtime(at))} {msg}"
-    digest = hashlib.sha256(readable.encode("utf-8", "replace")).hexdigest()[:20]
-    return f"{proto.XFER_CLOCK}{at:.6f} {digest}\n{readable}"
+XFER_STREAM = None  # site_ops streams events to the Hub. Direct taskq copy uses only the readable log.
 
 
-def transfer_event(msg):
-    print(transfer_line(msg), flush=True)
+def transfer_event(**fields):
+    if XFER_STREAM is not None:
+        import proto
+        with suppress(OSError):
+            print(proto.XFER_MARK + json.dumps(fields, separators=(",", ":")), file=XFER_STREAM, flush=True)
+
+
+class Progress:
+    """One batch, including all retry rounds. Only body bytes count, including on disk copies."""
+
+    def __init__(self, channel, receiving, total):
+        self.channel, self.receiving = channel, receiving
+        self.batch_started, self.traffic = time.time(), 0
+        self.begin(0, total, 0)
+
+    def begin(self, number, total, base):
+        self.number, self.total, self.base = number, total, base
+        self.start = self.previous = time.monotonic()
+        self.traffic = self.previous_bytes = base
+        self.sample(base, "preparing")
+
+    def sample(self, traffic, phase="copying"):
+        import proto
+        self.traffic = traffic
+        now = time.monotonic()
+        delta = now - self.previous
+        if phase == "copying" and delta < proto.XFER_SAMPLE:
+            return
+        moved = traffic - self.base
+        measuring = phase == "copying" and delta > 0
+        transfer_event(channel=self.channel, receiving=self.receiving, phase=phase, round=self.number, waiting=None,
+                       last=time.time(), batch_started=self.batch_started, total=self.total, moved=moved, traffic=traffic,
+                       speed=int((traffic - self.previous_bytes) / delta) if measuring else None,
+                       average=int(moved / (now - self.start)) if measuring else None)
+        self.previous, self.previous_bytes = now, traffic
+
+    @contextmanager
+    def watch(self, serve):
+        """The only receipt reader while SSH is in flight. Join it before inspecting final receipts."""
+        import proto
+        stop = threading.Event()
+
+        def read():
+            while not stop.wait(proto.XFER_SAMPLE):
+                serve.poll()
+                self.sample(serve.moved)
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            reader.join()
+            serve.poll()
+            self.sample(serve.moved, "verifying")
 
 
 def core():
@@ -381,9 +429,10 @@ class Served:
             os.close(fd)
 
     def touch(self, n, flush=False):
+        import proto
         with self.lock:
             self.pending += n
-            if self.pending and (flush or time.time() - self.flushed >= 2):
+            if self.pending and (flush or time.time() - self.flushed >= proto.XFER_SAMPLE):
                 self.emit("M", self.pending, time.time())
                 self.pending, self.flushed = 0, time.time()
 
@@ -854,11 +903,16 @@ def take_lock(name, background=False):
             try:
                 fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                transfer_event(channel=name, phase="waiting", waiting="foreground", last=time.time())
                 log(f"backup waiting for task transfers to {name}")
                 fcntl.flock(gate, fcntl.LOCK_EX)
         else:
             fcntl.flock(gate, fcntl.LOCK_SH)
-        with core().flock(path, waiting=lambda: log(f"another tunnel transfer to {name} is running, waiting for it")):
+        def waiting():
+            transfer_event(channel=name, phase="waiting", waiting="transfer", last=time.time())
+            log(f"another tunnel transfer to {name} is running, waiting for it")
+
+        with core().flock(path, waiting=waiting):
             if background:
                 fcntl.flock(gate, fcntl.LOCK_UN)
             yield
@@ -1011,40 +1065,35 @@ print({CONTROL_MARK!r} + json.dumps(allocation))
             raise error from None
 
 
-def run_remote(name, mode, plan, serve, total):
+def run_remote(name, mode, plan, serve):
     """Track the remote process to a confirmed terminal state before reclaiming its work directory."""
     import proto
     m = machines().machine(name)
     base = m["root"].rstrip("/") + "/" + proto.ROOT["tmp"] if m.get("root") else proto.path("tmp", "tunnel", expand=False)
     serve.ensure()
-    round_start, t0 = serve.moved, time.monotonic()
-    if plan.get("round"):
-        transfer_event(proto.XFER_ROUND.format(round=plan["round"], moved=round_start))
-    wd, dev, ino = launch_remote(name, base, mode, plan)
-    status = status_cmd(wd)
-    seen, where, wait = time.time(), "", 2
-    while True:
-        time.sleep(min(wait, POLL))
-        wait *= 2
-        try:
-            state, progress = transfer_state(ssh(name, status))
-            if state not in ("starting", "unknown"):
-                seen = time.time()
-        except RuntimeError:
-            state, progress = "", ""
-        if progress and progress != where:
-            where = progress
-            log(f"remote {where}")
-        if state in ("done", "dead", "failed"):
-            break
-        serve.ensure()
-        serve.poll()
-        if time.time() - seen > STALL:
-            raise RuntimeError(f"cannot reach {name} for {STALL // 60} minutes")
-        if time.time() - serve.last > STALL:
-            raise RuntimeError(f"no data through the tunnel for {STALL // 60} minutes")
-        if wait >= POLL:
-            transfer_event(round_progress(serve.moved, round_start, total, time.monotonic() - t0))
+    with serve.progress.watch(serve):
+        wd, dev, ino = launch_remote(name, base, mode, plan)
+        status = status_cmd(wd)
+        seen, where, wait = time.time(), "", 2
+        while True:
+            time.sleep(min(wait, POLL))
+            wait = min(2 * wait, POLL)
+            try:
+                state, progress = transfer_state(ssh(name, status))
+                if state not in ("starting", "unknown"):
+                    seen = time.time()
+            except RuntimeError:
+                state, progress = "", ""
+            if progress and progress != where:
+                where = progress
+                log(f"remote {where}")
+            if state in ("done", "dead", "failed"):
+                break
+            serve.ensure()
+            if time.time() - seen > STALL:
+                raise RuntimeError(f"cannot reach {name} for {STALL // 60} minutes")
+            if time.time() - serve.last > STALL:
+                raise RuntimeError(f"no data through the tunnel for {STALL // 60} minutes")
     try:
         if state != "done":
             detail = ssh(name, f"tail -n 5 -- {shlex.quote(os.path.join(wd, 'log'))}", check=False)
@@ -1087,7 +1136,14 @@ def home_path(p):
     return os.path.join(os.path.expanduser("~"), os.path.expanduser(p))
 
 
-def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
+def copy_body(inp, out, progress):
+    while data := inp.read(1 << 20):
+        n = out.write(data)
+        if progress:
+            progress.sample(progress.traffic + n)
+
+
+def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None):
     """Copy verified source bytes into an opened target parent, never through a parent alias."""
     transfer_names(files)
     bad = []
@@ -1118,7 +1174,7 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
                         with open(a, "rb") as inp:
                             with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                                    0o600, dir_fd=fd), "wb") as out:
-                                shutil.copyfileobj(inp, out, 1 << 20)
+                                copy_body(inp, out, progress)
                         expected = extra[1] if len(extra) > 1 else md5_of(a)
                         if file_at(fd, part).st_size != size or digest_at(fd, part) != expected:
                             raise IOError("the copy's size or MD5 differs from the source's")
@@ -1128,22 +1184,17 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
         except OSError as e:
             log(f"failed {r}: {e}")
             bad.append(r)
+    if progress:
+        progress.sample(progress.traffic, "failed" if bad else "finished")
     return bad
 
 
-def round_progress(moved, round_start, total, duration):
-    import proto
-    delta = moved - round_start
-    return proto.XFER_MOVED.format(moved=delta / 1e9, total=total / 1e9, rate=delta / 1e6 / max(duration, 1e-6))
-
-
 def transfer_summary(files, bad, moved, duration):
-    import proto
     bad = set(bad)
     good = sum(v[0] for r, v in files.items() if r not in bad)
-    return (proto.XFER_DONE + f"{len(files) - len(bad)} files match ({good / 1e9:.2f} GB), {len(bad)} missing or mismatched; "
+    return (f"done: {len(files) - len(bad)} files match ({good / 1e9:.2f} GB), {len(bad)} missing or mismatched; "
             f"{moved / 1e9:.2f} GB sent, {duration / 60:.0f} min, average {moved / 1e6 / max(duration, 1e-6):.1f} MB/s"
-            + proto.XFER_DONE_BYTES.format(moved=moved))
+            f" (bytes sent: {moved})")
 
 
 def upload_chunk(value):
@@ -1154,18 +1205,19 @@ def upload_chunk(value):
 
 def transfer(name, src, dst, files, *, sending, resolution, link=False, force_remote=False, background=False):
     """Both directions use the same machine lock, session and retry loop. Finish cleanup before releasing the lock."""
-    import proto
     transfer_names(files)
     if not files:
         return []
     direction, root = ("to", dst) if sending else ("from", src)
-    if not force_remote and local(name):
-        with take_lock(name, background):
-            log(f"local copy of {len(files)} files, {sum(v[0] for v in files.values()) / 1e9:.2f} GB {direction} {root}")
-            return local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, files, link=link, resolution=resolution)
-    if not sending:
+    here = not force_remote and local(name)
+    if not here and not sending:
         upload_chunk(CHUNK)
     with take_lock(name, background):
+        if here:
+            total = sum(v[0] for v in files.values())
+            log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB {direction} {root}")
+            return local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, files,
+                              link=link, resolution=resolution, progress=Progress(name, not sending, total))
         if not sending:
             needed = {}
             for r, v in files.items():
@@ -1182,16 +1234,21 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
         total = sum(v[0] for v in files.values())
         serve = Session(files, src=src) if sending else Session(files, dst=dst)
         try:
+            serve.progress = Progress(name, not sending, total)
             plan = dict(base=serve.open(), token=serve.token, root=root, npar=NPAR, resolution=resolution, chunk=CHUNK, background=background)
-            transfer_event(proto.XFER_START.format(files=len(files), gb=total / 1e9, where=f"{direction} {name}:{root}"))
+            log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB {direction} {name}:{root}")
             t0 = time.monotonic()
             bad = rounds(name, serve, plan)
+            serve.progress.sample(serve.moved, "failed" if bad else "finished")
+        except (OSError, RuntimeError):
+            serve.progress.sample(serve.moved, "failed")
+            raise
         finally:
             serve.close()
             if not sending:
                 for r in files:
                     clear_owned_part(dst, r, serve.token)
-    transfer_event(transfer_summary(files, bad, serve.moved, time.monotonic() - t0))
+    log(transfer_summary(files, bad, serve.moved, time.monotonic() - t0))
     return bad
 
 
@@ -1211,7 +1268,9 @@ def rounds(name, serve, plan):
             got.pop(r, None)
         plan.update(round=k, files=[[r, *files[r]] for r in bad])
         try:
-            res, stop = run_remote(name, mode, plan, serve, sum(files[r][0] for r in bad)), False
+            if k:
+                serve.progress.begin(k, sum(files[r][0] for r in bad), serve.moved)
+            res, stop = run_remote(name, mode, plan, serve), False
         except RuntimeError as e:
             if not k:
                 raise

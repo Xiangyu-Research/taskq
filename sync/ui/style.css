@@ -35,7 +35,8 @@ header { border-bottom:1px solid var(--edge) }
 .secondary,select,.search,.more,.banner button { border:1px solid var(--edge); padding:6px 10px; font-size:13px }
 .icon-btn { width:34px; height:34px; justify-content:center }
 .icon-btn:hover,.secondary:hover,.more:hover,select:hover,.metric:hover { background:var(--wash) }
-#view { padding:20px 0 48px }
+#reading { display:block; text-align:right; margin-top:8px; font-variant-numeric:tabular-nums }
+#view { padding:10px 0 48px }
 .notice,.banner { background:var(--wash); border-left:3px solid var(--ink); padding:9px 12px; display:flex; align-items:center; gap:10px; margin-bottom:10px; overflow-wrap:anywhere }
 .banner { margin:14px 0 0 }
 .banner button,.notice .jump { margin-left:auto; flex:none }

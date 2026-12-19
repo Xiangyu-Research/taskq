@@ -116,7 +116,7 @@ ROOT = dict(
 BUNDLE_CORE = "scripts/taskq"
 
 JOBS = "jobs"  # the hub's jobs dir in its state dir (transfers, fetches, backups, env builds; queue/jobs.py)
-JOB_FILES = dict(meta=".json", pid=".pid", log=".log", stop=".stop", rc=".rc")  # one job's files in a jobs dir: <id><suffix>
+JOB_FILES = dict(meta=".json", pid=".pid", log=".log", stop=".stop", rc=".rc", xfer=".xfer")  # one job's files in a jobs dir: <id><suffix>
 JOB_NEXT = ".next"  # a jobs dir's id counter
 JOB_LOCK = ".lock"  # a jobs dir's lock (ids, one running job per name)
 JOB_STATES = ("running", "done", "failed", "stopped", "lost")  # queue/jobs.py get
@@ -339,7 +339,9 @@ DEBOUNCE = 3                 # merge background wakes for this long (commands an
 PASS_GAP = 20                # minimum gap after a busy lock or before a background pass
 CRASH_BACKOFF = (60, 30 * 60)  # a pass that failed is tried again after the first wait, doubled each time up to the second
 PASS_EVERY = 5 * 60          # hub run starts a pass this long after the last one started, whether or not anything woke it
-PROGRESS_EVERY = 30 * 60     # while tasks run, a progress pass (observation only) runs this often
+PROGRESS_EVERY = 25          # seconds between lightweight reads of active executors
+PROGRESS_GAP = 3             # coalesce Agent changes and leave room for scheduling
+SITE_PROGRESS_TIMEOUT = 10   # budget for one read of an executor's active assignments
 GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origin for new commits this often
 GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
 HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: drop input file lists no record names, compact the hub database, prune bundles
@@ -353,9 +355,9 @@ PROBLEM_GONE_PASSES = 2      # a problem is gone once this many passes in a row 
 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
 TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN",
-           "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "BACKUP_VERIFY_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
+           "PROGRESS_EVERY", "PROGRESS_GAP", "SITE_PROGRESS_TIMEOUT", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "BACKUP_VERIFY_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
            "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "MIN_LEFT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
-           "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
+           "API_CACHE", "API_LIVE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
            "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW", "SUMMARY_RUNS", "SUMMARY_PACE")
 TIMINGS += ("META_TIMEOUT", "META_MAX", "STAGE_HOLD", "STAGE_POLL", "JOB_CANCELS", "JOB_CUTS", "JOB_END_WAIT")
@@ -752,10 +754,11 @@ ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.
 ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in the switches and intents it makes; bin/taskq sets it to the caller when it runs a command in the hub's container (HUB_EXEC); default <user>@<host>")
 ENV["TASKQ_AT"] = ("run", "the commit of the checkout a command was typed in, set by bin/taskq when it runs a command that changes something in the hub's container: the command waits for the hub's clone to have it (GIT_WAIT)")
 ENV["TASKQ_SEEN"] = ("run", "the paths a command names, as {real path: \"<device>:<inode>\"} where it was typed, set by bin/taskq when it runs the command in the hub's container: the container refuses a path that is not the same file or dir there")
+ENV["TASKQ_XFER"] = ("run", "latest transfer sample for one Hub job, assigned by jobs.py")
 ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for the read commands of HUB_COMMANDS and by taskq plan): a missing hub database is made, and one older than this code upgraded, in a private copy, never in place (db.dry_path)")
 # local executor (a machine in machines.py with ssh=None that is also the hub): the hub process's own variables are not passed to it (as when
 # sshing elsewhere), otherwise its worker and taskq.py would use the hub's config, data dir and queue. common.argv_on and sites/resident.py worker commands strip them
-HUB_ONLY_ENV = ("TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_STANDALONE", "TASKQ_DATA", "TASKQ_DIR", "TASKQ_STATE",
+HUB_ONLY_ENV = ("TASKQ_XFER", "TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_STANDALONE", "TASKQ_DATA", "TASKQ_DIR", "TASKQ_STATE",
                 "TASKQ_LIB", "TASKQ_ENVS", "TASKQ_MACHINE", "TASKQ_LAST", "TASKQ_TASK")
 ENV["TASKQ_TEST_SETUP_BUNDLE"] = ("test", "the command taskq site setup <name> runs instead of relay.py bundle, given the name (tests that cannot push a bundle)")
 ENV["TASKQ_FORMAT_ANY"] = ("test", "1 = skip the on-disk format stamp check (tests that build state by hand; testdata/fixture.py and fixture.sh set it)")
@@ -778,7 +781,7 @@ ENV.update(
     TUNNEL_CHUNK=("test", "bytes per piece of a tunnel transfer (default 90 MiB)"),
     TUNNEL_NPAR=("test", "parallel pieces of a tunnel transfer (default 8)"),
     TUNNEL_STALL=("test", "seconds without progress before a tunnel transfer stops (default 3600)"),
-    TUNNEL_POLL=("test", "seconds between a tunnel transfer's progress lines (default 60)"),
+    TUNNEL_POLL=("test", "maximum seconds between checks of the remote transfer process (default 60)"),
     TUNNEL_RETRY=("test", "seconds between a tunnel transfer's retries (default 10)"),
     TUNNEL_TEST_BADMD5=("test", "a tunnel transfer reports this file's checksum wrong"),
     TUNNEL_TEST_DROP=("test", "a tunnel transfer drops these files (comma separated) in its first round"),
@@ -844,15 +847,11 @@ BACKUP_LIST = 20000        # files and links per listing of the backup machine d
 BACKUP_BATCH = 2 * 10 ** 9  # cap per background push, except an individual larger file
 BACKUP_FILES = 2000
 BACKUP_SECONDS = 60  # adapt the next batch to measured throughput
-# lines a tunnel transfer writes to its hub job's log (sync/tunnel.py), after the time ("%Y-%m-%d %H:%M:%S "); the transfers
-# document reads them back (monitor/hubapi.py): a batch starts, how far it is (every TUNNEL_POLL seconds), it ends
-XFER_START = "tunnel transfer of {files} files, {gb:.2f} GB {where}"  # where: "to <machine>:<dir>" or "from <machine>:<dir>"
-XFER_MOVED = "transferred {moved:.2f} / {total:.2f} GB, average {rate:.1f} MB/s"
-XFER_DONE = "done: "  # the start of a batch's last line
-XFER_ROUND = "transfer round {round} from {moved} bytes"
-XFER_CLOCK = "@@taskq-transfer-clock "  # optional absolute sample time and a digest of the next human-readable line
-XFER_DONE_BYTES = " (bytes sent: {moved})"  # exact completed traffic, in addition to human-readable metrics
-XFER_READ = (r"tunnel transfer of \d+ files, (?P<gb>[\d.]+) GB ", r"transferred (?P<moved>[\d.]+) / (?P<total>[\d.]+) GB, ")
+# One complete store sample on stderr. The Hub job keeps only the latest sample, separately from its human log.
+XFER_MARK = "@@taskq-transfer "
+XFER_SAMPLE = 1  # seconds between local byte samples, independent of remote process polling
+XFER_PHASES = ("waiting", "preparing", "copying", "verifying", "finished", "failed")
+XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "last", "batch_started", "traffic")
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env -n prints them) ----------------
 ENV_STATE = dict(
@@ -1039,6 +1038,7 @@ PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each
 API_VERSION = 7               # in the path and in every document; fields are add-only, bump only when one changes or goes
 # GET UI_PREFIX + API_PATH -> API_HELLO; GET UI_PREFIX + API_PATH + <document>?<parameter>=<value>&... -> that document
 API_PATH = f"api/v{API_VERSION}/"
+API_LIVE = 1                  # seconds a live transfer document may be reused
 API_CACHE = 10                # seconds an answer also serves later requests for the same document and parameters
 API_TIMEOUT = 60              # seconds one document may take (it is not made then)
 API_WAIT = 10                 # seconds a request waits for a new answer when the document kept may stand in (sync/web.py Documents)
@@ -1124,14 +1124,14 @@ API_ACTIVITY = API_BASE + ("checked", "switches", "intents", "problems", "events
 # history: [API_TRANSFER_HISTORY] retained jobs, newest finish first (start time for lost jobs). Fetch their logs on demand.
 API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups", "history")
 # id, name, step, to (the machine it is for), label (what it does, in words): its hub job's; started: when the job started;
-# moved / total: bytes of the batch under way (null: none, or no progress line yet); speed: bytes per second between its last
-# two progress lines (null: fewer than two); average: bytes per second over the batch so far; last: its latest progress line;
-# sent: bytes of the batches this job finished, plus moved; batches: how many it finished; log: up to 50 recent lines
+# moved / total: actual and planned bytes of the current round; speed and average: bytes/s since the previous sample
+# and the round start. last: absolute sample time. sent: observed job traffic including retries, null before sampling.
+# batches: number of verified batches. log: up to 50 recent lines. phase describes this batch only; round starts at 0.
 API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started", "record")
 # key: associated task, if any. source and destination: machine IDs for the current leg.
 # batch_started: verified start of this transfer batch, excluding time waiting for a channel (null when unknown).
 API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "batches", "waiting", "channel", "clocked", "log",
-                                   "key", "source", "destination", "batch_started")
+                                   "key", "source", "destination", "batch_started", "phase", "round")
 API_TRANSFER_HISTORY = API_TRANSFER_JOB + ("state", "ended", "rc")
 API_TRANSFER_LOG = ("version", "now", "id", "record", "log")
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents

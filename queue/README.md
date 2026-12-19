@@ -213,8 +213,9 @@ reasons and is tried again after `CRASH_BACKOFF`, doubling each time (sooner for
 
 The loop's own timers (last runs in `<state>/hub-run.json`, carried across restarts):
 
-- **progress**, every `PROGRESS_EVERY` while tasks run: a read-only `--progress` pass reads the executors that run them and records
-  progress, expected finish times, GPU use and GPU usage logs. It acts on nothing and pushes nothing.
+- **progress** reads active assignments in parallel every `PROGRESS_EVERY`. A change to an executor's claims reported by its
+  Agent can request an earlier read of that site. Only verified executor observations supply task state. The progress pass updates
+  history and the console without scheduling, collecting GPU logs, launching work or sending notifications.
 - **git**, every `GIT_EVERY`, between passes: fetch pinned revisions and check the candidate core and project together in temporary
   worktrees before fast-forwarding either live checkout. Failed preflight leaves the old pair in use. If publication itself is
   interrupted, pause scheduling and heartbeats until a retry verifies both live checkouts. A changed core also runs `skills/link.sh`;
@@ -244,7 +245,9 @@ table). This file and `../README.md` refer to them by name.
 | `CRASH_BACKOFF` | 1 min, 30 min | a pass that failed is tried again after the first wait, doubled each time up to the second |
 | `AGENT_REVIVE` | 5 min | an agent silent this long is restarted by the next pass |
 | `AGENT_DOWN` | 30 min | an agent silent this long is reported |
-| `PROGRESS_EVERY` | 30 min | while tasks run, a progress pass (observation only) runs this often |
+| `PROGRESS_EVERY` | 25 s | seconds between lightweight reads of active executors |
+| `PROGRESS_GAP` | 3 s | coalesce Agent changes and leave room for scheduling |
+| `SITE_PROGRESS_TIMEOUT` | 10 s | budget for one read of an executor's active assignments |
 | `GIT_EVERY` | 5 min | hub run checks the core's and the project's origin for new commits this often |
 | `GIT_ALERT` | 2 h | hub run reports failing origin checks once they have failed this long |
 | `HOUSEKEEP_EVERY` | 24 h | daily upkeep: drop input file lists no record names, compact the hub database, prune bundles |
@@ -267,6 +270,7 @@ table). This file and `../README.md` refer to them by name.
 | `PROGRESS_KEEP` | 6 h | PROGRESS_CACHE keeps points this recent |
 | `AGENT_SKEW` | 5 min | an agent's signed request may differ from the hub's clock by this much (sync/agent_box.py) |
 | `API_CACHE` | 10 s | seconds an answer also serves later requests for the same document and parameters |
+| `API_LIVE` | 1 s | seconds a live transfer document may be reused |
 | `API_TIMEOUT` | 1 min | seconds one document may take (it is not made then) |
 | `API_WAIT` | 10 s | seconds a request waits for a new answer when the document kept may stand in (sync/web.py Documents) |
 | `API_STALE` | 15 min | the oldest a document kept may be to stand in; Age (header): seconds since an answer began to be made |
@@ -828,18 +832,21 @@ its own:
   prints, each as data. `transfers` lists running transfers with progress, speed and recent log output. Its `history` lists
   retained transfer jobs in reverse finish order. Both lists exclude environment builds. `transfer_log job=<id>` reads one
   transfer's recent output. Log previews contain up to 50 lines from the last 16 KiB.
+  Transfers sample local byte counts every second, independently of remote process checks. Each Hub job keeps its
+  latest sample in an atomic `.xfer` file. Missing samples leave the counters unknown. Logs remain available for diagnostics.
   Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`), 4 (`not_found`), or 5 (`failed`: the queue could not be read to confirm whether the task exists).
-- **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v6/` reports the API
-  version and who is signed in. `GET /ui/api/v6/<document>?<parameter>=<value>` returns a document. When the console is enabled,
+- **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v7/` reports the API
+  version and who is signed in. `GET /ui/api/v7/<document>?<parameter>=<value>` returns a document. When the console is enabled,
   each scheduling and progress pass publishes `summary` and `tasks` together in `tunnel_srv/serve.queue`. Both use the same
   queue, executor readings and store observations. The gateway checks the live project, API version and snapshot age before
   serving either one. Conditional requests with a matching ETag return 304.
   Missing or expired snapshots, task details and transfer logs use `taskq hub get` in a child process in the hub's
-  live project. The gateway shares these answers for `API_CACHE` seconds, with up to `API_BUILDS` concurrent builds.
+  live project. The gateway shares these answers for `API_CACHE` seconds (`API_LIVE` for live transfers), with up to `API_BUILDS` concurrent builds.
   A previous success up to `API_STALE` seconds old can stand in after `API_WAIT` seconds. `Age` reports the age of the
-  answer in seconds. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`).
+  answer in seconds. For live transfers the wait is `API_LIVE` and the maximum fallback age is `API_CACHE`.
+  `X-Taskq-Stale: 1` flags a stale response, including a conditional 304. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`).
 - **Page** (`sync/ui/`) shows alerts, running, waiting and unfinished task counts, estimated time remaining, running
   tasks in stage ETA order, machines and transfers. The task alert links to currently blocked tasks. The 24-hour
   panel counts distinct tasks that failed during that period, including tasks that have since been retried.

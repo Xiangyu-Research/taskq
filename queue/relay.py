@@ -15,6 +15,7 @@ the root layout are in relay_remote.py, hub-side bookkeeping and remote cleanup 
     taskq site resend <name>                       verify frozen steps and recover lost acknowledgements
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from functools import cache, lru_cache
 import hashlib
 import json
@@ -1062,6 +1063,20 @@ def submit(name, subs):
     return EX.of(name).start(name, subs, lambda c: C.run_on(name, c, timeout=300))
 
 
+def lease_view(a, token, now):
+    """The common executor lease projection for both status and targeted progress reads."""
+    state = proto.S_CLAIMED if a["state"] == proto.S_DONE and proto.worker_holds(a, now) else a["state"]
+    row = dict(state=state, worker=a.get("worker"), since=a.get("since"))
+    for field in ("worker_held", "control_error", "idle_since"):
+        if field in a:
+            row[field] = a[field]
+    if a.get("claim_confirmed") is False or state == proto.S_CLAIMED and not a.get("worker"):
+        row["claim_confirmed"] = False
+    if token:
+        row["claim_token"] = token
+    return row
+
+
 def site_view(name, rs, st, *, rt=None):
     """Remote status → {real key: dict(state, worker, runs, final, resumable, debug, since)} (tasks of hubstate.sites; since: when a worker there claimed it)."""
     if rt is None:
@@ -1072,18 +1087,9 @@ def site_view(name, rs, st, *, rt=None):
         a = rt.get(real)
         if a and not replaced(rec, a):
             f = (rs.get("tasks") or {}).get(real) or {}
-            state = proto.S_CLAIMED if a["state"] == proto.S_DONE and proto.worker_holds(a, now) else a["state"]
-            out[real] = dict(state=state, worker=a.get("worker"), runs=f.get("runs") or [], final=f.get("final"),
-                             resumable=f.get("resumable"), ran=a.get("progress"), debug=f.get("debug") or {}, since=a.get("since"))
-            for field in ("worker_held", "control_error"):
-                if field in a:
-                    out[real][field] = a[field]
-            if a.get("claim_confirmed") is False or state == proto.S_CLAIMED and not a.get("worker"):
-                out[real]["claim_confirmed"] = False
-            if a.get("idle_since"):
-                out[real]["idle_since"] = a["idle_since"]
-            if rec.get("claim_token") and rec.get("accepted") is not False:
-                out[real]["claim_token"] = rec["claim_token"]
+            token = rec.get("claim_token") if rec.get("accepted") is not False else None
+            out[real] = dict(lease_view(a, token, now), runs=f.get("runs") or [], final=f.get("final"),
+                             resumable=f.get("resumable"), ran=a.get("progress"), debug=f.get("debug") or {})
     return out
 
 
@@ -1238,20 +1244,61 @@ def run_all(s, dry=False, times=None):
     return events, stuck
 
 
-def observe(s):
-    """A progress pass: read each executor that runs tasks of the hub queue and record what it shows (write_status: progress
-    and ETA rows read it) -> the labels of the executors read."""
+def read_progress(name, requested, deadline):
+    """One bounded, read-only request. No database writes on pool threads."""
+    try:
+        left = int(deadline - time.monotonic())
+        if left < 1 or RM.unreachable(name, timeout=left):
+            return {}
+        left = int(deadline - time.monotonic())
+        if left < 1:
+            return {}
+        reply = RM.op(name, "progress", {k: rid[3] for k, rid in requested.items()}, timeout=left)
+        if not isinstance(reply, dict):
+            return {}
+        rows = {}
+        for key, (added, token, staged, remote) in requested.items():
+            a = reply.get(key)
+            if not isinstance(a, dict) or a.get("added") != remote or a.get("state") not in proto.STATES:
+                continue
+            row = lease_view(a, token, time.time())
+            row["final"] = a["state"] == proto.S_DONE
+            if "runs" in a:
+                if not isinstance(a["runs"], list) or not all(isinstance(r, dict) for r in a["runs"]):
+                    continue
+                row["runs"] = a["runs"]
+            rows[key] = row
+        return rows
+    except (RuntimeError, OSError, ValueError, TypeError, LookupError, subprocess.SubprocessError):
+        return {}
+
+
+def observe(s, names=None):
+    """Read current assignments in parallel. Incomplete replies leave prior facts and timestamps untouched."""
     mtq = s.get("taskq", {}).get(taskq.queue_host()) or {}
-    busy = {t.get("assigned") for t in mtq.get("tasks", []) if t.get("state") == proto.S_CLAIMED}
-    if not busy:
+    if mtq.get("unreadable_rows") or not mtq.get("tasks"):
         return []
-    wse = EV.ws_of(mtq.get("tasks"))
-    reports = {n: dict(observed=time.time(), rs=remote_status(n, wse) if wse else remote_status(n), wse=wse)
-               for n in M.executors() if n in busy and not M.paused(n)}
-    st = ST.load_state("keys", "refused")
-    for name, report in reports.items():
-        project_report(s, name, report, st, False)
-    return [M.label(n) for n, report in reports.items() if report["rs"] is not None]
+    wanted = {n for n in M.executors() if names is None or n in names}
+    ids = HS.progress_ids()
+    observed = time.time()
+    requests = {}
+    for t in mtq.get("tasks") or ():
+        n, key = t.get("assigned"), t["key"]
+        rid = ids.get(n, {}).get(key)
+        if (n in wanted and t.get("state") == proto.S_CLAIMED and rid and rid[2] <= observed
+                and rid[:2] == (t.get("added"), t.get("claim_token"))):
+            requests.setdefault(n, {})[key] = rid
+    if not requests:
+        return []
+    deadline = time.monotonic() + proto.SITE_PROGRESS_TIMEOUT
+    with ThreadPoolExecutor(max_workers=min(len(requests), 8)) as pool:
+        futures = {n: pool.submit(read_progress, n, rows, deadline) for n, rows in requests.items()}
+        reports = {n: (requests[n], observed, rows) for n, f in futures.items() if (rows := f.result())}
+    updated = HS.merge_progress(reports) if reports else {}
+    for n, rows in requests.items():
+        if updated.get(n, 0) < len(rows):
+            s.setdefault("status_errors", {})[n] = "incomplete executor progress"
+    return [M.label(n) for n in updated]
 
 
 def observe_envs(name, rs, wse, s):
@@ -1317,6 +1364,32 @@ def pass_state():
     return ST.load_state("keys", "site_code", "last_ok", "refused", "in_use", "jobfate")
 
 
+def confirm_submissions(name, assigned, placements, remote):
+    """Confirm only the worker definition frozen at dispatch. Later Hub edits do not change an active assignment."""
+    matched = {}
+    for key, task in assigned.items():
+        rec, row = placements.get(key) or {}, remote.get(key) or {}
+        token = task.get("claim_token")
+        if (task.get("state") != proto.S_CLAIMED or task.get("assigned") != name
+                or not token or token != rec.get("claim_token") or "remote_added" in rec or rec.get("accepted") is not True
+                or rec.get("dropped") or rec.get("drop_pending") or not ST.placement_id(name, key, rec)
+                or type(task.get("added")) not in (int, float) or not 0 < task["added"] <= rec["staged"]
+                or type(row.get("added")) not in (int, float) or not 0 < row["added"] < float("inf")):
+            continue
+        try:
+            if RT.identical(row.get("spec"), RT.saved_definition(key, rec, worker=True)):
+                matched[key] = (token, rec["staged"], row["added"])
+        except RelayError:
+            continue
+    if matched:
+        try:
+            RT.accept(name, matched)
+        except RelayError:
+            return  # concurrent assignment change: retry on the next full observation
+        for key, (_, _, added) in matched.items():
+            placements[key]["remote_added"] = added
+
+
 def project_report(s, name, c, st, dry):
     """Join only a report that can still describe the observed placements."""
     rs = c["rs"]
@@ -1329,6 +1402,7 @@ def project_report(s, name, c, st, dry):
     view = site_view(name, rs, st, rt=rt) if rs is not None else {}
     states, ws_, verified = observe_envs(name, rs, c["wse"], s) if rs is not None else ({}, {}, {})
     if rs is not None and not dry:
+        confirm_submissions(name, index_queue(s)["assigned"].get(name, {}), ST.keys_of(st, name), rt)
         write_status(name, rs, st, view=view, observed=c["observed"])
     c.update(st=st, rt=rt, view=view, ws=ws_, envs=states, verified=verified)
 

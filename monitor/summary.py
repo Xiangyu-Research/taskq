@@ -35,15 +35,15 @@ from taskstate import OVERDUE, RUNNING, ORDER  # noqa: E402
 
 
 # ---------------- reading ----------------
-def read_local(now, full=(), *, history=True, snapshot=None, hub_jobs=None):
+def read_local(now, full=(), *, history=True, queue=None, hub_jobs=None):
     """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, changes, failed, runs);
     queue: taskq.display_status(full), every field only for the keys in full; runs: events.runs within SUMMARY_RUNS."""
     import taskq
-    try:
-        # At the end of a pass, include new claims without scanning the store's result files a second time.
-        queue = taskq.display_status(full) if snapshot is None else taskq.local_status(full, snapshot=snapshot)
-    except taskq.DiskError:
-        queue = None
+    if queue is None:
+        try:
+            queue = taskq.display_status(full)
+        except taskq.DiskError:
+            queue = None
     if not TS.queue_readable(queue):
         queue = None
     relay, site_errors = HS.view_sites()

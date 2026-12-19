@@ -647,6 +647,13 @@ def one_task(s, root, seen=None, pts=None):
     fd = out_dir(s, root)
     if not os.path.isdir(fd):
         return None
+    runs = task_runs(s, root, fd, seen, pts)
+    return dict(runs=runs, final=is_done(s, root),
+                metrics=metrics(s, fd), debug=INFO.get(s.get("info"), INFO[None])(fd), resumable=resumable(s, fd))
+
+
+def task_runs(s, root, fd, seen, pts=None):
+    """Read training runs without collecting metrics, resume data or task-directory inventory."""
     logs = sorted(training_logs(s, fd))
     parse = PROGRESS.get(s.get("progress"), plain_log)
     runs = []
@@ -663,8 +670,7 @@ def one_task(s, root, seen=None, pts=None):
         runs = [run]
         if pts is not None:
             pts[ck] = kept
-    return dict(runs=runs, final=is_done(s, root),
-                metrics=metrics(s, fd), debug=INFO.get(s.get("info"), INFO[None])(fd), resumable=resumable(s, fd))
+    return runs
 
 
 def progress_cache(root, seen=None, now=None, *, check_files=True):

@@ -36,6 +36,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import sys
@@ -161,6 +162,10 @@ class Http:
                 c.request(method, full, body=body, headers=h)
                 r = c.getresponse()
                 data = r.read()
+                if method == "POST" and path.partition("?")[0] == "/alive" and r.status == 200:
+                    expected = sign(self.key, "alive", self.m, nonce, sha256(data))
+                    if not hmac.compare_digest(r.getheader(H_DATA_SIG, "").encode(), expected.encode()):
+                        raise ValueError("invalid heartbeat signature")
                 return r.status, {k.lower(): v for k, v in r.getheaders()}, data
             except (OSError, http.client.HTTPException):
                 self.drop()
@@ -326,6 +331,17 @@ class Command:
             self.a.forget(self.id)
 
 
+def claim_hint(directory):
+    """Claims appear/disappear here. A beat only writes inside a child directory."""
+    try:
+        st = os.stat(directory, follow_symlinks=False)
+    except (OSError, ValueError):
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        return sha256(("%d:%d" % (st.st_ino, st.st_mtime_ns)).encode())
+    return None
+
+
 class Agent:
     def __init__(self, m, c=None):
         config = path("config", m)
@@ -340,6 +356,7 @@ class Agent:
         self.sha, self.host = code_sha(), socket.gethostname()
         self.env = clean_env()
         self.instance = None
+        self.watch, self.sample = None, (None, 0, None)
 
     def forget(self, cid):
         with self.lock:
@@ -352,7 +369,11 @@ class Agent:
     def report_alive(self):
         with self.lock:
             ids = list(self.running)
-        st, _, b = self.http.call("POST", "/alive", body=json.dumps(ids).encode(), timeout=60,
+        directory, at, digest = self.sample
+        fresh = digest and directory == self.watch and time.monotonic() - at < ALIVE_EVERY
+        # The request signature covers its path and body, not X-Agent-Info.
+        route = "/alive?change=" + digest if fresh else "/alive"
+        st, _, b = self.http.call("POST", route, body=json.dumps(ids).encode(), timeout=60,
                                  headers={H_INFO: self.info()})
         if st != 200:
             return
@@ -360,12 +381,23 @@ class Agent:
         cancel = record.get("cancel", []) if isinstance(record, dict) else None
         if not isinstance(cancel, list) or any(not isinstance(cid, str) for cid in cancel):
             raise ValueError("invalid heartbeat acknowledgement")
+        watch = record.get("watch")
+        self.watch = os.path.expanduser(watch) if isinstance(watch, str) and watch.startswith(("/", "~/")) else None
         with self.lock:
             commands = [self.running[cid] for cid in set(cancel) if cid in self.running]
         for c in commands:
             threading.Thread(target=c.kill, daemon=True).start()
 
+    def watch_loop(self):
+        # Shared storage can hang. Never stall command heartbeats or accumulate blocked readers.
+        while True:
+            directory = self.watch
+            if directory:
+                self.sample = directory, time.monotonic(), claim_hint(directory)
+            time.sleep(ALIVE_EVERY / 2)
+
     def alive_loop(self):
+        threading.Thread(target=self.watch_loop, daemon=True).start()
         while True:
             time.sleep(ALIVE_EVERY)
             try:
@@ -651,7 +683,7 @@ def clean_env():
     pw = pwd.getpwuid(os.getuid())
     env = dict(HOME=home(), USER=pw.pw_name, LOGNAME=pw.pw_name, SHELL=pw.pw_shell or "/bin/bash", PATH=BASE_PATH,
                LANG=os.environ.get("LANG", "C.UTF-8"))
-    for k in ("TZ", "TASKQ_AGENT_HOME"):
+    for k in ("TZ", "TASKQ_AGENT_HOME", "TASKQ_AGENT_ALIVE", "TASKQ_AGENT_WAIT"):
         if k in os.environ:
             env[k] = os.environ[k]
     return env

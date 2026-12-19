@@ -147,7 +147,7 @@ def main():
         sibling.mkdir(parents=True)
         record = sibling / "note.txt"
         record.write_text("unrelated fixture data")
-        serve = SimpleNamespace(ensure=lambda: None, poll=lambda: None, moved=0, last=time.time())
+        serve = SimpleNamespace(ensure=lambda: None, poll=lambda: None, moved=0, last=time.time(), progress=T.Progress("fixture", False, 13))
         fault = ""
         starts = []
         observed = []
@@ -183,17 +183,17 @@ def main():
               patch.object(T, "_SOURCE", SOURCE), patch.object(T, "POLL", .04),
               patch.object(T, "STALL", 10), patch.object(T, "transfer_event")):
             files = [["report with tab\t and section 分.txt", 10], ["ordinary-file.txt", 3]]
-            reply = T.run_remote("fixture", "_fetch", {"files": files}, serve, 13)
+            reply = T.run_remote("fixture", "_fetch", {"files": files}, serve)
             assert reply == {row[0]: "a" * 32 for row in files} and "run" in observed and observed[-1] == "done", (reply, observed)
             assert list(sibling.parent.iterdir()) == [sibling] and record.read_text() == "unrelated fixture data"
             fixture.passed("a normal transfer survives an apostrophe, spaces and Unicode in its root and login banners")
             fault = "lost"
-            recovered = T.run_remote("fixture", "_fetch", {"files": files}, serve, 13)
+            recovered = T.run_remote("fixture", "_fetch", {"files": files}, serve)
             assert reply == recovered and len(starts) == 2 and list(sibling.parent.iterdir()) == [sibling]
             fixture.passed("a lost launch reply reattaches to the same Python worker without starting another")
             fault = ""
             try:
-                T.run_remote("fixture", "_send", {"fail": True}, serve, 13)
+                T.run_remote("fixture", "_send", {"fail": True}, serve)
             except RuntimeError as e:
                 assert "fixture worker stopped" in str(e)
             else:
@@ -202,7 +202,7 @@ def main():
             fixture.passed("a failed transfer reports its exit and its log before cleanup")
             fault = "setup"
             try:
-                T.run_remote("fixture", "_fetch", {}, serve, 10)
+                T.run_remote("fixture", "_fetch", {}, serve)
             except RuntimeError as e:
                 assert "TypeError" in str(e)
             else:
@@ -210,7 +210,7 @@ def main():
             assert list(sibling.parent.iterdir()) == [sibling] and record.read_text() == "unrelated fixture data"
             fixture.passed("failure while staging reclaims only the allocated workdir, not its neighbour")
             fault = "replaced"
-            assert T.run_remote("fixture", "_fetch", {"files": files}, serve, 13) == reply
+            assert T.run_remote("fixture", "_fetch", {"files": files}, serve) == reply
             replacement, = (d for d in sibling.parent.iterdir() if d != sibling)
             assert (replacement / "note").read_text() == "other owner"
             fixture.passed("cleanup refuses a replacement directory even at the original path")

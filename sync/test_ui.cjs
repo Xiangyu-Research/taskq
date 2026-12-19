@@ -31,7 +31,7 @@ summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,ava
 Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
   resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]}});
 const backups = [{machine:"two",state:"done",success:now-600,next:now+600}];
-const transfer = { id:7, source:"store", destination:"one", started:now-600, batch_started:now-120, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:1, last:now-30, clocked:true,
+const transfer = { id:7, source:"store", destination:"one", started:now-600, batch_started:now-120, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:1, phase:"copying", last:now-2, clocked:true,
   log:"reading files\n".repeat(35) + "transferred <b>50</b> bytes" };
 
 async function test(browser) {
@@ -40,7 +40,7 @@ async function test(browser) {
   const errors = [], requests = [];
   p.on("pageerror", e => errors.push(e.message));
   p.on("console", msg => { if (msg.type() === "error" && !msg.text().includes("Failed to load resource")) errors.push(msg.text()); });
-  let overview = summary, offline = false, unavailable = false, transfers = [transfer], cachedPage = null;
+  let overview = summary, offline = false, unavailable = false, transfers = [transfer], cachedPage = null, cachedAge = 75;
   let deny = null, bare = false, hang = false, held = null;
   const history = [{id:6, step:"relay_fetch", name:"fetch:two", label:"fetch of train/small", to:"two", state:"done", started:now-120, ended:now-30}];
   await p.route("**/*", async r => {
@@ -59,15 +59,15 @@ async function test(browser) {
 
     if (filename === cachedPage) {
       assert.ok(r.request().headers()["if-none-match"]);
-      return r.fulfill({status:304,headers:{Age:"75"}});
+      return r.fulfill({status:304,headers:{Age:String(cachedAge),ETag:r.request().headers()["if-none-match"],...(filename==="transfers" && cachedAge===75?{"X-Taskq-Stale":"1"}:{})}});
     }
     if (filename === "summary") {
       if (offline) return r.abort();
       // WebKit routing cannot synthesize a 304. It still sends the validator.
-      if (browser.browserType() !== webkit && overview === summary && r.request().headers()["if-none-match"] === 'W/"initial"') return r.fulfill({status:304,headers:{Age:"5"}});
-      return r.fulfill({json:overview, headers:overview === summary ? {ETag:'W/"initial"'} : {}});
+      if (browser.browserType() !== webkit && overview === summary && r.request().headers()["if-none-match"] === 'W/"initial"') return r.fulfill({status:304,headers:{Age:"5",ETag:'W/"initial"'}});
+      return r.fulfill({json:overview, headers:overview === summary ? {Age:"0",ETag:'W/"initial"'} : {Age:"0"}});
     }
-    if (filename === "transfers") return r.fulfill({json:{...base,transfers,backups,history}, headers:{ETag:'W/"transfers"'}});
+    if (filename === "transfers") return r.fulfill({json:{...base,transfers,backups,history}, headers:{Age:"0",ETag:'W/"transfers"'}});
     if (filename === "transfer_log") {
       const id = Number(url.searchParams.get("job"));
       if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Could not read log"}}});
@@ -82,7 +82,7 @@ async function test(browser) {
       sources:["relay","taskq"],events:[
         {at:now,site:"one",source:"relay",key:flow.key,message:"<test>"},
         {at:now,source:"taskq",key:flow.key,kind:"submitted",message:"train/small queued by tester"}]}});
-    if (filename === "tasks") return r.fulfill({json:{...base,tasks}, headers:{ETag:'W/"tasks"'}});
+    if (filename === "tasks") return r.fulfill({json:{...base,tasks}, headers:{Age:"0",ETag:'W/"tasks"'}});
     assert.equal(filename, "task");
     if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Hub queue unavailable"}}});
     const task = tasks.find(t => t.key === url.searchParams.get("key"));
@@ -97,22 +97,32 @@ async function test(browser) {
       return r.fulfill({json:{...base,task:null,pipeline,why:{word:"planned",queued:false}}});
     if (!task) return r.fulfill({status:404,json:{error:{kind:"not_found", text:"No such task"}}});
     return r.fulfill({json:{...base,task,pipeline:task.key===flow.key ? pipeline : null,why:{next:`taskq show ${task.key} --log`,queued:true,state:"claimed",claim:{assigned:"one",since:now-1000},places:["one","two"],
-      timeline:[{at:now-30,source:"relay",message:"<em>Event</em>"},{at:now,source:"health",message:"Last reading"}]},page:"<em>diagnostics</em>"},headers:{ETag:'W/"task"'}});
+      timeline:[{at:now-30,source:"relay",message:"<em>Event</em>"},{at:now,source:"health",message:"Last reading"}]},page:"<em>diagnostics</em>"},headers:{Age:"0",ETag:'W/"task"'}});
   });
 
   const text = selector => p.locator(selector).innerText();
   const ready = () => p.waitForSelector('#view[aria-busy="false"]');
   // Returning to the tab requests fresh data without a manual refresh button.
   const refresh = () => p.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  async function agePage(name, selector, expected) {
+  async function agePage(name, selector, expected, age = 75) {
     if (browser.browserType() === webkit) return;
     const original = await p.locator(selector).first().elementHandle();
     cachedPage = name;
+    cachedAge = age;
     const hit = p.waitForResponse(r => new URL(r.url()).pathname.endsWith("/" + name) && r.status() === 304);
     await refresh();
     await hit;
     await ready();
     cachedPage = null;
+    if (name === "transfers" && age > 8) {
+      if (age === 75) assert.match(await text("#reading"), /刷新延迟/);
+      assert.equal(await p.locator(".transfer[open]").count(),2);
+      assert.equal(await p.locator(".transfer.panel pre").evaluate(el => el.scrollTop),17);
+      const current = await p.locator(selector).first().innerText();
+      assert.match(current,expected);
+      assert.doesNotMatch(current,/本批预计完成时间|1 B\/s/);
+      return;
+    }
     assert.equal(await original.evaluate(n => n.isConnected),true,"the cached row stays mounted");
     assert.match(await original.innerText(),expected);
   }
@@ -311,7 +321,7 @@ async function test(browser) {
   transfers = [transfer,
     {id:8, name:"stage:one", key:"runs/worker/train", step:"relay_stage", source:"store", destination:"one", to:"one", channel:"one", waiting:"transfer",sent:0},
     {id:9, name:"fetch:two", key:"a/very/long/parent/experiment/score", step:"relay_fetch", source:"two", destination:"store",
-      to:"two", total:12e9, moved:3e9, sent:3e9, batches:0, speed:30e6, last:now, clocked:true, batch_started:now-100}];
+      to:"two", total:12e9, moved:3e9, sent:3e9, batches:0, speed:30e6, phase:"copying", last:now, clocked:true, batch_started:now-100}];
   await p.click('[data-view="transfers"]');
   await p.waitForSelector(".transfer.panel");
   await ready();
@@ -351,7 +361,9 @@ async function test(browser) {
   assert.equal(await log.evaluate(el => el.scrollTop),17);
   assert.match(await text(".transfers"),/正在等待传输通道 · First/);
   assert.match(await text(".transfers"),/本批预计完成时间 .*剩余 2 分钟/);
-  await agePage("transfers",".transfer.panel", /剩余 45 秒/);
+  await agePage("transfers",".transfer.panel", /剩余 2 分钟/, 4);
+  await agePage("transfers",".transfer.panel", /等待进度更新/, 9);
+  await agePage("transfers",".transfer.panel", /等待进度更新/);
   assert.doesNotMatch(await text(".transfers"),/\[object |undefined|NaN/);
   await fits(320);
   transfers = [];

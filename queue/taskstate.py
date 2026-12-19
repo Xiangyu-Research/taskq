@@ -63,18 +63,19 @@ def claim_site(task):
     return None
 
 
-def stale_observation(site, now):
+def stale_observation(site, now, key=None):
     """An absent task list proves nothing. A fresh, explicitly empty one does."""
     if not isinstance(site, dict) or site.get("unavailable") or not isinstance(site.get("tasks"), dict):
         return True
-    seen = site.get("time")
+    task = site["tasks"].get(key) if key is not None else None
+    seen = task.get("observed", site.get("time")) if isinstance(task, dict) else site.get("time")
     return type(seen) not in (int, float) or not 0 < seen < 100_000_000_000 or abs(now.timestamp() - seen) >= P.SITE_FRESH
 
 
 def claim_snapshot(task, sites, now=None):
     """Use only this assignment. Task logs may also request an explicitly labelled stale observation."""
     site = sites.get(claim_site(task))
-    if not isinstance(site, dict) or now is not None and stale_observation(site, now):
+    if not isinstance(site, dict) or now is not None and stale_observation(site, now, task["key"]):
         return None
     tasks = site.get("tasks")
     f = tasks.get(task["key"]) if isinstance(tasks, dict) else None
@@ -121,7 +122,7 @@ def compute(queue, sites, now, *, pending=()):
             state, word = P.S_CLAIMED, UNOBSERVED
         elif state == P.S_CLAIMED and assigned:
             site = sites.get(claim_site(x))
-            if not x.get("claim_token") or stale_observation(site, now):
+            if not x.get("claim_token") or stale_observation(site, now, k):
                 word = UNOBSERVED
             elif k not in site["tasks"]:
                 word = SENDING
@@ -137,6 +138,8 @@ def compute(queue, sites, now, *, pending=()):
                               step=sp.get("step") or sp.get("recipe") or "?", title=WS.title(sp), group=None, word=word,
                               where=where or (x.get("host") if word in (RUNNING, STOPPING) else None),
                               since=None, frac=None, eta=None, last=None, epochs=None, total=None)
+        if f:
+            row["observed"] = f.get("observed", site.get("time"))
         if f and word == RUNNING:
             pg = S.progress_of(f)
             if f.get("runs") and f["runs"][-1].get("phase"):

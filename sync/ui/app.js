@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const API = "api/v7/", SPEAKS = 7, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
+  const API = "api/v7/", SPEAKS = 7, LIVE = 1500, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
   const $ = id => document.getElementById(id);
   const legend = {words: {}, order: [], labels: {}};
   const S = {view: null, docs: {}, error: null, timer: null, seq: 0, pending: null, noRetry: false, scroll: {},
@@ -80,6 +80,7 @@
     clearTimeout(S.timer);
     S.timer = S.pending = S.detail = S.previous = null;
     S.docs = {};
+    $("reading").textContent = "";
     S.scroll = {};
     S.noRetry = true;
     for (const {controller} of S.requests) controller.abort();
@@ -101,7 +102,7 @@
   async function read(name, params, signal) {
     const q = params ? new URLSearchParams(params).toString() : "";
     const previous = S.docs[docId([name,params])], headers = {Accept:"application/json"};
-    if (previous?.etag) headers["If-None-Match"] = previous.etag;
+    if (previous?.etag && !S.error) headers["If-None-Match"] = previous.etag;
     let r, o = null;
     try {
       r = await fetch(API + name + (q ? "?" + q : ""), {headers, cache:"no-store", credentials:"same-origin",
@@ -111,11 +112,13 @@
     }
     if (signal.aborted) throw new Refused("aborted", "已取消读取调度中心数据");
     if (r.type === "opaqueredirect" || r.status === 401 || r.status === 403) throw endSession();
-    const rawAge = Number(r.headers.get("Age") || 0);
-    const age = Number.isFinite(rawAge) && rawAge >= 0 ? rawAge : 0;
-    if (r.status === 304 && previous) {
-      // A stale request must never modify the previously accepted object.
-      return {...previous, age, [VALIDATED]:true};
+    const etag = r.headers.get("ETag"), age = Number(r.headers.get("Age") ?? NaN);
+    const valid = Number.isFinite(age) && age >= 0;
+    const stamp = {etag,age:valid ? age : 0,stale:!valid || r.headers.get("X-Taskq-Stale") === "1",received:performance.now()};
+    if (r.status === 304) {
+      if (!etag || etag !== headers["If-None-Match"] || !valid)
+        throw new Refused("document", "调度中心未确认当前数据版本");
+      return {...previous,...stamp,[VALIDATED]:true};
     }
     if ((r.headers.get("Content-Type") || "").startsWith("application/json")) {
       try { o = await r.json(); } catch {}
@@ -140,9 +143,7 @@
     if (!o || typeof o !== "object") throw new Refused("document", "无法读取调度中心的响应");
     const v = name ? o.version : o.api;
     if (v !== SPEAKS) throw new Refused("version", `调度中心接口版本为 ${v ?? "未知"}，页面接口版本为 ${SPEAKS}`);
-    o.age = age;
-    o.etag = r.headers.get("ETag");
-    return o;
+    return {...o,...stamp};
   }
 
   async function get(name, params) {
@@ -487,7 +488,7 @@
   function Overview() {
     const root = h("div", {class:"overview"});
     const transfers = h("section", {class:"panel mini-transfers"},empty("正在读取传输信息…"));
-    let fetching = false;
+    let fetching = false, next = 0;
     return {
       root, need: () => ["summary"],
       paint(d) {
@@ -503,7 +504,7 @@
             h("div", {class:"stack"},machines(d),d.queue_ok ? queueMix(d) : null)));
       },
       async secondary() {
-        if (fetching) return;
+        if (fetching || performance.now() < next) return;
         fetching = true;
         try {
           const read = await get("transfers");
@@ -511,11 +512,15 @@
           if (!Array.isArray(read.transfers) || !Number.isFinite(read.now)) throw new Refused("document", "传输数据无效");
           const d = {...read, now:read.now + read.age};
           transfers.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "传输"), count(d.transfers.length), jump("#transfers","查看全部")),
+            d.stale ? notice("传输状态刷新延迟，显示上次读数") : "",
             ...(d.transfers.length ? d.transfers.slice(0,3).map(x => transfer(x, d, true)) : [empty("暂无正在进行的传输")]), ...backupStatus(d));
           S.docs.transfers = read;
+          next = d.transfers.length ? 0 : performance.now() + EVERY;
         } catch {
-          if (this === S.view && !S.docs.transfers)
+          if (this === S.view) {
+            next = performance.now() + EVERY;
             transfers.replaceChildren(h("h2", null, "传输"), empty("无法获取传输状态"));
+          }
         } finally {
           fetching = false;
         }
@@ -835,6 +840,7 @@
   }
 
   function size(b) {
+    if (!Number.isFinite(b) || b < 0) return "—";
     const k = Math.min(4, Math.floor(Math.log10(Math.max(1,b)) / 3));
     return Number((b / 1000 ** k).toFixed(k ? 2 : 0)) + " " + ["B","KB","MB","GB","TB"][k];
   }
@@ -864,7 +870,7 @@
   const transferColumns = ["来源 → 目标", "任务", "已传输 / 总量", "速度", "开始时间", "已用时间", "剩余时间"];
   const durationText = seconds => seconds < 60 ? Math.ceil(Math.max(0,seconds)) + " 秒" : span(seconds);
 
-  function transferSummary(x, d, wait, batch, rate, finish) {
+  function transferSummary(x, d, {wait, fraction, rate, finish, phase}) {
     const incoming = x.step === "relay_fetch";
     const site = x.channel || x.to;
     const machine = id => d.labels[id] || id || "—";
@@ -873,19 +879,19 @@
     const key = x.key || (x.step === "backup" ? jobType(x) : x.name.replace(/^relay_(stage|fetch):/, ""));
     const parts = key.split("/");
     const short = parts.length > 2 ? parts.slice(-2).join("/") : key;
-    const bytes = batch && x.total >= 1e9 ?
+    const bytes = fraction == null ? null : x.total >= 1e9 ?
       (x.moved && x.moved < 1e7 ? "<0.01" : (x.moved/1e9).toFixed(2)) + " / " + (x.total/1e9).toFixed(2) + " GB" :
-      batch ? size(x.moved) + " / " + size(x.total) : null;
+      size(x.moved) + " / " + size(x.total);
     const prefix = x.batches || x.step === "backup" ? `第 ${(x.batches || 0)+1} 批 · ` : "";
     const progress = wait ? (x.waiting === "foreground" ? "已暂停" : "等待中") :
-      batch ? [h("span", {class:"x-count"}, h("span",null,prefix + bytes), h("b",null,pct(x.moved/x.total))), meter(x.moved/x.total)] :
-      x.batches ? "已发送 " + size(x.sent) : "准备中…";
-    const started = !wait && x.batch_started;
+      fraction != null ? [h("span", {class:"x-count"}, h("span",null,prefix + bytes), h("b",null,pct(fraction))),
+        meter(fraction),phase ? h("span", {class:"muted"}, phase) : ""] : phase || "正在等待进度";
+    const started = !wait && (x.phase === "finished" ? x.started : x.batch_started);
     const cells = [
       h("strong",null,from," → ",to),
       h("span",{class:"x-task", title:key},short),
       progress,
-      !wait && batch && rate != null ? size(rate) + "/s" : "—",
+      rate != null ? size(rate) + "/s" : "—",
       started ? time(started,d.now) : "—",
       started ? clock(h("span"),d.now,at => durationText(at-started)) : "—",
       finish ? clock(h("span"),d.now,at => finish > at ? durationText(finish-at) : "—") : "—",
@@ -895,26 +901,33 @@
       h("span",{class:"x-toggle","aria-hidden":"true"}));
   }
 
+  const currentSample = (x, now) => x.clocked && Number.isFinite(x.last) && now - x.last <= 8 && x.last <= now + 2;
+
   function transfer(x, d, mini, expanded = false) {
-    const speed = x.speed == null || !x.clocked ? "测速中…" : size(x.speed) + "/s";
-    const batch = x.total > 0 && x.moved != null;
+    const fraction = x.phase !== "finished" && x.total > 0 && Number.isFinite(x.moved) && x.moved >= 0
+      ? Math.min(1,x.moved/x.total) : null;
+    const copying = x.phase === "copying";
+    const current = !d.stale && currentSample(x,d.now);
+    const phase = copying ? (!current ? "等待进度更新" : x.round ? "第 " + x.round + " 次重试" : "") :
+      ({preparing:"准备中",verifying:"正在校验",finished:"本批已校验",failed:"本批失败",waiting:"等待中"})[x.phase] || "正在等待进度";
     const queued = d.transfers.filter(y => y.id !== x.id && y.channel && y.channel === x.channel && y.waiting === "transfer").length;
     // The channel is known for a tunnel wait, but parallel jobs on the same
     // machine do not identify a holder of a different staging/priority lock.
     const wait = x.waiting === "staging" ? "正在等待输入文件就绪" :
       x.waiting === "foreground" ? "已暂停，优先传输任务数据" : x.waiting === "transfer" ?
       "正在等待传输通道" + (x.channel ? " · " + (d.labels[x.channel] || x.channel) : "") : "";
-    const rate = x.clocked ? x.speed ?? x.average : null;
-    const finish = !wait && batch && rate > 0 && x.total > x.moved ? (x.last || d.now - (d.age || 0)) + (x.total-x.moved)/rate : null;
+    const rate = copying && current && !wait ? x.speed ?? x.average : null;
+    const speed = rate != null ? size(rate) + "/s" : copying && current ? "测速中…" : "—";
+    const finish = fraction != null && rate > 0 && x.total > x.moved ? x.last + (x.total-x.moved)/rate : null;
     const batchEta = at => {
       const left = finish - at;
-      if (left <= 0) return x.moved >= x.total ? "正在完成本批传输" : "无法估算本批完成时间";
+      if (left <= 0) return phase || (x.moved >= x.total ? "等待本批校验" : "无法估算本批完成时间");
       return ["本批预计完成时间 ", time(finish,at), " · 剩余 " + durationText(left)];
     };
     const reading = [
-      wait ? h("p",{class:"hint"},wait) : batch ? [h("div", {class:"batch"}, `第 ${x.batches + 1} 批`, h("span",null,size(x.moved) + " / " + size(x.total)),
-        h("b",null,pct(x.moved/x.total))), meter(x.moved/x.total)] : h("p",{class:"muted"},"正在等待批次进度"),
-      !wait && batch ? h("small",{class:"batch-eta"},clock(h("span"),d.now,batchEta), queued ? " · " + queued + " 个等待中" : "") : null,
+      wait ? h("p",{class:"hint"},wait) : fraction != null ? [h("div", {class:"batch"}, `第 ${x.batches + 1} 批`, h("span",null,size(x.moved) + " / " + size(x.total)),
+        h("b",null,pct(fraction))), meter(fraction)] : h("p",{class:"muted"},phase || "正在等待批次进度"),
+      !wait && fraction != null ? h("small",{class:"batch-eta"},clock(h("span"),d.now,batchEta), queued ? " · " + queued + " 个等待中" : "") : null,
     ];
     const identity = {"data-job":x.id,"data-generation":generation(x,d)};
     if (mini) return h("a", {class:"transfer mini", href:"#transfers", ...identity},
@@ -924,7 +937,7 @@
       ["本批平均速度",x.clocked && x.average != null ? size(x.average) + "/s" : "—"],
       ["作业开始时间",x.started ? time(x.started,d.now) : "—"],["上次读取时间",x.last ? x.clocked ? time(x.last,d.now) : "源端时间未验证" : "—"]];
     const row = h("details", {class:"transfer panel",open:expanded,...identity},
-      transferSummary(x,d,wait,batch,rate,finish),
+      transferSummary(x,d,{wait,fraction,rate,finish,phase}),
       h("div", {class:"x-detail"},
         route(x,d,x.record ? jump(jobLink(x),"作业 #"+x.id) : "作业 #" + x.id),
         h("p", {class:"muted"}, jobLabel(x)),
@@ -940,8 +953,7 @@
 
   const generation = (x,d) => x.record || JSON.stringify([d.hub || "",x.id,x.started,x.name]);
   const jobDisplay = (x,d) => JSON.stringify([x.state,x.rc,x.ended,x.step,x.to,x.label,x.name,d.labels[x.to]]);
-  const historyResult = x => x.state === "done" && x.step === "relay_stage" ? "进程已结束，尚未确认送达" :
-    x.state === "done" ? "已完成" : said(x.state) + (x.rc ? "（退出码 " + x.rc + "）" : "");
+  const historyResult = x => x.state === "done" ? "已完成" : said(x.state) + (x.rc ? "（退出码 " + x.rc + "）" : "");
   const retainedHistory = (jobs, limit, open, d) => jobs.filter((x,i) => i < limit || open.has(generation(x,d)));
 
   function historyRow(x, d, expanded = false) {
@@ -1419,9 +1431,11 @@
     document.title = {overview:"概览",tasks:"任务",task:"任务详情",jobs:"作业",job:"作业详情",
       machines:"机器",machine:"机器详情",transfers:"传输",activity:"动态"}[name];
     view.setAttribute("aria-label", document.title);
+    $("reading").textContent = "";
     if (had) {
       try {
-        paint(S.view, had);
+        paint(S.view, {...had,stale:true,age:had.age + (performance.now() - had.received) / 1000});
+        $("reading").textContent = "正在核对上次读数…";
       } catch {
         delete S.docs[id];
         S.view.root.replaceChildren();
@@ -1450,9 +1464,11 @@
       view.secondary?.();
       const d = await get(...need);
       if (seq !== S.seq) return;
-      const changed = !d[VALIDATED];
-      delete d[VALIDATED];
       const now = d.now + d.age;
+      const changed = !d[VALIDATED] || view.stale !== d.stale ||
+        (view.name === "transfers" && !d.stale && d.transfers.some(x =>
+          x.phase === "copying" && currentSample(x,now) !== currentSample(x,d.now + S.docs[id].age)));
+      delete d[VALIDATED];
       if (changed || (view.name === "overview" && view.minute !== Math.floor(now / 60))) paint(view, d);
       else {
         view.advance?.(now);
@@ -1463,14 +1479,19 @@
       if (["task","job","activity"].includes(view.name) && S.detail && S.detail !== id) delete S.docs[S.detail];
       if (["task","job","activity"].includes(view.name)) S.detail = id;
       S.docs[id] = d;
+      view.stale = d.stale;
+      const stamp = new Date(d.now * 1000);
+      $("reading").textContent = (d.stale ? "刷新延迟 · 上次数据 " : "数据时间 ") +
+        [stamp.getHours(), stamp.getMinutes(), stamp.getSeconds()].map(pad).join(":") + " · " + durationText(d.age) + "前";
       S.error = null;
     } catch (e) {
       if (seq !== S.seq) return;
+      $("reading").textContent = "";
       if (e.kind === "not_found") delete S.docs[id];
-      if (e.partial) {
+      if (e.partial || (view.name === "transfers" && S.docs[id])) {
         const previous = S.docs[id];
         try {
-          if (previous) paint(view,previous);
+          if (previous) paint(view,{...previous,stale:true});
           else view.root.replaceChildren(empty("暂无可读取的数据"));
         } catch {
           delete S.docs[id];
@@ -1486,7 +1507,9 @@
     $("banner-act").disabled = false;
     $("view").setAttribute("aria-busy", "false");
     banner();
-    if (again) S.timer = setTimeout(tick, EVERY);
+    const live = ["overview", "transfers"].includes(view.name) && S.docs.transfers?.transfers?.length;
+    const delay = S.error ? EVERY : live ? LIVE : ["overview", "tasks"].includes(view.name) ? 2000 : EVERY;
+    if (again && !document.hidden) S.timer = setTimeout(tick, delay);
   }
 
   function tick() {

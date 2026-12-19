@@ -95,7 +95,7 @@ code = 0
 if name == "flaky" and os.environ.get("FAKE_FAIL"):
     sys.stderr.write("RuntimeError: not this time\\n")
     code = 1
-elif name in ("echo", "slow", "big", "flaky"):
+elif name in ("echo", "slow", "big", "flaky", "transfers"):
     print("a line before the document")
     sys.stdout.flush()
     sys.stdout.buffer.write(json.dumps(dict(version=version, argv=a[4:], live=a[1], cwd=os.getcwd(), project=[k for k in %r if k in os.environ],
@@ -307,7 +307,7 @@ os.environ["FAKE_DELAY"] = "1.5"
 runs()
 got, age, took = timed(st, "echo", K)
 ok("a slow new answer: after API_WAIT the document kept from before stands in (at most API_STALE old), "
-   "with its age", got is first and 0.25 < took < 1.2 and P.API_CACHE <= age < P.API_CACHE + 3, (took, age))
+   "with its age", got.stale and got.raw is first.raw and 0.25 < took < 1.2 and P.API_CACHE <= age < P.API_CACHE + 3, (took, age))
 settle(st, KK)
 second, age, took = timed(st, "echo", K)
 ok("the new one is still made meanwhile and serves the next request at once", second is not first and runs() == "se" and took < 0.2 and age < 3, (took, age))
@@ -323,7 +323,7 @@ os.environ["FAKE_FAIL"] = "1"
 got, age, took = timed(st, "flaky", [])
 settle(st, FK)
 ok("a failure with a document to stand in: the stand-in at once, and the failure is not kept",
-   got is good and took < 1.2 and st.slots[FK].answer is good and st.slots[FK].last[0].status == 500, took)
+   got.stale and got.raw is good.raw and took < 1.2 and st.slots[FK].answer is good and st.slots[FK].last[0].status == 500, took)
 del os.environ["FAKE_FAIL"]
 for reply, code in ((None, 503), (web.refusal("failed", "fixture"), 500), (web.answer(200, {"version": P.API_VERSION}), 200)):
     simulated = web.Documents(D, CMD, live=LIVEF)
@@ -456,6 +456,31 @@ ok("requests with parameters still go to the command", ask(port, API + "summary?
 for repo, doc in ((None, snap), (LP, dict(snap, now=snap["now"]-P.API_STALE)), (LP, dict(snap, version=-1))):
     web.publish(D, repo, doc, doc)
     ok("a different mode, expired or incompatible snapshot never serves", gw.docs.reading(LP, "summary") is None)
+s, data, heads = ask(port, API + "transfers", **USER)
+slot = gw.docs.slots[("transfers", ())]
+runs()
+opts = {**USER, "If-None-Match": '"old", ' + heads["ETag"][2:]}
+ok("transfer polls share one live build and accept a matching strong validator",
+   s == 200 and ask(port, API + "transfers", **opts)[0] == 304 and runs() == "")
+slot.made -= P.API_LIVE
+ok("transfer readings refresh before ordinary documents expire",
+   ask(port, API + "transfers", **USER)[0] == 200 and runs() == "se" and P.API_LIVE < P.API_CACHE)
+slot.made -= P.API_LIVE
+with patch.object(gw.docs, "make", side_effect=RuntimeError("simulated failure")):
+    status, _, old_headers = ask(port, API + "transfers", **opts)
+    ok("refresh failure cannot turn an old transfer into a fresh reading on 304",
+       status == 304 and old_headers["X-Taskq-Stale"] == "1" and int(old_headers["Age"]) >= P.API_LIVE)
+    slot.made -= P.API_CACHE
+    ok("expired live data cannot stand in for unavailable progress", ask(port, API + "transfers", **opts)[0] == 500)
+web.publish(D, LP, snap, dict(snap, now=snap["now"]-1))
+ok("summary and tasks must be from one publication", gw.docs.reading(LP, "summary") is None)
+late = dict(snap, now=snap["now"] - 2 * P.PROGRESS_EVERY)
+web.publish(D, LP, dict(late, running=["work"]), late)
+ok("a late active snapshot is labelled without rebuilding in a subprocess",
+   ask(port, API + "tasks", **USER)[2].get("X-Taskq-Stale") == "1" and runs() == "")
+web.publish(D, LP, snap, snap)
+ok("a newly published pair clears the stale flag even when its ETag is already known",
+   "X-Taskq-Stale" not in ask(port, API + "tasks", **conditional)[2])
 plain = ask(port, API + "big", **USER)
 s, z, h = ask(port, API + "big", **USER, **{"Accept-Encoding": "gzip, br"})
 ok("compressed for a caller that takes gzip", s == 200 and h.get("Content-Encoding") == "gzip" and gzip.decompress(z) == plain[1] and h["Vary"] == "Accept-Encoding"

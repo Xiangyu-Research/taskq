@@ -23,10 +23,10 @@ For summary and tasks with no parameters the passes publish one project-scoped s
 the browser's in-memory document until the snapshot changes. Without a recent snapshot, or for other requests, the
 document is made by taskq hub get in a child process, using the hub's current mode (proto.LIVE), so documents follow taskq self
 update and a project sync without a restart here, and a fault in one cannot take transfers down. An answer, a refusal the
-command printed included, serves later requests for the same document and parameters for API_CACHE seconds, whoever asks;
+command printed included, serves later requests for API_CACHE seconds (API_LIVE for transfers);
 requests for one being made wait for it; at most API_BUILDS are made at once. When a new one is slow to come (a cold or busy
 disk), a request waits only API_WAIT and gets the document kept from before (at most API_STALE old) while the new one is still
-made for the next request; Age says how many seconds ago an answer began to be made. Refusals are {version, error: {kind,
+made for the next request. Age reports the original reading time. X-Taskq-Stale marks delayed or fallback data even on 304. Refusals are {version, error: {kind,
 text}} with the status proto.API_ERRORS gives the kind.
 """
 import gzip
@@ -59,7 +59,7 @@ HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-
 NAME_RE = re.compile(P.API_NAME)
 READS = ("GET", "HEAD")  # HEAD: what GET would answer, without the body
 WAIT_SLACK = 5  # seconds a request with no stand-in waits beyond API_TIMEOUT, for a build that first waited its turn
-Answer = namedtuple("Answer", "status raw gz")
+Answer = namedtuple("Answer", "status raw gz etag stale", defaults=(None, False))
 
 
 def dump(o):
@@ -68,7 +68,8 @@ def dump(o):
 
 def answer(status, o):
     raw = o if isinstance(o, bytes) else dump(o)
-    return Answer(status, raw, gzip.compress(raw, 5) if len(raw) > 1024 else None)
+    etag = 'W/"' + hashlib.sha256(raw).hexdigest() + '"' if status == 200 else None
+    return Answer(status, raw, gzip.compress(raw, 5) if len(raw) > 1024 else None, etag)
 
 
 def refusal(kind, text):
@@ -129,9 +130,10 @@ def parameters(query):
 
 class Slot:
     """One document with its parameters: the answer kept for it and the build under way."""
-    __slots__ = ("answer", "made", "building", "done", "last", "users")
+    __slots__ = ("live", "answer", "made", "building", "done", "last", "users")
 
-    def __init__(self):
+    def __init__(self, live=False):
+        self.live = live
         self.answer = None      # the last answer kept: the document, or a refusal the command printed
         self.made = 0.0         # when the build of answer started (monotonic)
         self.building = False   # a build is under way
@@ -179,7 +181,7 @@ def publish(d, repo, summary, tasks):
 
 class Documents:
     """Answers for (document, parameters), each made by cmd in a child process: at most API_BUILDS at once, each stopped after
-    API_TIMEOUT. An answer serves every request for API_CACHE seconds. A later request has a new one made, or joins the one being
+    API_TIMEOUT. Live transfer readings have a shorter cache lifetime and fallback window. A later request has a new one made, or joins the one being
     made, and waits for it. When the answer kept is a document (not a refusal) at most API_STALE old, the request waits only
     API_WAIT and then gets that one instead, while the new one is still made for the requests after it. A refusal the command
     printed (4xx) is kept like a document; a failure (5xx: timeout, crash) is not kept and goes only to the requests that waited
@@ -203,29 +205,36 @@ class Documents:
         """Under snapshot_lock, independently of document cache readers and builders."""
         path = os.path.join(self.d, P.UI_SNAPSHOT)
         try:
-            st = os.stat(path)
-            stamp = repo, st.st_ino, st.st_mtime_ns
-            if self.snapshot != stamp:
-                with open(path, "rb") as f:
+            with open(path, "rb") as f:
+                st = os.fstat(f.fileno())
+                stamp = repo, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
+                if self.snapshot != stamp:
                     data = json.load(f)
-                if data["repo"] != repo or any(data[k]["version"] != P.API_VERSION for k in ("summary", "tasks")):
-                    return None
-                self.published = {k: (answer(200, data[k]), int(data[k]["now"])) for k in ("summary", "tasks")}
-                self.snapshot = stamp
-            a, at = self.published[name]
-            age = time.time() - at
-            if 0 <= age < P.API_STALE:
-                return a, age
+                    docs = (data["summary"], data["tasks"])
+                    if data["repo"] != repo or any(x["version"] != P.API_VERSION for x in docs):
+                        return None
+                    at = docs[0]["now"]
+                    if type(at) is not int or at != docs[1]["now"]:
+                        return None
+                    self.published = {k: answer(200, data[k]) for k in ("summary", "tasks")}
+                    self.at = at
+                    self.cadence = P.PROGRESS_EVERY if data["summary"].get("running") else P.PASS_EVERY
+                    self.snapshot = stamp
+            age = time.time() - self.at
+            if 0 <= age < min(P.API_STALE, P.PASS_EVERY + 2 * P.PROGRESS_EVERY):
+                a = self.published[name]
+                return (a if age < self.cadence + P.PROGRESS_EVERY else a._replace(stale=True)), age
         except (OSError, ValueError, KeyError, TypeError):
             pass
         return None
 
     def fresh(self, s, now):
-        return s.answer is not None and now - s.made < P.API_CACHE
+        return s.answer is not None and now - s.made < (P.API_LIVE if s.live else P.API_CACHE)
 
     def stand_in(self, s, now):
-        ok = s.answer is not None and s.answer.status == 200 and now - s.made < P.API_STALE
-        return (s.answer, s.made) if ok else None
+        limit = min(P.API_CACHE, P.API_STALE) if s.live else P.API_STALE
+        ok = s.answer is not None and s.answer.status == 200 and now - s.made < limit
+        return (s.answer, s.made, s.made + limit) if ok else None
 
     def get(self, name, params):
         key = (name, tuple(sorted(params)))
@@ -264,7 +273,7 @@ class Documents:
             if not idle:
                 return None
             del self.slots[min(idle, key=lambda k: self.slots[k].made)]
-        s = self.slots[key] = Slot()
+        s = self.slots[key] = Slot(live=key[0] == "transfers")
         return s
 
     def wait(self, s, name, params, now):
@@ -278,7 +287,8 @@ class Documents:
                 threading.Thread(target=self.build, args=(s, self.repo, name, params, now + P.API_TIMEOUT), daemon=True).start()
             except RuntimeError as e:
                 self.finish(s, self.build_error(name, e), now)
-        end = now + (P.API_WAIT if alt else P.API_TIMEOUT + WAIT_SLACK)
+        wait = min(P.API_LIVE, P.API_WAIT) if s.live else P.API_WAIT
+        end = now + (wait if alt else P.API_TIMEOUT + WAIT_SLACK)
         s.users += 1
         try:
             while True:
@@ -291,8 +301,8 @@ class Documents:
         finally:
             s.users -= 1
         at = time.monotonic()
-        if alt and at - alt[1] < P.API_STALE:
-            return alt[0], at - alt[1]
+        if alt and at < alt[2]:
+            return alt[0]._replace(stale=True), at - alt[1]
         if s.done > done:
             return s.last[0], at - (s.made if s.last[1] else now)
         return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s"), at - now
@@ -507,8 +517,10 @@ class Gateway:
             return h.reply(404)  # includes cached and in-flight docs, before a body or validator can leave
         headers = {"Age": str(int(age))}
         if a.status == 200:
-            headers["ETag"] = 'W/"' + hashlib.sha256(a.raw).hexdigest() + '"'
-            if h.headers.get("If-None-Match") == headers["ETag"]:
+            headers["ETag"] = a.etag
+            if a.stale:
+                headers["X-Taskq-Stale"] = "1"
+            if any(t.strip().removeprefix("W/") in ("*", a.etag[2:]) for t in h.headers.get("If-None-Match", "").split(",")):
                 a = Answer(304, b"", None)
         return self.send(h, a, JSON, headers)
 

@@ -5,7 +5,7 @@ executor runs each worker as a job in <root>/proto.ROOT["jobs"].
 
 A job N has flat files in the dir (names in proto.JOB_FILES): N.json (id, name, cmd, cwd, started and the caller's fields, written
 before it starts), N.pid (the wrapper's and the command's pid with their start times, from the wrapper), N.log (what the command
-prints), N.stop (a stop was asked: when and which signal), N.rc (exit code and end time, renamed in last). Ids come from a counter
+prints), N.xfer (latest transfer sample when available), N.stop (a stop was asked: when and which signal), N.rc (exit code and end time, renamed in last). Ids come from a counter
 under the dir's lock. A job is in one of proto.JOB_STATES: running, done (exit 0), failed, stopped (ended after a stop was asked) or
 lost (no exit code and neither process is there: the machine rebooted, or both were killed). A job started with wake (a dir:
 the hub's wake dir for jobs.add) leaves an empty file job.<id>.<nonce> there once N.rc is written, which makes taskq hub run start
@@ -69,6 +69,44 @@ def read_json(p, *, strict=False):
 
 def write_json(p, o):
     C.atomic_write(p, json.dumps(o, ensure_ascii=False))
+
+
+def transfer_update(event):
+    """Single writer in the Hub job. Accumulate batch counters as job totals, independently of log rotation."""
+    target = os.environ.get("TASKQ_XFER")
+    if not target:
+        return
+    try:
+        filename, started = json.loads(target)
+        old = read_json(filename) or {}
+        if old.get("started") != started:
+            old = {}
+        phase = event["phase"]
+        if phase not in P.XFER_PHASES or not isinstance(event["channel"], str):
+            return
+        row = {k: event.get(k) for k in P.XFER_FIELDS}
+        if type(row["last"]) not in (int, float) or not 0 < row["last"] < 1e11:
+            return
+        if phase == "waiting":
+            if row["waiting"] not in ("staging", "foreground", "transfer"):
+                return
+        elif phase != "preparing" or row["batch_started"] is not None:
+            if (type(row["batch_started"]) not in (float, int) or not 0 < row["batch_started"] < 1e11
+                    or any(type(row[k]) is not int or row[k] < 0 for k in ("moved", "total", "traffic", "round"))
+                    or any(row[k] is not None and (type(row[k]) is not int or row[k] < 0) for k in ("speed", "average"))
+                    or row["moved"] > row["traffic"] or type(row["receiving"]) is not bool):
+                return
+        same = row["batch_started"] is not None and old.get("batch_started") == row["batch_started"]
+        sent, batches = old.get("sent"), old.get("batches", 0)
+        if row["batch_started"] is not None:
+            previous = old["traffic"] if same else 0
+            if same and (row["traffic"] < previous or row["round"] < old["round"] or old["phase"] in ("finished", "failed")):
+                return
+            sent = (sent or 0) + row["traffic"] - previous
+            batches += phase == "finished"
+        write_json(filename, dict(row, started=started, sent=sent, batches=batches))
+    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+        pass  # progress reporting cannot interrupt the command or its diagnostics
 
 
 def ticks(pid, *, strict=False):
@@ -250,7 +288,11 @@ def run(d, jid):
                 # Gate the command itself on publication. If the wrapper dies or cannot
                 # write the pid, EOF closes the gate without starting an untracked job.
                 gate = 'read -r ok && exec bash -c "$1" </dev/null'
-                p = subprocess.Popen(["/bin/sh", "-c", gate, "taskq-launch", meta["cmd"]], cwd=meta.get("cwd") or None,
+                env = os.environ.copy()
+                env.pop("TASKQ_XFER", None)
+                if meta.get("step") in P.TASK_TRANSFER_STEPS or meta.get("step") == P.BACKUP:
+                    env["TASKQ_XFER"] = json.dumps([os.path.abspath(path(d, jid, "xfer")), meta["started"]])
+                p = subprocess.Popen(["/bin/sh", "-c", gate, "taskq-launch", meta["cmd"]], cwd=meta.get("cwd") or None, env=env,
                                      stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 try:
                     with p.stdin:

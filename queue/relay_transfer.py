@@ -324,6 +324,8 @@ def target_lock(name, say=print, wait=True, who=None, give_up=None):
     p = lock_path(name)
     f = C.flock(p, False)
     if f is None and wait:
+        import jobs
+        jobs.transfer_update(dict(channel=name, phase="waiting", waiting="staging", last=time.time()))
         say(f"another transfer to {M.label(name)} is running, waiting for it")
         asked = time.time()
         while f is None:
@@ -333,6 +335,8 @@ def target_lock(name, say=print, wait=True, who=None, give_up=None):
                 if give_up():
                     break
                 asked = time.time()
+        if f is not None:
+            jobs.transfer_update(dict(channel=name, phase="preparing", last=time.time()))
     if f is None:
         yield False
         return

@@ -745,12 +745,15 @@ os.unlink(_hr)
 gathered.clear()
 got.clear()
 _obs, _rl = [], types.ModuleType("relay")
-_rl.observe = lambda s_: _obs.append(s_) or ["site-res: a task ended that no pass acted on (woke the hub)"]
+_rl.observe = lambda s_, names=None: _obs.append(names) or ["site-res"]
 sys.modules["relay"] = _rl
 rc = H.main(["--progress"])
 _db = PR.open_db(write=False)
-ok("--progress: observation only: gathers with the GPU probe, hands what it read to relay.observe, records GPU logs; pushes and reports nothing",
-   rc == 0 and gathered == [True] and len(_obs) == 1 and not got and not pushed and PR.D.get_meta(_db, "gpulog") == {})
+ok("--progress: skips the full machine probes, scheduling and notifications",
+   rc == 0 and not gathered and _obs == [None] and not got and not pushed)
+with patch.object(H.taskq, "facts", side_effect=AssertionError("repeated store scan")):
+    ok("an early read targets only the named site, without another Store scan",
+       H.main(["--progress", PH]) == 0 and _obs == [None, [PH]] and not gathered and not pushed)
 sys.modules["relay"] = None
 _real_gather, H.gather = H.gather, lambda observe=False, **kwargs: 1 / 0
 pushed.clear()

@@ -72,7 +72,7 @@ def root(name):
     return M.machine(name)["root"].rstrip("/")
 
 
-def unreachable(name):
+def unreachable(name, *, timeout=30):
     """Why not to contact that machine now, None to go ahead: paused (taskq pause); its agent has not called lately (agent=True);
     its persistent ssh connection is down (ssh_master: opening another could fail its sign-in, and repeated failures lock the
     account). Other ways there count as reachable: a failed connection shows where it is used."""
@@ -83,10 +83,10 @@ def unreachable(name):
         return None
     try:
         if m.get("agent"):
-            down = subprocess.run([C.XSSH, "--machine", name, "-O", "check"], capture_output=True, timeout=30).returncode
+            down = subprocess.run([C.XSSH, "--machine", name, "-O", "check"], capture_output=True, timeout=timeout).returncode
             return "its agent has not called lately" if down else None
         if m.get("ssh_master") and m.get("ssh"):
-            return None if C.master_up(m["ssh"]) else "its persistent ssh connection is down"
+            return None if C.master_up(m["ssh"], timeout=timeout) else "its persistent ssh connection is down"
     except subprocess.TimeoutExpired:
         return "its connectivity check timed out"
     except OSError:
@@ -164,7 +164,17 @@ def op(name, what, data=None, timeout=600, say=None):
     cd = code_dir(name)
     guard = f"[ -f {shlex.quote(sh)} ] || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
     cmd = f"{prefix(name, guard)} python3 {sh} {what}"
-    rc, out, err = C.run_on(name, cmd, timeout=timeout, input=json.dumps(data), say=say)
+    def forward(line):
+        if line.startswith(proto.XFER_MARK):
+            import jobs
+            try:
+                jobs.transfer_update(json.loads(line[len(proto.XFER_MARK):]))
+            except ValueError:
+                pass
+        else:
+            say(line)
+
+    rc, out, err = C.run_on(name, cmd, timeout=timeout, input=json.dumps(data), say=forward if say else None)
     if rc == proto.EXIT["old_bundle"]:
         raise OldBundle(out.strip().splitlines()[-1] if out.strip() else None, "site_ops.py", what)
     if rc:

@@ -41,6 +41,7 @@ GONE = float(os.environ.get("TASKQ_AGENT_GONE", 30))  # caller's .alive older th
 CLAIM = float(os.environ.get("TASKQ_AGENT_CLAIM", 60))  # a command not picked up within this: unreachable
 PAIRS = 4
 ID_RE = re.compile(r"[0-9a-f]{24}")
+CHANGE_RE = re.compile(r"[0-9a-f]{64}")
 CODE = os.environ.get("TASKQ_AGENT_CODE") or os.path.join(HERE, "agent.py")  # the variable: tests only
 OPT_ARG = set("BbcDEeFIiJLlmOoPpQRSWw")  # ssh options that take a value
 
@@ -178,12 +179,13 @@ class Box:
             return send(h, 403)
         mb = lambda *p: mailbox(self.d, m, *p)  # noqa: E731
         touch(mb("seen"))
+        op, cid = seg[3], (seg[4] if len(seg) > 4 else "")
         if h.headers.get(A.H_INFO):
             try:
-                self.note(m, json.loads(h.headers[A.H_INFO]), now)
+                change = q.get("change", "") if op == "alive" and method == "POST" else None
+                self.note(m, json.loads(h.headers[A.H_INFO]), now, change)
             except ValueError:
                 pass
-        op, cid = seg[3], (seg[4] if len(seg) > 4 else "")
         if op == "next" and method == "GET":
             _, sha = self.agent_code()
             # An older agent must update before it can take work: without
@@ -222,8 +224,10 @@ class Box:
             return send(h, 200, code, {A.H_DATA_SIG: A.sign(key, "code", m, sha)})
         if op == "alive" and method == "POST":
             try:
-                ids = [i for i in json.loads(body.decode()) if isinstance(i, str) and ID_RE.fullmatch(i)]
+                ids = json.loads(body.decode())
             except ValueError:
+                return send(h, 400)
+            if not isinstance(ids, list) or any(not isinstance(i, str) or not ID_RE.fullmatch(i) for i in ids):
                 return send(h, 400)
             cancel = []
             for i in ids:
@@ -234,7 +238,8 @@ class Box:
                     os.utime(mb("run", i + ".started"))
                 except FileNotFoundError:
                     pass  # still waiting for confirmation or already cleaned
-            return send(h, 200, json.dumps(dict(cancel=cancel)).encode())
+            reply = json.dumps(dict(cancel=cancel, watch=claim_directory(m))).encode()
+            return send(h, 200, reply, {A.H_DATA_SIG: A.sign(key, "alive", m, nonce, A.sha256(reply))})
         if not ID_RE.fullmatch(cid) or not os.path.exists(mb("run", cid + ".json")):
             return send(h, 410)
         if op == "start" and method == "POST":
@@ -294,17 +299,24 @@ class Box:
                 f.seek(off)
                 return 200 if f.read(len(body)) == body else 409
 
-    def note(self, m, info, now):
+    def note(self, m, info, now, change=None):
         """info.json: what the agent reported, with pairs."""
         if not isinstance(info, dict):
             return
         with self.info_lock:
             try:
-                pairs = read_info(self.d, m).get("pairs") or []
+                previous = read_info(self.d, m)
+                pairs = previous.get("pairs") or []
                 if not isinstance(pairs, list) or any(not isinstance(p, list) or len(p) != 3 for p in pairs):
                     pairs = []
             except ValueError:
-                pairs = []
+                previous, pairs = {}, []
+            # A long poll must neither overwrite a signed heartbeat hint nor renew its age.
+            info.pop("change", None)
+            if change is None and "change" in previous:
+                info["change"] = previous["change"]
+            elif change and CHANGE_RE.fullmatch(change):
+                info["change"] = [now, change]
             me = [info.get("pid"), info.get("host")]
             if pairs and pairs[-1][:2] == me:
                 pairs[-1][2] = now
@@ -400,6 +412,39 @@ def server():
 def agent_machines():
     M = tunnel().machines()
     return M, [n for n, entry in M.MACHINES.items() if entry.get("agent") and A.machine_id(n)]
+
+
+def claim_directory(machine):
+    """The hub is the sole source of queue paths. A missing table must not break command heartbeats."""
+    try:
+        M, agents = agent_machines()
+        if machine in agents and M.is_exec(machine):
+            root = M.MACHINES[machine]["root"]
+            if root.startswith(("/", "~/")) and ".." not in root.split("/"):
+                return os.path.join(root, P.ROOT["queue"], P.QUEUE["claims"])
+    except Exception:  # noqa: BLE001  optional while configuring or changing projects
+        pass
+    return None
+
+
+def change_hints():
+    """Fresh signed hints only. Never a lease, never a reason to clear a failed site read."""
+    try:
+        d = tunnel().srv_dir(create=False)
+        M, agents = agent_machines()
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    now, hints = time.time(), {}
+    for m in agents:
+        try:
+            if not M.is_exec(m) or not read_key(d, m):
+                continue
+            observed, digest = read_info(d, m).get("change", (None, None))
+            if type(observed) in (int, float) and 0 <= now - observed < STALE and isinstance(digest, str) and CHANGE_RE.fullmatch(digest):
+                hints[m] = digest
+        except (OSError, TypeError, ValueError):
+            continue
+    return hints
 
 
 def parse_ssh(argv):

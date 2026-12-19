@@ -22,12 +22,12 @@ const document = {
 };
 function reply(data, {status = 200, etag = null} = {}) {
   return {status, ok: status >= 200 && status < 300, statusText: status === 200 ? "OK" : "",
-    headers: {get: k => ({"Content-Type": "application/json", ETag: etag})[k] || null},
+    headers: {get: k => ({"Content-Type": "application/json", ETag: etag, Age:"0"})[k] || null},
     json: async () => data};
 }
 let response;
 const context = vm.createContext({
-  AbortController, URLSearchParams, document,
+  AbortController, URLSearchParams, document, performance,
   fetch: (url, opts) => { requests.push({url, opts}); return response; },
   setTimeout: fn => { timers.add(fn); return fn; },
   clearTimeout: fn => timers.delete(fn),
@@ -46,10 +46,12 @@ async function test() {
   response = Promise.resolve(reply(old, {etag: '"safe"'}));
   await reload();
   assert.equal(S.docs.summary.etag, '"safe"');
+  assert.match(nodes.get("reading").textContent, /数据时间.*0 秒前/);
   assert.equal(nodes.has("updated"), false);
   response = Promise.resolve(reply({...old, now: old.now + 300, failPaint: true}, {etag: '"unpaintable"'}));
   await reload();
   assert.equal(S.error.kind, "document");
+  assert.equal(requests.at(-1).opts.headers["If-None-Match"], '"safe"');
   assert.equal(S.docs.summary.etag, '"safe"');
   assert.equal(S.docs.summary.now, old.now);
   assert.match(nodes.get("banner-text").textContent, /当前显示的是/);
@@ -62,7 +64,7 @@ async function test() {
   await reload();
   callbacks.get("visibilitychange")();
   assert.equal(requests.length, before + 1);
-  assert.equal(requests.at(-1).opts.headers["If-None-Match"], '"safe"');
+  assert.equal(requests.at(-1).opts.headers["If-None-Match"], undefined, "fetch a full document after a failed draw");
   release(reply({...old, now: old.now + 60}));
   await pending;
   assert.equal(timers.size, 1);

@@ -1388,28 +1388,84 @@ def test_status_after_cleanup():
 
 
 def test_observe_after_probe_error():
+    import threading
+    import taskstate
+    from datetime import datetime
     first, second = "site-res", "site-slurm"
-    snapshot = S0([mtask("fixture/first", assigned=first), mtask("fixture/second", assigned=second)])
-    seen, published = [], []
-    for failure in (subprocess.TimeoutExpired("fixture", 30), OSError("fixture unavailable")):
-        seen.clear()
-        published.clear()
+    now = time.time()
+    old = now - proto.SITE_FRESH - 10
+    keys = {"first": first, "second": second, "missing": second}
+    tasks = [mtask(k, assigned=n, claim_token=k, added=1) for k, n in keys.items()]
 
+    with patch.dict(os.environ, TASKQ_DB=os.path.join(T, "progress.db")):
+        with HS._db(write=True) as db:
+            for key, n in keys.items():
+                db.execute("INSERT INTO task(key,ord,nice,params,added) VALUES(?,1,5,'{}',1)", (key,))
+                db.execute("INSERT INTO claim VALUES(?,?,2)", (key, json.dumps(dict(assigned=n, token=key))))
+                db.execute("INSERT INTO placed VALUES(?,?,?)", (n, key, json.dumps(dict(
+                    claim_token=key, remote_added=3, staged=2, accepted=True))))
+        for n in (first, second):
+            HS.put_site(n, dict(time=old, tasks={k: dict(state="free", claim_token=k) for k, v in keys.items() if v == n},
+                                tails={"second": {"old": ["old log"]}}, resources={"free": 123}))
+        seen = []
         def transport(name, op, args, **opts):
+            assert op == "progress" and 0 < opts["timeout"] <= proto.SITE_PROGRESS_TIMEOUT
             seen.append(name)
-            return RS()
+            return {k: dict(added=3, state="claimed", worker="worker", since=5, runs=[dict(total=10, epochs_done=4)])
+                    for k in args if k != "missing"}
 
         original = relay.M.machine
-        with (patched(relay.M, executors=lambda: [first, second],
-                     machine=lambda name: dict(original(name), agent=name == first, ssh_master=False),
-                     whoami=lambda: "hub"),
-              patch.object(RM.subprocess, "run", side_effect=failure),
-              patched(RM, op=transport),
-              patched(relay, parse_sched=lambda n, row: row, write_status=lambda n, rs, st, **kwargs: published.append(n)),
-              patched(ST, load_state=lambda *fields: {})):
-            labels = relay.observe(snapshot)
-        assert seen == [second] and published == [second] and len(labels) == 1, (seen, published, labels)
-    ok("an unavailable connectivity probe does not stop the next executor's observations")
+        for failure in (subprocess.TimeoutExpired("fixture", 30), OSError("fixture unavailable")):
+            seen.clear()
+            snapshot = S0(tasks)
+            with (patched(relay.M, executors=lambda: [first, second],
+                         machine=lambda name: dict(original(name), agent=name == first, ssh_master=False),
+                         whoami=lambda: "hub"),
+                  patch.object(RM.subprocess, "run", side_effect=failure), patched(RM, op=transport)):
+                labels = relay.observe(snapshot)
+            assert seen == [second] and labels == [M.label(second)] and set(snapshot["status_errors"]) == {first, second}
+        sites = HS.sites()
+        assert sites[first]["tasks"]["first"] == dict(state="free", claim_token="first")
+        site = sites[second]
+        assert site["time"] == old and site["resources"] == {"free": 123} and not site["tails"]
+        assert site["tasks"]["missing"] == dict(state="free", claim_token="missing")
+        projected = taskstate.compute(tasks, sites, datetime.now())
+        assert projected["second"]["frac"] == .4 and projected["missing"]["word"] == taskstate.UNOBSERVED
+        assert taskstate.stale_observation(site, datetime.now())
+        ok("a failed probe or missing task preserves prior facts and ages; one fresh task cannot refresh machine or prior worker logs")
+
+        seen.clear()
+        barrier = threading.Barrier(2, timeout=3)
+        def concurrent(*args, **kwargs):
+            barrier.wait()
+            return transport(*args, **kwargs)
+
+        with patched(RM, unreachable=lambda *a, **kw: None, op=concurrent):
+            assert len(relay.observe(snapshot)) == 2 and sorted(seen) == sorted([first, second])
+        with patched(RM, unreachable=lambda *a, **kw: None, op=transport):
+            seen.clear()
+            assert relay.observe(snapshot, [second]) == [M.label(second)] and seen == [second]
+        ok("progress reads overlap, support a site subset, and merge on the caller thread")
+
+        before = HS.sites()
+        partial = {"second": dict(added=3, state="claimed", worker="worker", since=5, runs=[])}
+        with patched(RM, unreachable=lambda *a, **kw: None, op=lambda *a, **kw: partial):
+            assert not relay.observe(snapshot, [second]) and HS.sites() == before
+        ok("a temporarily unavailable log cannot reset a current worker's recorded progress")
+
+        def racing(name, op, args, **opts):
+            rows = transport(name, op, args, **opts)
+            with HS._db(write=True) as db:
+                db.execute("UPDATE placed SET body=json_set(body,'$.staged',4) WHERE key='second'")
+            return rows
+        with patched(RM, unreachable=lambda *a, **kw: None, op=racing):
+            assert not relay.observe(snapshot, [second])
+        with patched(RM, unreachable=lambda *a, **kw: None, op=lambda *a, **kw: {"second": dict(added=4, state="done")}):
+            assert not relay.observe(snapshot, [second])
+        with patched(RM, unreachable=lambda *a, **kw: None, op=transport):
+            assert not relay.observe(S0([dict(tasks[0], claim_token="wrong"), dict(tasks[1], added=4)]))
+        assert HS.sites() == before
+        ok("a new placement, remote submission, claim token or Hub submission cannot inherit old progress")
 
 
 def test_log_site():
@@ -1846,6 +1902,21 @@ def test_e2e():
     RT.resend(NAME)
     assert ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]] == row
     assert Path(RROOT, "queue", "tasks.jsonl").read_bytes() == original
+    remote = relay.remote_rows(relay.remote_status(NAME))
+    key = sp["key"]
+    assert RM.op(NAME, "progress", {key: row["remote_added"]})[key]["state"] == proto.S_FREE
+    assert RM.op(NAME, "progress", {key: row["remote_added"] + 5}) == {}
+    ST.update_state(lambda st: ST.keys_of(st, NAME)[key].pop("remote_added"), "keys")
+    assigned = {key: mtask(key, claim_token=token, spec=dict(sp, params={"updated": True}), added=row["staged"] - 1)}
+    placed = ST.keys_of(ST.load_state("keys"), NAME)
+    relay.confirm_submissions(NAME, assigned, placed, {key: dict(remote[key], spec=dict(remote[key]["spec"], cmd="false"))})
+    relay.confirm_submissions(NAME, {key: dict(assigned[key], added=row["staged"] + 1)}, placed, remote)
+    relay.confirm_submissions(NAME, {key: dict(assigned[key], claim_token="other")}, placed, remote)
+    assert "remote_added" not in placed[key]
+    relay.confirm_submissions(NAME, assigned, placed, remote)
+    assert ST.keys_of(ST.load_state("keys"), NAME)[key] == row
+    assert Path(RROOT, "queue", "tasks.jsonl").read_bytes() == original
+    ok("a frozen worker definition and original lease confirm submission despite later Hub edits")
     ok("resend only repairs a lost acknowledgement for a matching claim, inventory and frozen definition")
     assert not ST.cold_of(ST.load_state(), NAME)
     assert RT.drop_remote(NAME, sp["key"]) is None

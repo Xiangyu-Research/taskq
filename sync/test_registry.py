@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Registry invariants without starting a file server or connecting to a peer."""
 import fcntl
+import io
 import json
 import os
 import secrets
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import weakref
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -152,7 +154,43 @@ fixture.ok("transfer statistics distinguish successfully matched size from the r
 skipped = tunnel.transfer_summary(sizes, [], 0, 1)
 fixture.ok("a fully skipped transfer has zero measured body traffic",
            "2 files match (5.00 GB)" in skipped and "0.00 GB sent" in skipped and "average 0.0 MB/s" in skipped)
-fixture.ok("retry progress compares bytes from its own round against only the round's payload",
-           tunnel.round_progress(5_000_000_000, 4_000_000_000, 2_000_000_000, 10)
-           == "transferred 1.00 / 2.00 GB, average 100.0 MB/s")
+with patch.object(tunnel, "transfer_event") as emit:
+    with patch.object(tunnel.time, "monotonic", side_effect=[0, 0, 10, 10, 20]):
+        progress = tunnel.Progress("fixture", True, 4_000_000_000)
+        progress.begin(1, 2_000_000_000, 4_000_000_000)
+        progress.sample(5_000_000_000)
+    event = emit.call_args.kwargs
+    fixture.ok("retry speed and current progress exclude earlier rounds, cumulative traffic includes them",
+               event["round"] == 1 and event["traffic"] == 5_000_000_000 and event["moved"] == 1_000_000_000
+               and event["total"] == 2_000_000_000 and event["average"] == event["speed"] == 100_000_000)
+
+import proto  # noqa: E402
+ready = threading.Event()
+serve = SimpleNamespace(moved=0)
+
+
+def poll():
+    serve.moved += 123
+
+
+def notify(**event):
+    if event["phase"] == "copying" and event["moved"] >= 246:
+        ready.set()
+
+
+serve.poll = poll
+with patch.object(proto, "XFER_SAMPLE", 0.02), patch.object(tunnel, "transfer_event", side_effect=notify) as emit:
+    progress = tunnel.Progress("fixture", True, 1024)
+    with progress.watch(serve), patch.object(tunnel, "ssh") as ssh:
+        assert ready.wait(2)
+    fixture.ok("receipt samples advance during a blocked control call without new SSH requests",
+               not ssh.called and emit.call_args.kwargs["phase"] == "verifying" and emit.call_args.kwargs["traffic"] == serve.moved)
+
+with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as stream:
+    progress = tunnel.Progress("fixture", False, 50)
+    tunnel.copy_body(io.BytesIO(b"small file"), io.BytesIO(), progress)
+    progress.sample(progress.traffic, "failed")
+    event = json.loads(stream.getvalue().splitlines()[-1][len(proto.XFER_MARK):])
+    fixture.ok("failed local copies count actual disk traffic and never report completion",
+               event["traffic"] == 10 and event["phase"] == "failed")
 fixture.finish()

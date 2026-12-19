@@ -264,6 +264,27 @@ with patch.object(fair, "start") as start:
     ok("continuous commands eventually yield to both due maintenance passes",
        [a.args[0] for a in start.call_args_list] == ["schedule", "housekeep", "progress"])
 
+# Agent hints never become schedule wakes or postpone the all-site timer.
+observing, ob, _ = new_loop(timers=("progress",))
+observing.running, observing.last_start = 2, t
+observing.dirty.clear()
+observing.timers["progress"] = t
+observing.hints = {"one": "a", "two": "b"}
+with patch("agent_box.change_hints", return_value={"one": "new", "two": "b"}) as hints, patch.object(HL.subprocess, "Popen") as spawn:
+    spawn.return_value.poll.return_value = 0
+    observing.maybe_start(t + 1)
+    ok("an Agent change reads only that site", spawn.call_args.args[0][-2:] == ["--progress", "one"] and not observing.dirty)
+    observing.check_pass(t + 2)
+    observing.maybe_start(t + 5)
+    ok("unchanged hints are coalesced", spawn.call_count == 1 and observing.timers["progress"] == t)
+    hints.return_value = {}
+    observing.maybe_start(t + P.PROGRESS_EVERY)
+    ok("missing hints still allow all-site refresh", spawn.call_args.args[0][-1] == "--progress" and spawn.call_count == 2)
+    observing.check_pass(t + P.PROGRESS_EVERY + 1)
+    observing.wakes["cmd.now"] = "cmd"
+    observing.maybe_start(t + P.PROGRESS_EVERY + 1.1)
+    ok("refresh does not delay an operator wake", observing.proc["mode"] == "schedule")
+
 independent, ib, _ = new_loop(timers=("progress", "housekeep", "heartbeat"))
 child_rc = iter([1, 0, 0, 2, 0])
 independent.running = 1

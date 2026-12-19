@@ -21,6 +21,7 @@ class Element {
     this.isConnected = true;
   }
   append(...children) { this.children.push(...children); }
+  appendChild(child) { this.append(child); return child; }
   prepend(...children) { this.children.unshift(...children); }
   replaceChildren(...children) { this.children = children; }
   setAttribute(k, v) { this.attrs[k] = v; }
@@ -52,7 +53,7 @@ function init(handler, clipboard = {writeText:async () => {}}) {
   const ctx = vm.createContext({
     AbortController, URL, URLSearchParams, document, window, history,navigator:{clipboard},
     location:{pathname:"/ui/",search:"",hash:"#task?key=private-fixture"},
-    fetch:handler,
+    fetch:handler,performance:{now:() => clock},
     setTimeout(fn,ms) { const id = ++nextTimer; pending.set(id,[clock+ms,fn]); return id; },
     clearTimeout(id) { pending.delete(id); },
   });
@@ -64,14 +65,14 @@ function init(handler, clipboard = {writeText:async () => {}}) {
 }
 const response = (status, body = null, headers = {}) => ({
   status, ok:status >= 200 && status < 300, type:"basic",
-  headers:{get(k) { return headers[k] || (k === "Content-Type" && body ? "application/json" : null); }},
+  headers:{get(k) { return headers[k] || (k === "Age" && status === 200 ? "0" : null) || (k === "Content-Type" && body ? "application/json" : null); }},
   json:async () => body,
 });
 function seed(f) {
   const old = {task:{key:"private-fixture"},age:2,etag:"fixture",now:1,version:7};
   const root = new Element();
   root.append("private-fixture payload");
-  f.S.view = {root,name:"task",need:() => ["task",{key:"private-fixture"}]};
+  f.S.view = {root,name:"task",stale:false,need:() => ["task",{key:"private-fixture"}]};
   f.S.docs["task?key=private-fixture"] = old;
   f.el("view").append(root);
   return old;
@@ -108,7 +109,7 @@ function seed(f) {
   assert.equal(normal.S.signedOut,false);
   assert.equal(normal.S.docs["task?key=private-fixture"],retained);
 
-  const notModified = init(async () => response(304,null,{Age:"75"}));
+  const notModified = init(async () => response(304,null,{ETag:"fixture",Age:"75"}));
   const previous = seed(notModified);
   const fresh = await notModified.get("task",{key:"private-fixture"});
   assert.notEqual(fresh,previous);
@@ -117,6 +118,16 @@ function seed(f) {
   await notModified.reload();
   assert.equal(notModified.S.docs["task?key=private-fixture"].age,75);
   assert.equal(previous.age,2);
+
+  for (const headers of [{ETag:"other",Age:"2"},{Age:"2"},{ETag:"fixture"}]) {
+    const bad = init(async () => response(304,null,headers));
+    const kept = seed(bad);
+    await assert.rejects(bad.get("task",{key:"private-fixture"}),e => e.kind === "document");
+    assert.equal(bad.S.docs["task?key=private-fixture"],kept);
+  }
+  const late = init(async () => response(304,null,{ETag:"fixture",Age:"9","X-Taskq-Stale":"1"}));
+  seed(late);
+  assert.equal((await late.get("task",{key:"private-fixture"})).stale,true);
 
   let timedSignal;
   const timed = init((_url,o) => {
@@ -185,13 +196,13 @@ function seed(f) {
   assert.doesNotMatch(f.history.last,/bogus|retired-state/);
   let oldReply, hits = 0;
   const moving = init(async () => ++hits === 1 ? new Promise(resolve => { oldReply = resolve; }) :
-    response(304,null,{Age:"75"}));
+    response(304,null,{ETag:"fixture",Age:"75"}));
   const obsolete = seed(moving);
   const oldRead = moving.reload();
   moving.S.view = {...moving.S.view,root:new Element()};
   await moving.reload();
   assert.equal(moving.S.docs["task?key=private-fixture"].age,75);
-  oldReply(response(304,null,{Age:"5"}));
+  oldReply(response(304,null,{ETag:"fixture",Age:"5"}));
   await oldRead;
   assert.equal(obsolete.age,2);
   assert.equal(moving.S.docs["task?key=private-fixture"].age,75);
@@ -202,7 +213,7 @@ function seed(f) {
   const siteLabels = {hub:"H", labels:{one:"First"},now:10,transfers:[]};
   const stageJob = {id:8, record:"generation-a", step:"relay_stage",name:"deliver-fixture",state:"done",started:5,to:"one"};
   const nextJob = {...stageJob,record:"generation-b"};
-  assert.match(f.historyResult(stageJob),/尚未确认送达/);
+  assert.equal(f.historyResult(stageJob),"已完成");
   assert.match(f.historyResult({...stageJob,step:"relay_fetch"}),/已完成/);
   assert.notEqual(f.generation(stageJob,siteLabels),f.generation(nextJob,siteLabels));
   assert.notEqual(f.jobDisplay(stageJob,siteLabels),f.jobDisplay({...stageJob,state:"lost"},siteLabels));
@@ -214,6 +225,16 @@ function seed(f) {
   const blocked = {...stageJob,channel:"one",waiting:"staging",total:null,sent:0};
   const holder = {...stageJob,id:7,channel:"one",waiting:null,total:100};
   assert.doesNotMatch(f.transfer(blocked,{...siteLabels,transfers:[blocked,holder]},true).textContent,/#7/);
+  const active = {...holder,phase:"copying",last:10,clocked:true,batches:0,moved:20,speed:2,sent:20};
+  const mini = (x,d=siteLabels) => f.transfer(x,d,true).textContent;
+  assert.match(mini(active),/2 B\/s/);
+  for (const d of [{...siteLabels,stale:true},{...siteLabels,now:19}]) {
+    assert.match(mini(active,d),/等待进度更新/);
+    assert.doesNotMatch(mini(active,d),/B\/s|本批预计完成时间/);
+  }
+  assert.match(mini({...active,phase:"finished",batches:1}),/本批已校验/);
+  assert.doesNotMatch(mini({...active,phase:"finished",batches:1}),/第 2 批/);
+  assert.match(mini({...holder,sent:null}),/累计传输 —/);
   const anchor = f.scrollAnchor(["old a","old b","retain c","retain d","retain e"],2);
   assert.equal(f.locateAnchor(["old b","retain c","retain d","retain e","new f"],anchor),1);
   assert.equal(f.locateAnchor(["new f","new g"],anchor),-1);
@@ -262,7 +283,7 @@ function seed(f) {
   await common.reload();
   await common.reload();
   assert.equal(coalesced,1);
-  completeRead(response(304,null,{Age:"10"}));
+  completeRead(response(304,null,{ETag:"fixture",Age:"10"}));
   await pendingRead;
   assert.equal(common.S.pending,null);
 

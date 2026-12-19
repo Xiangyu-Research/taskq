@@ -123,6 +123,74 @@ def put_site(name, rec):
         db.execute("INSERT INTO site(name, body) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET body=excluded.body", (name, _dump(rec)))
 
 
+def _progress_ids(db):
+    """Only acknowledged placements that still own the Hub claim. Leave inventories in SQLite."""
+    if db is None:
+        return {}
+    ids = {}
+    for site, key, added, token, staged, remote in db.execute("""
+            SELECT p.site, p.key, t.added, json_extract(p.body,'$.claim_token'),
+                   json_extract(p.body,'$.staged'), json_extract(p.body,'$.remote_added')
+              FROM placed p JOIN task t USING(key) JOIN claim c USING(key)
+             WHERE json_extract(p.body,'$.accepted') = 1
+               AND NOT coalesce(json_extract(p.body,'$.dropped'),0)
+               AND json_extract(p.body,'$.drop_pending') IS NULL
+               AND CASE WHEN json_valid(c.info) THEN
+                   json_extract(c.info,'$.assigned') = p.site
+                   AND json_extract(c.info,'$.token') = json_extract(p.body,'$.claim_token') END"""):
+        if token and all(type(t) in (int, float) and 0 < t < float("inf") for t in (added, staged, remote)) and added <= staged:
+            ids.setdefault(site, {})[key] = (added, token, staged, remote)
+    return ids
+
+
+def progress_ids():
+    with _db() as db:
+        return _progress_ids(db)
+
+
+def merge_progress(reports):
+    """Patch only observations from the exact generation originally requested. Never re-date the site."""
+    updated = {}
+    with _db(write=True) as db:
+        live = _progress_ids(db)
+        for name, (requested, observed, rows) in reports.items():
+            record = db.execute("SELECT body FROM site WHERE name=?", (name,)).fetchone()
+            if not record:
+                continue
+            try:
+                site = json.loads(record[0])
+            except (ValueError, TypeError):
+                continue
+            if name not in site_views({name: site})[0] or site["time"] > observed:
+                continue
+            tasks = site.get("tasks")
+            if not isinstance(tasks, dict) or not isinstance(site.get("tails", {}), dict) or not isinstance(site.get("tail_clipped", []), list):
+                continue
+            for key, row in rows.items():
+                if live.get(name, {}).get(key) != requested[key]:
+                    continue
+                old = tasks.get(key, {})
+                if old.get("observed", 0) > observed:
+                    continue
+                same = all(old.get(f) == row.get(f) for f in ("claim_token", "worker", "since"))
+                if same and old.get("runs") and "runs" in row and not row["runs"]:
+                    continue  # an unreadable or temporarily absent training log is not a reset
+                if not same:
+                    (site.get("tails") or {}).pop(key, None)
+                    if key in (site.get("tail_clipped") or ()):
+                        site["tail_clipped"].remove(key)
+                if old.get("claim_token") != row["claim_token"]:
+                    old = {}
+                for field in ("debug", "resumable", "ran", "runs"):
+                    if field in old:
+                        row.setdefault(field, old[field])
+                tasks[key] = dict(row, observed=observed)
+                updated[name] = updated.get(name, 0) + 1
+            if name in updated:
+                db.execute("UPDATE site SET body=? WHERE name=?", (_dump(site), name))
+    return updated
+
+
 def put_placement(rec):
     """Save the last scheduling plan. Each tasks[key] decision belongs to one submission (added).
     The sites map describes executors as a whole. Only a task's by_site entries explain its placement."""

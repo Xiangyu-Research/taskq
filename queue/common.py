@@ -558,7 +558,8 @@ def run(cmd, *, timeout=120, input=None, say=None):
         with stream:
             for raw in stream:
                 line = raw.decode("utf-8", "replace")
-                lines.append(line)
+                if not line.startswith(_proto().XFER_MARK):
+                    lines.append(line)
                 if not observer:
                     try:
                         say(line.rstrip("\n"))

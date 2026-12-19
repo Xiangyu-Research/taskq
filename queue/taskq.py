@@ -1695,14 +1695,15 @@ def local_status(full=None, *, snapshot=None):
     return status
 
 
-def _status(tasks, full, snapshot):
+def status_rows(tasks, full=(), snapshot=None):
+    """The same task and lease projection for full status and targeted executor reads."""
     specs = {t["key"]: spec_of(t) for t in tasks}
     if snapshot is None:
         F = facts(tasks, full, specs=specs)
     else:
         F = _saved_facts((t for t in tasks if specs[t["key"]] is not None), snapshot)
     out = []
-    tails = ST().names("failtail")
+    tails = ST().names("failtail") if full is None or full else ()
     failures = {k: fail_tail(k) for k in specs if ST().name(k) in tails and (full is None or k in full)}
     history = {}
     # Executor bundles report local failures but have no Hub event log.
@@ -1737,6 +1738,11 @@ def _status(tasks, full, snapshot):
                    out_age=f["out_age"] if f and st == "claimed" else None, failures=int(ft is not None),
                    skipped_by=sorted(skipped(t["key"])), progress=has_progress(t, f),
                    fail_tail=ft, retry_at=retry_at(t["key"], ft, history), stall=None)
+    return out
+
+
+def _status(tasks, full, snapshot):
+    out = status_rows(tasks, full, snapshot)
     cut = time.time() - 86400
     day = Counter(w for ts, w, _ in skips() if ts >= cut)
     return dict(enabled=ST().enabled(), tasks=out, recent_failures=recent_failures(), paused=bool(format_problem()),

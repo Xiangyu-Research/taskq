@@ -7,6 +7,7 @@
   4. transfers from a jobs dir: running jobs, progress, retained history and logs.
     python3 monitor/test_hubapi.py
 """
+import io
 import json
 import os
 import shlex
@@ -14,6 +15,7 @@ import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -275,59 +277,45 @@ def fake_job(jid, step, key, log=None, pid=me, rc=None):
             f.write(log)
 
 
-def at(sec, body):
-    return datetime.fromtimestamp(1_800_000_000 + sec).strftime("%Y-%m-%d %H:%M:%S ") + body
+def update(jid, row):
+    with patch.dict(os.environ, TASKQ_XFER=json.dumps([J.path(JD, jid, "xfer"), 1_800_000_000.0])):
+        J.transfer_update(row)
 
 
-LOG = "\n".join([
-    "backup of /srv/a to site-slurm:/st/a",
-    at(10, P.XFER_START.format(files=100, gb=20.0, where="to site-slurm:/st/a")), at(15, "remote at login01: download"),
-    at(70, P.XFER_MOVED.format(moved=6.0, total=20.0, rate=100.0)), at(500, P.XFER_DONE + "100 files match, 0 missing or mismatched"),
-    at(510, P.XFER_START.format(files=5, gb=12.5, where="to site-slurm:/st/a")),
-    at(570, "transferred 1.2 / 12.5 GB, average 20.0 MB/s"), at(630, P.XFER_MOVED.format(moved=4.2, total=12.5, rate=35.0)), ""])
-NEW_LOG = "\n".join([at(0, P.XFER_START.format(files=3, gb=3.0, where="fixture")),
-                       at(30, P.XFER_ROUND.format(round=1, moved=4_000_000_000)),
-                       at(40, P.XFER_MOVED.format(moved=1.0, total=2.0, rate=100.0))])
-working = HA.moving(NEW_LOG)
-ok("transfer monitoring separates current-round average from cumulative sent bytes",
-   working["sent"] == 5_000_000_000 and working["moved"] == 1_000_000_000 and working["average"] == 100_000_000)
-done = HA.moving(NEW_LOG + "\n" + at(41, P.XFER_DONE + "fixture complete" + P.XFER_DONE_BYTES.format(moved=5_001_000_000)))
-ok("new completed-transfer logs report exact measured bytes, not planned capacity",
-   done["sent"] == 5_001_000_000 and done["batches"] == 1)
-old_zone = os.environ.get("TZ")
-before_rollback = datetime(2026,11,1,5,45,tzinfo=timezone.utc).timestamp()
-samples = [
-    (before_rollback-600,P.XFER_START.format(files=10,gb=2.0,where="fixture")),
-    (before_rollback-400,P.XFER_ROUND.format(round=1,moved=8)),
-    (before_rollback,P.XFER_MOVED.format(moved=.2,total=2,rate=1)),
-    (before_rollback+1800,P.XFER_MOVED.format(moved=.5,total=2,rate=1)),
-]
-try:
-    os.environ["TZ"] = "EST5EDT,M3.2.0/2,M11.1.0/2"
-    time.tzset()
-    emitted = "\n".join(tunnel.transfer_line(msg,t) for t,msg in samples)
-    different = []
-    for tz in ("UTC0","Etc/GMT-8","EST5EDT,M3.2.0/2,M11.1.0/2"):
-        os.environ["TZ"] = tz
-        time.tzset()
-        q = HA.moving(emitted)
-        different.append((q["clocked"],q["last"],q["speed"],q["average"],q["sent"]))
-    ok("absolute transfer samples survive UTC+8 switches and DST rollback without changing rates or totals",
-       different == [(True, int(before_rollback+1800), 166666, 227272, 500000008)] * 3, different)
-    ok("transfer time uses the verified batch start across retries", q["batch_started"] == before_rollback - 600)
-    old = "\n".join(ln for ln in emitted.splitlines() if not ln.startswith(P.XFER_CLOCK))
-    ok("old transfer logs remain readable but do not claim a proven timing basis",
-       not HA.moving(old)["clocked"] and HA.moving(old)["batch_started"] is None and P.XFER_CLOCK not in HA.recent_log(emitted.encode()))
-finally:
-    if old_zone is None:
-        os.environ.pop("TZ", None)
-    else:
-        os.environ["TZ"] = old_zone
-    time.tzset()
+def frame(channel, began, receiving=False, total=2_000_000_000, **changes):
+    row = dict(channel=channel, phase="copying", receiving=receiving, round=0, total=total, moved=0, speed=None,
+               traffic=0, average=None, last=began, batch_started=began, waiting=None)
+    return dict(row, **changes)
 
+
+before_rollback = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc).timestamp()
+with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as stream, patch.object(
+        tunnel.time, "time", side_effect=[before_rollback - 600, before_rollback - 600, before_rollback - 400,
+                                         before_rollback, before_rollback + 1800]), patch.object(
+        tunnel.time, "monotonic", side_effect=[0, 0, 200, 200, 600, 2400]):
+    progress = tunnel.Progress("site-res", False, 2_000_000_000)
+    progress.begin(1, 2_000_000_000, 8)
+    progress.sample(200_000_008)
+    progress.sample(500_000_008)
+    for line in stream.getvalue().splitlines():
+        update(11, json.loads(line[len(P.XFER_MARK):]))
+    q = J.read_json(J.path(JD, 11, "xfer"))
+    ok("absolute time and monotonic speed survive DST rollback and include earlier traffic",
+       (q["batch_started"], q["last"], q["speed"], q["average"], q["sent"]) ==
+       (before_rollback - 600, before_rollback + 1800, 166666, 227272, 500000008), q)
+
+LOG = "backup of /srv/a to site-slurm:/st/a\nremote at login01: download\n"
 fake_job(1, P.BACKUP, "site-slurm", LOG)
+first = frame("site-slurm", 1_800_000_010, phase="finished", moved=20_000_000_000, traffic=20_000_000_000)
+update(1, first)
+update(1, first)
+update(1, frame("site-slurm", 1_800_000_510, total=12_500_000_000, moved=4_200_000_000, traffic=4_200_000_000,
+                speed=50_000_000, average=35_000_000, last=1_800_000_630))
+update(1, frame("site-slurm", 1_800_000_510, moved=1, traffic=1))
+update(1, frame("site-slurm", 1_800_000_510, speed="invalid"))
 fake_job(2, P.ENV_BUILD, "site-res", "building\n")
-fake_job(3, "relay_fetch", "e1/train/0", at(5, P.XFER_START.format(files=3, gb=1.5, where="from site-res:/q/e1")) + "\n")
+fake_job(3, "relay_fetch", "e1/train/0", "copying results\n")
+update(3, frame("site-res", 1_800_000_005, receiving=True, phase="preparing", total=1_500_000_000))
 fake_job(4, "relay_fetch", "e1/train/1", "", rc=0)
 fake_job(5, "relay_stage", "e1/train/2", None)
 x = HA.transfers(NOW, JD)
@@ -341,7 +329,7 @@ ok("task transfers show actual direction, task key and physical store host",
    and b["key"] is None and b["destination"] == "site-slurm")
 ok("a transfer: its job's id, name, step, machine, label and start", (b["name"], b["step"], b["to"], b["label"], b["started"])
    == (f"{P.BACKUP}:site-slurm", P.BACKUP, "site-slurm", f"{P.BACKUP} of site-slurm", 1_800_000_000), b)
-ok("the batch under way: bytes moved and in all from its last progress line (an older line with one decimal read too)",
+ok("the latest complete sample survives delayed or malformed events",
    (b["moved"], b["total"], b["last"]) == (4_200_000_000, 12_500_000_000, 1_800_000_630), b)
 ok("speed: between the last two progress lines; average: since the batch started", (b["speed"], b["average"])
    == (50_000_000, 35_000_000), b)
@@ -349,9 +337,12 @@ ok("sent: the batches finished plus what the one under way moved; batches: how m
    == (24_200_000_000, 1), b)
 ok("a batch with no progress line yet: nothing moved, its size, no speed",
    (X[3]["moved"], X[3]["total"], X[3]["speed"], X[3]["average"], X[3]["sent"]) == (0, 1_500_000_000, None, None, 0), X[3])
-ok("a job with no log yet: nothing known", all(X[5][k] is None for k in ("moved", "total", "speed", "average", "last")) and X[5]["sent"] == 0, X[5])
+ok("a job with no log yet: nothing known", all(X[5][k] is None for k in ("moved", "total", "speed", "average", "last")) and X[5]["sent"] is None, X[5])
 ok("active transfers include recent output even before a progress line is available", b["log"] == LOG.rstrip() and X[5]["log"] == "")
-fake_job(6, "relay_stage", "site-slurm", at(100, "another tunnel transfer to site-slurm is running, waiting for it"))
+fake_job(6, "relay_stage", "site-slurm", "another tunnel transfer to site-slurm is running, waiting for it")
+ok("old logs remain readable but cannot invent a wait state or transfer data",
+   HA.transfers(NOW, JD)["transfers"][-1]["waiting"] is None)
+update(6, dict(phase="waiting", channel="site-slurm", waiting="transfer", last=1_800_000_100))
 waiting = HA.transfers(NOW, JD)
 ok("show a task waiting for a backup on the same machine", waiting["transfers"][-1]["waiting"] == "transfer"
    and waiting["transfers"][-1]["channel"] == "site-slurm" and waiting["backups"][0]["state"] == "running")
@@ -427,10 +418,28 @@ with patch.object(backup, "targets", return_value=[]):
 # while a separate local gate still keeps the process running.
 stream_dir = fixture.tmpdir()
 stream_script, gate = [os.path.join(stream_dir, n) for n in ("fixture.py","release")]
-with open(stream_script,"w") as f:
-    f.write("import os,sys,time\nprint('first live fixture line')\n"
-            "end=time.monotonic()+20\n"
-            "while not os.path.isfile(sys.argv[1]) and time.monotonic()<end: time.sleep(.05)\n")
+with open(stream_script, "w") as f:
+    f.write(f"""import sys
+sys.path.insert(0, {Q!r})
+import relay_remote as R
+from unittest.mock import patch
+
+emitter = '''import sys,time,os
+sys.path[:0] = [{Q!r}, {str(Path(HERE).parent / "sync")!r}]
+import tunnel, proto
+tunnel.XFER_STREAM = sys.stderr
+progress = tunnel.Progress("site-slurm", False, 1000)
+progress.sample(123, "verifying")
+print("first live fixture line", file=sys.stderr, flush=True)
+end = time.monotonic() + 15
+while not os.path.isfile(sys.argv[1]) and time.monotonic() < end:
+    time.sleep(.05)
+print(proto.JSON_MARK + "true")
+'''
+with patch.object(R, "code_dir", return_value="/fixture"), patch.object(R, "prefix", return_value=""), \
+     patch.object(R.C, "argv_on", return_value=[sys.executable, "-c", emitter, sys.argv[1]]):
+    R.op("site-slurm", "backup", say=print)
+""")
 cmd = " ".join(map(shlex.quote,(sys.executable,"-u",stream_script,gate)))
 try:
     with patch.dict(os.environ, PYTHONUNBUFFERED=""):
@@ -439,11 +448,12 @@ try:
     seen = False
     while time.monotonic() < end:
         running = HA.transfers(NOW,stream_dir)["transfers"]
-        if any(x["id"] == live and x["log"].count("first live fixture line") == 1 for x in running):
+        if any(x["id"] == live and x["log"] == "first live fixture line" and x["sent"] == 123
+               and x["phase"] == "verifying" and x["total"] == 1000 for x in running):
             seen = True
             break
         time.sleep(.04)
-    ok("a normal unbuffered local Hub job exposes one live line before process exit", seen)
+    ok("a live Hub job publishes a store sample and human output before the remote process exits", seen)
 finally:
     open(gate,"w").close()
     _backup_fixture.stop()

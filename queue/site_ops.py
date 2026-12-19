@@ -4,7 +4,7 @@ machine's root (local machines too). Root R is TASKQ_ROOT; store operations also
 only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
-                                on failure: non-zero exit, error on stderr. Operations: status, states, queue, prepare_copy,
+                                on failure: non-zero exit, error on stderr. Operations: status, states, progress, queue, prepare_copy,
                                 list, drop, gc, env_mark, env_states, export, pull, baseline, collect, facts,
                                 backup, push
 """
@@ -303,6 +303,29 @@ def op_states(_):
     return {t["key"]: t["state"] for t in local_status()["tasks"]}
 
 
+def op_progress(added):
+    """Read only requested submissions. No environmental probes, part logs, or cache writes."""
+    import taskq
+    import spec
+    data = sub(root(), "data")
+    tasks = [t for t in taskq.read_tasks(keys=added) if t["added"] == added[t["key"]]]
+    rows = taskq.status_rows(tasks)
+    seen = spec.progress_cache(data) if any(row.get("worker") for row in rows) else {}
+    out = {}
+    for row in rows:
+        key, s = row["key"], row["spec"]
+        if not s or row.get("control_error") or row.get("claim_confirmed") is False:
+            continue
+        item = {k: row[k] for k in ("added", "state", "worker", "worker_held", "since", "idle_since") if k in row}
+        if row.get("worker"):
+            try:
+                item["runs"] = spec.task_runs(s, data, spec.out_dir(s, data), seen)
+            except Exception:  # noqa: BLE001  a broken progress reader cannot discard other tasks
+                continue
+        out[key] = item
+    return out
+
+
 def env_states(R, A):
     """Raw per-environment evidence. A read error is distinct from absent markers."""
     sd = sub(R, "envs_ok")
@@ -530,6 +553,7 @@ def mods():
     import mtab
     import spec
     import tunnel
+    tunnel.XFER_STREAM = sys.stderr
     return mtab, spec, tunnel
 
 

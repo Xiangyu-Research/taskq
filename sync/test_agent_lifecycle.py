@@ -322,6 +322,57 @@ def bounded_output():
     fixture.passed("persistent output failure and cancellation both bound the time a command can linger")
 
 
+def hints(tmp):
+    import qstore
+    name = "hint-site"
+    root = os.path.join(tmp, name)
+    table = SimpleNamespace(MACHINES={name: dict(root=root)}, is_exec=lambda m: m == name)
+    with (patch.object(B, "agent_machines", return_value=(table, [name])),
+          patch.object(B, "tunnel", return_value=SimpleNamespace(srv_dir=lambda *, create: tmp))):
+        key = B.make_key(tmp, name)
+        queue = qstore.FileStore(os.path.join(root, B.P.ROOT["queue"]))
+        path = B.claim_directory(name)
+        assert path == queue.path(B.P.QUEUE["claims"]) and A.claim_hint(path) is None
+        queue.claim_new("fixture", dict(beat=1))
+        # Distinct ticks even if the test directory lives on a coarse filesystem.
+        os.utime(path, (1, 1))
+        digest = A.claim_hint(path)
+        queue.claim_put("fixture", dict(beat=2))
+        assert digest and A.claim_hint(path) == digest
+        queue.claim_drop("fixture")
+        assert A.claim_hint(path) != digest
+        fixture.passed("claim creation and removal change the directory hint, a lease beat leaves it unchanged")
+
+        now, box = time.time(), B.Box(tmp)
+        box.note(name, dict(change=[now, digest]), now)
+        assert not B.change_hints()
+        box.note(name, {}, now, digest)
+        box.note(name, dict(change=[now, "b" * 64]), now)
+        assert B.change_hints() == {name: digest}
+        box.note(name, {}, now - B.STALE - 1, digest)
+        box.note(name, {}, now)
+        assert not B.change_hints()
+        fixture.passed("the unsigned info header and long polls can neither inject nor extend a signed change hint")
+
+        agent = A.Agent(name, dict(machine=name, url="http://127.0.0.1", key=key))
+        response = Mock(status=200)
+        response.read.return_value = b'{"cancel":[],"watch":"/forged"}'
+        response.getheader.return_value = A.sign(key, "alive", name, "different-nonce", A.sha256(response.read.return_value))
+        with patch.object(agent.http, "conn") as connect:
+            connect.return_value.getresponse.return_value = response
+            try:
+                agent.report_alive()
+            except ValueError:
+                assert agent.watch is None
+            else:
+                raise AssertionError("accepted a replayed heartbeat acknowledgement")
+        agent.watch, agent.sample = path, (path, time.monotonic() - A.ALIVE_EVERY - 1, digest)
+        with patch.object(agent.http, "call", return_value=(200, {}, b'{"cancel":[]}')) as heartbeat:
+            agent.report_alive()
+            assert heartbeat.call_args.args[1] == "/alive"
+        fixture.passed("watch paths require the current response signature and a stalled reader cannot renew a hint")
+
+
 def recover_control_channel(tmp):
     with patch.dict(os.environ, {"TASKQ_AGENT_HOME": tmp}):
         A.write_json(A.path("config", "local-test"), dict(machine="local-test", key="fixture", url="http://127.0.0.1"))
@@ -374,6 +425,7 @@ def recover_control_channel(tmp):
 
 with tempfile.TemporaryDirectory() as tmp:
     lifecycle(tmp)
+    hints(tmp)
     mailbox_races(tmp)
     staging(tmp)
     recover_control_channel(tmp)

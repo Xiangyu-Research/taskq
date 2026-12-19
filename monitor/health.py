@@ -543,7 +543,7 @@ def update(P, now, db, dry=False, unseen=(), can_write=None, notify_clock=None):
     return [cur[k] for _, ids, _ in msgs for k in ids], sent_ok
 
 
-def progress_snapshot(s, db):
+def progress_snapshot(s, db, *, active_only=False):
     """Each task's hub queue state, progress, machine and word (taskstate.py, as taskq status shows it) -> the progress table
     (only what changed). Active assignments require a matching generation; only unassigned tasks use their best copy. The hub queue not read ->
     nothing written (every task would look not queued)."""
@@ -552,7 +552,12 @@ def progress_snapshot(s, db):
     import taskstate
     if not taskstate.queue_readable((s.get("taskq") or {}).get(M.hub())):
         return 0
-    return events.snapshot(db, overview.build(s, progress_only=True))
+    rows = overview.build(s, progress_only=True)
+    if active_only:
+        # A targeted read has no Store inventory. Do not rewrite history for other tasks.
+        active = {t["key"] for t in s["taskq"][M.hub()]["tasks"] if t.get("assigned") and t.get("state") == proto.S_CLAIMED}
+        rows = [r for r in rows if r["key"] in active]
+    return events.snapshot(db, rows)
 
 
 def unread_from(pid, p, unseen):
@@ -624,11 +629,12 @@ def main(argv=None):
                                  "(taskq hub run starts these; taskq plan is the dry run)")
     ap.add_argument("--why", default="by hand", help="what made this pass (logged)")
     g = ap.add_mutually_exclusive_group()
-    g.add_argument("--progress", action="store_true", help="observe only: progress and ETA rows, GPU use; act on nothing, push nothing")
+    g.add_argument("--progress", nargs="*", metavar="SITE", help="read active assignments on these sites (default all), without scheduling or notifications")
     g.add_argument("--housekeep", action="store_true", help="daily upkeep: compact the hub database, prune old bundles")
     g.add_argument("-n", "--dry-run", action="store_true", help="what a pass would do now (taskq plan): problems, downstream steps, tasks to send; "
                    "push nothing, change no file")
     a = ap.parse_args(argv)
+    a.sites, a.progress = a.progress or None, a.progress is not None
     if a.dry_run:
         os.environ["TASKQ_DRY"] = "1"
     a.phase = "preflight"
@@ -667,10 +673,8 @@ def web_snapshot(s):
         import summary
         import tunnel
         import web
-        now = datetime.now()
-        queue = s["taskq"].get(M.hub())
-        snapshot = taskq.store_status(queue, s["now"].timestamp()) if queue is not None else None
-        data = summary.read_local(now, snapshot=snapshot, hub_jobs=s["jobs"].get(M.hub()))
+        now = s["now"]
+        data = summary.read_local(now, queue=s["taskq"][M.hub()], hub_jobs=s["jobs"].get(M.hub()))
         built = summary.build(data, now)
         repo = None if cfg.standalone() else os.path.realpath(cfg.project_dir())
         web.publish(tunnel.srv_dir(), repo, hubapi.summary(now, data, built), hubapi.tasks(now, data, built["tasks"]))
@@ -748,18 +752,27 @@ def housekeep(db):
     return out
 
 
-def progress(a, db, can_write):
-    """The progress pass (observation only, while tasks run): progress and ETA rows, last GPU usage log entries, executors that
-    run tasks read again (relay.observe). Acts on nothing, pushes nothing."""
+def current_view(snapshot, **observations):
+    """Read claims and jobs together after edits. Only reuse Store facts for the same task generation."""
+    hub = M.hub()
+    queue = taskq.local_status((), snapshot=snapshot)
+    queue["store_at"] = snapshot.get("at")
+    return dict(observations, now=datetime.now(), taskq={hub: queue}, jobs={hub: JB.jobs(cfg.state(proto.JOBS))})
+
+
+def progress(a, db):
+    """Only refresh active assignments. Scheduling owns Store collection and machine probes."""
     import relay
-    s = gather(observe=True, gpu=False, worker_jobs=False)
-    read = relay.observe(s)
-    if can_write:
-        progress_snapshot(s, db)
-        with PR.D.tx(db):
-            PR.D.set_meta(db, "gpulog", s.get("gpulog") or {})
-        web_snapshot(s)
+    saved = PR.D.get_meta(db, "store_status")
+    if not saved:
+        return 0  # scheduling has not collected a readable Store yet
+    s = current_view(saved)
+    read = relay.observe(s, names=a.sites)
+    progress_snapshot(s, db, active_only=True)
+    web_snapshot(s)
     print(f"read {', '.join(read) or 'no executor'}")
+    for name, error in s.get("status_errors", {}).items():
+        print(f"{name}: {error}", file=sys.stderr)
     return 0
 
 
@@ -790,6 +803,8 @@ def one_pass(a):
               file=sys.stderr)
         return proto.EXIT["refused"]
     can_write = not a.dry_run and db is not None and PR.D.writable(db)
+    if a.progress:
+        return progress(a, db) if can_write else 1
     if can_write:
         C.changed("load_error", None)
         try:
@@ -803,8 +818,6 @@ def one_pass(a):
     if a.housekeep:
         print("\n".join(housekeep(db)) or "nothing to do")
         return 0
-    if a.progress:
-        return progress(a, db, can_write)
     lap("open")
     front_err = web_front() if not a.dry_run else None
     stuck = {}
@@ -883,24 +896,30 @@ def one_pass(a):
     update(P, s["now"], db, dry=a.dry_run, unseen=unseen(s), can_write=can_write, notify_clock=datetime.now)
     lap("push")
     if can_write:
+        import taskstate
+        view = None
         try:
-            progress_snapshot(s, db)
+            queue = (s.get("taskq") or {}).get(M.hub())
+            saved = None
+            if taskstate.queue_readable(queue):
+                saved = taskq.store_status(queue, s["now"].timestamp())
+                view = current_view(saved, **s)
+                progress_snapshot(view, db)
         except Exception as e:  # noqa: BLE001
             print(f"progress snapshot not recorded: {type(e).__name__}: {e}", file=sys.stderr)
         try:
-            queue = (s.get("taskq") or {}).get(M.hub())
-            saved = taskq.store_status(queue, s["now"].timestamp()) if queue is not None and not cfg.data_dir() else None
             with PR.D.tx(db):
                 if saved is not None:
                     PR.D.set_meta(db, "store_status", saved)
                 PR.D.set_meta(db, "pass_took", round(time.time() - t0))
                 PR.D.set_meta(db, "pass_steps", steps)
-                if (current_running := running(s)) is not None:
+                if view and (current_running := running(view)) is not None:
                     PR.D.set_meta(db, "pass_running", current_running)
             C.changed("crash_error", None)
         except Exception as e:  # noqa: BLE001  locked by a reader right now: next pass
             print(f"pass time not recorded: {e}", file=sys.stderr)
-        web_snapshot(s)
+        if view:
+            web_snapshot(view)
     if not a.dry_run:
         mark_live()
     if a.dry_run:

@@ -240,7 +240,6 @@ def task(now, key, d=None):
                                      execution=dict(task_detail.execution(current, node, d, now), changes=changes)))
 
 
-XFER_LOG = 2 * 10 ** 6  # bytes read from the end of a transfer job's log
 LOG_PREVIEW = 16 * 1024  # bound the response even for a single very long line
 
 
@@ -303,7 +302,7 @@ def displayed_jobs(d):
 
 def recent_log(data):
     lines = data[-LOG_PREVIEW:].decode("utf-8", "replace").splitlines()
-    return "\n".join([P.log_line(ln) for ln in lines if not ln.startswith(P.XFER_CLOCK)][-50:])
+    return "\n".join([P.log_line(ln) for ln in lines if not ln.startswith("@@taskq-transfer-clock ")][-50:])
 
 
 def transfer_log(now, job, d=None, *, record=None):
@@ -323,47 +322,12 @@ def transfer_log(now, job, d=None, *, record=None):
     return cut(P.API_TRANSFER_LOG, dict(version=P.API_VERSION, now=epoch(now), id=jid, record=ref, log=recent_log(data)))
 
 
-def moving(text):
-    """A transfer job's log (proto.XFER_* lines after the time) -> the API_TRANSFER fields read from it."""
-    import hashlib
-    start, moved = (re.compile(r) for r in P.XFER_READ)
-    clock = re.compile(re.escape(P.XFER_CLOCK) + r"(\d{1,11}(?:\.\d{1,6})?) ([0-9a-f]{20})")
-    out = dict(moved=None, total=None, speed=None, average=None, last=None, sent=0, batches=0, clocked=False)
-    batch, seen, round_base, round_at, stamp = None, [], 0, None, None
-    for ln in text.splitlines():
-        if tag := clock.fullmatch(ln):
-            stamp = float(tag[1]), tag[2]
-            continue
-        clocked = stamp is not None and hashlib.sha256(ln.encode("utf-8","replace")).hexdigest()[:20] == stamp[1]
-        t, body = (stamp[0] if clocked else epoch(ln[:19])), ln[20:]
-        stamp = None
-        if t is None:
-            continue
-        if m := start.match(body):
-            batch, seen, round_base, round_at = (t, int(float(m["gb"]) * 1e9), clocked), [], 0, None
-        elif m := re.fullmatch(r"transfer round \d+ from (\d+) bytes", body):
-            round_base, round_at, seen = int(m[1]), (t,clocked), []
-        elif m := moved.match(body):
-            seen.append((t, int(float(m["moved"]) * 1e9), int(float(m["total"]) * 1e9), clocked))
-        elif body.startswith(P.XFER_DONE):
-            exact = re.search(r" \(bytes sent: (\d+)\)$", body)
-            out["sent"] += int(exact[1]) if exact else batch[1] if batch else seen[-1][2] if seen else 0
-            out["batches"] += 1
-            batch, seen, round_base, round_at = None, [], 0, None
-    if seen:
-        t, b, total, precise = seen[-1]
-        began = round_at if round_at is not None else (batch[0],batch[2]) if batch else None
-        previous = seen[-2] if len(seen) > 1 else None
-        out.update(moved=b, total=total, last=epoch(t), clocked=precise,
-                   average=int(b / (t - began[0])) if began and precise == began[1] and t > began[0] else None,
-                   speed=(int((b - previous[1]) / (t - previous[0]))
-                          if previous and precise == previous[3] and t > previous[0] and b >= previous[1] else None))
-        out["sent"] += round_base + b
-    elif batch:
-        out.update(moved=0, total=batch[1])
-        out["sent"] += round_base
-    out["batch_started"] = epoch(batch[0]) if batch and batch[2] else None
-    return out
+def transfer_sample(d, job):
+    import jobs
+    sample = jobs.read_json(jobs.path(d, job["id"], "xfer"))
+    if not isinstance(sample, dict) or sample.get("started") != job["started"] or sample.get("phase") not in P.XFER_PHASES:
+        return {}
+    return sample
 
 
 def transfers(now, d=None):
@@ -388,24 +352,20 @@ def transfers(now, d=None):
         if j["state"] != "running":
             history.append(cut(P.API_TRANSFER_HISTORY, dict(job, state=j["state"], ended=epoch(j["ended"]), rc=j["rc"])))
             continue
-        data = read_log(d, j["id"], XFER_LOG, starting=True)
-        text = data.decode("utf-8", "replace")
-        last = text.rstrip().splitlines()[-1] if text.strip() else ""
-        waiting = None
-        channel = j.get("to")
-        receiving = job["step"] == "relay_fetch"
-        if m := re.search(r"another tunnel transfer to (\S+) is running", last):
-            channel, waiting = m[1], "transfer"
-        elif "another transfer to " in last and "waiting for it" in last:
-            waiting = "staging"
-        elif "backup waiting for task transfers" in last:
-            waiting = "foreground"
-        elif m := re.search(r"tunnel transfer of .*? GB (to|from) ([^: ]+):", text[text.rfind("tunnel transfer of "):]):
-            receiving, channel = m[1] == "from", m[2]
+        data = read_log(d, j["id"], LOG_PREVIEW, starting=True)
+        sample = transfer_sample(d, j)
+        channel = sample.get("channel") or job["to"]
+        receiving = sample.get("receiving")
+        if receiving is None:
+            receiving = job["step"] == "relay_fetch"
         source, destination = (channel, host) if receiving else (host, channel)
         key = j.get("key") if job["step"] in P.TASK_TRANSFER_STEPS else None
-        rows.append(cut(P.API_TRANSFER, dict(job, **moving(text), waiting=waiting, channel=channel, log=recent_log(data),
-                                             key=key, source=source, destination=destination)))
+        fields = {k: sample.get(k) for k in P.XFER_FIELDS if k not in ("traffic", "receiving", "channel")}
+        for k in ("last", "batch_started"):
+            fields[k] = epoch(fields[k])
+        rows.append(cut(P.API_TRANSFER, dict(job, **fields, sent=sample.get("sent"), batches=sample.get("batches", 0),
+                                             clocked=bool(sample), channel=channel, log=recent_log(data), key=key,
+                                             source=source, destination=destination)))
     history.sort(key=lambda j: (j["ended"] or j["started"] or 0, j["id"]), reverse=True)
     return cut(P.API_TRANSFERS, dict(head(now), transfers=rows, backups=list(backups.values()), history=history))
 

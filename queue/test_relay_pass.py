@@ -67,9 +67,9 @@ with (patch.object(R.M, "executors", return_value=sites),
         assert not put.called and R.HS.placement() == stored
     fixture.passed("dry scheduling explains unsent tasks from the same decisions without publishing")
 
-    load.reset_mock()
-    assert R.observe(snapshot) == [R.M.label(n) for n in sites] and load.call_count == 1
-    fixture.passed("progress observations share one Hub read")
+    with patch.object(R.HS, "progress_ids", wraps=R.HS.progress_ids) as ids, patch.object(R.RM, "op") as op:
+        assert R.observe(snapshot) == [] and ids.call_count == 1 and not op.called
+    fixture.passed("a single Hub read excludes placements without verified executor submission timestamps")
 
     n = sites[0]
     c = dict(rs=reports[n], observed=1, wse=[])
