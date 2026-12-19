@@ -264,7 +264,7 @@ import re  # noqa: E402
 import sqlite3  # noqa: E402
 import repath  # noqa: E402
 LEFT = dict(log="the event log keeps old keys", problem="rebuilt by each pass",
-            linkset="relative paths only", switch="machine names only")
+            switch="machine names only")
 mem = sqlite3.connect(":memory:", isolation_level=None)
 mem.executescript(D.SCHEMA)
 seen = []

@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Read-only JSON commands: tests and scripts read config-derived values without importing core modules.
-One JSON line with version; fields are proto MSHOW_*, RELAY_* (add-only); --json is optional.
+One JSON line with version; fields are proto MSHOW_* (add-only); --json is optional.
 Errors: bad spec or plugin check exit 1 on stderr, bad args 2, not in a table 4 (proto.EXIT["gone"]).
 """
 import argparse
 import json
-import math
 import os
 import sys
 from contextlib import redirect_stdout
@@ -77,56 +76,7 @@ def machines_show(argv):
                 specs={s: spec_json(s) for s in specs})
 
 
-def nonfinite(_):
-    raise ValueError("non-finite numbers are not valid spec values")
-
-
-def finite_float(text):
-    x = float(text)
-    return x if math.isfinite(x) else nonfinite(text)
-
-def _spec_arg(text):
-    import spec as S
-    raw = json.loads(sys.stdin.read() if text == "-" else text, parse_constant=nonfinite, parse_float=finite_float)
-    if not isinstance(raw, dict) or "key" not in raw:
-        raise ValueError("expected a resolved spec (the output of taskq show KEY --spec --json)")
-    s = S.from_sent(raw)
-    if not isinstance(s.get("params"), dict):
-        raise ValueError("params must be an object")
-    for name in ("pick", "verify", "inputs_cmd"):
-        if s.get(name) is not None and not isinstance(s[name], str):
-            raise ValueError(f"{name} must be a string")
-    return s
-
-
-def spec_relay(argv, which):
-    ap = argparse.ArgumentParser(prog=f"taskq spec {which}",
-                                 description=("what sending this task needs (read-only)" if which == "export" else "check fetched results, place them in --dst") + " (one JSON line)")
-    ap.add_argument("--spec", required=True, help="resolved spec (JSON; - = stdin)")
-    ap.add_argument("--root", required=True, help="hub data dir")
-    if which == "import":
-        ap.add_argument("--src", required=True, help="fetched files (real relative paths)")
-        ap.add_argument("--dst", required=True, help="checked files go here")
-    ap.add_argument("--json", action="store_true", help="one JSON line (this is the default)")
-    a = ap.parse_args(argv)
-    import names as N
-    import spec as S
-    try:
-        sp = _spec_arg(a.spec)
-    except (ValueError, RecursionError) as e:  # includes JSONDecodeError
-        ap.error(f"--spec: {e}")
-    try:
-        if which == "export":
-            ex = N.export(sp, a.root)
-            return dict(version=proto.VERSION, params=ex["params"], files=[list(f) for f in ex["files"]],
-                        texts=ex["texts"], views=ex["views"], outs=ex["outs"], cleanup=ex["cleanup"], logs=S.outputs(sp)["logs"])
-        return dict(version=proto.VERSION, written=N.import_(sp, a.src, a.dst, a.root))
-    except (N.RelayError, S.SpecError, ValueError, KeyError) as e:
-        return _fail(f"{type(e).__name__}: {e}")
-
-
-CMDS = {"machines-show": machines_show,
-        "spec-export": lambda argv: spec_relay(argv, "export"), "spec-import": lambda argv: spec_relay(argv, "import")}
+CMDS = {"machines-show": machines_show}
 
 
 def main(argv):

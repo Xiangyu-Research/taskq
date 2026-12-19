@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for cli_json.py's read-only JSON commands: taskq machines show, taskq exp steps, taskq spec export / import through bin/taskq
-with a fixed config (testdata/). Fields = proto MSHOW_*, EXP_STEP*, RELAY_*; values match those computed in-process.
-
-    python3 queue/test_cli_json.py
-"""
+"""CLI machine field and retired command tests."""
 import json
 import os
 import shutil
@@ -27,11 +23,10 @@ fixture.use()
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import cfg  # noqa: E402
-import names as N  # noqa: E402
+import spec as S  # noqa: E402
 import proto  # noqa: E402
 import remote as R  # noqa: E402
 import resident as RS  # noqa: E402
-import spec as S  # noqa: E402
 
 M = cfg.mtab()
 ENV = dict({k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}, HOME=HOME, TASKQ_DATA=DATA,
@@ -105,102 +100,8 @@ try:
            and obj["specs"]["hash-unavailable"]["hash"] is None and "calculate hash" in obj["specs"]["hash-unavailable"]["error"]
            and sum(c.args == ("hash-unavailable",) for c in hashes.call_args_list) == 1, (err, out[:300]))
 
-    # ---------------- taskq spec export / import ----------------
-    DS, DI = "D777_fake", "PlanM_full"
-    CASES = ["s101", "s101_b", "s102", "x-00582-000-syn"]
-    ROOT = os.path.join(T, "root")
-    PRE = os.path.join(ROOT, "prepared", DS)
-
-    def wj(p, obj):
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w") as f:
-            json.dump(obj, f)
-
-    def wb(p, data):
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "wb") as f:
-            f.write(data)
-
-    wj(os.path.join(PRE, "dataset.json"), dict(file_ending=".dat", name=DS))
-    wj(os.path.join(PRE, "PlanM.json"), dict(configurations={"full": dict(data_identifier=DI)}))
-    wj(os.path.join(PRE, "splits_final.json"), [dict(train=CASES[2:], val=CASES[:2]), dict(train=CASES[:2], val=CASES[2:])])
-    wj(os.path.join(PRE, "fingerprint.json"), {})
-    for c in CASES:
-        wb(os.path.join(PRE, "gt", c + ".dat"), b"gt")
-        for suf in (".bin", "_lab.bin", ".meta"):
-            wb(os.path.join(PRE, DI, c + suf), b"x")
-    from testdata.sample import transfer
-    sp = transfer(dict(key="test/0", cmd="true", out="model/out", env="base", inputs=["prepared/"+DS],
-                       done=["final.ckpt", "check/"+CASES[1]+".dat"]))
-    spj = json.dumps(sp)
-    ex = js("spec", "export", "--spec", "-", "--root", ROOT, "--json", stdin=spj)
-    want = N.export(sp, ROOT)
-    ok("spec export: one line, top-level fields = proto.RELAY_EXPORT_TOP, matches names.export, logs = part log prefix",
-       tuple(ex) == proto.RELAY_EXPORT_TOP and ex["version"] == proto.VERSION
-       and ex["files"] == [list(f) for f in want["files"]] and ex["views"] == want["views"] and ex["outs"] == want["outs"]
-       and ex["cleanup"] == want["cleanup"] and ex["params"] == want["params"] and ex["logs"] == S.outputs(sp)["logs"])
-    ok("spec export --spec takes JSON directly", js("spec", "export", "--spec", spj, "--root", ROOT) == ex)
-    standard = N.export(sp, ROOT)
-    def noisy_export(sp, path):
-        print("fixture export diagnostic")
-        return standard
-    def noisy_failure(sp, path):
-        print("fixture export diagnostic")
-        raise N.RelayError("fixture verification failed")
-    for callback, rc_wanted in ((noisy_export, 0), (noisy_failure, 1)):
-        with patch.object(N, "export", callback):
-            rc, out, err = fixture.capture(CJ.main, ["spec-export", "--spec", spj, "--root", ROOT])
-        ok("export callback diagnostics never contaminate success or error stdout",
-           rc == rc_wanted and "fixture export diagnostic" in err and "fixture export diagnostic" not in out
-           and (out.count("\n") == 1 and json.loads(out) == ex if not rc else out == ""))
-    corrupt = spj[:-1] + ', "fixture": {"nested": VALUE}}'
-    for bad in ("NaN", "Infinity", "-Infinity", "1e999999"):
-        r = taskq("spec", "import", "--spec", corrupt.replace("VALUE", bad), "--root", ROOT,
-                  "--src", ROOT, "--dst", os.path.join(T, "invalid-json-destination"))
-        ok("a nested non-finite input is rejected before import writes anything",
-           r.returncode == 2 and not r.stdout and "non-finite" in r.stderr and "Traceback" not in r.stderr
-           and not os.path.exists(os.path.join(T, "invalid-json-destination")), (r.returncode, r.stderr))
-    with patch.dict(CJ.CMDS, {"fixture-nonfinite": lambda _: dict(version=proto.VERSION, nested={"bad": float("nan")})}):
-        rc, out, err = fixture.capture(CJ.main, ["fixture-nonfinite"])
-        ok("non-finite output returns a concise error before stdout is written",
-           rc == 1 and out == "" and "standard JSON" in err and "Traceback" not in err)
-
-
-    src = os.path.join(T, "src")
-    out = os.path.join(src, sp["out"])
-    for c in CASES[:2]:
-        wb(os.path.join(out, "check", c + ".dat"), b"p")
-    wj(os.path.join(out, "check", "summary.json"), dict(metric_per_case=[{}, {}]))
-    wb(os.path.join(out, "final.ckpt"), b"ck")
-    wb(os.path.join(src, ex["logs"] + "1_part1.log"), b"log")
-    im = js("spec", "import", "--spec", "-", "--src", src, "--dst", os.path.join(T, "dst"), "--root", ROOT, stdin=spj)
-    w2 = N.import_(sp, src, os.path.join(T, "dst2"), ROOT)
-    ok("spec import: top-level fields = proto.RELAY_IMPORT_TOP, writes match the plugin import and all land in --dst",
-       tuple(im) == proto.RELAY_IMPORT_TOP and im["written"] == w2 and ex["logs"] + "1_part1.log" in im["written"]
-       and all(os.path.isfile(os.path.join(T, "dst", w)) for w in im["written"]))
-    os.remove(os.path.join(out, "check", CASES[1] + ".dat"))
-    r = taskq("spec", "import", "--spec", "-", "--src", src, "--dst", os.path.join(T, "dst3"), "--root", ROOT, stdin=spj)
-    ok("spec import check fails -> 1, reason on stderr, --dst untouched", r.returncode == 1 and "RelayError" in r.stderr and not r.stdout
-       and not os.path.exists(os.path.join(T, "dst3")))
-    shutil.rmtree(PRE)
-    r = taskq("spec", "export", "--spec", "-", "--root", ROOT, stdin=spj)
-    ok("spec export plugin error -> 1", r.returncode == 1 and "RelayError" in r.stderr and not r.stdout)
-    r = taskq("spec", "export", "--spec", '{"x": 1}', "--root", ROOT)
-    ok("spec export with a spec that is not resolved -> 2", r.returncode == 2 and "resolve" in r.stderr)
-    r = taskq("spec", "export", "--spec", "/no/such.json", "--root", ROOT)
-    ok("spec export --spec that is not JSON -> 2, one-line reason, no traceback", r.returncode == 2 and "--spec" in r.stderr and "Traceback" not in r.stderr)
-    dest = os.path.join(T, "untouched")
-    mistakes = [{k: v for k, v in sp.items() if k != "done"}, dict(sp, done=[]),
-                dict(sp, params=[]), dict(sp, cmd=[])]
-    for i, bad in enumerate(mistakes):
-        for arg in ("-", json.dumps(bad)):
-            r = taskq("spec", "import", "--spec", arg, "--src", src, "--dst", dest, "--root", ROOT,
-                      stdin=json.dumps(bad) if arg == "-" else None)
-            ok("spec import rejects an incomplete or invalid spec before touching the destination",
-               r.returncode == 2 and not r.stdout and "--spec" in r.stderr and "Traceback" not in r.stderr and not os.path.exists(dest),
-               (i, r.stdout, r.stderr))
-    r = taskq("spec", "import", "--spec", "-", "--root", ROOT, stdin=spj)
-    ok("spec import without --src and --dst -> 2", r.returncode == 2)
+    for retired in ("import", "export"):
+        ok("spec " + retired + " is retired", taskq("spec", retired).returncode != 0)
     ok("machines show --help exits 0", taskq("machines", "show", "--help").returncode == 0)
 finally:
     shutil.rmtree(T, ignore_errors=True)

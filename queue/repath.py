@@ -23,7 +23,7 @@ PENDING = P.REPATH_PENDING
 
 
 class Mover:
-    """OLD -> NEW for the forms the hub keeps: an absolute path, an executor-side path (proto.ABS/<path>) and a workspace step's key."""
+    """OLD -> NEW for the forms the hub keeps: an absolute path and a workspace step's key."""
 
     def __init__(self, old, new):
         self.old, self.new = old, new
@@ -65,7 +65,7 @@ def rewrite_definition(value, paths, identities):
     if not isinstance(value, dict):
         return value, 0
     out, changed = dict(value), 0
-    for name in ("ws", "out", "inputs", "extra", "also", "repo", "state"):
+    for name in ("ws", "out", "repo", "state"):
         if name in value:
             out[name], count = walk(value[name], paths)
             changed += count
@@ -78,10 +78,9 @@ def rewrite_definition(value, paths, identities):
             changed += int(src is not None)
             mounts.append(dict(m, source=src or m["source"]))
         out["mounted"] = dict(value["mounted"], mounts=mounts)
-    for name in ("params", "fetch"):
-        if name in value:
-            out[name], count = rewrite_definition(value[name], paths, identities)
-            changed += count
+    if "params" in value:
+        out["params"], count = rewrite_definition(value["params"], paths, identities)
+        changed += count
     return out, changed
 
 
@@ -119,7 +118,6 @@ class OutputPaths:
 
     def record(self, key, old, spec, params=None):
         """A queued or frozen spec. Each step has a private copy derived from its key."""
-        import schema
         root = old.get("ws") or (old.get("params") or {}).get("ws")
         target = self.mv.path(root)
         if target:
@@ -139,8 +137,7 @@ class OutputPaths:
                     item["out"] = out
         current = spec or params or {}
         if current.get("out"):
-            for path in schema.output_dirs(current):
-                self.add(root or key, path)
+            self.add(root or key, current["out"])
 
     def check(self):
         # For each registered output, visit only its ancestors. Existing unrelated
@@ -175,11 +172,7 @@ def plan(db, mv, jobs_dir):
             else:
                 identities[key] = moved
 
-    def paths(value):
-        if value.startswith(P.ABS + "/"):
-            if dest := mv.path(value[len(P.ABS):]):
-                return f"{P.ABS}/{dest.lstrip('/')}"
-        return mv.path(value)
+    paths = mv.path
 
     for key, params, spec, recipe, exp in task_rows:
         k2 = identities.get(key) if recipe == P.WS_RECIPE else None

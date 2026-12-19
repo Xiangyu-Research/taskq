@@ -72,7 +72,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `example/` | `test_example.py` |
 | `queue/taskq.py`, `queue/qstore.py` | `test_taskq.py`, `test_hubq.py`, `test_races.py`, `test_worker.sh`, `test_hubapi.py`, `test_ws.py` |
 | `queue/consume.py`, `queue/consumers/`, `queue/worker_start.sh` | `test_consume.sh`, `test_consume_oom.py`, `test_worker.sh`, `test_worker_code.sh`, `test_worker_stall.sh`, `test_worker_stop.sh` |
-| `queue/run_task.sh`, `queue/inputs.py` | `test_run_task.sh`, `test_terminal_logs.sh`, `test_inputs.py` |
+| `queue/run_task.sh` | `test_run_task.sh`, `test_terminal_logs.sh`, `test_pipeline.py` |
 | `queue/gpu_pad.py`, `queue/gpu_pad_start.sh` | `test_gpu_pad.py`, `test_pad_room.py`, `test_gpu_pad_launcher.sh`; with a GPU also `test_gpu_pad_integration.sh` (`--gpu`) |
 | `queue/spec.py` | `test_spec.py` |
 | `queue/advance.py` | `test_example.py`, `test_advance.py` |

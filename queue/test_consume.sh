@@ -106,23 +106,22 @@ TASK_JOBTAG=x TASK_KEY=t/r CUDA_VISIBLE_DEVICES=1 PATH=$T/bini:$PATH \
 check "run_task.sh does not check the GPU itself (the worker did before claiming)" '[[ $rc == 0 ]] && ! grep -q "GPU 1 busy" $T/rt.out && grep -q "^end .* t/r" $T/train.log'
 fi
 
-# slurm. Slurm job: the job id is the name, 1 slot when its jobs entry sets none, an unknown time limit checked again later, the local staging dir handed to run_task.sh and removed at the end
+# slurm. Slurm job: the job id is the name, 1 slot when its jobs entry sets none, an unknown time limit checked again later
 if want slurm; then
 reset
 PYTHONPATH="$HERE/testdata" python3 - "$TASKQ_DIR/tasks.jsonl" "$T" << 'EOT'
 import json, sys
 p, t = sys.argv[1:]
-cmd = f'echo "$TASKQ_STAGE_ROOT" > {t}/stage; mkdir -p "$TASKQ_DATA/runs/t/s"; touch "$TASKQ_DATA/runs/t/s/DONE"'
+cmd = f'mkdir -p "$TASKQ_DATA/runs/t/s"; touch "$TASKQ_DATA/runs/t/s/DONE"'
 open(p, "w").write(json.dumps(__import__("sample").row(dict(key="t/s", cmd=cmd, env="base", out="runs/t/s", done=["DONE"], device="gpu"))) + "\n")
 EOT
 eval "$(python3 "$HERE/proto.py" sh)"
-mkdir -p "$TMPDIR/${TQ_STAGE_DIR_PREFIX}900300" "$T/bins"; printf '#!/bin/bash\nexit 1\n' > "$T/bins/squeue"; chmod +x "$T/bins/squeue"
+mkdir -p "$T/bins"; printf '#!/bin/bash\nexit 1\n' > "$T/bins/squeue"; chmod +x "$T/bins/squeue"
 (TASKQ_CONFIG=$FIXTURE_CFG TASKQ_MACHINE=site-slurm SLURM_JOB_ID=900300 SLURM_MEM_PER_NODE=65536 TASKQ_GPU_PAD_BASE=$T/nopad PATH=$T/bins:$PATH \
   exec bash "$HERE/worker_start.sh") > "$T/wslurm.out" 2>&1
 rc=$?
 n=$(python3 -c "import os; print(len(os.sched_getaffinity(0)))")
 check "Slurm: job id as the name, 1 slot when the jobs entry sets no slots (whatever the CPUs and memory), unknown time limit" '[[ $rc == 0 ]] && grep -q "job 900300 @ .*at most 1 at once, CPU $n, memory 65536M.*time limit not known yet, checking later" $T/wslurm.out && grep -q "done t/s" $T/wslurm.out'
-check "Slurm: local staging dir (TASKQ_STAGE_ROOT) handed to run_task.sh, removed at the end" '[[ $(cat $T/stage) == "$TMPDIR/${TQ_STAGE_DIR_PREFIX}900300" && ! -e $TMPDIR/${TQ_STAGE_DIR_PREFIX}900300 ]]'
 # a job on a machine whose jobs entry says slots=2: the worker reads it from the machine table; a TASKQ_SLOTS in the
 # environment (a login shell's, carried by --export=ALL) changes nothing
 (TASKQ_SLOTS=1 TASKQ_CONFIG=$(slots_cfg 2) TASKQ_MACHINE=site-slurm SLURM_JOB_ID=900302 SLURM_MEM_PER_NODE=65536 TASKQ_GPU_PAD_BASE=$T/nopad \

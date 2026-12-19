@@ -2,7 +2,7 @@
 
     sites      what relay last read from each executor (relay.write_status, one row per executor); taskq status, taskq
                status --all --json, bundle pruning and refill read it
-    relay      relay's placement records per executor and task, input file lists and the rest of relay's bookkeeping
+    relay      relay's placement records per executor and task, shared cache roots and the rest of relay's bookkeeping
                (relay_store.update_state; relay and relay_transfer change it through there)
 
 and poke, the hub loop's one input outside the database (a wake file for taskq hub run).
@@ -14,13 +14,11 @@ from contextlib import closing, contextmanager, nullcontext
 import json
 import os
 import sys
-import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import db as D  # noqa: E402
 
-_TX = threading.local()  # the connection of the update_relay running in this thread (put_files writes through it)
 
 
 # ---------------- the hub loop ----------------
@@ -45,11 +43,7 @@ def _dump(v):
 
 @contextmanager
 def _db(write=False):
-    """One connection per operation. A callback's file lists belong to its placement transaction."""
-    db = getattr(_TX, "db", None)
-    if db is not None:
-        yield db
-        return
+    """One connection per operation."""
     db = D.connect_write() if write else D.connect(ro=True)
     if db is None:
         if write:
@@ -62,11 +56,7 @@ def _db(write=False):
             yield db
             return
         with D.tx(db):
-            _TX.db = db
-            try:
-                yield db
-            finally:
-                _TX.db = None
+            yield db
 
 
 # ---------------- sites ----------------
@@ -183,7 +173,7 @@ def relay(*fields):
 
 def update_relay(fn, *fields, connection=None):
     """fn(state) edits relay() in place, in one transaction (other writers wait); only rows that changed are written -> what fn
-    returned. File lists no record names stay until sweep_files (the daily upkeep pass)."""
+    returned."""
     # A lease check can already hold the Hub's SQLite writer. Do not open a second writer.
     if connection is not None and not connection.in_transaction:
         raise RuntimeError("relay update requires an active queue transaction")
@@ -205,25 +195,3 @@ def update_relay(fn, *fields, connection=None):
             db.executemany(f"INSERT INTO {table}({fields},body) VALUES({bind}) ON CONFLICT({fields}) DO UPDATE SET body=excluded.body",
                            ((*args(row), value) for row, value in changed.items() if row[0] == table))
         return out
-
-
-def sweep_files():
-    """Remove the file lists no record names (the daily upkeep pass; it runs only once the state is in this code's format, so
-    records written by older code are never read with this code's field names) -> how many were removed."""
-    with _db(write=True) as db:
-        return db.execute("""DELETE FROM linkset WHERE id NOT IN (
-            SELECT json_extract(body, '$.files') AS file_id FROM placed WHERE file_id IS NOT NULL
-        )""").rowcount
-
-
-def put_files(i, rels):
-    """Store input file list i in the transaction of the record naming it."""
-    with _db(write=True) as db:
-        db.execute("INSERT OR IGNORE INTO linkset(id, links) VALUES(?, ?)", (i, _dump(rels)))
-
-
-def files(i):
-    """Input file list i -> [relative path]; unknown -> []."""
-    with _db() as db:
-        r = db.execute("SELECT links FROM linkset WHERE id=?", (i,)).fetchone() if db else None
-        return json.loads(r[0]) if r else []

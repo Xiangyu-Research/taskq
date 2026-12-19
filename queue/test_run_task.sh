@@ -73,7 +73,7 @@ $R --stdin extra < "$T/st.json" > /dev/null 2>&1; rc=$?
 check "--stdin with more arguments: usage, exit 2" "(( rc == 2 ))"
 # unreadable disk (spec.py done exits 5): the copy's spec.py exits 5 from done while the FAKE_DONE5 file exists
 mkdir -p "$T/core"; cp -r "$HERE" "$T/core/queue"; cp -r "$HERE/../sites" "$T/core/sites"
-sed -i '1a import os, sys\nif __name__ == "__main__" and sys.argv[1:2] == ["done"] and os.path.exists(os.environ.get("FAKE_DONE5", "/nonexistent")): sys.exit(5)' "$T/core/queue/spec.py"
+sed -i '1a import os, sys\nif __name__ == "__main__" and sys.argv[1] in ("done", "failed") and os.path.exists(os.environ.get("FAKE_DONE5", "/nonexistent")): sys.exit(5)' "$T/core/queue/spec.py"
 R5="env FAKE_DONE5=$T/unreadable python3 $T/core/queue/testdata/sample.py"
 touch "$T/unreadable"
 $R5 run key=toy/u1 'cmd=touch $TASKQ_DATA/toy/u1/ran' env=base out=toy/u1 'done=["DONE"]' > /dev/null 2>&1; rc=$?

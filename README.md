@@ -221,8 +221,6 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq worker missing` | missing inputs, release |
 | `taskq spec shell` | shell statements for run_task.sh (expanded for this machine) |
 | `taskq spec collect` | training state on this machine (for cross-version reads): one @@JSON line |
-| `taskq spec export` | what sending a task needs: files to transfer, views, dirs to fetch (JSON) |
-| `taskq spec import` | check fetched results (done markers), place them in --dst (JSON) |
 | `taskq internal stage` | transfer data and add to the executor queue |
 | `taskq internal fetch` | fetch finished tasks (into the store) |
 | `taskq internal backup` | copy `backup_paths` now (each `machine:/path` maps to `<backup>/machine/path`). Use `--full` to recheck all destination metadata |

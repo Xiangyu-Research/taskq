@@ -61,7 +61,7 @@ def test_scan(tmp):
     with raises(OSError, "loop"):
         mounted.readonly(ds)
     os.remove(os.path.join(ds, "d", "up"))
-    assert [(r, p) for r, p, _ in mounted.readonly(ds)[1]] == [("d/again.txt", os.path.join(ds, "x.txt")), ("d/y.txt", os.path.join(ds, "d/y.txt")), ("x.txt", os.path.join(ds, "x.txt"))]
+    assert [(r, p) for r, _, _, p, _ in mounted.readonly(ds)[1]] == [("d/again.txt", os.path.join(ds, "x.txt")), ("d/y.txt", os.path.join(ds, "d/y.txt")), ("x.txt", os.path.join(ds, "x.txt"))]
     os.symlink("gone.txt", os.path.join(ds, "dangle"))
     with raises(FileNotFoundError, "No such file"):
         mounted.readonly(ds)

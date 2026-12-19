@@ -33,14 +33,15 @@ def via_link(ws, rel):
     return next(("/".join(parts[:i]) for i in range(1, len(parts) + 1) if os.path.islink(os.path.join(ws, *parts[:i]))), None)
 
 
-def scan(ws, links=None, *, exclude=()):
+def scan(ws, links=None, *, exclude=(), directories=None):
     """Files under the workspace dir ws except its top-level proto.WS_DIR -> {rel: [size, mtime ns]}; its symlinks (to files or dirs)
     go into the dict links as {rel: real target} (link_target: one that cannot be sent -> Unsent); ws not a dir -> Unsent."""
     if not os.path.isdir(ws) or os.path.islink(ws):
         raise Unsent(f"no workspace dir {ws}")
     files, links = {}, {} if links is None else links
 
-    for p, x in C.walk_files(ws, skip=(P.WS_DIR,), exclude=exclude):
+    found = []
+    for p, x in C.walk_files(ws, skip=(P.WS_DIR,), exclude=exclude, dirs=found):
         rel = os.path.relpath(p, ws)
         if re.search(r"[\s\x00-\x1f\x7f*?\[]", rel):
             raise Unsent(f"{rel!r}: no whitespace, control characters, *, ? or [ in the names inside a workspace")
@@ -52,22 +53,26 @@ def scan(ws, links=None, *, exclude=()):
             raise Unsent(f"cannot read {rel}")
         else:
             files[rel] = [x.st_size, x.st_mtime_ns]
+    dirs = {os.path.relpath(d, ws) for d in found}
+    if directories is not None:
+        directories.update(dirs)
     if links:
         paths = files.keys() | links.keys()
-        dirs = {d for r in paths for d in parents(r)}
         for rel, target in links.items():
             dest = os.path.relpath(target, ws)
             if dest not in paths and dest not in dirs:
-                raise Unsent(f"{rel} points to an empty dir or excluded source: {dest}")
+                raise Unsent(f"{rel} points to an excluded source: {dest}")
     return files
 
 
 def same(a, b):
-    """Transport file identity at the executor's timestamp resolution."""
-    return b is not None and a[0] == b[0] and a[1] // P.MTIME_RES == b[1] // P.MTIME_RES
+    """Allow rounding to seconds only when one side actually has a coarse timestamp."""
+    return (b is not None and a[0] == b[0] and a[2:] == b[2:] and
+            (a[1] == b[1] or (a[1] % P.MTIME_RES == 0 or b[1] % P.MTIME_RES == 0)
+             and a[1] // P.MTIME_RES == b[1] // P.MTIME_RES))
 
 
-def complete(root, marker):
+def complete(root, marker, *, include_pending=False):
     """Missing means unfinished. A wrong file type or an IO failure must block scheduling."""
     if os.path.islink(root) or via_link(root, marker):
         raise OSError(f"linked completion directory: {root}/{marker}")
@@ -77,7 +82,7 @@ def complete(root, marker):
         return False
     if not stat.S_ISREG(st.st_mode):
         raise OSError(f"invalid completion marker: {os.path.join(root, marker)}")
-    return True
+    return include_pending or not C.exists(os.path.join(root, marker) + P.TMP)
 
 
 def read_sent(ws):
@@ -101,12 +106,3 @@ def dirs_up(ws, rels):
     for r in rels:
         out.update(os.path.join(ws, d) for d in parents(r))
     return sorted(out)
-
-
-def commit_markers(root, moved, touched, markers, place):
-    """Make verified data and directory edits durable before making completion visible."""
-    C.fsync_paths(moved)
-    C.fsync_paths(dirs_up(root, touched), missing_ok=True)
-    for rel in markers:
-        place(rel)
-    C.fsync_paths(dirs_up(root, markers))

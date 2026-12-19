@@ -12,7 +12,7 @@ the root layout are in relay_remote.py, hub-side bookkeeping and remote cleanup 
     taskq jobs [<machine>] [--all]                 the hub's jobs (stage, fetch, backup, env build) or an executor's workers
     taskq jobs log <id> [<machine>]                the end of one job's output
     taskq jobs stop <id>                           stop one of the hub's jobs and every process it started
-    taskq site resend <name>                       replace staged tasks' specs in the remote queue with the hub's current ones
+    taskq site resend <name>                       resend unchanged frozen steps to their executor
 """
 import argparse
 from functools import cache
@@ -360,7 +360,7 @@ def plan(s, name, rs, st, now=None):
             return [beat, act("drop", key, gone=True), act("release", key, why="confirming prior remote removal")]
         # Keep partial output acknowledgements separate from successful publication.
         # A failed step retains its original claim; never let a retry race the pull.
-        mounted = ((k or {}).get("params") or {}).get("mounted")
+        mounted = (k or {}).get("frozen", {}).get("store", {}).get("params", {}).get("mounted")
         if mounted and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"]):
             if a.get("worker"):
                 return [beat]
@@ -584,7 +584,11 @@ def site_for(name, rs, st, mtq, ws=None, states=None, drains=None):
             mine.append(t)
     on = set(rt) | {t["key"] for t in mine if remote(t) is None}
     used = rs.get("out_by_task") or {}
-    reserved = {k: max(0, refill.out_gb(spec.get(k) or {}) - used.get(k, 0) / 1e9) for k in on}
+    def remaining(key):
+        initial = keys.get(key, {}).get("private_bytes")
+        growth = max(0, used.get(key, 0) - initial) if initial is not None else 0
+        return max(0, refill.out_gb(spec.get(key) or {}) - growth / 1e9)
+    reserved = {k: remaining(k) for k in on}
     root_gb = rs.get("free", 0) / 1e9
     rootk = (c["ssh"], rs.get("dev"))  # machines on the same disk share one deduction
     idle_by = {k: [dict(key=t["key"], nice=t["nice"], out=reserved[t["key"]])
@@ -603,13 +607,11 @@ def site_for(name, rs, st, mtq, ws=None, states=None, drains=None):
     if states is None:
         states = EV.site_states(name, rs)
     envs = M.ready_envs(name, states) | {k for k, d in (ws or {}).items() if d["state"] == proto.ENV_STATE["ok"]}
-    ready_inputs = {p for k in keys.values() if k.get("accepted") is not False
-                    for field in ("inputs", "views", "placed") for p in k.get(field) or ()}
-    staging = [spec[t["key"]] for t in mine if remote(t) is None or keys.get(t["key"], {}).get("accepted") is False]
-    pending = {p for sp in staging for p in sp.get("inputs") or ()} - ready_inputs
+    ready_inputs = {p for k in keys.values() if k.get("accepted") is not False for p in ST.inputs_of(k)}
+    staging = any(remote(t) is None or keys.get(t["key"], {}).get("accepted") is False for t in mine)
     site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, ready_inputs,
                        envs, (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on), reserved=sum(reserved.values()),
-                       drained=drained, ws=ws, pending_inputs=pending, staging=any(sp.get("plan_id") for sp in staging))
+                       drained=drained, ws=ws, staging=staging)
     return site
 
 
@@ -660,16 +662,8 @@ def assign(s, ctxs, stuck=None, placed=None):
             why[n] = drain["why"]
             continue
         sites[n] = site_for(n, c["rs"], c["st"], mtq, c.get("ws"), c.get("envs"), c.get("drains"))
-    need = {p for t in tasks for p in t["spec"].get("inputs") or [] if any(p not in x.ready for x in sites.values())}
-    if tasks:
-        need.update(p for site in sites.values() for p in site.pending_inputs)
-    try:
-        sizes = refill.data_sizes(need, lambda pats: RM.store_op("probe", dict(pats=pats, size=True)))
-    except RuntimeError as e:
-        stuck[alert_id("relay", "store")] = f"cannot measure inputs to transfer on the store ({e}); assigning nothing this pass"
-        return {}, {n: "cannot measure inputs on the store" for n in ctxs}
     import intents
-    res = refill.choose(tasks, sites, held, sizes, only=intents.only())
+    res = refill.choose(tasks, sites, held, only=intents.only())
     if placed is not None:
         placed.update(keys=res["why"] | waits, by_site=res["by_site"], waits=waits, blocked=res["blocked"])
     bad.update(res["errors"])
@@ -1466,7 +1460,7 @@ def main(argv):
     for name, text in [
         ("bundle", "push the wanted bundle and switch current (an executor, or a store/hub with a root)"),
         ("status", "remote queue, disk, code and jobs"),
-        ("resend", "replace staged tasks' specs in the remote queue with the hub's current ones"),
+        ("resend", "resend unchanged frozen steps to their executor"),
     ]:
         sub.add_parser(name, help=text).add_argument("name")
     a = ap.parse_args(argv)

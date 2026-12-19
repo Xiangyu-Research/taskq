@@ -274,7 +274,7 @@ def test_in_bundle(T, bid, path):
     ok("mtab.py in the bundle: reads the machine table as packaged, recognizes this machine by TASKQ_MACHINE; a missing field is explained with exit 1")
 
     from testdata.sample import step
-    sp = json.dumps(S.sendable(step(dict(key="D999_abcdef/V_save/0",env="base",cmd="true",out="demo/test",done=["DONE"],inputs=["dataset.json"]))))
+    sp = json.dumps(S.sendable(step(dict(key="D999_abcdef/V_save/0",env="base",cmd="true",out="demo/test",done=["DONE"]))))
     own = {k: v for k, v in bare_env(TASKQ_ROOT=R).items() if k not in ("TASKQ_PROJECT", "TASKQ_REPO")}
     sh = {m: subprocess.run(["python3", os.path.join(cur, BQ, "spec.py"), "shell", "--stdin"], input=sp, capture_output=True, text=True,
                             env=dict(own, TASKQ_MACHINE=m)) for m in ("site-res", NAME)}
@@ -323,23 +323,16 @@ def test_in_bundle(T, bid, path):
     assert op("states", {})[:2] == (0, {})
     D = os.path.join(T, "store_data")
     os.makedirs(D)
-    sp = step(dict(key="D999_abcdef/V_save/0",env="base",cmd="true",out="demo/test",done=["DONE"],inputs=["dataset.json"]))
-    o = S.outputs(sp)
+    sp = step(dict(key="D999_abcdef/V_save/0",env="base",cmd="true",out="demo/test",done=["DONE"]))
     sto = dict(TASKQ_MACHINE="hub")
-    rc, got, err = op("done", dict(data=D, items={key: dict(out=sp["out"], done=o["done"])}), **sto)
-    assert rc == 0 and got == {key: ["|".join(x) for x in o["done"]]}, (rc, got, err[-2000:])
-    for alts in o["done"]:
-        p = os.path.join(D, sp["out"], alts[0])
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        open(p, "w").close()
-    assert op("done", dict(data=D, items={key: dict(out=sp["out"], done=o["done"])}), **sto)[:2] == (0, {key: []})
     rc, got, err = op("collect", dict(data=D, specs=[sp]), **sto)
     assert rc == 0 and "tasks" in got, (rc, got, err[-2000:])
-    sp.pop("ws")
+    import ws
+    sp.update(ws=D, out=ws.mounted_copy(key), key=key)
+    sp["params"]["mounted"]["mounts"] = [dict(mode="ro", source=D + "-missing/dataset.json", target="data")]
     rc, got, err = op("export", dict(data=D, spec=sp), **sto)
     assert rc != 0 and "dataset.json" in err and not re.search(r"ModuleNotFoundError|ImportError", err), err[-2000:]
-    ok("site_ops.py in the bundle: executor status (the bundle name is this bundle) and states; store done (checks each done item on disk), collect, "
-       "export (reaches the plugin; what is missing is data, not modules)")
+    ok("bundled executor status and states, store collect and mounted export")
 
 
 HUB_ONLY = ("check", "db", "envs", "events", "hubstate", "intents", "problems", "refill", "relay", "relay_bundle", "relay_remote", "relay_store", "relay_transfer",

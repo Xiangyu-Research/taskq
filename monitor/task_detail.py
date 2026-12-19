@@ -94,9 +94,11 @@ def execution(t, node, d, now):
         environments = spec.envs_of(sp)
     except spec.SpecError:
         environments = []
-    return dict(device=sp.get("device"), environments=environments, resources=sp.get("res"),
-                outputs=node.get("outputs") or ([sp["out"]] if sp.get("out") else []),
-                done=sp.get("done"), inputs=len(sp.get("inputs") or []), worker=(snapshot or {}).get("worker"),
+    import mounted
+    mounts = mounted.summary(sp)
+    return dict(mounts=mounts, device=sp.get("device"), environments=environments, resources=sp.get("res"),
+                outputs=[m["source"] for m in mounts["rw"]],
+                done=sp.get("done"), inputs=len(mounts["ro"]), worker=(snapshot or {}).get("worker"),
                 added=int(t["added"]) if t.get("added") else None,
                 logs={name: [P.log_line(line) for line in lines] for name, lines in tails.items()},
                 clipped=t.get("key") in (site.get("tail_clipped") or []))

@@ -217,7 +217,7 @@ class NoCopies(unittest.TestCase):
             for i, ln in code_lines(p):
                 for m in pat.finditer(ln):
                     seen.setdefault(next(g for g in m.groups() if g), f"{os.path.relpath(p, CORE)}:{i}")
-        self.assertLessEqual({"STAGE_PAR", "TASKQ_DIR", "GPU_LOG_INTERVAL", "RUN_TASK_STOP_WAIT"}, set(seen), "the scan finds them")
+        self.assertLessEqual({"TASKQ_DIR", "GPU_LOG_INTERVAL", "RUN_TASK_STOP_WAIT"}, set(seen), "the scan finds them")
         missing = {v: w for v, w in seen.items() if v not in known and not v.startswith("SLURM_")}
         self.assertEqual(missing, {}, "env vars the core reads must be registered in proto.ENV (or RUN_ENV, SHELL_VARS)")
 
@@ -264,7 +264,7 @@ class NoCopies(unittest.TestCase):
                 seen.setdefault(v, os.path.relpath(p, CORE))
         missing = {v: f for v, f in seen.items() if v not in known and not hasattr(proto, v) and not hasattr(schema, v)}
         self.assertEqual(missing, {}, "worker and task env vars must be registered in proto.RUN_ENV (spec.py shell's in proto.SHELL_VARS)")
-        self.assertLessEqual({"WORKER_ID", "TASK_KEY", "TASK_JOBTAG", "TASK_INPUTS_ROOT", "TASK_OUT"}, set(seen), "the scan finds them")
+        self.assertLessEqual({"WORKER_ID", "TASK_KEY", "TASK_JOBTAG", "TASK_OUT"}, set(seen), "the scan finds them")
         self.assertTrue(all(len(v) == 3 and v[1] in ("run", "test") and v[2] for v in proto.RUN_ENV.values()))
         readme = read(os.path.join(HERE, "README.md"))
         self.assertEqual([n for n in proto.RUN_VARS.values() if f"`{n}`" not in readme], [], "queue/README.md lists every proto.RUN_ENV name")

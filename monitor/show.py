@@ -105,7 +105,8 @@ def gather(key, q=None, rows=None, *, queue_ok=True):
         import ws
         w = ws.of_task(x)
         if w:
-            out["ws"] = dict(path=w["ws"], title=ws.title(x), cmds=[sp["cmd"]] if sp and sp.get("cmd") else [])
+            import mounted
+            out["ws"] = dict(mounts=mounted.summary(sp or x), path=w["ws"], title=ws.title(x), cmds=[sp["cmd"]] if sp and sp.get("cmd") else [])
         out.update(nice=x.get("nice"), exp=x.get("exp"), state=x.get("state"), note=x.get("note"), claim=ci if ci["worker"] or ci["assigned"] else None,
                    stopped=taskq.stopped_info(key) or None, input_since=x.get("input_since"), failures=x.get("failures") or 0,
                    skipped_by=x.get("skipped_by") or [], retry_at={n: hm(t) for n, t in (x.get("retry_at") or {}).items()},
@@ -172,6 +173,8 @@ def show(o):
         w = o.get("ws")
         if w:
             lines.append(f"  workspace {w['path']}: {w['title']}")
+            import mounted
+            lines.extend(mounted.describe(w["mounts"]))
             lines += [f"    {i}. {c}" for i, c in enumerate(w["cmds"], 1)]
         c = o.get("claim")
         if c:
@@ -223,7 +226,7 @@ def main(argv):
     ap = argparse.ArgumentParser(prog="taskq show", description=__doc__.split("\n\n")[0])
     ap.add_argument("key")
     g = ap.add_mutually_exclusive_group()
-    g.add_argument("--spec", action="store_true", help="its spec and state in the queue here: run_task.sh line, env, cmd, out, done, inputs, "
+    g.add_argument("--spec", action="store_true", help="its spec and state in the queue here: run_task.sh line, env, cmd, mounts, done, "
                    "failure and skip records, the end of the last failed run's log (--json: the resolved spec)")
     g.add_argument("--log", action="store_true", help="its history: each training part (part logs), event log rows about it, its hub "
                    "jobs (--json: proto TASKLOG_*)")

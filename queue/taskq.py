@@ -1419,7 +1419,10 @@ def cmd_show(a):
         import ws
         if ws.title(t):
             print(f"  {ws.title(t)} of the workspace {s['ws']}")
-        for k in ("env", "cmd", "out", "done", "inputs"):
+        import mounted
+        for line in mounted.describe(mounted.summary(s)):
+            print(line)
+        for k in ("env", "cmd", "done"):
             print(f"  {k:6} {s[k]}")
     for ts, w, why in sorted(skips(t["key"]))[-5:]:
         print(f"  skipped {time.strftime('%F %T', time.localtime(ts))} by {w}: {why}")

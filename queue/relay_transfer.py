@@ -1,8 +1,5 @@
-"""Relay: stage data from the store to an executor, fetch finished results back to the store,
-and drop a remote task and its results. The hub only coordinates: everything that reads or writes data runs on the
-store or the executor (relay_remote.op / store_op, queue/site_ops.py), and data moves directly between them, never through the
-hub's disk. Inputs are plain files at the store data dir's relative paths under R/data, shared by path between the tasks
-on one executor; a file counts as there when it has the store's size and mtime."""
+"""Transfer private workspace copies and versioned shared mounts. Only rw results and logs return."""
+import hashlib
 import contextlib
 import fcntl
 import json
@@ -46,13 +43,9 @@ def lookup(key):
     return s
 
 
-def remote_spec(real, ex, name=None):
+def remote_spec(real, name):
     """Keep the submitted command and pin this placement's managed environments."""
-    if not ex.get("spec") and real["params"] != ex["params"]:
-        raise RelayError(f"{real['key']}: export changed the frozen step")
-    spec = ex.get("spec") or S.sendable(real)
-    if name is None:
-        return spec
+    spec = S.sendable(real)
     pins = M.environment_pins(name, S.envs_of(spec))
     return dict(spec, env_pins=pins) if pins else spec
 
@@ -96,15 +89,7 @@ def unwanted(name, key, say=print):
 
 
 def stage(name, key, nice=None, add=True, say=print, token=None):
-    """Store data → remote (same relative paths as the store data dir); when add, also add it to the remote queue → key.
-    Its input paths leave cold first (cleanup no longer removes them); under target_lock the files not there yet (have) are
-    pushed by the store, the texts written and every file checked (place): anything still missing → RelayError (the stage is
-    retried; the file lists and checks are bounded by meta_op). A task the hub queue no longer wants there (unwanted) is not sent:
-    asked before the transfer, while waiting for the lock, and again once the data is over there, before anything is placed or
-    added (→ None: the next pass decides what happens to it). Leaving
-    without a record puts its input paths no task uses back into cold, files pushed this time included. A workspace step that waits
-    for another workspace (waiting), or whose files would replace ones another unfinished task there reads (in_use, holds), is not
-    sent (→ None). A workspace copy's links are made (site_ops ws_links) once their targets are placed."""
+    """Serialize staging, protect mounted roots from GC and recheck ownership before queueing."""
     def cancelled():
         check_claim(name, key, token)
         if add and (why := taskq.assignment_block(name)):
@@ -116,90 +101,66 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
         return None
     real = lookup(key)
     mounted = pipeline_mounts(real)
-    ex = meta_op(None, "export", dict(spec=real), 0)
-    if mounted and "mounted_dirs" not in ex:
-        raise RelayError("store bundle does not support mounts yet")
-    if mounted:
-        from mounted import check_copy
-        try:
-            check_copy(real["out"], ex["writable"], ex["files"], ex["links"], ex["mounted_dirs"])
-        except ValueError as e:
-            raise RelayError(str(e)) from None
-    if real.get("ws") and waiting(key, say):
+    if waiting(key, say):
         return None
-    lay = layout(ex)
-    views, placed, outs, cleanup = lay["views"], lay["placed"], lay["outs"], lay["cleanup"]
-    ST.update_state(lambda st: ST.warm(st, name, views + placed), "cold")
-    kept = False
+    ex = meta_op(None, "export", dict(spec=real), 0)
+    if ex.get("out") != real["out"]:
+        raise RelayError("store did not return a mounted inventory")
+    from mounted import check_copy
     try:
-        want = [[rel, size, mtime] for rel, size, mtime, _ in ex["files"]]
-        src = {rel: p for rel, _, _, p in ex["files"]}
+        check_copy(ex, mounted["mounts"])
+    except (KeyError, ValueError) as e:
+        raise RelayError(f"invalid Store inventory: {e}") from None
+    private = ST.safe_rel(real["out"])
+    shared = [ST.safe_rel(r) for r in ex["shared"]]
+    roots = [private, *shared]
+    request = dict(out=private, shared=shared, dirs=ex["dirs"], links=ex["links"],
+                   files=[[r, n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]])
+    src = {r: (p, ct) for r, _, _, p, _, ct in ex["files"]}
+    checked = kept = False
+    try:
         with target_lock(name, say, who=key, give_up=cancelled) as held:
-            if not held:
+            if not held or waiting(key, say):
                 return None
+            ST.update_state(lambda st: ST.warm(st, name, roots), "cold")
             staged = ST.keys_of(ST.load_state("keys"), name)
-            check_overlap(name, key, views + placed + outs, staged)
-            readers = output_readers(key, outs, staged)
-            if readers:
-                label = RM.conf(name)["label"]
-                hold(name, key, readers, say, why=f"its output overlaps inputs still reserved by {', '.join(readers[:3])} on {label}")
-                return None
-            request = dict(files=want, copy=bool(real.get("ws")))
-            if mounted:
-                request["mounted_dirs"] = ex["mounted_dirs"]
-            if add and real.get("ws"):
-                out = outs[0]
-                members = {p for p in (*src, *ex["texts"], *(x[0] for x in ex.get("links") or ())) if p != out and C.under(p, out)}
-                request["workspace_manifest"] = dict(out=out, members=sorted(members))
-            miss = meta_op(name, "have", request, len(want))
-            if "workspace_manifest" in request:
-                if not isinstance(miss, dict) or not miss.get("workspace_checked"):
-                    raise RelayError("executor did not confirm the workspace inventory; update its bundle before staging")
-                if mounted and not miss.get("mounted"):
-                    raise RelayError("executor bundle does not support mounts yet")
-                miss = miss["missing"]
-            say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
-            users = in_use(name, key, miss, bool(real.get("ws"))) if miss else []
-            if users:
-                hold(name, key, users, say)
-                return None
+            if any(private in ST.paths_of(k) or k.get("private") in shared for r, k in staged.items() if r != key):
+                raise RelayError(f"private copy for {key} overlaps another placement")
+            miss = meta_op(name, "have", request, len(src))["missing"]
+            checked = True
+            say(f"{key}: {len(src)} input files, {len(miss)} not over there yet")
             if miss:
-                bad = RM.store_op("push", dict(to=name, files=[[r, src[r]] for r in miss], into="data", copy=bool(real.get("ws"))),
+                changed = {"/".join(r.split("/")[:2]) for r in miss} & set(shared)
+                users = sorted(r for r, k in staged.items() if r != key and changed & ST.inputs_of(k))
+                if users:
+                    hold(name, key, users, say)
+                    return None
+                bad = RM.store_op("push", dict(to=name, files=[[r, src[r][0]] for r in miss], into="data", copy=True,
+                                               versions={r: src[r][1] for r in miss if src[r][1] is not None}),
                                   timeout=proto.MOVE_TIMEOUT, say=say)
                 if bad:
                     raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
             if cancelled():  # stopped or released while its data was moving (which can take hours)
                 return None
-            reply = meta_op(name, "place", dict(texts=ex["texts"], **request), len(want) + len(ex["texts"]))
-            if "workspace_manifest" in request and not reply.get("workspace_checked"):
-                raise RelayError("executor did not confirm the workspace inventory; update its bundle before staging")
-            left = reply["missing"]
-            if left:
-                raise RelayError(f"{len(left)} input files of {key} are not over there after the transfer (will retry): {left[:3]}")
-            if ex.get("links"):
-                left = meta_op(name, "ws_links", dict(out=outs[0], links=[[r, to] for r, to, _ in ex["links"]]), len(ex["links"]))["missing"]
-                if left:
-                    raise RelayError(f"{len(left)} link targets of {key} are not over there (will retry): {left[:3]}")
-            say(f"inputs placed over there ({len(want)} files, views {', '.join(views) or 'none'})")
-
+            reply = meta_op(name, "place", request, len(src))
+            if left := reply["missing"]:
+                raise RelayError(f"{len(left)} input files of {key} are missing after transfer: {left[:3]}")
             if cancelled():
                 return None
-
-            submitted = remote_spec(real, ex, name)
+            submitted = remote_spec(real, name)
             frozen = frozen_placement(real, submitted)
             staged_at = time.time()
 
             def rec(st):
                 unhold(st, name, key)
-                ST.warm(st, name, views + placed)
+                ST.warm(st, name, roots)
                 st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
-                    recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=staged_at, views=views,
-                    placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src), claim_token=token, frozen=frozen, accepted=False)
+                    private=private, shared=shared, private_bytes=reply["private_bytes"], inventory=inventory_id(ex),
+                    staged=staged_at, claim_token=token, frozen=frozen, accepted=False)
             ST.update_state(rec, "keys", "in_use", "cold")
             kept = True
-            if real.get("ws"):
-                RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
-                                         virtual=mounted["virtual"], token=token, writable=ex["writable"]))
+            RM.store_op("sent", dict(ws=real["ws"], step=real["params"]["step"], to=name,
+                                     virtual=mounted["virtual"], token=token, writable=ex["writable"]))
             if cancelled():
                 return None
             if add:
@@ -227,8 +188,8 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             say(r[1] if add else r[1] or "no missing-input marker over there")
             return key
     finally:
-        if not kept:
-            ST.update_state(lambda st: ST.chill(st, name, views + placed), "keys", "cold")
+        if checked and not kept:
+            ST.update_state(lambda st: ST.chill(st, name, roots), "keys", "cold")
 
 
 def meta_op(name, what, data, n):
@@ -347,22 +308,6 @@ def waiting(key, say=print):
     return bool(why)
 
 
-def in_use(name, key, miss, ws):
-    """Files about to be (re)placed for key (miss) that another unfinished task on name reads (its views and placed inputs), when a
-    workspace step is on either side (a link's target changed while a task there still uses the old one) → those tasks."""
-    users = []
-    for r, k in ST.keys_of(ST.load_state("keys"), name).items():
-        if r == key or not (ws or k.get("recipe") == proto.WS_RECIPE):
-            continue
-        ins, vs, outs = set(k.get("placed") or []), k.get("views") or [], k.get("outs") or []
-        if any((m in ins or any(C.under(m, v) for v in vs)) and not any(C.under(m, o) for o in outs) for m in miss):
-            users.append(r)
-    if not users:
-        return []
-    states = RM.op(name, "states", None)
-    return sorted(r for r in users if states.get(r) not in (None, "done"))
-
-
 def holds(st, name):
     """Tasks whose staging to name waits for others there to finish (in_use) → {key: dict(by, why, since)}."""
     return ((st or {}).get("in_use") or {}).get(name) or {}
@@ -385,52 +330,15 @@ def unhold(st, name, key):
             st.pop("in_use")
 
 
-def check_overlap(name, key, paths, keys=None):
-    """Under target_lock: protect the previous owner's outputs until its transfer record is retired.
-    A done marker on the executor does not imply the store has received its results."""
-    keys = ST.keys_of(ST.load_state("keys"), name) if keys is None else keys
-    hit = []
-    for r, k in keys.items():
-        if r == key:
-            continue
-        outs = set(k.get("outs") or [])
-        anc = ST.ancestors(outs)
-        if any(ST.overlaps(p, outs, anc) for p in paths):
-            hit.append(r)
-    if hit:
-        raise RelayError(f"paths for {key} overlap outputs of {', '.join(hit)} on {RM.conf(name)['label']}, not staging")
-
-
-def output_readers(key, outputs, staged):
-    """Check both ancestry directions before exposing a writer, even when all its inputs are warm."""
-    if not outputs:
-        return []
-    readers = []
-    for other, placement in staged.items():
-        if other == key:
-            continue
-        paths = ST.inputs_of(placement)
-        ancestors = ST.ancestors(paths)
-        if any(ST.overlaps(path, paths, ancestors) for path in outputs):
-            readers.append(other)
-    return sorted(readers)
-
-
-def layout(ex):
-    """export result → where its inputs sit over there: dict(views, placed (files and texts outside views), outs, cleanup), all
-    relative to R/data."""
-    views = [ST.safe_rel(v) for v in ex["views"]]
-    rels = [f[0] for f in ex["files"]] + list(ex["texts"])
-    placed = sorted({ST.safe_rel(r) for r in rels} - {r for r in rels if any(r.startswith(v + "/") for v in views)})
-    return dict(views=views, placed=placed, outs=[ST.safe_rel(o) for o in ex["outs"]], cleanup=[ST.safe_rel(c) for c in ex["cleanup"]])
+def inventory_id(ex):
+    """Bind resends to the exact directories, links, paths and file versions used for staging."""
+    members = [[r, n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]]
+    body = [ex["out"], ex["shared"], ex["dirs"], sorted(ex["links"]), sorted(members)]
+    return hashlib.sha256(json.dumps(body, separators=(",", ":")).encode()).hexdigest()
 
 
 def resend(name, say=print):
-    """Replace the specs of tasks staged to this machine in the remote queue (only existing ones, add nothing) with what staging
-    would send now using the frozen definition on the hub, or
-    the params recorded at staging only when the key is gone from the hub. Not replaced: tasks whose input files, views, placed
-    paths, outputs or cleanup paths changed since staging (stage them again), and specs that queue refuses (it keeps the old one). The recorded
-    params follow what was sent."""
+    """Resend only the original worker definition, after rechecking the staged inventory."""
     with target_lock(name, wait=False) as held:
         if not held:
             raise RelayError(f"{name}: staging is active; try resending after it finishes")
@@ -442,30 +350,15 @@ def _resend(name, say):
     specs, sent = [], {}
     for key, k in keys.items():
         try:
-            try:
-                real = lookup(key)
-            except Gone:
-                real = saved_definition(key, k, worker=False)
-                spec = S.sendable(saved_definition(key, k, worker=True))
-                rec, params = k["recipe"], k["params"]
-            else:
-                ex = RM.store_op("export", dict(spec=real))
-                lay = layout(ex)
-                moved = (["files"] if sorted({f[0] for f in ex["files"]}) != ST.files_of(k) else []) + [
-                    f for f in ("views", "placed", "outs", "cleanup") if lay[f] != k.get(f)]
-                if moved:
-                    raise RelayError(f"its inputs or outputs changed since staging ({', '.join(moved)}); stage it again")
-                rec, params = real["recipe"], ex["params"]
-                spec = remote_spec(real, ex, name)
-                previous = saved_definition(key, k, worker=True).get("env_pins")
-                current = spec.get("env_pins")
-                if previous and previous != current:
-                    raise RelayError(f"{key}: the pinned environment changed; re-stage it explicitly")
+            real = saved_definition(key, k, worker=False)
+            spec = S.sendable(saved_definition(key, k, worker=True))
+            if not k.get("inventory") or inventory_id(RM.store_op("export", dict(spec=real))) != k["inventory"]:
+                raise RelayError("no matching inventory; stage it again")
         except (RelayError, RuntimeError, S.SpecError, KeyError) as e:
             say(f"{key} not updated: {e}")
             continue
         specs.append(spec)
-        sent[key] = (k.get("claim_token"), k.get("staged"), dict(recipe=rec, params=params, frozen=frozen_placement(real, spec), accepted=True))
+        sent[key] = (k.get("claim_token"), k.get("staged"))
     if not specs:
         say("no staged tasks to update")
         return
@@ -480,9 +373,9 @@ def _resend(name, say):
     def rec_sent(st):
         have = ST.keys_of(st, name)
         for key in acknowledged & sent.keys():
-            token, staged, updated = sent[key]
+            token, staged = sent[key]
             if key in have and (have[key].get("claim_token"), have[key].get("staged")) == (token, staged):
-                have[key].update(updated)
+                have[key]["accepted"] = True
     ST.update_state(rec_sent, "keys")
     say(r[1] or "nothing to replace")
 
@@ -490,7 +383,7 @@ def _resend(name, say):
 # ---------------- fetch (queued in the hub's IO group; data moves between the store and the executor) ----------------
 def pipeline_mounts(real):
     if not real.get("ws"):
-        return None
+        raise RelayError("missing mounted workspace")
     try:
         S.check_pipeline(real)
     except S.SpecError as e:
@@ -500,36 +393,31 @@ def pipeline_mounts(real):
 
 def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     """Results finished over there → the store data dir (site_ops list on the remote side, pull on the store, verify, place).
-    Any failure (not done, cannot list, pull or verify) raises RelayError. A key gone from the hub queue and the experiment table
-    is fetched by the recipe and params it was sent with: finished results are brought back before they are dropped over there."""
+    Any failure (not done, cannot list, pull or verify) raises RelayError. Use the frozen placement even after the Hub drops the key.
+    Never drop a completed executor copy before confirming its publication."""
     k = ST.keys_of(ST.load_state("keys"), name).get(key)
     if placement and ST.placement_id(name, key, k) != placement:
         raise RelayError(f"{key}: the orphan result's placement is no longer current")
     check_claim(name, key, token)
-    if token and k and k.get("claim_token") not in (None, token):
+    if k and not placement and k.get("claim_token") != token:
         raise RelayError(f"{key}: the staging record belongs to a different claim")
-    # A placement owns its publication receipt even if the Hub definition has changed.
-    real = saved_definition(key, k, worker=False) if k and k.get("frozen") else lookup(key)
     if not k:
+        lookup(key)  # Distinguish a missing task from one awaiting placement.
         raise RelayError(f"no record of {key} staged to {RM.conf(name)['label']}")
-    o = S.outputs(real)
+    real = saved_definition(key, k, worker=False)
     mounted = pipeline_mounts(real)
-    if partial and (not mounted or placement or not token):
+    if partial and (placement or not token):
         raise RelayError("partial sync requires an assigned mounted workspace")
-    if mounted:
-        o["rw_targets"] = [m["target"] for m in mounted["mounts"] if m["mode"] == "rw"]
+    if placement and not k.get("claim_token"):
+        raise RelayError("orphan has no original claim token")
+    request = dict(out=real["out"], key=key, marker=real["done"][0],
+                   rw_targets=[m["target"] for m in mounted["mounts"] if m["mode"] == "rw"])
     try:
-        res = RM.op(name, "list", dict(o, out=real["out"], outs=k.get("outs") or o["outs"], key=key, inputs=ST.files_of(k)))
+        res = RM.op(name, "list", request)
     except RuntimeError as e:
         raise RelayError(f"could not list outputs of {key}: {e}") from None
-    if mounted and "mounted_dirs" not in res:
-        raise RelayError("executor did not report mounted inventory")
     if not res["done"] and not partial:
         raise RelayError(f"{key} is not done on {RM.conf(name)['label']} yet")
-    if real.get("ws") and not res.get("workspace"):
-        raise RelayError(f"{key}: incomplete workspace listing, wait for {name} to switch to the current bundle")
-    if res["bad"]:
-        raise RelayError(f"outputs of {key} contain links pointing elsewhere (not into the data dir or this task's inputs): {res['bad'][:3]}")
     # cmd_release checks for a running fetch under the same lock. Once accepted here,
     # the assignment cannot change while the store verifies and commits the results.
     record = (token, k.get("staged")) if not partial and token and k.get("claim_token") == token else None
@@ -548,15 +436,14 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
                 raise RelayError(f"{key}: the orphan placement changed while listing results")
             ST.orphan_receipt(name, key, placement)
         try:
-            r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"], token=token or placement,
-                                         **(dict(mounted_dirs=res["mounted_dirs"], partial=partial) if mounted else {})),
+            r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"],
+                                         token=k.get("claim_token"), placement=placement,
+                                         mounted_dirs=res["mounted_dirs"], partial=partial),
                             timeout=proto.MOVE_TIMEOUT, say=say)
         except RuntimeError as e:
             raise RelayError(f"could not fetch {key} to the store: {e}") from None
         if (not isinstance(r, dict) or any(type(r.get(k)) is not int or r[k] < 0 for k in ("files", "links"))
-                or not isinstance(r.get("deleted", []), list) or not isinstance(r.get("conflicts", []), list)
-                or any(not isinstance(pair, (tuple, list)) or len(pair) != 2 or not isinstance(pair[1], str)
-                       for pair in r.get("conflicts", []))):
+                or not isinstance(r.get("deleted"), list)):
             raise RelayError(f"{key}: the Store did not provide a valid completion acknowledgement")
         proof = proto.result_receipt(token or placement, name, real, res["items"], res["links"], res.get("mounted_dirs")) if token or placement else None
         if proof and r.get("receipt") != proof:

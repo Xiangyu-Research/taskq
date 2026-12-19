@@ -410,10 +410,6 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 | `TASK_JOBTAG` | the worker | the job name in the part log name and first line: the worker's name, plus `-<start time>` for a resident worker; `run_task.sh` does not start without it, and its training stops once the worker is gone |
 | `TASK_PART` | the worker | the part number in the part log name (`1`; unset: `1`) |
 | `TASK_CPUS` | the worker | cores for this task: the worker's cores divided by its slots |
-| `TASKQ_STAGE_ROOT` | the `slurm` consumer plugin | node-local staging root: with `res.local_inputs` the inputs are copied there |
-| `TASK_INPUT_MANIFEST` | TaskQ | internal path to the Store-resolved input manifest |
-| `TASK_DYNAMIC_INPUTS` | TaskQ | internal marker requiring that manifest |
-| `TASK_INPUTS_ROOT` | `run_task.sh` | where the command reads its inputs, at the same relative paths as in the data dir: the data dir, or the node-local copy |
 | `TASKQ_DATA`, `TASKQ_LIB` | `run_task.sh` | the data dir; the core's `queue/` (the core's `bin/` comes first on `PATH`) |
 | `TASKQ_PROGRESS` | `run_task.sh` | where the task's command may write its progress: `<out>/PROGRESS.json` |
 | `TASKQ_TASK` | `run_task.sh` | the task's key; with `TASKQ_ROOT` set, hub queue and database edits from the command are refused (see "Task queues") |
@@ -481,11 +477,6 @@ keep accumulating queue time. Slurm executors run only GPU worker jobs; pure CPU
 Each job is `sbatch R/code/current/.../queue/worker.sbatch R/code/current/.../worker_start.sh`, every option on the command line (a script
 file, not `--wrap`: one cluster cancels every job without a script after an hour in the queue); `current` is resolved
 when the job starts, so it uses the bundle of that moment; a worker switches to a new `current` only when claiming a new task.
-When inputs must be copied to node-local disk (`res.local_inputs`), the copy runs in the background after training starts
-(`queue/inputs.py`). The node-local dir must be a private dir of this account (created 0700; one made by another account, or a link,
-means inputs are read in place), only this account's other job dirs on the node are hard-linked from or cleaned up. Local copies use
-a versioned path per source (canonical path, file identity, change time, size and exact mtime). Views keep the original relative
-paths. Copies are read-only, checked by MD5 before publication and compared by SHA-256 with the source before reuse across jobs.
 
 How worker jobs end (`relay.job_fate`, the executor type's `job_ends`): each pass follows the account's worker jobs in `squeue` (the
 names `slurm.jobname` makes) and the tasks each held while running. For those gone from it since the last pass, one `sacct` call per
@@ -666,27 +657,24 @@ Keep files stable until staging finishes.
 
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
-operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `ws_links`, `list`, `drop`, `gc`, `env_mark`, `env_states`;
-for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `backup`; and `push` for sending files.
+operations is at the top of site_ops.py.
 
-### Data: inputs, cleanup, fetching
+### Data, cleanup and fetching
 
-- **inputs**: a task's input files sit on an executor as plain files at the same path relative to `R/data` as in the store data dir,
-  and commands read paths under `{data}` as usual. Tasks on one executor share them by path. The store's `export` lists each file with
-  its size and mtime (no hashing); a file counts as there when it is a regular file with the same size and mtime (`have`, stat only).
-  Staging asks `have`, has the store `push` the rest (the receiving side checks each file's MD5 and renames it into place), then
-  `place` writes the task's small text inputs and checks every file again under the executor's lock (`R/state/data.lock`); anything
-  still missing fails the stage, which is retried, and the task is added to that queue only after that check. A stage interrupted
-  halfway sends only what is not there yet when it runs again. A task's `views` are the input dirs it reads whole, `placed` its input
-  files outside them; the hub keeps both, and the list of input files, in its record of the task.
-- **cleanup** (`gc`, `queue/relay_store.py`): dropping a task removes its outputs and cleanup paths at once (those no other task uses);
-  its input paths no other task uses go cold (relay state `cold`, with the time). When a machine with a `budget` has less free space than
-  the first item, each pass removes its cold paths oldest first until that much is free again; paths a staged task uses are never
-  removed, and cleanup waits while a staging to that machine holds its lock. Staging a task whose inputs are cold takes them out of cold
-  first and reuses whatever is still there.
-- **fetch** (`fetch` -> the store's `pull`): that side lists outputs (`list`, same rule as "done") and fetches them to `.relay_in/<key>` under
-  the store data dir, verifies them, moves them into place, and writes marker files (`MANIFEST.json`, top-level files) last. Done is judged
-  by actual files on disk; while a copy, fetch or transfer is running it is not done and the source is not cleaned up.
+- Each placement owns a private executor copy. Ordinary files are scratch. Only rw mounts and task logs return.
+  A ro mount points to a shared version of the source. Its cache key includes directories, file names, sizes,
+  modification times and change times. Staging checks private file contents and verifies links after creating the whole tree.
+  Unknown entries, including old completion markers, stop staging without deleting anything.
+- Unordered pipelines cannot share overlapping sources when either writes. Submit with an explicit after dependency.
+  Dispatch checks occupied sources again, including ancestor paths.
+- A placement stores private and shared roots, a digest for resends and the private copy’s initial allocated bytes.
+  Only growth above that baseline reduces the outstanding output reservation.
+  Dropping a placement removes its private copy and logs. Shared roots go cold once the last user is gone.
+  Under disk pressure, cleanup reclaims cold roots oldest first, under the same lock as staging.
+- Fetch checks the assignment against the Store’s sent inventory. If the claim is gone, an exact placement receipt
+  also fences publication. The Store verifies the incoming files in a temporary directory, checks for concurrent edits,
+  mirrors rw changes and deletions, then writes the completion marker last. A partial sync never publishes success.
+
 - **backups** (`queue/backup.py`). On a backup machine set `backup_paths` to a list like
   `["store1:/data/results", "lab1:/data/results", "lab1:/scratch/results"]`, using names from the machine table.
   Each goes under `<backup>/<machine>/<absolute path without leading slash>`. Bare paths are rejected.
@@ -981,7 +969,7 @@ Executor and store root R (the machine table's `root`, `proto.ROOT`):
 |---|---|
 | `code/<bundle>/`, `code/current` | bundles; `current` points at the one in use |
 | `queue/` | this machine's task queue |
-| `data/` | data dir: task inputs (at the store data dir's relative paths) and outputs, `logs/tasks/` (part logs), `logs/seglogs.json` (what a pass last read from each part log; only new or changed logs are read again), `logs/workers/` |
+| `data/` | data dir: private workspace copies and versioned shared inputs, `logs/tasks/` (part logs), `logs/seglogs.json` (what a pass last read from each part log; only new or changed logs are read again), `logs/workers/` |
 | `pkgs/<first two>/<sha256>` | env packages pushed from the hub's wheelhouse, until the build that uses them succeeds |
 | `state/` | `jobs/` (a resident executor's workers), `envs/` (env `.ok`), `data.lock`, `deploy.lock`, `format` (on-disk format stamp), `overrides.json` (this machine's switches from the hub) |
 | `tmp/` | half-transferred files |

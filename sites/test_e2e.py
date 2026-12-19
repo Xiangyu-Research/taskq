@@ -178,6 +178,8 @@ for d in (cfg.rel("queue"), cfg.rel("sync"), cfg.rel("monitor"), cfg.rel("sites"
 import mtab as M  # noqa: E402
 import common as C  # noqa: E402
 import spec as S  # noqa: E402
+import ws  # noqa: E402
+import mounted  # noqa: E402
 import taskq  # noqa: E402
 import relay  # noqa: E402
 import refill  # noqa: E402
@@ -330,7 +332,9 @@ def hub_start(d, name, cmd, cwd=None, env=None, **meta):
     if meta["step"] == "relay_stage":
         RT.stage(meta["to"], meta["key"], nice=int(re.search(r"--nice (-?\d+)", cmd).group(1)), say=LOG.append, token=token)
     elif meta["step"] == "relay_fetch":
-        RT.fetch(meta["to"], meta["key"], say=LOG.append, token=token)
+        RT.fetch(meta["to"], meta["key"], say=LOG.append, token=token,
+                 partial=meta.get("placement") if "--partial " in cmd else None,
+                 placement=meta.get("placement") if "--placement " in cmd else None)
     else:
         raise AssertionError(f"unexpected hub job {name}")
     LOG.append(f"hub job {name}")
@@ -404,12 +408,13 @@ def ops():
 
 
 def pulled(out):
-    """The order os.replace placed files into the data dir during the latest fetch of out (staging in .relay_in excluded)
+    """The order os.replace placed files into the data dir during the latest fetch of out (including its success marker)
     → paths relative to the data dir."""
     seq = []
     for f in sorted(glob.glob(os.path.join(ORDER, "pull_*.txt")), key=os.path.getmtime):
-        lines = [ln for ln in open(f).read().splitlines() if f"/{proto.RELAY_INBOX}/" not in ln]
-        hit = [os.path.relpath(ln, SD) for ln in lines if ln.startswith(os.path.join(SD, out) + "/")]
+        lines = [ln for ln in open(f).read().splitlines()]
+        marker = os.path.join(SD, "work", os.path.basename(out), ws.done_rel(1))
+        hit = [os.path.relpath(ln, SD) for ln in lines if ln.startswith(os.path.join(SD, out) + "/") or ln == marker]
         if hit:
             seq = hit
     return seq
@@ -437,7 +442,15 @@ def plain(p):
 def input_files(name=NAME):
     """The input files of every task staged to name (relative to its data dir) → plain() of the file over there."""
     D = os.path.join(M.MACHINES[name]["root"], "data")
-    return {rel: plain(os.path.join(D, rel)) for k in keys(name).values() for rel in ST.files_of(k)}
+    result = {}
+    for k in keys(name).values():
+        for m in k["frozen"]["store"]["params"]["mounted"]["mounts"]:
+            if m["mode"] == "ro":
+                cache, members, _ = mounted.readonly(m["source"])
+                assert cache in k["shared"]
+                for r, _, _, p, _ in members:
+                    result[os.path.relpath(p, SD)] = plain(mounted.join(os.path.join(D, cache), r))
+    return result
 
 
 def as_store(files):
@@ -467,35 +480,40 @@ def step_deploy(bid):
 # ======================================================================================================
 # together: the hub is also the store and an executor
 # ======================================================================================================
-KEYS = [f"guest/e2e/t{i}" for i in range(1, 6)]
+def task_key(name):
+    return ws.key_of(os.path.join(SD, "work", name), 1)
+
+
+KEYS = [task_key(f"t{i}") for i in range(1, 6)]
 SLOW = KEYS[0]
 RROOT = RLINK
 
 
 def sheet(key, inputs, cmd, out, place):
-    return dict(key=key, env="toy", inputs=inputs, cmd=cmd, out=out, done=["DONE"], progress="progress_json",
-                resume=["ckpt_*.json"], log="train.log", device="gpu", place=place, nice=50,
-                out_gb=0.01)  # space left for outputs when choosing an executor: anything fits on the test disk
+    mounts = []
+    for rel in [*inputs, out]:
+        target = "out" if rel == out else os.path.basename(rel)
+        mounts.append(dict(source=os.path.join(SD, rel), target=target, mode="rw" if rel == out else "ro"))
+        cmd = cmd.replace("{data}/" + rel, target)
+    return dict(key=key, mounts=mounts, cmd=cmd, place=place)
 
 
 def add_sheets(path):
-    """Seed isolated low-level file, worker and Slurm scenarios with resolved steps."""
-    from testdata.sample import transfer
+    """Freeze real mounts while selecting a particular fixture worker and progress reader."""
+    import pipeline
+    import db
     with taskq.ST().tx():
         tasks = taskq.read_tasks()
         for x in json.load(open(path)):
-            nice = x.pop("nice")
-            sp = transfer(x)
-            tasks.append(dict(key=sp["key"], order=len(tasks)+1, nice=nice, recipe="fixture", exp=None, params=sp["params"], spec=sp))
+            root = ws.parse_key(x["key"])[0]
+            doc = dict(mounts=x["mounts"], step=[dict(command=x["cmd"], env="toy", resources=dict(gpu=True))])
+            plan = pipeline.freeze(root, pipeline.load(root, SD, doc, virtual=True), {})
+            sp = plan["steps"][0]
+            sp.update(progress="progress_json", resume=["out/ckpt_*.json"], log="out/train.log", out_gb=.01, place=x["place"])
+            db.set_meta(taskq.ST().conn(), ws.plan_key(root), plan)
+            tasks.append(dict(key=sp["key"], order=len(tasks)+1, nice=50, recipe=proto.WS_RECIPE, exp=None, params=sp["params"], spec=sp))
         taskq.write_tasks(tasks)
     return [r["key"] for r in tasks]
-
-
-if LAYOUT != "store":
-    original_remote = RT.remote_spec
-    def worker_spec(real, ex, name=None):
-        return dict(original_remote(real, ex, name), ws=real["params"]["ws"])
-    RT.remote_spec = worker_spec
 
 
 def setup_together():
@@ -559,12 +577,11 @@ def step_stage():
     step("data goes from the store (hub) to the executor: push runs on the store, over the tunnel",
          pushes and all(m == HUB for m, _ in pushes) and any("tunnel transfer" in x for x in LOG[n0:]), (pushes, LOG[n0:][-20:]))
     fs, sg = input_files(), stages(n0)
-    step(f"inputs arrive as plain files at the store's relative paths with the store's size and mtime ({len(fs)} files, the shared code sent only once)",
+    step(f"shared inputs arrive as plain files with the store's size and mtime ({len(fs)} files, the shared code sent only once)",
          len(fs) == 6 and as_store(fs) and len(sg) == 5 and sum(m for _, _, m in sg) == 6, (fs, sg))
     k1 = keys()[SLOW]
-    step("same paths as the store: views are the input dirs, the record lists the input files, results stay at out, the remote keys are the hub queue keys",
-         k1["views"] == ["guest/e2e/code", "guest/e2e/d1"] and ST.files_of(k1) == ["guest/e2e/code/toy.py", "guest/e2e/d1/a.txt"]
-         and k1["params"]["out"] == "guest/e2e/r/t1" and k1["outs"] == ["guest/e2e/r/t1"]
+    step("placements have two shared cache roots, a private copy and a compact inventory",
+         len(k1["shared"]) == 2 and k1["inventory"] and k1["private"] == ws.mounted_copy(SLOW)
          and sorted(t["key"] for t in rs["taskq"]["tasks"]) == KEYS, k1)
     step("no worker started over there yet (nothing was ready when this pass began)", worker_jobs(RROOT) == [], worker_jobs(RROOT))
     n1, before, npush = len(LOG), input_files(), len([o for o in ops() if o[1] == "push"])
@@ -579,7 +596,7 @@ def step_stage():
 
 
 def remote_out(key):
-    return os.path.join(RROOT, "data", keys()[key]["params"]["out"])
+    return os.path.join(RROOT, "data", keys()[key]["private"], "out")
 
 
 def progress_of(key):
@@ -647,19 +664,18 @@ def step_finish():
              res["text"] == text_of(i) and res["total"] == 3 * want and res["start"] == (2 if k == SLOW else 0)
              and json.load(open(os.path.join(out, "PROGRESS.json")))["done"] == 3 and os.path.exists(os.path.join(out, "DONE")), res)
         seq = pulled(f"guest/e2e/r/t{i}")
-        step(f"{k} puts DONE last on fetch", seq and seq[-1] == f"guest/e2e/r/t{i}/DONE", seq)
+        step(f"{k} publishes completion last", seq and seq[-1] == f"work/t{i}/" + ws.done_rel(1), seq)
         logs = [f for f in os.listdir(os.path.join(HD, proto.TASK_LOGS)) if f.startswith(proto.safe(k) + proto.SAFE)]
         step(f"{k}'s part log was fetched back", bool(logs), os.listdir(os.path.join(HD, proto.TASK_LOGS)))
-    r = subprocess.run(["grep", "-rlF", HD, os.path.join(RROOT, "data")], capture_output=True, text=True)
-    step("the executor's data dir has no absolute store paths ({data} is expanded over there)", r.stdout.strip() == "", r.stdout[:500])
 
 
 def step_gc():
     D = os.path.join(RROOT, "data")
     ins = ["guest/e2e/code", "guest/e2e/one.txt"] + [f"guest/e2e/d{i}" for i in range(1, 5)]
+    ins = [mounted.readonly(os.path.join(SD, p))[0] for p in ins]
     cold = ST.cold_of(ST.load_state(), NAME)
     step("after all tasks are done and dropped, their inputs still over there are cold, the shared code too",
-         "guest/e2e/code" in cold and all((p in cold) == os.path.exists(os.path.join(D, p)) for p in ins),
+         ins[0] in cold and all((p in cold) == os.path.exists(os.path.join(D, p)) for p in ins),
          lambda: (sorted(cold), [p for p in ins if os.path.exists(os.path.join(D, p))]))
     M.MACHINES[NAME]["budget"] = (1e6, 0)  # a soft limit out of reach: delete everything possible
     check()
@@ -674,7 +690,7 @@ def step_gc():
     M.MACHINES[NAME]["budget"] = (0, 0)
 
 
-K8 = "guest/e2e/t8"
+K8 = task_key("t8")
 
 
 def step_stop_in_transfer():
@@ -688,13 +704,13 @@ def step_stop_in_transfer():
     add_sheets(f"{T}/sheets/job8.json")
     central(f"take --worker {NAME} -- {K8}")
     D = os.path.join(RROOT, "data")
-    ins = ["guest/e2e/code/toy.py", "guest/e2e/d3/a.txt"]
+    ins = {r: p for r, _, _, p, *_ in mounted.export(RT.lookup(K8), SD)["files"]}
 
     def absent():
         return K8 not in keys() and all(x["key"] != K8 for x in relay.remote_status(NAME)["taskq"]["tasks"])
 
     def there():
-        return [r for r in ins if plain(os.path.join(D, r)) and plain(os.path.join(D, r))[:2] == plain(os.path.join(SD, r))[:2]]
+        return [r for r in ins if plain(os.path.join(D, r)) and plain(os.path.join(D, r))[:2] == plain(ins[r])[:2]]
     push = RM.store_op
 
     def half(what, data, *a, **kw):
@@ -711,7 +727,7 @@ def step_stop_in_transfer():
     finally:
         RM.store_op = push
     step("copied halfway (the push brought one of its two files): place finds the other missing, the stage fails (to be retried), nothing is recorded or added over there",
-         err and "not over there after the transfer" in err and len(there()) == 1 and absent(), lambda: (err, there(), keys().get(K8)))
+         err and "missing after transfer" in err and len(there()) == 1 and absent(), lambda: (err, there(), keys().get(K8)))
 
     def stop_after(what, data, *a, **kw):
         r = push(what, data, *a, **kw)
@@ -726,7 +742,7 @@ def step_stop_in_transfer():
         RM.store_op = push
     t = hub_tasks()[K8]
     step("the next pass sends only the file not there yet; stopped in the hub queue while it was moving: it arrived, nothing was placed or added over there",
-         stages(n0) == [(K8, 2, 1)] and there() == ins and absent() and (NAME, "place") not in ops()[nops:]
+         stages(n0) == [(K8, 2, 1)] and there() == list(ins) and absent() and (NAME, "place") not in ops()[nops:]
          and t["state"] == "stopped" and t["worker"] == NAME and any(f"{K8} is stopped" in x and "not sending it" in x for x in LOG[n0:]),
          lambda: (t, stages(n0), there(), keys().get(K8), LOG[n0:][-10:]))
     check()
@@ -736,7 +752,7 @@ def step_stop_in_transfer():
     n0 = len(LOG)
     wait(lambda: hub_tasks()[K8]["state"] == "done", 300, "after resume t8 is sent, runs and is fetched back", every=2, act=check)
     step("resumed: its stage sends nothing (every file is there already) and place finds them all",
-         stages(n0) == [(K8, 2, 0)] and any(x.startswith("inputs placed over there (2 files") for x in LOG[n0:]), lambda: (stages(n0), LOG[n0:][-20:]))
+         stages(n0) == [(K8, 2, 0)], lambda: (stages(n0), LOG[n0:][-20:]))
     res = json.load(open(os.path.join(HD, "guest/e2e/r/t8/result.json")))
     step("resumed: sent, run and fetched with the right result", res["text"] == text_of(3) and res["total"] == 3 * sum(text_of(3).encode()), res)
     wait(lambda: K8 not in keys(), 60, "t8 is removed over there after the fetch", every=2, act=check)
@@ -783,11 +799,11 @@ def step_ws_links():
          and not os.path.exists(os.path.join(D, WS.mounted_copy(kb))), lambda: sorted(cold))
 
 
-K7 = "guest/e2e/t7"
+K7 = task_key("t7")
 
 
 def step_local():
-    """The hub is also store and executor (ssh=None): no fake ssh, no tunnel, inputs are hard links of the store's files on the same disk."""
+    """The hub is also store and executor (ssh=None): no fake ssh, no tunnel, inputs are copied locally."""
     rc, out = build_toy(HUB)  # no run given: run here per the machine table (ssh=None)
     step("local executor: build the env from its spec (under its own root)", rc == 0 and os.path.isfile(os.path.join(HR, "state/envs/toy.ok")), out)
     out_t7 = "{data}/guest/e2e/r/t7"
@@ -800,9 +816,9 @@ def step_local():
     check()
     t7 = hub_tasks()[K7]
     fs = input_files(HUB)
-    step("the local executor claimed t7, its inputs are hard links of the store data dir's files at the same paths (same disk, no copy, no tunnel)",
+    step("the local executor claimed t7, its cached inputs have separate inodes on the same disk",
          t7["worker"] == HUB and K7 in keys(HUB) and sorted(fs) == ["guest/e2e/code/toy.py", "guest/e2e/d2/a.txt"]
-         and all(v is not None and v[2] == os.stat(os.path.join(HD, p)).st_ino for p, v in fs.items())
+         and all(v is not None and v[2] != os.stat(os.path.join(HD, p)).st_ino for p, v in fs.items())
          and {m for m, o in ops()[n0:] if o == "push"} == {HUB} and not any("tunnel transfer" in x for x in LOG[nlog:]), (t7, fs, LOG[nlog:][-8:]))
     wait(lambda: hub_tasks()[K7]["state"] == "done", 300, "local executor finishes t7 and fetches it back", every=2, act=check)
     out = os.path.join(HD, "guest/e2e/r/t7")
@@ -815,7 +831,7 @@ def step_local():
     step("the local executor's task env has no hub config, data dir or queue; TASKQ_DATA is its own <root>/data",
          not leaked and data == os.path.realpath(os.path.join(HR, "data")), (leaked, env.get("TASKQ_DATA")))
     check()
-    step("after the hub queue is done, t7's results on the local executor are deleted", K7 not in keys(HUB) and not os.path.exists(os.path.join(HR, "data/guest/e2e/r/t7")),
+    step("after the hub queue is done, t7's results on the local executor are deleted", K7 not in keys(HUB) and not os.path.exists(os.path.join(HR, "data", ws.mounted_copy(K7))),
          keys(HUB))
 
 
@@ -1200,7 +1216,7 @@ def slurm_output(jid):
 
 
 def add_slurm_task(key, pause=0, data="d1"):
-    name = key.rsplit("/", 1)[-1]
+    name = os.path.basename(ws.parse_key(key)[0])
     out = f"guest/e2e/r/{name}"
     cmd = f"python3 {{data}}/guest/e2e/code/toy.py --data {{data}}/guest/e2e/{data} --out {{data}}/{out}"
     if pause:
@@ -1225,7 +1241,7 @@ def age_logs(key):
     old = time.time() - 3600
     for p in part_logs(key):
         os.utime(p, (old, old))
-    out = ((remote_tasks().get(key) or {}).get("params") or {}).get("out")
+    out = ws.mounted_copy(key)
     d = os.path.join(SR, proto.ROOT["data"], out) if out else None
     if d and os.path.isdir(d):
         for dp, _, fs in os.walk(d):
@@ -1265,7 +1281,7 @@ def step_slurm_deploy(bid):
 
 
 def step_slurm_submit(bid):
-    K = "guest/e2e/sl1"
+    K = task_key("sl1")
     add_slurm_task(K)
     check()  # stage only: topup reads the state from before the assignment
     step("the first check stages the task and submits no job", not [j for j in sjobs() if j["state"] in ("PENDING", "RUNNING")], sjobs())
@@ -1296,7 +1312,7 @@ def step_slurm_submit(bid):
 
 def step_slurm_bundle_switch(pending):
     """Switch bundles while a job is queued; it must start the new one (code/current is resolved then)."""
-    K = "guest/e2e/sl2"
+    K = task_key("sl2")
     add_slurm_task(K)
     check()  # stage
     check()  # one more job: one is still pending from the previous case
@@ -1334,9 +1350,9 @@ def pending_jobs():
 def step_slurm_interrupt(number, cause):
     """The same running checkpoint is tested under timeout, node loss and cancellation."""
     clear_jobs()
-    key = f"guest/e2e/sl{number}"
+    key = task_key(f"sl{number}")
     out = add_slurm_task(key, pause=600)
-    local = Path(SR, proto.ROOT["data"], out)
+    local = Path(SR, proto.ROOT["data"], ws.mounted_copy(key), "out")
     checkpoint = local / "ckpt_02.json"
     fail = Path(SR, proto.ROOT["queue"], proto.QUEUE["failtail"], proto.safe(key))
     if cause == "lost":

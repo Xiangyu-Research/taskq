@@ -131,6 +131,7 @@ on_term() {  # stop the training (whole session, forced after STOP_WAIT seconds)
         echo "$(ts) got stop signal, stopping training"
         stop_session "$train_pid" ${train_up:+tree}
     fi
+    [[ $TASK_WS != 1 ]] || spec_py failed
     command_ended "$TQ_EXIT_RUN_TERM" "stopped by the worker"
     exit "$TQ_EXIT_RUN_TERM"
 }
@@ -139,45 +140,24 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 printf "$TQ_LOG_HEAD_FMT\n" "${JOBTAG}_${PART}" "$(hostname -s)" "$TASK_KEY" "$PART" "$TASK_ENV" "$COMMIT" "$(ts)" >> "$LOG"
 echo "$(ts) start: $TASK_KEY (env $TASK_ENV, log $LOG)"
-# Inputs (the spec's inputs): check they are all there before starting, exit 4 when not; with a node-local staging dir (TASKQ_STAGE_ROOT,
-# from the consumer's slurm plugin) and the task's res.local_inputs, build a private view there and copy in the background
-# (queue/inputs.py). The command reads inputs from TASK_INPUTS_ROOT (same relative paths as the data dir)
-TASK_INPUTS_ROOT=$DATA CPID=
-if [[ -n ${TASK_INPUT_MANIFEST:-} ]] || (( ${#TASK_INPUTS[@]} )); then
-    LROOT=
-    [[ ${TASK_LOCAL:-0} == 1 && -n ${TASKQ_STAGE_ROOT:-} ]] && LROOT=$TASKQ_STAGE_ROOT
-    if [[ -n ${TASK_INPUT_MANIFEST:-} ]]; then
-        V=$(python3 "$HERE/inputs.py" prepare-manifest "$DATA" "$TASK_SAFE" "$LROOT" "$TASK_INPUT_MANIFEST" 2>> "$LOG"); rc=$?
-    else
-        # Older placements may lack dynamic members. A partial private view would hide files already staged.
-        [[ ${TASK_DYNAMIC_INPUTS:-0} == 1 ]] && LROOT=
-        V=$(python3 "$HERE/inputs.py" prepare "$DATA" "$TASK_SAFE" "$LROOT" "${TASK_INPUTS[@]}" 2>> "$LOG"); rc=$?
-    fi
-    if (( rc == TQ_EXIT_RUN_MISSING )); then
-        not_started "$(tail -n 1 "$LOG")"
+for target in "${TASK_RO[@]}"; do
+    if [[ ! -e $TASK_OUT/$target ]]; then
+        not_started "missing read-only mount: $target"
         exit "$TQ_EXIT_RUN_MISSING"
-    elif (( rc == 0 )) && [[ -n $V && -d $V ]]; then
-        TASK_INPUTS_ROOT=$V
-        if [[ $V != "$DATA" ]]; then
-            ( [[ -z ${TASKQ_SESSION_FD:-} ]] || exec {TASKQ_SESSION_FD}>&-
-              exec python3 "$HERE/inputs.py" copy "$LROOT" "$TASK_SAFE" ) >> "$LOG" 2>&1 &
-            CPID=$!
-            echo "$(ts) inputs read from $V (copying to local disk in the background)" | tee -a "$LOG"
-        fi
-    else
-        not_started "could not verify inputs (checker exit $rc); can retry"
-        exit "$TQ_EXIT_RUN_UNREADABLE"
     fi
-fi
-export TASK_INPUTS_ROOT
-trap '[[ -n $CPID ]] && kill "$CPID" 2> /dev/null; [[ -n $WPID ]] && kill "$WPID" 2> /dev/null' EXIT
+done
+trap '[[ -n $WPID ]] && kill "$WPID" 2> /dev/null' EXIT
 if [[ -n $LAUNCH_CLAIM ]] && ! python3 "$HERE/taskq.py" launch-check -- "$TASK_KEY" <<< "$LAUNCH_CLAIM" >> "$LOG" 2>&1; then
     not_started "the queue did not confirm this task can still start"
     exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
 unset LAUNCH_CLAIM
 if [[ -n ${TASK_ENV_PINS:-} ]] && ! ACT=$(pinned_activation); then
-    not_started "the verified environment changed while preparing inputs; waiting for the pinned version"
+    not_started "the verified environment changed before launch; waiting for the pinned version"
+    exit "$TQ_EXIT_RUN_UNREADABLE"
+fi
+if [[ $TASK_WS == 1 ]] && ! spec_py begin; then
+    not_started "cannot reserve the completion marker"
     exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
 # own process group so a stop takes the whole group; the task's command gets its vars and task_vars (task_env, only in this subshell), the core's library (TASKQ_LIB), commands (bin/ first on PATH), its progress file (TASKQ_PROGRESS) and its key (TASKQ_TASK)
@@ -207,8 +187,9 @@ if left "$train_pid"; then  # background children would keep the GPU and keep wr
     stop_session "$train_pid"
 fi
 train_pid=
-if (( rc == 0 )) && [[ $TASK_WS == 1 ]]; then
-    spec_py complete; drc=$?
+if [[ $TASK_WS == 1 ]]; then
+    if (( rc == 0 )); then spec_py complete; else spec_py failed; fi
+    drc=$?
 else
     done_; drc=$?
 fi

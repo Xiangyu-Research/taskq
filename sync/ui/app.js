@@ -1173,19 +1173,21 @@
     ]);
   }
 
-  const resourceNames = {cpus:"CPU 数量",mem:"内存",gpu_mem:"显存（GB）",local_inputs:"本地输入"};
+  const resourceNames = {cpus:"CPU 数量",mem:"内存",gpu_mem:"显存（GB）"};
   function executionPanels(d,key) {
     const e=d.execution;
     if (!e) return [];
     const info=[["入队时间",tinyTime(e.added)],["设备",e.device?.toUpperCase()],["工作进程",e.worker],
-      ["运行环境",e.environments?.join(", ") || "未指定"],["声明的输入数量",e.inputs],
+      ["运行环境",e.environments?.join(", ") || "未指定"],["只读挂载",e.mounts?.ro?.length],["读写挂载",e.mounts?.rw?.length],
       ["资源",Object.entries(e.resources || {}).map(([k,v])=>(resourceNames[k] || k)+" "+v).join(" · ") || "默认"]];
     const panels=[];
     if (Object.keys(e.logs || {}).length) panels.push(section("工作进程最新输出",[
       e.clipped ? h("small",null,"仅显示部分内容") : null,
       Object.entries(e.logs).map(([name,lines])=>[h("small",null,name),h("pre",null,lines.join("\n"))])]));
-    panels.push(section("执行详情",[facts(info),e.outputs?.length ? h("div",{class:"paths"},h("h3",null,"输出"),
-      e.outputs.map(p=>h("code",null,p)),e.done?.length ? h("small",null,"完成标记 · "+[e.done].flat().join(", ")) : null) : null],
+    panels.push(section("执行详情",[facts(info),h("div",{class:"paths"},
+      ["ro","rw"].flatMap(mode=>(e.mounts?.[mode] || []).map(m=>h("code",null,mode+"  "+m.source+" → "+m.target))),
+      h("small",null,"只回传读写挂载中的改动。工作区内其他文件为临时文件。"),
+      e.done?.length ? h("small",null,"完成标记 · "+[e.done].flat().join(", ")) : null)],
       e.environments?.length && d.task?.where ? jump(link("machine",{name:d.task.where}),"机器详情 →") : null));
     if (e.changes?.length) panels.push(section("任务历史",
       resourceTable(["记录时间","状态","机器"],e.changes.map(x=>[tinyTime(x.at),said(x.word),machineLink(x.site) || "—"])),

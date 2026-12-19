@@ -126,6 +126,33 @@ def left(d, n, tasks, relay, failed):
     return None
 
 
+class MountIndex:
+    """Only concurrent readers can share a Store source or a subtree of one."""
+    def __init__(self):
+        self.exact, self.below = {}, {}
+
+    def add(self, owner, spec):
+        for m in self.mounts(spec):
+            source = m["source"]
+            self.exact.setdefault(source, set()).add((owner, m["mode"]))
+            for parent in W.parents(source.lstrip("/")):
+                self.below.setdefault("/" + parent, set()).add((owner, m["mode"]))
+
+    @staticmethod
+    def mounts(sp):
+        return ((sp.get("params") or {}).get("mounted") or {}).get("mounts", ())
+
+    def conflicts(self, owner, spec):
+        for m in self.mounts(spec):
+            source = m["source"]
+            uses = self.exact.get(source, set()) | self.below.get(source, set())
+            for parent in W.parents(source.lstrip("/")):
+                uses.update(self.exact.get("/" + parent, ()))
+            for other, mode in uses:
+                if owner != other and "rw" in (m["mode"], mode):
+                    yield other, source
+
+
 def wait_reasons(keys, tasks, relay, failed=()):
     """Workspace steps (task keys) -> {key: why it is not sent} for those whose workspace waits for another (waits_of, left).
     tasks: the hub queue's tasks; relay: keys with a relay record; failed: keys failed on an executor."""
@@ -135,12 +162,19 @@ def wait_reasons(keys, tasks, relay, failed=()):
     versions = {t["key"]: (t.get("spec") or {}).get("plan_id") for t in tasks}
     # Removing an old done marker can make two steps runnable. Only one copy may own sent.json.
     active = staged_dirs(relay)
+    sources = MountIndex()
+    specs = {t["key"]: t.get("spec") or t for t in tasks}
     for t in tasks:
         x = parse_key(t["key"])
         if x:
             by.setdefault(x[0], []).append(t)
             if t.get("state") in (P.S_CLAIMED, P.S_BUSY) and t.get("recipe") == P.WS_RECIPE:
                 active.setdefault(directory(x[0]), t["key"])
+    for key in active.values():
+        if key in specs:
+            sources.add(key, specs[key])
+        elif (plan := read(parse_key(key)[0])):
+            sources.add(key, plan["steps"][0])
     for key in keys:
         path = parse_key(key)[0]
         root = directory(path)
@@ -160,6 +194,11 @@ def wait_reasons(keys, tasks, relay, failed=()):
         if why:
             out[key] = "; ".join(why)
         else:
+            sp = specs.get(key) or (read(path) or {}).get("steps", [{}])[0]
+            if conflict := next(sources.conflicts(key, sp), None):
+                out[key] = f"waiting for {conflict[0]} to release mount {conflict[1]}"
+                continue
+            sources.add(key, sp)
             active[root] = key
     return out
 
@@ -224,7 +263,7 @@ def describe(nice, spec):
 
 def relay_keys():
     import relay_store as ST
-    return {key for site in (ST.load_state().get("keys") or {}).values() for key in site}
+    return {key for site in (ST.load_state("keys").get("keys") or {}).values() for key in site}
 
 
 def staged_dirs(keys):

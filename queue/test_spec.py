@@ -33,17 +33,17 @@ def raises(fn):
 from testdata.sample import step  # noqa: E402
 # ---------------- command recipe ----------------
 c = step({"key": "misc/a", "cmd": "python x.py --out {data}/misc/a", "env": "base", "out": "misc/a",
-                          "done": ["model.pt"], "inputs": ["other/stuff"]})
+                          "done": ["model.pt"]})
 ok("command: task supplies key, cmd, out and done", c["key"] == "misc/a" and c["done"] == ["model.pt"]
-   and c["inputs"] == ["other/stuff"] and "{data}" in c["cmd"] and "archive" not in c)
+   and c["inputs"] == [] and "{data}" in c["cmd"] and "archive" not in c)
 ok("command: a param that names no field -> error", raises(lambda: step({"key": "misc/a", "cmd": "true", "env": "base",
                                                                                          "out": "misc/a", "done": "D", "extra": "1"})))
 ok("command: missing cmd is an error", raises(lambda: step({"key": "a", "env": "x", "out": "a", "done": "x"})))
 
 # ---------------- common spec fields ----------------
 G = dict(key="guest/x", cmd="python3 t.py", env="base", out="guest/x", done="DONE", log="train.log")
-g = step(dict(G, inputs="guest/in", res={"mem": "16G"}, resume="ckpt_*.pt", progress="progress_json"))
-ok("spec: inputs and resume become lists, device alone selects GPU", g["inputs"] == ["guest/in"]
+g = step(dict(G, res={"mem": "16G"}, resume="ckpt_*.pt", progress="progress_json"))
+ok("spec: resume becomes a list, device alone selects GPU", g["inputs"] == []
    and g["device"] == "gpu" and g["res"] == {"mem": "16G"} and g["resume"] == ["ckpt_*.pt"])
 g0 = step(G)
 ok("a new task cannot request an individual backup", raises(lambda: step(dict(G, archive=True))))
@@ -55,7 +55,7 @@ sent = S.sendable(step({**G, **p}))
 ok("comma-separated env names reach the worker in order",
    sent["env"] == ["base", "alt"] and S.envs_of(S.from_sent({**sent, **p})) == ["base", "alt"])
 ok("legacy backup flags stay out of worker specs and output inventories",
-   "archive" not in S.sendable(dict(sent, archive=True)) and "archive" not in S.outputs(dict(sent, archive=True)))
+   "archive" not in S.sendable(dict(sent, archive=True)))
 invalid = {
     "key": ("..", "a/../b", "--help", "-x/y", "a\nb", "a b", "a//b", "/a", "a/", "./a"),
     "res": [dict(gpus=n) for n in (2, "2", -1, 1.5)] + [dict(gpu=1), dict(cpus="many"), dict(mem="lots"),
@@ -85,7 +85,7 @@ for removed in ("wait_gpu", "gpus"):
     ok(f"reject removed {removed} on submission and receipt",
        raises(lambda: step(dict(G, res=bad))) and raises(lambda: S.from_sent(dict(S.sendable(g), res=bad))))
 valid = step(dict(G, key="D101_alpha/V-save.n4+x/0", out="guest/x/", done=["sub/DONE|ALT"],
-                                  fetch={"extra": ["*.json"], "also": ["guest/y"]}, out_gb="5"))
+                                  out_gb="5"))
 ok("valid key, relative paths and numeric text survive the round trip", S.from_sent(S.sendable(valid)) == S.sendable(valid)
    and valid["key"] == "D101_alpha/V-save.n4+x/0" and valid["out"] == "guest/x/" and valid["out_gb"] == "5")
 _q = step(dict(G, quiet_min="120", hours="80.5", resumable="true"))
@@ -102,15 +102,14 @@ ok("params named data or repo (expanded at run time) -> error", raises(lambda: s
    and raises(lambda: step(dict(G, repo="r"))))
 ok("a frozen step needs no local progress plugin to execute", S.from_sent(dict(g, progress="remote_reader"))["progress"] == "remote_reader")
 s = step(dict(G, out="s", done=["check/summary.json", "final.ckpt"], trained=[": Epoch time:"],
-              resume=["*.ckpt"], inputs=["prepared/D"], res={"local_inputs": 1}, progress="toy_log"))
-ok("toy: also resume, one GPU, inputs copied locally, progress read by the plugin's reader", s["resume"]
-   and s["res"] == {"local_inputs": 1} and s["device"] == "gpu" and s["progress"] == "toy_log"
+              resume=["*.ckpt"], progress="toy_log"))
+ok("toy: also resume, one GPU, progress read by the plugin's reader", s["resume"]
+   and s["res"] == {} and s["device"] == "gpu" and s["progress"] == "toy_log"
    and s["trained"] == [": Epoch time:"])
-sl = S.shell_lines(s, "/d").splitlines()
-ok("shell: TASK_INPUTS holds absolute input paths (array), TASK_LOCAL follows res.local_inputs", "TASK_INPUTS=(/d/prepared/D)" in sl
-   and "TASK_LOCAL=1" in sl and "TASK_LOCAL=0" in S.shell_lines(step(G), "/d").splitlines())
+ok("removed input options rejected on receipt", all(raises(lambda: S.from_sent(dict(g, **bad))) for bad in
+   [dict(res={"local_inputs": 1}), dict(inputs_cmd="ls"), dict(input_manifest="path"), dict(inputs=["dir"])]))
 raw = dict(step(G), params=dict(G, note="{model}_frag{frag}_"))
-ok("shell: {names} left as-is in params are not expanded and do not error", "TASK_LOCAL=0" in S.shell_lines(raw, "/d").splitlines())
+ok("shell: {names} left as-is in params are not expanded and do not error", "TASK_WS=1" in S.shell_lines(raw, "/d").splitlines())
 gr = fixture.tmpdir()
 gs = {k: g.get(k) for k in S.COLLECT_FIELDS}
 gd = os.path.join(gr, "guest/x")
@@ -356,24 +355,13 @@ os.stat = broken_stat
 ok("result dir unreadable (BeeGFS down, errno 70): error", oserr(lambda: S.is_done(s, root)))
 os.stat = real_stat
 
-# ---------------- outputs (out, done, fetch are interpreted only here) ----------------
-o = S.outputs(dict(key="a/b/0", out="/res/a//b/", done="x|y", fetch=dict(also=["pred/a/"], exclude=["big.pth"], extra=["*.json"]),
-                   archive=dict(drop=["*"])))
-ok("outputs: out and also normalised to relative paths, string done becomes one item, | splits alternatives, part log prefix",
-   o == dict(outs=["res/a/b", "pred/a"], done=[["x", "y"]], exclude=["big.pth"], extra=["*.json"],
-             logs="logs/tasks/a__b__0__"))
-o2 = S.outputs(dict(out="r", done=[], archive=None))
-ok("outputs: no fetch, empty done, no archive, no key", o2 == dict(outs=["r"], done=[], exclude=[], extra=[], logs=None))
-o3 = S.outputs(dict(out="r", done=["a", "b|c"]))
-import site_ops as SO  # noqa: E402
 ok("done rule: proto.done_items takes a string or a list, None is empty", proto.done_items("x|y") == [["x", "y"]]
    and proto.done_items(["a", "b|c"]) == [["a"], ["b", "c"]] and proto.done_items(None) == [])
 _dd = fixture.tmpdir()
 os.makedirs(os.path.join(_dd, "r"))
 open(os.path.join(_dd, "r", "c"), "w").close()
-ok("done rule: spec (on outputs) and site_ops (on files) give the same answer as proto.done_missing",
-   S.done_missing(o3, lambda a: os.path.exists(os.path.join(_dd, "r", a))) == SO.done_missing(_dd, "r", o3["done"])
-   == proto.done_missing(o3["done"], {"c"}.__contains__) == ["a"])
+ok("done rule: both alternatives and actual files matter",
+   not S.is_done(dict(out="r", done=["a", "b|c"]), _dd) and S.is_done(dict(out="r", done=["b|c"]), _dd))
 _now = 10 ** 9
 ok("worker_holds: a worker with a fresh beat or a fresh task log holds the task; no worker or both stale does not",
    proto.worker_holds(dict(worker="w", beat=_now - 10), _now)
@@ -392,14 +380,6 @@ ok("progress_of: before the first epoch 0.0 (total known); done -> 1.0 and no ET
    and S.progress_of(dict(final=True, runs=[dict(epochs_done=40, total=40, end="x", tl=_tl)]))["eta"] is None
    and S.progress_of(dict(final=False, runs=[dict(epochs_done=3, end=None)]))["frac"] is None
    and S.progress_of(None) == dict(frac=None, eta=None, last=None, epochs=0, total=None))
-_os = dict(S.sendable(step(dict(G, fetch=dict(extra=["*.json"])))))
-_r = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "outputs", "--spec", json.dumps(_os), "--sh"], capture_output=True, text=True)
-_sh = _r.stdout.splitlines()
-ok("spec.py outputs --spec <JSON> --sh: KEY, OUTS, EXTRA, TEST",
-   _r.returncode == 0 and "KEY=guest/x" in _sh and "OUTS=(guest/x)" in _sh and "EXTRA=('*.json')" in _sh
-   and not any(x.startswith("ARCHIVE=") for x in _sh) and any(x.startswith("TEST=") and "DONE" in x for x in _sh))
-_r = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "outputs", "--spec", json.dumps(_os)], capture_output=True, text=True)
-ok("spec.py outputs --spec <JSON>: JSON same as outputs()", _r.returncode == 0 and json.loads(_r.stdout) == S.outputs(_os))
 # --stdin: the arguments (a JSON list) or the spec (a JSON object) on stdin instead of the command line
 _ss = dict(S.sendable(step(dict(G, vars={"TOKEN": "s3cr3t"}))))
 _sp = [sys.executable, os.path.join(HERE, "spec.py")]
@@ -418,9 +398,7 @@ _dn = [_sp_run("done", "--stdin", inp=json.dumps(["--spec", json.dumps(_ss)]), e
 os.makedirs(os.path.join(_gd, "guest/x"))
 open(os.path.join(_gd, "guest/x/DONE"), "w").close()
 _dn.append(_sp_run("done", "--stdin", inp=json.dumps(_ss), env=dict(os.environ, TASKQ_DATA=_gd)))
-_o = _sp_run("outputs", "--stdin", "--sh", inp=json.dumps(_os))
-ok("spec.py done / outputs --sh --stdin: same answers as with --spec", [x.returncode for x in _dn] == [1, 0]
-   and _o.returncode == 0 and _o.stdout.splitlines() == _sh)
+ok("spec.py done --stdin: same answers as with --spec", [x.returncode for x in _dn] == [1, 0])
 ok("spec.py shell --stdin: not JSON, an empty list or a list of non-strings -> exit 2, no traceback",
    all(r.returncode == 2 and "Traceback" not in r.stderr and not r.stdout
        for r in (_sp_run("shell", "--stdin", inp="nope"), _sp_run("shell", "--stdin", inp="[]"), _sp_run("shell", "--stdin", inp="[1]"))))
@@ -516,21 +494,5 @@ ok("spec.py collect --json: stdin spec and data dir -> one @@JSON line with vers
 _r = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "collect"], capture_output=True, text=True, input="{}")
 _r2 = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "collect", "--json"], capture_output=True, text=True, input="[1]")
 ok("spec.py collect: without --json, bad input -> exit 2", _r.returncode == 2 and _r2.returncode == 2)
-
-# inputs_cmd can use core commands (bin/taskq) and lib like a task command: works when cron's PATH has no taskq
-_path = os.environ["PATH"]
-os.environ["PATH"] = "/usr/bin:/bin"
-try:
-    _li = S.listed_inputs("command -v taskq; echo $TASKQ_LIB", "/nonexistent")
-finally:
-    os.environ["PATH"] = _path
-ok("inputs_cmd: core bin/ first on PATH, TASKQ_LIB is the core queue/ (like run_task.sh gives a task command)",
-   _li == [os.path.join(os.path.dirname(HERE), "bin", "taskq"), HERE])
-
-data_for_env = fixture.tmpdir()
-vars_for_env = dict(PATH="/custom-fixture-bin", TASKQ_DATA="ignored-data", TASKQ_LIB="ignored-lib", TASKQ_EXTRA="custom-value")
-listed = S.listed_inputs("printf '%s\\n' \"$PATH\" \"$TASKQ_DATA\" \"$TASKQ_LIB\" \"$TASKQ_EXTRA\"", data_for_env, vars_for_env)
-ok("inputs command reserves the real data/core, preserves additional env, and prepends the core to a declared PATH",
-   listed == [os.path.join(S.CORE, "bin") + os.pathsep + "/custom-fixture-bin", data_for_env, S.HERE, "custom-value"], listed)
 
 fixture.finish()

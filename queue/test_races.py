@@ -199,7 +199,7 @@ def test_gc_stage():
                 assert mine is False, "the lock is held by the staging process"
             assert relay.cleanup(name, dict(free=0)) == ([], False) and not calls, calls
             ST.update_state(lambda st: (ST.warm(st, name, ["ds/x"]), st.setdefault("keys", {}).setdefault(name, {}).update(
-                {"k/race": dict(recipe="r", params={}, views=[], placed=["ds/x"], outs=[], cleanup=[])})))
+                {"k/race": dict(private="mounted/race", shared=["ds/x"])})))
             open(go, "w").close()
             p.wait(timeout=30)
             ST.update_state(lambda st: st["cold"][name].update({"ds/x": 0.5}))

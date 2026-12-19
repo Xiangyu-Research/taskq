@@ -85,7 +85,7 @@ ROOT = dict(
     code="code",                 # bundle code/<bundle> (relay_bundle.py, the name is a content hash)
     current="code/current",      # bundle in use (symlink; resolved when a queued job starts)
     queue="queue",               # the executor's task queue (TASKQ_DIR)
-    data="data",                 # task inputs and outputs at the store data dir's relative paths (TASKQ_DATA)
+    data="data",                 # mounted workspace copies and shared inputs (TASKQ_DATA)
     pkgs="pkgs",                 # env packages <first 2 of sha256>/<sha256>, the hub wheelhouse's layout (sites/envs.py)
     state="state",               # relay bookkeeping
     jobs="state/jobs",           # a resident executor's workers, run as jobs (queue/jobs.py, sites/resident.py)
@@ -143,11 +143,7 @@ CLAIM_FIELDS = ("worker", "host", "since", "beat", "token", "log")  # log: job n
 STATE_IN_ROOT = {"taskq": ROOT["queue"]}  # everything else -> state/
 
 # ---------------- marker files ----------------
-MANIFEST = "MANIFEST.json"     # fetched result: written last, only present when the fetch is complete (relay_transfer.py)
-RELAY_INBOX = ".relay_in"      # half-fetched results in the store data dir .relay_in/<safe key> (site_ops.py pull)
 MTIME_RES = 10 ** 9  # ns: a file counts as already there when its size matches and its mtime agrees to the whole second (cluster scratch filesystems keep whole seconds); sync/tunnel.py keeps a copy
-INPUT_MANIFEST_DIR = ".taskq-inputs"  # pinned dynamic input lists staged with their executor specs
-STAGE_DIR_PREFIX = "taskq_stage_"  # input copy on node-local disk $TMPDIR/taskq_stage_<job> (inputs.py, run_task.sh, consumers/slurm.py)
 GPU_PAD_FILES = (".mib", ".ready", ".start")
 # GPU pad and worker handshake in this account's private dir (0700): <GPU_PAD_DIR><uid>/<job>{.mib,.ready,.start} (gpu_pad_base)
 GPU_PAD_DIR = "/tmp/taskq_gpu_pad_"
@@ -192,7 +188,6 @@ WS_SEP = "@"                  # task key of a step: <workspace dir path without 
 WS_COMMANDS = "commands"  # state metadata for directory-free submissions
 WS_COPIES = "mounted"  # executor-private step copies, distinct from source data
 WS_RECIPE = "ws"              # the recipe of workspace steps (queue/ws.py)
-ABS = "abs"                   # a path outside the store data dir sits under <data dir>/abs/<path without the leading /> on executors
 
 # ---------------- key -> filename ----------------
 SAFE = "__"
@@ -533,9 +528,6 @@ MSHOW_MACHINE = ("name", "label", "scheduler", "roles", "executor", "paused", "k
 # paused: current pause reason in PAUSE or null; ready_envs: envs usable without a built marker; task_sh: statements spec shell adds on this machine
 MSHOW_SPEC = ("hash", "base", "torch", "error")  # torch: {variant: index_url}; error: why the description is unreadable, null when fine
 
-# cli_json.py (taskq spec export / import): sent by relay plugins, checked on fetch
-RELAY_EXPORT_TOP = ("version", "params", "files", "texts", "views", "outs", "cleanup", "logs")  # logs: part log filename prefixes
-RELAY_IMPORT_TOP = ("version", "written")
 
 # overview.py --json: all state a summary like the ledger needs, one JSON line
 OVERVIEW_VERSION = 2  # status --all --json is independent of the worker's frozen status --json protocol
@@ -730,7 +722,6 @@ ENV["TASKQ_CHECKED_WORKER_PY"] = ("run", "the interpreter selected by the Worker
 ENV["TASKQ_ALLOC_END"] = ("run", "worker allocation end in epoch seconds for next; 0 for unknown, unset for no limit")
 ENV["TASKQ_SESSION_FD"] = ("run", "private pipe from the new training session to its worker; closed before running the task")
 ENV["TASKQ_LAUNCH_FD"] = ("run", "private unlinked file containing the worker lease to recheck immediately before running")
-ENV["TASKQ_STAGE_ROOT"] = ("run", "node-local staging root (set by the consumer's slurm plugin); run_task.sh copies inputs there only when set")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
 ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in the switches and intents it makes; bin/taskq sets it to the caller when it runs a command in the hub's container (HUB_EXEC); default <user>@<host>")
 ENV["TASKQ_AT"] = ("run", "the commit of the checkout a command was typed in, set by bin/taskq when it runs a command that changes something in the hub's container: the command waits for the hub's clone to have it (GIT_WAIT)")
@@ -748,8 +739,6 @@ for _k in ("RETRY_DELAY", "MAX_FAILS", "RESET_AFTER"):
     ENV["TASKQ_GPU_PAD_" + _k] = ("test", "gpu_pad_start.sh restart setting, default in it")
 # env vars the core reads under names without TASKQ_ (test_protocol.py checks every name the core reads is in ENV, RUN_ENV or SHELL_VARS)
 ENV.update(
-    STAGE_PAR=("test", "parallel copies of inputs.py's node-local staging (default 16)"),
-    STAGE_KEEP_GB=("test", "GB inputs.py copy leaves free on the node-local disk (default 300)"),
     GPU_LOG_DIR=("test", "dir of this machine's GPU usage records instead of GPU_LOG_SUB in its state dir (cfg.gpu_log_dir)"),
     GPU_LOG_INTERVAL=("test", "seconds between monitor/gpu_log.sh's records (default 60)"),
     SETUP_GPU_LOG=("run", "the machine's gpu_log, passed by queue/setup.sh when it runs itself on that machine; unset: read from the machine table there"),
@@ -784,10 +773,6 @@ RUN_ENV = dict(
                                   "the worker is gone"),
     part=("TASK_PART", "run", "the part number in the part log name (the worker sets 1); unset = 1"),
     cpus=("TASK_CPUS", "run", "cores for this task: the worker's cores divided by its slots (the worker sets it)"),
-    input_manifest=("TASK_INPUT_MANIFEST", "run", "internal path to the Store-resolved input manifest"),
-    dynamic_inputs=("TASK_DYNAMIC_INPUTS", "run", "internal marker requiring the Store-resolved input manifest"),
-    inputs_root=("TASK_INPUTS_ROOT", "run", "where the task's command reads its inputs, at the same relative paths as in the data dir: "
-                                            "the data dir, or a node-local copy (res.local_inputs with TASKQ_STAGE_ROOT); run_task.sh sets it"),
     test_gpu=("WORKER_TEST_GPU", "test", "replaces the GPU records the gpu_share plugin reads: average utilisation, records, MiB used, MiB total"),
     stop_wait=("RUN_TASK_STOP_WAIT", "test", "replaces how long run_task.sh waits for stopped training before forcing it (seconds)"),
     boss_poll=("RUN_TASK_BOSS_POLL", "test", "replaces how often run_task.sh's watcher checks that its worker is still there (seconds)"),
@@ -796,7 +781,7 @@ RUN_VARS = {k: v[0] for k, v in RUN_ENV.items()}
 # shell variables spec.py shell prints for run_task.sh to evaluate (role -> name); the worker reads out, safe and quiet (the spec's
 # quiet_min, empty when unset) from it too
 SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", env_pins="TASK_ENV_PINS", cmd="TASK_CMD", out="TASK_OUT", safe="TASK_SAFE",
-                  inputs="TASK_INPUTS", local="TASK_LOCAL", ws="TASK_WS", quiet="TASK_QUIET")
+                  ro="TASK_RO", ws="TASK_WS", quiet="TASK_QUIET")
 
 
 # problems posted by hand (taskq problems post, monitor/problems.py): problem posted:<name>, kept until taskq problems clear;
@@ -1090,7 +1075,7 @@ API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", 
 # page: the text taskq show prints
 API_TASK_PAGE = ("version", "now", "hub", "labels", "queue_ok", "words", "key", "task", "why", "page", "pipeline", "execution", "jobs")
 # pipeline: one submitted workspace with ordered nodes and adjacent dependencies. execution: bounded live log and
-# declared inputs/outputs/resources. jobs: related retained transfers (null when job records are unavailable).
+# declared ro/rw mounts and resources. jobs: related retained transfers (null when job records are unavailable).
 API_BASE = ("version", "now", "hub", "labels", "words")
 API_JOBS = API_BASE + ("jobs", "executors")
 API_JOB_PAGE = API_BASE + ("job", "log")
@@ -1169,7 +1154,7 @@ def hub_command(words, rest):
 
 # ---------------- for bash ----------------
 def sh_vars():
-    out = {"TQ_SAFE": SAFE, "TQ_STAGE_DIR_PREFIX": STAGE_DIR_PREFIX, "TQ_TASK_LOGS": TASK_LOGS,
+    out = {"TQ_SAFE": SAFE, "TQ_TASK_LOGS": TASK_LOGS,
            "TQ_WORKER_LOGS": WORKER_LOGS, "TQ_STALL_LINE": STALL_LINE, "TQ_DONE_LINE": DONE_LINE, "TQ_JSON_MARK": JSON_MARK,
            "TQ_STALE_BEAT": STALE_BEAT, "TQ_FRESH_LOG": FRESH_LOG, "TQ_BEAT": BEAT,
            "TQ_GPU_LOG_FILE": GPU_LOG_FILE, "TQ_GPU_LOG_PID": GPU_LOG_PID, "TQ_PROGRESS_FILE": PROGRESS_FILE,

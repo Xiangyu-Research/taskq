@@ -176,11 +176,11 @@ class Site:
     executor may take: one not ready is built there (builds) before a task needing it is sent, unless its build failed."""
 
     def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, block=None, idle=None, busy=False, drained=None,
-                 ws=None, reserved=0, pending_inputs=(), staging=False):
+                 ws=None, reserved=0, staging=False):
         self.name, self.room, self.ready, self.envs = name, dict(room), set(ready), set(envs)
         self.ws, self.builds = dict(ws or {}), set()
         self.root, self.keep, self.busy, self.reserved = root, keep, busy, reserved
-        self.pending_inputs, self.staging_inputs, self.pending_disk = set(pending_inputs), staging, False
+        self.staging_inputs = staging
         self.block, self.idle = block, {k: list(v) for k, v in (idle or {}).items()}
         self.drained = dict(drained or {})
         self.take, self.swaps = [], []
@@ -197,8 +197,8 @@ class Site:
         self.builds |= todo
         return Why("envbuild", f"env {', '.join(st)} " + ("not built here yet, building it" if todo else "being built here") + " (taskq jobs)")
 
-    def fit(self, t, sp, sizes, planned, inventory):
-        """Can t go to this executor -> None (yes, and record it) or Why (why not). sizes {input: GB or None}; planned {disk:
+    def fit(self, t, sp, planned, inventory):
+        """Can t go to this executor -> None (yes, and record it) or Why (why not). planned {disk:
         GB already planned this pass}; only the direct replacement can borrow an existing reservation."""
         k = kind_of(sp)
         if k not in self.room:
@@ -217,11 +217,8 @@ class Site:
             swaps = [x for x in self.idle.get(k, []) if x["nice"] > t["nice"]]
             if not swaps:
                 return Why("full", "full")
-        send = [p for p in sp.get("inputs") or [] if p not in self.ready]
-        if any(sizes.get(p) is None for p in send):
-            return Why("input", f"input not on the store: {next(p for p in send if sizes.get(p) is None)}")
-        gb, out = sum(sizes[p] for p in send), out_gb(sp)
-        if self.staging_inputs and gb + out > 0:
+        send, gb, out = [], 0, out_gb(sp)
+        if self.staging_inputs:
             return Why("disk", "waiting for pending input transfers on this disk before reserving more space")
         if sp.get("plan_id"):
             try:
@@ -237,7 +234,7 @@ class Site:
         if swaps and swap is None:
             left += max(x["out"] for x in swaps)  # report the best attainable remaining space
         if left < self.keep:
-            return Why("disk" if self.busy or self.pending_disk else "noroom", f"no room (after {gb:.0f} GB input and {out:.0f} GB output, {left:.0f} GB left, "
+            return Why("disk" if self.busy else "noroom", f"no room (after {gb:.0f} GB input and {out:.0f} GB output, {left:.0f} GB left, "
                                   f"need to keep {self.keep:.0f} GB)")
         why = self.block(t["key"], sp) if self.block else None
         if why:
@@ -261,10 +258,9 @@ def priority(t, held):
     return t["nice"], t["key"] not in held, t["order"]
 
 
-def choose(tasks, sites, held=None, sizes=None, only=None):
+def choose(tasks, sites, held=None, only=None):
     """Tasks in the queue that can be sent (unclaimed, parseable, accepted by the plugin) -> pick an executor for each
-    and record it in sites[name].take / swaps. held: holders() result; sizes: {input: GB
-    or None} (measured on the store, data_sizes); only: {key: dict(to=executor, restart=bool)} from taskq move (intents.only):
+    and record it in sites[name].take / swaps. held: holders() result; only: {key: dict(to=executor, restart=bool)} from taskq move (intents.only):
     that key goes only there (restart: progress elsewhere does not tie it). Order: nice, then half-done within the same nice, then
     queue order. All tasks consume the same ready capacity.
     Executors that have its workspace-file envs built come first; the first other one it fits on builds them (Site.env_wait) and it waits.
@@ -272,7 +268,7 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
     by_site={key: [(executor, that executor's reason)]} (the same reasons as data),
     blocked={key: common reason code when all options failed for the same reason},
     errors={key: error} (its spec or a plugin raised: that task is not sent, the others go on))."""
-    held, sizes, only = held or {}, sizes or {}, only or {}
+    held, only = held or {}, only or {}
     planned, why, by_site, blocked, errors = {}, {}, {}, {}, {}
 
     # Use one free-space reading (the lower one if they differ) and the stricter reserve for a shared disk.
@@ -282,13 +278,10 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
     for disk, group in disks.items():
         free = min(s.root[1] for s in group)
         keep = max(s.keep for s in group)
-        # A pending copy may span passes. Until it is accepted remotely, charge its full
-        # input size (even if the free-space snapshot already reflects a partial write).
-        reserve = [sizes.get(p) for s in group for p in s.pending_inputs]
-        planned[disk] = sum(s.reserved for s in group) + sum(x for x in reserve if x is not None)
-        staging_inputs = any(s.staging_inputs for s in group) or any(x is None for x in reserve)
+        planned[disk] = sum(s.reserved for s in group)
+        staging = any(s.staging_inputs for s in group)
         for site in group:
-            site.root, site.keep, site.staging_inputs, site.pending_disk = (disk, free), keep, staging_inputs, bool(reserve)
+            site.root, site.keep, site.staging_inputs = (disk, free), keep, staging
 
     import mounted
     import ws
@@ -327,9 +320,9 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
         if not live:
             why[key] = f"candidates {', '.join(opts) or ', '.join(hs or [])} are all unavailable this pass (unreachable or off)"
             return
-        data, envs = sp.get("inputs") or [], tuple(S.envs_of(sp))
+        envs = tuple(S.envs_of(sp))
         wse = {e for e in envs if proto.is_ws_env(e)}
-        live.sort(key=lambda n: (not wse <= sites[n].envs, not all(p in sites[n].ready for p in data)))
+        live.sort(key=lambda n: not wse <= sites[n].envs)
         # A pass only consumes room and swaps. Identical requests refused before input checks stay refused.
         request = (tuple(live), k, envs, tuple((sp.get("res") or {}).items()), t["nice"])
         if request in unavailable:
@@ -338,12 +331,11 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
             return
         @cache
         def inventory():
-            ex = mounted.export(sp, ws.store_data(), inputs=inputs)
-            return ex["private_bytes"], ex["shared_bytes"]
+            return mounted.export(sp, ws.store_data(), inputs=inputs, measure=True)
 
         fails = []
         for n in live:
-            r = sites[n].fit(t, sp, sizes, planned, inventory)
+            r = sites[n].fit(t, sp, planned, inventory)
             if r is None:
                 return
             fails.append((n, r))
@@ -365,18 +357,6 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
     return dict(why=why, by_site=by_site, blocked=blocked, errors=errors)
 
 
-def data_sizes(paths, probe):
-    """Inputs (relative to the data dir, may contain wildcards) on the store -> {path: GB or None (missing, wildcard
-    matches nothing)}. probe(pats) -> site_ops probe result on the store (with size; symlinks count by content, hard
-    links once, as after transfer)."""
-    paths = sorted(set(paths))
-    if not paths:
-        return {}
-    got = probe(paths)
-    return {p: (got[p]["size"] / 1e9 if got.get(p) and got[p]["n"] and got[p]["size"] is not None else None) for p in paths}
-
-
-# ---------------- hub jobs ----------------
 def add(step, key, cmd, to, label, **meta):
     """Start cmd on the hub as the job f"{step}:{key}" in cfg.state(proto.JOBS) (queue/jobs.py; at most one runs per step and
     key) → its id; its end wakes taskq hub run (a file in its wake dir). to: the machine it is for; label: what it does, in

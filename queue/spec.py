@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Validation and inspection of workspace steps frozen on the hub.
 
-  spec.py shell|done|outputs --spec <JSON> [--sh]
-  spec.py shell|done|outputs --stdin [--sh]   read a frozen spec without exposing arguments
+  spec.py shell|done|begin|complete|failed --spec <JSON>
+  spec.py shell|done|begin|complete|failed --stdin   read a frozen spec without exposing arguments
   spec.py collect --json < input.json machine-local collect() (cross-version reads use it): input {"specs": [spec...], "root": data dir
                                      (optional, as done), "wait": seconds (optional, default COLLECT_WAIT)}; output one @@JSON line
                                      {"version": ..., "tasks", "seglogs"[, "stuck", "errors"]}
@@ -16,7 +16,6 @@ import os
 import re
 import shlex
 import stat
-import subprocess
 import sys
 import time
 from datetime import datetime
@@ -102,9 +101,6 @@ def check_fields(s):
     if reason := bad_key(s["key"]):
         raise SpecError(f"bad task name {s['key']!r}: {reason}")
     _rel_ok(s["out"], "out")
-    if (manifest := s.get("input_manifest")) is not None and not (
-            isinstance(manifest, str) and re.fullmatch(re.escape(P.INPUT_MANIFEST_DIR) + r"/[0-9a-f]{64}\.json", manifest)):
-        raise SpecError("input_manifest must be a pinned TaskQ input list")
     if isinstance(s.get("done"), str):
         s["done"] = [s["done"]]
     if not (isinstance(s["done"], list) and s["done"] and all(isinstance(x, str) and x for x in s["done"])):
@@ -118,12 +114,6 @@ def check_fields(s):
     for n in s.get("vars") or {}:  # each becomes a shell variable in run_task.sh (export NAME=value)
         if not VAR_NAME.fullmatch(str(n)):
             raise SpecError(f"vars name {n!r} is not a shell variable name (letters, digits and _, not starting with a digit)")
-    for k, name in (("also", False), ("extra", True), ("exclude", True)):
-        v = (s.get("fetch") or {}).get(k)
-        if v is not None and not isinstance(v, list):
-            raise SpecError(f"fetch.{k} must be a list: {v!r}")
-        for x in v or []:
-            _rel_ok(x, f"fetch.{k} entry", name=name)
     for k in ("inputs", "resume"):
         if k not in s:
             continue
@@ -272,29 +262,6 @@ def expand(v, data, repo=REPO):
     return _REF.sub(sub, v)
 
 
-def listed_inputs(cmd, data, vars=None, timeout=300):
-    """Run the step's inputs_cmd (task names already filled in) once at the repo root -> the inputs it prints (relative to the
-    data dir, one per line). {data} and {repo} expand to data and the repo root; vars (the task's env vars, expanded the same) and
-    TASKQ_DATA=data go to it, and it gets the core lib and commands like a task's command from run_task.sh (TASKQ_LIB, the core's
-    bin/ first on PATH). Error or timeout -> SpecError."""
-    cmd = expand(cmd, data)
-    from shutil import which
-    env = dict(os.environ)
-    env.update({k: str(expand(v, data)) for k, v in (vars or {}).items()})
-    core_bin, search = os.path.join(CORE, "bin"), env.get("PATH")
-    env.update(TASKQ_DATA=data, TASKQ_LIB=HERE, PATH=os.pathsep.join([core_bin, search]) if search else core_bin)
-    try:
-        p = subprocess.run([which("bash") or "bash", "-c", cmd], cwd=REPO, capture_output=True, text=True, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        raise SpecError(f"inputs_cmd timed out ({timeout}s): {cmd}")
-    except OSError as e:
-        raise SpecError(f"could not start inputs_cmd: {type(e).__name__}") from None
-    if p.returncode:
-        raise SpecError(f"inputs_cmd failed ({p.returncode}): {(p.stderr or p.stdout).strip()[-300:]}")
-    return [ln.strip().rstrip("/") for ln in p.stdout.splitlines() if ln.strip()]
-
-
-# ---------------- reading files (stdlib only; collect is sent to other machines) ----------------
 def out_dir(s, root):
     return os.path.join(root, s["out"])
 
@@ -303,46 +270,6 @@ def at_store(s):
     """A spec as the store reads it: a workspace step's (queue/ws.py) results are in its workspace dir (an absolute out, which
     out_dir keeps), not at out (where its copy sits on executors)."""
     return dict(s, out=s["ws"]) if s.get("ws") else s
-
-
-def outputs(s):
-    """A task's outputs for placement, completion checks and fetching:
-      outs     dirs to fetch (relative to the data dir): out, plus fetch.also
-      done     done markers (relative to out): every item is required; a | separated item is an alternative, one suffices
-      exclude  files not to fetch (filenames)
-      extra    files next to out to fetch too (wildcards, e.g. *.json)
-      workspace  present for workspace steps: list every file so only real deletions propagate
-      logs     part log filename prefix (relative to the data dir)"""
-    f = s.get("fetch") or {}
-    out = dict(outs=schema.output_dirs(s),
-               done=P.done_items(s.get("done")), exclude=list(f.get("exclude") or []), extra=list(f.get("extra") or []),
-               logs=f"{P.TASK_LOGS}/{safe(s['key'])}{SAFE}" if s.get("key") else None)
-    if s.get("ws"):
-        out["workspace"] = True
-    return out
-
-
-def export_dirs(s):
-    """Only remote export needs a project and task level; old/local results remain readable."""
-    dirs = outputs(s)["outs"]
-    for path in dirs:
-        if _C.rel_under(path, 2) is None:
-            raise SpecError(f"{s['key']}: bad output dir {path} (must be inside the data dir, at least two levels)")
-    return dirs
-
-
-def owns(o, rel):
-    """Is this path (relative to the data dir) one of the task's results (o: outputs()): inside an output dir, one of its part
-    logs, or a file next to out that fetch.extra names? Fetching and placing take nothing else."""
-    par = os.path.dirname(o["outs"][0])
-    return (any(_C.under(rel, x) for x in o["outs"])
-            or bool(o["logs"]) and rel.startswith(o["logs"]) and SAFE not in rel[len(o["logs"]):]
-            or bool(par) and os.path.dirname(rel) == par and any(fnmatch.fnmatch(os.path.basename(rel), x) for x in o["extra"]))
-
-
-def done_missing(o, exists):
-    """Items still missing from outputs' done (proto.done_missing; exists takes a path relative to out)."""
-    return P.done_missing(o["done"], exists)
 
 
 def is_done(s, root):
@@ -891,6 +818,10 @@ def check_pipeline(s):
     params = s.get("params")
     if not isinstance(params, dict):
         raise SpecError("missing pipeline parameters")
+    # A frozen wire record can carry null placeholders. Never execute input commands.
+    if (s["inputs"] or any((s.get("fetch") or {}).values())
+            or any(d.get(k) is not None for d in (s, params) for k in ("inputs_cmd", "input_manifest"))):
+        raise SpecError("declare inputs and outputs with mounts")
     removed = {"step_place", "archive", "pick", "verify", "workflow", "gather", "after", "gpus", "wait_gpu"}
     invalid = removed.intersection(s.keys() | params.keys())
     if invalid:
@@ -928,14 +859,7 @@ def check_pipeline(s):
         raise SpecError("conflicting pipeline field env")
 
 
-def lookup(key):
-    import taskq
-    if taskq.have_queue() and (t := taskq.find_task(key)):
-        return taskq.spec_of(t)
-    return None
-
-
-SHELL_FIELDS = ("key", "env", "out", "inputs", "res")
+SHELL_FIELDS = ("key", "env", "out")
 
 
 def shell_lines(s, data, repo=REPO):
@@ -948,13 +872,12 @@ def shell_lines(s, data, repo=REPO):
     e = expand({k: s[k] for k in SHELL_FIELDS if k in s}, data, repo)
     e["cmd"] = s["cmd"] if _pipeline_step(s) else expand(s["cmd"], data, repo)
     V = P.SHELL_VARS
-    lines = [f"{V['key']}={shlex.quote(e['key'])}", f"{V['env']}={shlex.quote((envs_of(e) or [''])[0])}", f"{V['cmd']}={shlex.quote(e['cmd'])}",
+    readonly = [m["target"] for m in (s.get("params", {}).get("mounted") or {}).get("mounts", []) if m["mode"] == "ro"]
+    lines = [f"{V['ro']}=(" + " ".join(map(shlex.quote, readonly)) + ")",
+             f"{V['key']}={shlex.quote(e['key'])}", f"{V['env']}={shlex.quote((envs_of(e) or [''])[0])}", f"{V['cmd']}={shlex.quote(e['cmd'])}",
              f"{V['out']}={shlex.quote(os.path.join(data, e['out']))}", f"{V['safe']}={shlex.quote(safe(e['key']))}",
-             f"{V['inputs']}=(" + " ".join(shlex.quote(os.path.join(data, x)) for x in e["inputs"]) + ")",
-             f"TASK_INPUT_MANIFEST={shlex.quote(s.get('input_manifest') or '')}",
              f"{V['env_pins']}={shlex.quote(json.dumps(s.get('env_pins') or {})) if s.get('env_pins') else ''}",
-             f"TASK_DYNAMIC_INPUTS={int(bool(s.get('inputs_cmd')))}",
-             f"{V['local']}={int(bool(e['res'].get('local_inputs')))}", f"{V['ws']}={int(bool(s.get('ws')))}",
+             f"{V['ws']}={int(bool(s.get('ws')))}",
              f"{V['quiet']}={shlex.quote(str(s.get('quiet_min') or ''))}"]
     return "\n".join(lines)
 
@@ -981,6 +904,9 @@ def machine_vars(name=None, ws=False, settings=None):
             + [f"[[ -n ${{{k}:-}} ]] || export {k}={shlex.quote(str(v))}" for k, v in tv.items() if VAR_NAME.fullmatch(str(k))])
 
 
+MARKER_COMMANDS = ("done", "begin", "complete", "failed")
+
+
 def main(argv):
     sys.path.insert(0, HERE)
     import cfg
@@ -995,7 +921,7 @@ def main(argv):
         print(f"spec.py: {e}", file=sys.stderr)
         return P.EXIT["done_bad"]
     except OSError as e:
-        if cmd not in ("done", "complete"):
+        if cmd not in MARKER_COMMANDS:
             raise
         print(f"spec.py: cannot read the data dir: {e}", file=sys.stderr)
         return DISK_RC
@@ -1018,43 +944,41 @@ def stdin_args():
 
 
 def _main(cmd, args):
-    if cmd in ("shell", "done", "complete", "outputs") and args[:1] == ["--stdin"]:
-        args = stdin_args() + args[1:]
-    if cmd in ("shell", "done", "complete", "outputs") and not args:
-        raise SpecError(f"{cmd} needs arguments")
     if cmd == "collect":
         return collect_cmd(args)
-    if cmd in ("shell", "done", "complete", "outputs") and args[:1] == ["--spec"] and len(args) >= 2:
-        s = from_sent(args[1])
-        args = args[1:]
-    elif cmd == "outputs":
-        s = lookup(args[0])
-        if s is None:
-            print(f"no {args[0]} in the task queue", file=sys.stderr)
-            return 1
-    else:
+    if cmd != "shell" and cmd not in MARKER_COMMANDS:
         print(f"spec.py: unknown command {cmd}", file=sys.stderr)
         return 2
+    if args[:1] == ["--stdin"]:
+        args = stdin_args() + args[1:]
+    if args[:1] != ["--spec"] or len(args) < 2:
+        raise SpecError(f"{cmd} needs arguments")
+    s = from_sent(args[1])
     data = local_data()
-    if cmd in ("done", "complete") and not data:
+    if cmd in MARKER_COMMANDS and not data:
         raise SpecError("cannot tell this machine's data dir (TASKQ_DATA or machines.py data)")
-    if cmd == "outputs":
-        o = outputs(s)
-        if "--sh" not in args[1:]:
-            print(json.dumps(o, ensure_ascii=False, indent=1))
-            return 0
-        test = " && ".join("{ " + " || ".join("test -e " + shlex.quote(a) for a in item) + "; }" for item in o["done"])
-        print("\n".join([f"KEY={shlex.quote(s['key'])}", f"OUTS=({' '.join(shlex.quote(x) for x in o['outs'])})", f"EXTRA=({' '.join(shlex.quote(x) for x in o['extra'])})",
-                         f"TEST={shlex.quote(test or 'true')}", f"LOGS={shlex.quote(o['logs'] or '')}"]))
-    elif cmd == "shell":
+    if cmd == "shell":
         print(shell_lines(s, data) + "\n" + env_function(s, data))
-    elif cmd in ("done", "complete"):
-        if cmd == "complete" and _pipeline_step(s):
+    elif cmd in MARKER_COMMANDS:
+        if cmd != "done" and _pipeline_step(s):
             import ws_files
             root, marker = out_dir(s, data), s["done"][0]
-            ws_files.complete(root, marker)  # reject links or a malformed marker before writing
-            _C.atomic_write(os.path.join(root, marker), "")
-            _C.fsync_paths(ws_files.dirs_up(root, [marker]))
+            path = os.path.join(root, marker)
+            present = ws_files.complete(root, marker, include_pending=True)
+            if cmd == "begin":
+                # Ignore command-created markers while running, including after an abrupt kill.
+                _C.atomic_write(path + P.TMP, "")
+                return 0
+            if cmd == "failed":
+                if present:
+                    os.unlink(path)
+            else:
+                _C.atomic_write(path, "")
+            if os.path.lexists(path + P.TMP):
+                os.unlink(path + P.TMP)
+            _C.fsync_paths(ws_files.dirs_up(root, [marker]), missing_ok=True)
+        elif cmd == "begin":
+            return 0
         return P.EXIT["done_yes"] if is_done(s, data) else P.EXIT["done_no"]
     return 0
 

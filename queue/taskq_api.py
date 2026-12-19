@@ -2,12 +2,10 @@
 
   RelayError            input or output check failed
   walk(p)               files under dir p (relative to p, following symlinks), sorted
-  expand(root, rel)     one input under the data dir -> (files, view dir or None)
   sha256(p)             sha256 of a file
   REPO                  the user's repo root (relative paths in task commands are relative to it)
   rel(*parts)           path of a scheduler file relative to REPO
-  listed_inputs(spec, root)  run the spec's inputs_cmd once ({data} = root) -> the inputs it prints; no inputs_cmd -> []
-Standard library plus cfg.py and common.py only (spec.py is loaded when listed_inputs is used)."""
+Standard library plus cfg.py and common.py only."""
 import os
 import sys
 
@@ -34,26 +32,5 @@ def walk(p):
         raise RelayError(f"cannot inventory {p}: {e}") from None
 
 
-def expand(root, rel):
-    """One input under the data dir -> (files, view dir or None): every file in a dir goes in and the whole dir becomes a view; a
-    single file is not a view."""
-    p = os.path.join(root, rel)
-    try:
-        chosen = C.input_inventory(root, rel)
-    except OSError as e:
-        raise RelayError(f"no input {rel} on the hub: {e}") from None
-    return [(os.path.relpath(path, root), os.path.realpath(path)) for path, _ in chosen], rel if os.path.isdir(p) else None
-
-
 def sha256(p):
     return C.sha256(p)
-
-
-def listed_inputs(spec, root):
-    if not spec.get("inputs_cmd"):
-        return []
-    import spec as S
-    try:
-        return S.listed_inputs(spec["inputs_cmd"], root, spec.get("vars"))
-    except S.SpecError as e:
-        raise RelayError(f"{spec['key']}: {e}")

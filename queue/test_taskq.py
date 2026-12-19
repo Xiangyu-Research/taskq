@@ -557,14 +557,14 @@ def addc(t, nice="40"):
 
 
 sheet = dict(key="guest/alice/toy", env="base", cmd="python3 train.py --data {data}/guest/alice/in --out {data}/guest/alice/toy",
-             inputs=["guest/alice/in"], out="guest/alice/toy", done=["DONE"], progress="progress_json", resume=["ckpt_*.pt"],
+             out="guest/alice/toy", done=["DONE"], progress="progress_json", resume=["ckpt_*.pt"],
              res=dict(cpus=8, mem="32G"))
 rc, out, _ = addc(sheet)
 tf = records(TQF)
 check("add --recipe command: a command task with its params", rc == 0 and len(tf) == 1 and tf[0]["key"] == "guest/alice/toy"
       and tf[0]["recipe"] == "ws" and tf[0]["nice"] == 40)
 sf = S.from_sent(tf[0]["spec"])
-check("add --recipe command: inputs, res, resume go into the spec", sf["inputs"] == ["guest/alice/in"]
+check("add --recipe command: res and resume go into the spec", sf["inputs"] == []
       and sf["res"] == dict(cpus=8, mem="32G") and sf["device"] == "gpu" and sf["params"]["res"] == sheet["res"] and sf["resume"] == ["ckpt_*.pt"])
 for k in ("b", "c"):
     addc(dict(sheet, key=f"guest/alice/{k}", out=f"guest/alice/{k}"), nice="7")

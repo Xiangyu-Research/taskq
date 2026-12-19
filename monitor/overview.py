@@ -137,7 +137,7 @@ def build(s, relay=None, *, progress_only=False):
         sp = (x or {}).get("spec") or t["spec"]
         fields = sp or x or {}
         runs = (f or {}).get("runs") or []
-        out = S.outputs(sp)["outs"][0] if sp else None
+        out = sp.get("out") if sp else None
         parts = index.get(proto.safe(key), [])
         tasks.append(dict(
             key=key, exp=words[key]["exp"], recipe=fields.get("recipe"), params=fields.get("params") or {},

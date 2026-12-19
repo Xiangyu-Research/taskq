@@ -39,7 +39,7 @@ def _cfg():
     return cfg
 
 
-def walk_files(top, skip=(), *, exclude=()):
+def walk_files(top, skip=(), *, exclude=(), dirs=None):
     """Yield (path, lstat) for every non-directory entry. Skip these top-level names, never follow links or swallow read errors."""
     import stat
     with os.scandir(top) as entries:
@@ -48,12 +48,14 @@ def walk_files(top, skip=(), *, exclude=()):
                 continue
             st = e.stat(follow_symlinks=False)
             if stat.S_ISDIR(st.st_mode):
-                yield from walk_files(e.path, exclude=exclude)
+                if dirs is not None:
+                    dirs.append(e.path)
+                yield from walk_files(e.path, exclude=exclude, dirs=dirs)
             else:
                 yield e.path, st
 
 
-def source_files(top, ancestors=frozenset()):
+def source_files(top, ancestors=frozenset(), *, dirs=None):
     """Yield every regular file, following links. Fail the entire inventory on a loop or a partial read."""
     import stat
     st = os.stat(top)
@@ -64,6 +66,8 @@ def source_files(top, ancestors=frozenset()):
         return
     if not stat.S_ISDIR(st.st_mode):
         raise OSError(f"not a regular file or directory: {top}")
+    if dirs is not None:
+        dirs.append(top)
     identity = st.st_dev, st.st_ino
     if identity in ancestors:
         raise OSError(f"directory link loop at {top}")
@@ -71,54 +75,7 @@ def source_files(top, ancestors=frozenset()):
         children = sorted(e.path for e in entries)
     chain = ancestors | {identity}
     for path in children:
-        yield from source_files(path, chain)
-
-
-def source_glob(root, pattern):
-    """Like a non-recursive glob under root, except scanning errors cannot hide a subset of matches."""
-    import fnmatch
-    import glob
-    import stat
-    paths = [root]
-    for part in pattern.split(os.sep):
-        found = []
-        for parent in paths:
-            if not stat.S_ISDIR(os.stat(parent).st_mode):
-                continue
-            if glob.has_magic(part):
-                with os.scandir(parent) as entries:
-                    found.extend(e.path for e in entries if (part.startswith(".") or not e.name.startswith("."))
-                                 and fnmatch.fnmatchcase(e.name, part))
-            else:
-                path = os.path.join(parent, part)
-                try:
-                    os.lstat(path)
-                except FileNotFoundError:
-                    continue
-                found.append(path)
-        paths = found
-    return sorted(paths)
-
-
-def input_inventory(root, rel):
-    """An explicit input file or nonempty directory, or regular-file matches of a component glob."""
-    import glob
-    import stat
-    if glob.has_magic(rel):
-        found = []
-        for path in source_glob(root, rel):
-            st = os.stat(path)
-            if stat.S_ISREG(st.st_mode):
-                if not os.access(path, os.R_OK):
-                    raise PermissionError(f"cannot read {path}")
-                found.append((path, st))
-    else:
-        found = list(source_files(os.path.join(root, rel)))
-    if not found:
-        if glob.has_magic(rel):
-            raise FileNotFoundError(f"no file on the store matches {rel} (no matches)")
-        raise FileNotFoundError(f"input {rel} is empty")
-    return found
+        yield from source_files(path, chain, dirs=dirs)
 
 
 def open_log(path, flags):

@@ -75,13 +75,7 @@ PROJECT_PATHS = ("config", "plugins")  # relative to the dir holding .taskq.toml
 
 
 # Limits understood by the executor protocol. Pipeline resources are defined below.
-RESOURCE_KEYS = ("cpus", "mem", "gpu_mem", "local_inputs")
-
-
-def output_dirs(sp):
-    """The main output followed by the extra directories returned with it."""
-    also = (sp.get("fetch") or {}).get("also") or []
-    return [os.path.normpath(o.strip("/")) for o in [sp["out"], *also]]
+RESOURCE_KEYS = ("cpus", "mem", "gpu_mem")
 
 
 # The runnable subset of the frozen worker protocol. This is not a second input language.
@@ -94,7 +88,7 @@ SPEC_FIELDS = {
     "res": ("dict", {}, "worker resource limits derived from step.resources"),
     "out": ("str", REQUIRED, "private executor copy, derived from the key"),
     "done": ("strs", REQUIRED, "completion marker relative to the copy"),
-    "out_gb": ("num?", None, "total disk reservation for this copy when queued"),
+    "out_gb": ("num?", None, "additional disk space reserved for output growth"),
 }
 
 # ---------------- a workspace's pipeline file (proto.WS_FILE at the top of the workspace dir; queue/ws.py) ----------------

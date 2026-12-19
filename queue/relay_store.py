@@ -1,5 +1,4 @@
-"""Relay bookkeeping on the hub (in the hub database, hubstate.relay: paths placed per machine and task, input file lists,
-cold inputs, bundles) and cleanup of executor roots.
+"""Relay bookkeeping on the hub (in the hub database, hubstate.relay: paths placed per machine and task, cold inputs, bundles) and cleanup of executor roots.
 Inputs a dropped task leaves behind that no other staged task uses go cold (st["cold"][machine] = {path: time}); cleanup
 removes cold paths oldest first, only while the machine's free space is below the first item of its budget. Staging a task
 whose inputs are cold takes them out of cold and reuses them."""
@@ -26,8 +25,7 @@ update_state = HS.update_relay
 
 
 def keys_of(st, name):
-    """key → dict(recipe, params, inputs, staged, views, placed, outs, cleanup, files). inputs: the spec's inputs; views: input
-    dirs; placed: input files outside views (relative to R/data); outs: output dirs; files: id of the input file list (files_of)."""
+    """Per-task placement, including its private copy and shared cache roots."""
     return (st.get("keys") or {}).get(name) or {}
 
 
@@ -119,29 +117,12 @@ def chill(st, name, paths):
     return cold
 
 
-def put_files(rels):
-    """Store the list of a task's input files (relative to R/data; call inside update_state's fn, in the same transaction as the
-    record naming it) → its id."""
-    rels = sorted(set(rels))
-    i = hashlib.sha256(json.dumps(rels, separators=(",", ":")).encode()).hexdigest()[:16]
-    HS.put_files(i, rels)
-    return i
-
-
-def files_of(k):
-    """A key record's input files (relative to R/data; [] when it has none or the list is gone)."""
-    i = (k or {}).get("files")
-    return HS.files(i) if i else []
-
-
 def paths_of(k):
-    """Paths a task occupies over there (relative to R/data): views, placed inputs, outputs, cleanup."""
-    return set(k.get("views") or []) | set(k.get("placed") or []) | set(k.get("outs") or []) | set(k.get("cleanup") or [])
+    return inputs_of(k) | ({k["private"]} if k.get("private") else set())
 
 
 def inputs_of(k):
-    """Input paths a task occupies over there: views and placed inputs."""
-    return set(k.get("views") or []) | set(k.get("placed") or [])
+    return set(k.get("shared") or ())
 
 
 def overlaps(p, used, anc):

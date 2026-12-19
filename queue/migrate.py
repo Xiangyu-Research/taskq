@@ -148,7 +148,33 @@ def db_13(db, say, dry):
     say(f"remove obsolete template fields from {count} Hub tasks and their frozen plans")
 
 
+def db_14(db, say, dry):
+    """Collapse old placement paths without changing the signed spec, claim or publication receipts."""
+    rows = db.execute("SELECT site,key,body FROM placed").fetchall()
+    for site, key, raw in rows:
+        row = json.loads(raw)
+        spec = row.get("frozen", {}).get("store", {})
+        out = spec.get("out")
+        if (not out or os.path.dirname(out) != proto.WS_COPIES or row.get("outs") != [out]
+                or row.get("cleanup") != [out] or row.get("inputs")):
+            raise Stop(f"{site}/{key}: cannot identify private workspace")
+        shared = set(row["views"]) | {p for p in row["placed"] if not C.under(p, out)}
+        if any(os.path.dirname(p) != proto.WS_COPIES or not os.path.basename(p).startswith("input-") for p in shared):
+            raise Stop(f"{site}/{key}: unknown shared path")
+        for field in ("recipe", "params", "inputs", "views", "placed", "outs", "cleanup", "files"):
+            row.pop(field, None)
+        # No measured baseline or full digest exists for an already running copy.
+        # Reserve its full growth budget and refuse resends until the next fresh stage.
+        row.update(private=out, shared=sorted(shared))
+        if not dry:
+            db.execute("UPDATE placed SET body=? WHERE site=? AND key=?", (json.dumps(row), site, key))
+    if not dry:
+        db.execute("DROP TABLE IF EXISTS linkset")
+    say(f"compact {len(rows)} placements and retire per-file lists")
+
+
 DB_STEPS = {
+    14: ("store private and shared roots per placement", db_14),
     13: ("remove unused pipeline template data", db_13),
     12: ("bind frozen dependencies to plan versions and store literal commands", db_12),
     10: ("notices become problems posted by hand (taskq problems post); hold and GPU pad off switches go", db_10),

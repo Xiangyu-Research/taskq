@@ -59,19 +59,18 @@ def main():
         assert r.returncode == 0 and output.read_text() == "staged", (r.stdout, r.stderr)
         fixture.passed("an ordinary rollback lets the existing placement run its original verified environment")
 
-        # Between the two checks, a fixture-only wrapper changes the readiness marker as normal input work completes.
+        # Between the two checks, a fixture-only wrapper changes the readiness marker after the first activation.
         (data / "toy" / "pin" / "DONE").unlink()
         output.unlink()
-        test_input = data / "input"
-        test_input.write_text("fixture\n")
-        spec["inputs"] = ["input"]
-        inp = json.dumps(["--spec", json.dumps(spec)])
         tools = root / "tools"
         tools.mkdir()
         python = tools / "python3"
         python.write_text(f"""#!/bin/bash
-if [[ $1 == */inputs.py ]]; then
+if [[ $1 == */mtab.py && $2 == pinned-activate && ! -f "{root}/first" ]]; then
+    touch "{root}/first"
+    '{sys.executable}' "$@" || exit 1
     printf '%s\n' '{later}' > '{marker}'
+    exit 0
 fi
 exec '{sys.executable}' "$@"
 """)
@@ -79,8 +78,8 @@ exec '{sys.executable}' "$@"
         r = run({"PATH": str(tools) + os.pathsep + env["PATH"]})
         assert r.returncode == proto.EXIT["run_unreadable"] and not output.exists(), (r.stdout, r.stderr)
         log = data / "logs" / "tasks" / "toy__pin__pin-fixture_part1.log"
-        assert "changed while preparing inputs" in log.read_text()
-        fixture.passed("a version change during ordinary input preparation is rechecked before launch")
+        assert "changed before launch" in log.read_text()
+        fixture.passed("a version change during activation is rechecked before launch")
 
 
 if __name__ == "__main__":

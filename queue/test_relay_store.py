@@ -51,34 +51,18 @@ def have_place(tmp):
     R = os.path.join(tmp, "hp")
     D = os.path.join(R, "data")
     rpy = local_rpy(R)
-    a = put(D, "ds/x/a.bin", 100)
-    b = put(D, "ds/x/b.bin", 100)
-    c = put(D, "ds/x/c.bin", 100)
-    with open(os.path.join(D, "ds/x/c.bin"), "r+b") as f:
-        f.write(b"y" * 100)
-    os.utime(os.path.join(D, "ds/x/c.bin"), ns=(c[2], c[2]))
-    os.makedirs(os.path.join(D, "ds/x/dir.bin"))
-    os.symlink(os.path.join(D, "ds/x/a.bin"), os.path.join(D, "ds/x/link.bin"))
-    want = [a, [b[0], 99, b[2]], c, [b[0], b[1], b[2] + 10 ** 9], ["ds/x/none.bin", 1, 0], ["ds/x/dir.bin", 0, 0], ["ds/x/link.bin", *a[1:]],
-            [a[0], a[1], a[2] // 10 ** 9 * 10 ** 9 + 999]]
-    got = rpy("x", "have", dict(files=want))
-    assert got == ["ds/x/b.bin", "ds/x/b.bin", "ds/x/none.bin", "ds/x/dir.bin", "ds/x/link.bin"], got
-    ok("have: a regular file with the same size and mtime to the whole second is there (stat only: changed content with the "
-       "same size and mtime counts as there; nanoseconds a scratch filesystem drops do not matter); another size or second, "
-       "missing, a dir or a link → not there")
-    assert not os.path.exists(os.path.join(R, "state", "hashes.db")) and not os.path.exists(os.path.join(R, "blobs"))
-    try:
-        rpy("x", "have", dict(files=[["../out", 1, 0]]))
-        raise AssertionError("expected a refusal")
-    except RuntimeError as e:
-        assert "bad path" in str(e), e
-    ok("have: a path through .. is refused")
-
-    late = put(os.path.join(tmp, "src"), "ds/x/late.bin", 5)
-    os.makedirs(os.path.join(D, "ds/x"), exist_ok=True)
-    shutil.copy2(os.path.join(tmp, "src", "ds/x/late.bin"), os.path.join(D, "ds/x/late.bin"))
-    assert rpy("x", "place", dict(texts={}, files=[a, late])) == dict(missing=[])
-    ok("place: once every file is there, nothing is missing")
+    from hashlib import sha256
+    out = "mounted/x"
+    a = put(D, out + "/a", 100)
+    digest = sha256(b"x"*100).hexdigest()
+    request = dict(out=out, files=[[*a, digest]], shared=[], dirs=[out], links=[])
+    assert not rpy("x", "have", request)["missing"]
+    path = os.path.join(D, a[0])
+    with open(path, "wb") as f:
+        f.write(b"y"*100)
+    os.utime(path, ns=(a[2], a[2]))
+    assert rpy("x", "place", request)["missing"] == [a[0]]
+    ok("same size and timestamp never hide a changed private file")
 
 
 def gc_local(tmp):
@@ -126,7 +110,6 @@ def gc_local(tmp):
 
 
 def hub_side():
-    import hubstate as HS
     st = dict(cold={"m": {"ds/a": 1.0, "ds/b/x.bin": 2.0, "ds/c": 3.0, "other/y": 4.0}})
     hit = G.warm(st, "m", iter(["ds/a/f.bin", "ds/b", "ds/c"]))
     assert sorted(hit) == ["ds/a", "ds/b/x.bin", "ds/c"] and st["cold"] == {"m": {"other/y": 4.0}}, (hit, st)
@@ -134,11 +117,8 @@ def hub_side():
     assert st["cold"] == {}, st
     ok("warm: takes the same, parent and child paths out of cold; an empty machine entry goes")
 
-    holder = {}
-
     def add(st):
-        holder["id"] = G.put_files(["ds/b.bin", "ds/a.bin", "ds/a.bin"])
-        st.setdefault("keys", {}).setdefault("m", {})["t/1"] = dict(files=holder["id"], views=[], placed=["ds/a.bin"])
+        st.setdefault("keys", {}).setdefault("m", {})["t/1"] = dict(private="mounted/x", shared=["mounted/input-y"])
     G.update_state(add, "keys")
     G.update_state(lambda s: s.update(cold={"m": {"ds/z": 1}}), "cold")
     try:
@@ -148,8 +128,6 @@ def hub_side():
         pass
     assert G.load_state("cold") == {"cold": {"m": {"ds/z": 1}}}
     ok("partial relay updates isolate fields and roll back on undeclared writes")
-    k = G.keys_of(G.load_state("keys"), "m")["t/1"]
-    assert G.files_of(k) == ["ds/a.bin", "ds/b.bin"] and G.files_of({}) == [] and G.files_of(dict(files="nope")) == []
     G.update_state(lambda st: st["keys"]["m"]["t/1"].update(claim_token="current", staged=10), "keys")
     import json
     import qstore
@@ -178,9 +156,6 @@ def hub_side():
     assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "confirmed"
     ok("the durable receipt validates the same claim token and staging identity at both transitions")
     G.update_state(lambda st: st["keys"]["m"].pop("t/1"))
-    assert HS.files(holder["id"]) == ["ds/a.bin", "ds/b.bin"]
-    assert HS.sweep_files() >= 1 and HS.files(holder["id"]) == []
-    ok("put_files / files_of: a sorted list of input files stored once by id; a list no record names stays until sweep_files")
 
 
 def strict_paths():
@@ -209,14 +184,15 @@ def push_local(tmp):
     b = put(srcd, "ds/p/b.bin", 400, mtime=1_000_000)
     files = [[a[0], os.path.join(srcd, a[0])], [b[0], os.path.join(srcd, b[0])]]
 
-    def push(fs, into="data"):
-        return fixture.site_op("push", os.path.join(tmp, "push_root"), dict(to=M.hub(), files=fs, into=into), env=dict(HOME=home),
+    def push(fs, into="data", **opts):
+        return fixture.site_op("push", os.path.join(tmp, "push_root"), dict(to=M.hub(), files=fs, into=into, **opts), env=dict(HOME=home),
                                cwd=REPO, timeout=120)
     put(os.path.join(troot, "data"), "ds/p/b.bin", 17)
+    rc, res, err = push(files, versions={a[0]: 0}, copy=True)
+    assert rc and "read-only source changed" in err
     rc, res, err = push(files)
     assert rc == 0 and res == [], (rc, res, err[-300:])
-    rpy = local_rpy(troot)
-    assert rpy("x", "have", dict(files=[a, b])) == [], "both there with the store's size and mtime"
+    assert all(os.stat(os.path.join(troot, "data", r)).st_size == n for r, n, _ in (a, b))
     assert os.stat(os.path.join(troot, "data", a[0])).st_ino == os.stat(os.path.join(srcd, a[0])).st_ino
     assert not os.listdir(os.path.join(tmp, "push_root", "tmp"))
     ok("push: files land at their relative paths under the target's data dir (same host: hard links), a partial file there "
@@ -236,91 +212,21 @@ def main():
         hub_side()
         strict_paths()
         push_local(tmp)
-        pull_listing(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def pull_listing(tmp):
-    """pull: the listing of files to fetch comes from the executor. A path that is not one of the task's results (outside the
-    data dir through .., absolute, another task's output, a file next to out that fetch.extra does not name) stops the fetch
-    before anything is written; a clean listing is fetched and placed. The hub entry of the test machine table is local, so
-    its data dir (under a temp HOME) plays the executor."""
-    M = _cfg.mtab()
-    home = os.path.join(tmp, "pull_home")
-    src = os.path.join(home, M.machine(M.hub())["root"].replace("~/", ""), "data")
-    D = os.path.join(tmp, "pull_store")
-    os.makedirs(D)
-    from testdata.sample import step
-    sp = step(dict(key="probe/pull1", cmd="true", env="base", out="proj/a/run1", done=["DONE"],
-                                   fetch=dict(exclude=[], extra=["*.json"], also=[])))
-
-    sp.pop("ws")  # transport without a workspace manifest
-
-    def put(rel):
-        os.makedirs(os.path.dirname(os.path.join(src, rel)), exist_ok=True)
-        with open(os.path.join(src, rel), "w") as f:
-            f.write(rel)
-        return rel
-
-    def pull(items):
-        return fixture.site_op("pull", os.path.join(tmp, "pull_root"), dict(data=D, frm=M.hub(), spec=sp, items=items, links=[]),
-                               env=dict(HOME=home), cwd=REPO, timeout=120)
-
-    good = [put("proj/a/run1/r.csv"), put("proj/a/run1/sub/DONE.txt"), put("proj/a/run1/DONE"), put("proj/a/plans.json")]
-    for rel in ("proj/a/run2/r.csv", "proj/a/notes.txt", "other.txt"):
-        put(rel)
-    with open(os.path.join(home, "outside.txt"), "w") as f:
-        f.write("outside the data dir")
-    listing = [[r, os.path.getsize(os.path.join(src, r)), os.stat(os.path.join(src, r)).st_mtime_ns] for r in good]
-    up = os.path.relpath(os.path.join(home, "outside.txt"), src)
-    for bad in (up, "proj/a/run1/../../../" + up, os.path.join(home, "outside.txt"), "proj/a/run2/r.csv", "proj/a/notes.txt", "other.txt"):
-        rc, res, err = pull(listing + [[bad, 1, 0]])
-        assert rc and res is None and ("bad path" in err or "are not its results" in err), (bad, rc, res, err[-300:])
-        assert not os.listdir(D), (bad, os.listdir(D))
-    ok("pull: a listing naming a path that is not the task's result (through .., absolute, another task's, not in fetch.extra) "
-       "is refused before anything is written")
-    rc, res, err = pull(listing)
-    assert rc == 0 and res == dict(files=4, links=0), (rc, res, err[-300:])
-    got = sorted(os.path.relpath(os.path.join(dp, f), D) for dp, _, fs in os.walk(D) for f in fs)
-    assert got == sorted(good), got
-    ok("pull: a clean listing is fetched and placed (out, the fetch.extra file next to it)")
-
-def test_writer_waits_for_active_reader():
-    from contextlib import nullcontext
-    from unittest.mock import patch
-    import relay_transfer as R
-
-    key, reader, name = "fixture/write", "fixture/read", "site-res"
-    placement = dict(key=reader, views=["shared/input"], placed=["file/list.txt"], outs=["unrelated/output"])
-    staged = {reader: placement}
-    for path in ("shared", "shared/input", "shared/input/nested", "file/list.txt"):
-        assert R.output_readers(key, [path], staged) == [reader]
-    assert not R.output_readers(key, ["shared/input-sibling", "file/list.txt-bak"], staged)
-    assert not R.output_readers(key, ["shared/input"], {})
-    report = {"views": [], "files": [], "texts": {}, "outs": ["shared/input/new-output"], "cleanup": []}
-    with (patch.object(R, "lookup", return_value={"key": key}),
-          patch.object(R, "unwanted", return_value=False),
-          patch.object(R, "check_claim"), patch.object(R.taskq, "assignment_block", return_value=None),
-          patch.object(R, "target_lock", return_value=nullcontext(True)),
-          patch.object(R.ST, "load_state", return_value={"keys": {name: staged}}),
-          patch.object(R.ST, "update_state"),
-          patch.object(R, "meta_op", side_effect=[report]) as op, patch.object(R, "hold") as hold):
-        assert R.stage(name, key, nice=1, say=lambda x: None) is None
-        assert hold.call_args.args[:3] == (name, key, [reader]) and op.call_count == 1
-    ok("a writer is held before even checking remote input copies when one active task reads its output range")
-
 def test_workspace_place_rejects_retired_files():
     root = fixture.tmpdir()
     data = os.path.join(root, "data")
-    out = "work/isolated"
+    out = "mounted/isolated"
     os.makedirs(os.path.join(data, out))
     retired = os.path.join(data, out, "former-input.txt")
     with open(retired, "w") as f:
         f.write("fixture")
     link = os.path.join(data, out, "renamed-link")
     os.symlink("former-input.txt", link)
-    request = dict(files=[], texts={}, copy=True, workspace_manifest=dict(out=out, members=[]))
+    request = dict(files=[], out=out, dirs=[out], links=[], shared=[])
     for op in ("have", "place"):
         rc, result, err = fixture.site_op(op, root, request, cwd=REPO)
         assert rc != 0 and result is None and "unexpected entries" in err
@@ -328,27 +234,17 @@ def test_workspace_place_rejects_retired_files():
     stale = os.path.join(data, out, "former-input.txt")
     os.unlink(link)
     os.unlink(stale)
+    for extra in ("unexpected", ".taskq/done/stale"):
+        path = os.path.join(data, out, extra)
+        os.makedirs(path)
+        rc, _, err = fixture.site_op("place", root, request, cwd=REPO)
+        assert rc != 0 and "unexpected entries" in err and os.path.isdir(path)
+        shutil.rmtree(os.path.join(data, out, extra.split("/")[0]))
+    os.makedirs(os.path.join(data, out, ".taskq/done"))
     rc, result, err = fixture.site_op("place", root, request, cwd=REPO)
-    assert rc == 0 and result["workspace_checked"] and result["missing"] == [], err
+    assert rc == 0 and result["private_bytes"] >= 0 and result["missing"] == [], err
     ok("a workspace staging operation refuses unlisted old files and links without deleting them, and succeeds once clean")
-
-def test_raw_preflight_uses_file_members():
-    root = fixture.tmpdir()
-    data = os.path.join(root, "data")
-    os.makedirs(os.path.join(data, "in", "empty"))
-    os.makedirs(os.path.join(data, "in", "only-dir"))
-    with open(os.path.join(data, "in", "file.txt"), "w") as f:
-        f.write("fixture")
-    with open(os.path.join(data, "in", "only-dir", "hidden.txt"), "w") as f:
-        f.write("nested")
-    pats = ["in/*", "in/empty", "in/only-*", "in/only-dir"]
-    rc, result, err = fixture.site_op("probe", root, dict(data=data, pats=pats, inputs=True), cwd=REPO)
-    assert rc == 0 and [result[p]["n"] for p in pats] == [1, 0, 0, 1], (result, err)
-    ok("raw checks count only file glob matches and require explicit directories to have files")
-
 
 if __name__ == "__main__":
     main()
-    test_writer_waits_for_active_reader()
     test_workspace_place_rejects_retired_files()
-    test_raw_preflight_uses_file_members()

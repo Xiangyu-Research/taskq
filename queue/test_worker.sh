@@ -112,7 +112,7 @@ python3 - "$TASKQ_DIR/tasks.jsonl" << 'PY'
 import json, sys
 p = sys.argv[1]
 ts = [json.loads(l) for l in open(p)]
-ts[0]["spec"]["inputs"] = ["in/nothere"]
+ts[0]["spec"]["params"]["mounted"]["mounts"] = [dict(source="/fixture", target="in/nothere", mode="ro")]
 open(p, "w").write("".join(json.dumps(t) + "\n" for t in ts))
 PY
 SLURM_JOB_ID=900110 TASKQ_IDLE_MAX=8 FAKE_SECS=0.5 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w2m.out" 2>&1 &
@@ -120,33 +120,24 @@ wpid=$!
 waitfor 15 '[[ -e $TASKQ_DIR/inputs/t__a ]] && grep -q "end .* t/b" $T/train.log'
 check "missing inputs: did not start, no failure, recorded as missing inputs, next task trained" '! grep -q "start .* t/a" $T/train.log && [[ ! -e $TASKQ_DIR/failtail/t__a ]] && [[ -e $TASKQ_DIR/inputs/t__a ]] && grep -q "end .* t/b" $T/train.log'
 check "missing inputs: claim released" '[[ ! -e $TASKQ_DIR/claims/t__a ]]'
-mkdir -p "$TASKQ_DATA/in"
-: > "$TASKQ_DATA/in/nothere"
+out=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readline())["spec"]["out"])' "$TASKQ_DIR/tasks.jsonl")
+mkdir -p "$TASKQ_DATA/$out/in"
+: > "$TASKQ_DATA/$out/in/nothere"
 python3 "$HERE/taskq.py" input-ok t/a
 waitfor 15 'grep -q "end .* t/a" $T/train.log'
 check "after input-ok, the same worker picks up the task that was missing inputs" '[[ $(grep -c "^start .* t/a" $T/train.log) == 1 ]] && grep -q "end .* t/a" $T/train.log && grep -q "started t/a" $T/w2m.out'
 wait "$wpid"
-rm -f "$TASKQ_DATA/in/nothere"
+rm -f "$TASKQ_DATA/$out/in/nothere"
 rm -rf "$TASKQ_DIR/inputs"
 fi
 
-# 2d3. Stopping during input preparation must prevent the not-yet-started task.
+# 2d3. Stopping during the launch check must prevent the not-yet-started task.
 if want 2d3; then
 fresh_queue 't/a base'
-mkdir -p "$TASKQ_DATA/in" "$T/launch-bin"
-: > "$TASKQ_DATA/in/present"
-python3 - "$TASKQ_DIR/tasks.jsonl" <<'PYTEST'
-import json, sys
-p = sys.argv[1]
-row = json.load(open(p))
-row["spec"]["inputs"] = ["in/present"]
-with open(p, "w") as f:
-    json.dump(row, f)
-    f.write("\n")
-PYTEST
+mkdir -p "$T/launch-bin"
 cat > "$T/launch-bin/python3" <<'SH'
 #!/usr/bin/env bash
-if [[ ${1:-} == */inputs.py && ${2:-} == prepare ]]; then
+if [[ ${1:-} == */taskq.py && ${2:-} == launch-check ]]; then
     : > "$FIXTURE_LAUNCH_SYNC/preparing"
     for (( i=0; i<100; i++ )); do
         [[ -e $FIXTURE_LAUNCH_SYNC/continue ]] && break
@@ -160,11 +151,11 @@ FIXTURE_LAUNCH_SYNC="$T" FIXTURE_LAUNCH_PYTHON="$(command -v python3)" PATH="$T/
     SLURM_JOB_ID=900112 TASKQ_IDLE_MAX=3 TASKQ_CONFIG=$(slots_cfg 1) timeout 30 bash "$HERE/worker_start.sh" > "$T/launch.out" 2>&1 &
 wpid=$!
 waitfor 12 '[[ -f $T/preparing ]]'
-check "the fake worker reached input preparation before the stop request" '[[ -f $T/preparing ]]'
+check "the fake worker reached the launch check before the stop request" '[[ -f $T/preparing ]]'
 python3 "$HERE/taskq.py" stop t/a
 : > "$T/continue"
 wait "$wpid"
-check "a persisted stop during input preparation prevents the user command and preserves the stop mark" \
+check "a persisted stop during the launch check prevents the user command and preserves the stop mark" \
     '! grep -q "^start .* t/a" $T/train.log && [[ -e $TASKQ_DIR/stopped/t__a && ! -e $TASKQ_DIR/failtail/t__a && ! -e $TASKQ_DIR/claims/t__a ]]'
 fi
 

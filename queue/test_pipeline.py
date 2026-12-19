@@ -86,6 +86,7 @@ large = dict(step, cmd=long_cmd)
 assert spec.from_sent(json.dumps(spec.sendable(large)))["cmd"] == long_cmd
 old = dict(step, env=["base"], place=["local"], params=dict(step["params"], cmd=step["cmd"], env=["base"],
            key=step["key"], out=step["out"], done=step["done"], device="gpu", out_gb=P.OUT_GB, place=["local"]))
+old.update(inputs_cmd=None, fetch={"extra": [], "exclude": [], "also": []})
 assert spec.from_sent(old) == old and "place" not in spec.sendable(old)
 assert spec.from_sent(spec.sendable(old)) == spec.sendable(old)
 fixture.ok("sparse steps and existing pinned placements round-trip without rewriting the frozen plan", True)
@@ -149,12 +150,13 @@ for order in [mounts, mounts[::-1]]:
     step = pipeline.freeze(str(local), pipeline.load(str(local), str(data), doc), {})["steps"][0]
     assert "echo {data} {repo}" in spec.shell_lines(spec.sendable(step), str(data))
     ex = mounted.export(step, str(data))
-    files = [(r, os.stat(f).st_size, os.stat(f).st_mtime_ns) for r, f in ex["files"]]
+    mounted.check_copy(ex, step["params"]["mounted"]["mounts"])
+    for field in ("files", "dirs", "links"):
+        with raises(ValueError, "incomplete writable mount"):
+            mounted.check_copy(dict(ex, **{field: []}), step["params"]["mounted"]["mounts"])
     item = step["out"] + "/first/item"
-    assert dict(ex["files"])[item] == str(external / "item")
-    mounted.check_copy(step["out"], ex["writable"], files, ex["links"], ex["mounted_dirs"])
-    with raises(ValueError, "incomplete writable"):
-        mounted.check_copy(step["out"], ex["writable"], [x for x in files if x[0] != item], ex["links"], ex["mounted_dirs"])
+    assert {r: f for r, _, _, f, _, _ in ex["files"]}[item] == str(external / "item")
+    assert {r: [n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]}[item] == ex["writable"]["first"][0]["item"]
 assert (external / "item").read_text() == "preserved"
 fixture.ok("mount order cannot erase a private copy, staging rejects omissions and braces remain literal", True)
 
@@ -193,7 +195,7 @@ fixture.ok("equal length does not imply the same prerequisite, cycles through sa
 
 # Already staged copies may be picked up by a new worker after the bundle switches.
 legacy = 'bash -c "$(printf %s dHJ1ZQ== | base64 -d)" && mkdir -p .taskq/done && : > .taskq/done/1.part && mv -f .taskq/done/1.part .taskq/done/1'
-for command, rc in [("false", 1), ("echo '{data} {repo}' > literal", 0), (legacy, 0)]:
+for command, rc in [("false", 1), ("mkdir -p .taskq/done && touch .taskq/done/1; exit 8", 1), ("echo '{data} {repo}' > literal", 0), (legacy, 0)]:
     sp = spec.sendable(dict(step, cmd=command))
     copy = data / sp["out"]
     done = copy / sp["done"][0]
@@ -205,3 +207,36 @@ for command, rc in [("false", 1), ("echo '{data} {repo}' > literal", 0), (legacy
         done.unlink()
 assert (copy / "literal").read_text() == "{data} {repo}\n"
 fixture.ok("the worker runs literal commands and previously staged copies, only marking successful exits", True)
+
+# A dependency orders the whole mount, including aliases through ancestor paths.
+source = data / "overlap"
+def writer(name, mode="rw", suffix="", after=()):
+    p = data / "owners" / name
+    p.mkdir(parents=True)
+    doc = dict(mounts=[dict(source=str(source) + suffix, target="x", mode=mode)],
+               step=[dict(command="true")], after=list(after))
+    return str(p), pipeline.load(str(p), str(data), doc)
+
+
+a, first = writer("a")
+b, second = writer("b", "ro", "/child")
+c, third = writer("c", "rw", "/other")
+for pair in ({a: first, b: second}, {c: third, a: first}):
+    with raises(ws.WsError, "overlapping writable"):
+        pipeline.freeze_batch(pair, lambda _: None)
+second["after"] = {a: 0}
+third["after"] = {b: 0}
+ordered = pipeline.freeze_batch({a: first, c: third, b: second}, lambda _: None)
+check = [dict(s, state="claimed" if p == a else "free", spec=s)
+         for p in (a, c) for s in ordered[p]["steps"]]
+with patch.object(ws, "saved", side_effect=ordered.get), patch.object(ws, "left", return_value=None):
+    assert "release mount" in ws.wait_reasons([check[1]["key"]], check, set())[check[1]["key"]]
+fixture.ok("direct and transitive dependencies order writers, occupied sources block dispatch", True)
+
+first = create(data / "transaction" / "one", script.replace("../../outputs/one", str(source)))
+other = create(data / "transaction" / "two", script.replace("../../outputs/one", str(source / "child")))
+submit(first)
+for flags in [("-n",), ()]:
+    assert "overlapping writable" in submit(other, *flags, success=False)
+assert not ws.saved(str(other))
+fixture.ok("separate submissions check unfinished pipelines before preview and insertion", True)

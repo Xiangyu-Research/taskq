@@ -14,8 +14,8 @@ python3 "$HERE/testdata/sample.py" run key=fixture/failed 'cmd=printf problem; e
 [[ $? == 1 ]] || exit 1
 python3 "$HERE/testdata/sample.py" run key=fixture/wait 'cmd=printf "DONE preparing"' env=base out=fixture/wait 'done=["DONE"]' >/dev/null
 [[ $? == 3 ]] || exit 1
-python3 "$HERE/testdata/sample.py" run key=fixture/missing 'cmd=touch {data}/fixture/missing/should-not-run' env=base out=fixture/missing 'done=["DONE"]' 'inputs=["fixture/unavailable.txt"]' >/dev/null
-[[ $? == 4 && ! -e "$D/fixture/missing/should-not-run" ]] || exit 1
+python3 "$HERE/testdata/sample.py" run key=fixture/missing 'cmd=touch {data}/fixture/missing/should-not-run' env=unavailable out=fixture/missing 'done=["DONE"]' >/dev/null
+[[ $? == 2 && ! -e "$D/fixture/missing/should-not-run" ]] || exit 1
 python3 "$HERE/testdata/sample.py" run key=fixture/again 'cmd=printf first' env=base out=fixture/again 'done=["DONE"]' >/dev/null
 [[ $? == 3 ]] || exit 1
 python3 "$HERE/testdata/sample.py" run key=fixture/again 'cmd=printf second; touch {data}/fixture/again/DONE' env=base out=fixture/again 'done=["DONE"]' >/dev/null || exit 1

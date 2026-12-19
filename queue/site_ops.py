@@ -4,13 +4,10 @@ machine's root (local machines too). Root R is TASKQ_ROOT; store operations also
 only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
-                                on failure: non-zero exit, error on stderr. Operations: status, states, have, place, ws_links,
-                                list, drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, collect, facts,
+                                on failure: non-zero exit, error on stderr. Operations: status, states, have, place,
+                                list, drop, gc, env_mark, env_states, export, pull, sent, collect, facts,
                                 backup, push
 """
-import base64
-import fnmatch
-import glob
 import hashlib
 import json
 import os
@@ -51,189 +48,106 @@ def rel_ok(r, depth=1):
     return n
 
 
-def done_missing(D, out, done, *, workspace=False):
-    """proto.done_missing for files under data dir D / out (done: proto.done_items form)."""
-    root = os.path.join(D, out)
-    if workspace:
-        return proto.done_missing(done, lambda a: W.complete(root, a))
-    return proto.done_missing(done, lambda a: C.exists(os.path.join(root, a)))
-
-
 def lock(R):
     return C.flock(os.path.join(R, proto.ROOT["data_lock"]))
 
 
 # ---------------- inputs ----------------
-def absent(D, files, copy=False):
-    """A writable workspace copy must not share an inode, even on a cache hit."""
-    def present(r, n, m):
+def absent(data, files):
+    """Coarse disk timestamps are sufficient only inside a versioned shared cache."""
+    missing = []
+    for rel, size, mt, *hashes in files:
+        path = os.path.join(data, rel_ok(rel))
         try:
-            st = os.lstat(os.path.join(D, rel_ok(r)))
-        except (FileNotFoundError, NotADirectoryError):
-            return False
-        return (stat.S_ISREG(st.st_mode) and (not copy or st.st_nlink == 1)
-                and W.same([st.st_size, st.st_mtime_ns], [n, m]))
-    return [r for r, n, m in files if not present(r, n, m)]
+            st = os.lstat(path)
+            if (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                    and W.same([st.st_size, st.st_mtime_ns], [size, mt])
+                    and (not hashes or not hashes[0] or C.sha256(path) == hashes[0])):
+                continue
+        except FileNotFoundError:
+            pass
+        missing.append(rel)
+    return missing
 
 
-def check_workspace_manifest(D, manifest):
-    """Refuse unexpected entries in a never-to-be-overwritten workspace copy; never delete them."""
-    out = rel_ok(manifest["out"], 2)
-    top = os.path.join(D, out)
-    members = {rel_ok(path) for path in manifest["members"]}
-    if any(not C.under(path, out) or path == out for path in members):
-        raise Bad(f"workspace inventory names members outside {out}")
-    if not os.path.lexists(top):
-        return
-    if not os.path.isdir(top) or os.path.islink(top):
-        raise Bad(f"workspace copy {out} is not a regular directory")
-    unexpected = []
-    for path, info in C.walk_files(top, skip=(proto.WS_DIR,)):
-        rel = os.path.relpath(path, D)
-        if rel not in members or not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
-            unexpected.append(rel)
-            if len(unexpected) == 5:
-                break
-    if unexpected:
-        raise Bad(f"workspace copy contains unexpected entries: {', '.join(unexpected)}; keeping the copy for inspection")
+def workspace_copy(a, *, place):
+    """Check the complete private tree before pushing and again under the placement lock."""
+    R = root()
+    data = sub(R, "data")
+    out = rel_ok(a["out"], 2)
+    roots = {out, *a["shared"]}
+    if any(os.path.dirname(rel_ok(p, 2)) != proto.WS_COPIES for p in roots):
+        raise Bad("invalid workspace root")
+    files = {r for r, *_ in a["files"]}
+    links = dict(a["links"])
+    dirs = set(a["dirs"])
+    members = files | links.keys() | dirs
+    dirs.update(d for r in members for d in W.parents(r) if d != proto.WS_COPIES)
+    if (files & links.keys() or dirs & (files | links.keys()) or out not in dirs
+            or any(rel_ok(p, 2) != p or "/".join(p.split("/")[:2]) not in roots for p in members)
+            or any(not C.under(r, out) or (t not in members and t not in dirs) or C.under(r, t) for r, t in links.items())):
+        raise Bad("inconsistent workspace inventory")
+    with lock(R):
+        if os.path.islink(os.path.join(data, proto.WS_COPIES)):
+            raise Bad("invalid copy directory")
+        metadata = {os.path.join(out, p) for p in (proto.WS_DIR, proto.WS_DONE)}
+        def inspect(d):
+            with os.scandir(os.path.join(data, d)) as entries:
+                for entry in entries:
+                    rel = os.path.join(d, entry.name)
+                    if (rel in dirs or rel in metadata) and entry.is_dir(follow_symlinks=False):
+                        inspect(rel)
+                    elif rel in links and entry.is_symlink():
+                        continue
+                    elif rel not in files or not entry.is_file(follow_symlinks=False):
+                        raise Bad(f"workspace copy contains unexpected entries: {rel}; keeping the copy for inspection")
+        for r in roots:
+            path = os.path.join(data, r)
+            if os.path.lexists(path):
+                if os.path.islink(path) or (r in dirs) != os.path.isdir(path):
+                    raise Bad(f"unexpected mount type: {r}")
+                if r in dirs:
+                    inspect(r)
+        missing = absent(data, a["files"])
+        if not place or missing:
+            return dict(missing=missing)
+        for d in sorted(dirs):
+            os.makedirs(os.path.join(data, d), exist_ok=True)
+        for r, t in links.items():
+            C.atomic_link(os.path.relpath(t, os.path.dirname(r)), os.path.join(data, r))
+        for r in links:
+            if not os.path.exists(os.path.join(data, r)):
+                raise Bad(f"dangling or cyclic workspace link: {r}")
+        return dict(missing=[], private_bytes=C.du([os.path.join(data, out)])[0])
 
 
 def op_have(A):
-    """Which expected files are absent, optionally after checking the workspace's existing inventory."""
-    R = root()
-    D = sub(R, "data")
-    if (manifest := A.get("workspace_manifest")) is None:
-        return absent(D, A["files"], A.get("copy"))
-    with lock(R):
-        check_workspace_manifest(D, manifest)
-        return dict(missing=absent(D, A["files"], A.get("copy")), workspace_checked=True,
-                    **({"mounted": True} if "mounted_dirs" in A else {}))
+    return workspace_copy(A, place=False)
 
 
 def op_place(A):
-    """texts {relative path: base64}, files [[relative path, bytes, mtime ns]]: under the lock write the texts (temp file and
-    rename), then check every file is there (absent) → dict(missing=[relative paths])."""
-    R = root()
-    D = sub(R, "data")
-    with lock(R):
-        if (manifest := A.get("workspace_manifest")) is not None:
-            check_workspace_manifest(D, manifest)
-        for d in A.get("mounted_dirs", ()):
-            path = os.path.join(D, rel_ok(d, 2))
-            if not C.under(d, proto.WS_COPIES) or W.via_link(D, d) or os.path.islink(path):
-                raise Bad(f"invalid mounted directory: {d}")
-            os.makedirs(path, exist_ok=True)
-        for rel, b in A["texts"].items():
-            C.atomic_write(os.path.join(D, rel_ok(rel)), base64.b64decode(b))
-        return dict(missing=absent(D, A["files"], A.get("copy")), **({"workspace_checked": True} if manifest is not None else {}))
+    return workspace_copy(A, place=True)
 
 
-def op_ws_links(A):
-    """out: a workspace step's copy; links [[link in the copy, target]] (relative to the data dir; target inside the copy or external):
-    under the lock make each link (relative, temp link then rename) whose target is there → dict(missing=[targets not there])."""
-    R = root()
-    D = sub(R, "data")
-    out = rel_ok(A["out"], 2)
-    with lock(R):
-        pairs = [(rel_ok(rel), rel_ok(to, 2)) for rel, to in A["links"]]
-        for r, t in pairs:
-            if not C.under(r, out) or r == out or C.under(r, t) or C.under(t, os.path.join(out, proto.WS_DIR)):
-                raise Bad(f"link {r} -> {t}: invalid link or target for the copy {out}")
-        # Materialize parents before following any target. A directory containing
-        # only links must exist even when its incoming link appears first.
-        checked = set()
-        for r, _ in pairs:
-            parent = D
-            for name in r.split("/")[:-1]:
-                parent = os.path.join(parent, name)
-                if parent not in checked:
-                    if os.path.lexists(parent):
-                        if os.path.islink(parent) or not os.path.isdir(parent):
-                            raise Bad(f"{os.path.relpath(parent, D)} is not an actual directory for {r}")
-                    else:
-                        os.mkdir(parent)
-                    checked.add(parent)
-        miss = []
-        for r, t in pairs:
-            p = os.path.join(D, r)
-            if not os.path.exists(os.path.join(D, t)):
-                miss.append(t)
-            elif os.path.isdir(p) and not os.path.islink(p):
-                raise Bad(f"{r} is a dir over there, it cannot become a link")
-            else:
-                C.atomic_link(os.path.relpath(os.path.join(D, t), os.path.dirname(p)), p)
-        return dict(missing=miss)
-
-
-# ---------------- fetch ----------------
 def op_list(A):
-    """out: the main dir; outs: dirs to fetch (out and the rest); done; exclude: file names not to fetch; extra: files in out's
-    parent to fetch too; key: part logs; inputs: this task's input files (relative paths, recorded at stage time).
-    → dict(done, missing, items=[[relative path, size, mtime ns]], links=[[relative path, target relative to the data dir]], bad=[relative path]).
-    Every symlink in the outputs becomes the logical path it points at (relative to the data dir): a target inside the data dir
-    (by path or real path) by path; a target elsewhere ending in one of this task's inputs (a link made through another view of
-    the inputs, such as a node-local copy) as that input; anything else → bad."""
-    R = root()
-    D = sub(R, "data")
-    Dr = os.path.realpath(D)
-    os.stat(D)
-    outs = [rel_ok(o) for o in A["outs"]]
-    ins = sorted({rel_ok(r) for r in A.get("inputs") or []}, key=len, reverse=True)
-    items, links, bad = [], [], []
-
-    def add(p, x=None):
-        x = x or os.lstat(p)
-        items.append([os.path.relpath(p, D), x.st_size, x.st_mtime_ns])
-
-    def link(p):
-        t = os.readlink(p)
-        a = os.path.normpath(t if t.startswith("/") else os.path.join(os.path.dirname(p), t))
-        rel = os.path.relpath(p, D)
-        for base in (D, Dr):
-            if a.startswith(base + "/"):
-                links.append([rel, os.path.relpath(a, base)])
-                return
-        to = next((r for r in ins if a.endswith("/" + r)), None)
-        (links.append([rel, to]) if to else bad.append(rel))
-
-    if A.get("workspace") and "rw_targets" not in A:
-        raise Bad("missing writable mount targets")
-    if "rw_targets" in A:
-        import mounted
-        try:
-            items, dirs, links = mounted.inventory(D, outs[0], A["rw_targets"])
-        except ValueError as e:
-            raise Bad(str(e)) from None
-        marker = os.path.join(D, outs[0], rel_ok(A["done"][0][0]))
-        try:
-            miss = done_missing(D, outs[0], A["done"], workspace=True)
-        except OSError as e:
-            raise Bad(str(e)) from None
-        if not miss:
-            add(marker)
-        for p in proto.part_files(D, proto.safe(A["key"])):
-            add(p)
-        return dict(done=not miss, missing=miss, items=items, links=links, bad=[], mounted_dirs=dirs, workspace=True)
-    for o in outs:
-        top = os.path.join(D, o)
-        if not C.exists(top):
-            continue
-        for p, st in C.walk_files(top):
-            f = os.path.basename(p)
-            if f.endswith(proto.TMP) or any(fnmatch.fnmatch(f, x) for x in A["exclude"]):
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                link(p)
-            elif stat.S_ISREG(st.st_mode):
-                add(p, st)
-    for x in A["extra"]:
-        for p in glob.glob(os.path.join(os.path.dirname(os.path.join(D, outs[0])), x)):
-            if os.path.isfile(p) and not os.path.islink(p):
-                add(p)
-    for p in proto.part_files(D, proto.safe(A["key"])):
-        add(p)
-    miss = done_missing(D, outs[0], A["done"])
-    return dict(done=not miss, missing=miss, items=items, links=links, bad=bad)
+    """List only writable mounts, the completion marker and the task's own part logs."""
+    import mounted
+    data, out = sub(root(), "data"), rel_ok(A["out"], 2)
+    try:
+        items, dirs, links = mounted.inventory(data, out, A["rw_targets"])
+        marker = rel_ok(A["marker"])
+        done = W.complete(os.path.join(data, out), marker)
+    except (ValueError, OSError) as e:
+        raise Bad(str(e)) from None
+    paths = list(proto.part_files(data, proto.safe(A["key"])))
+    if done:
+        paths.append(os.path.join(data, out, marker))
+    for p in paths:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode):
+            raise Bad(f"not a regular file: {p}")
+        items.append([os.path.relpath(p, data), st.st_size, st.st_mtime_ns])
+    return dict(done=done, items=items, links=links, mounted_dirs=dirs)
 
 
 def remove(D, rel):
@@ -530,22 +444,6 @@ def store_dir(A):
     return os.path.realpath(os.path.expanduser(A["data"]))
 
 
-def op_done(A):
-    """items {name: dict(out, done[, ws])} → {name: missing done items} ([] = done). A workspace step (ws) is judged in its workspace
-    dir, not at out (where its copy sits on executors)."""
-    D = store_dir(A)
-    return {k: done_missing(D, v.get("ws") or rel_ok(v["out"]), v["done"], workspace=bool(v.get("ws"))) for k, v in A["items"].items()}
-
-
-def matches(D, pat):
-    """A glob relative to the data dir → matching paths (a dir counts as everything under it)."""
-    return glob.glob(os.path.join(D, rel_ok(pat)), recursive=True)
-
-
-def newest(paths):
-    return max((st.st_mtime for top in paths for _, st in C.source_files(top)), default=None)
-
-
 def result_lock(data):
     """Serialize result publication with conditional completion-marker removal."""
     if os.environ.get("TASKQ_ROOT"):
@@ -557,111 +455,20 @@ def result_lock(data):
     return C.flock(path)
 
 
-def marker_identity(D, matches):
-    def identity(st):
-        return [st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
-
-    files = []
-    for path in sorted(matches):
-        info = os.lstat(path)
-        target = None
-        if stat.S_ISLNK(info.st_mode):
-            try:
-                target = identity(os.stat(path))
-            except FileNotFoundError:
-                pass
-        files.append([os.path.relpath(path, D), identity(info), target])
-    return files
-
-
-def op_probe(A):
-    """Read file counts and times; optionally capture identities for completion markers."""
-    D = store_dir(A)
-    res = {}
-    identify = set(A.get("identify") or ())
-    for pat in A["pats"]:
-        if A.get("inputs"):
-            try:
-                rows = C.input_inventory(D, rel_ok(pat))
-                res[pat] = dict(n=len(rows), newest=max(st.st_mtime for _, st in rows))
-            except OSError as e:
-                res[pat] = dict(n=0, reason=str(e))
-        elif pat in identify:
-            got = matches(D, pat)
-            before = marker_identity(D, got)
-            latest = newest(got)
-            if before == marker_identity(D, matches(D, pat)):
-                res[pat] = dict(n=len(got), newest=latest, identity=before)
-        else:
-            got = matches(D, pat)
-            res[pat] = dict(n=len(got), newest=newest(got), size=C.du(got, follow=True)[0] if A.get("size") else None)
-    return res
-
-
-def op_rm_if(A):
-    """Remove planned completion markers only if their exact Store observations still hold."""
-    D = store_dir(A)
-    expected = A["expected"]
-    if not expected:
-        raise Bad("no completion markers were observed")
-    with result_lock(D):
-        observed = {pat: marker_identity(D, matches(D, pat)) for pat in expected}
-        if observed != expected:
-            raise Bad("completion markers changed; wait for a fresh result snapshot")
-        return op_rm(dict(data=D, pats=list(expected)))
-
-
-def op_rm(A):
-    """pats: globs of files to delete (relative to the data dir; write dir/** for everything under a dir) → dict(n=files removed,
-    bytes=freed, dirs=matched directories left because they still hold something). Removes files and links only, never a directory
-    with something in it and nothing outside the data dir; a matched directory that is empty afterwards goes too."""
-    D = store_dir(A)
-    n, freed, dirs = 0, 0, set()
-    for pat in A["pats"]:
-        for p in matches(D, pat):
-            if not C.inside(p, D) or os.path.realpath(p) == D:
-                continue
-            if os.path.isdir(p) and not os.path.islink(p):
-                dirs.add(os.path.normpath(p))
-                continue
-            x = os.lstat(p)
-            freed += x.st_blocks * 512 if stat.S_ISREG(x.st_mode) and x.st_nlink == 1 else 0
-            os.remove(p)
-            n += 1
-    left = 0
-    for d in sorted(dirs, key=len, reverse=True):  # deepest first, so a dir whose subdirs all went goes too
-        try:
-            os.rmdir(d)
-        except OSError:
-            left += 1
-    return dict(n=n, bytes=freed, dirs=left)
-
-
-# ---------------- machines with files to send (store data, hub wheelhouse): push to executors, fetch, backup ----------------
 def core_path(*parts):
     return os.path.join(os.path.dirname(HERE), *parts)
 
 
 def mods():
-    """Scheduler modules needed only for transfers and spec resolution (names, spec, mtab, tunnel; they read config and
+    """Scheduler modules needed only for transfers and spec resolution (spec, mtab, tunnel; they read config and
     plugins): import lazily so executor operations do not need them."""
     for d in ("sites", "sync"):
         if core_path(d) not in sys.path:
             sys.path.insert(0, core_path(d))
     import mtab
-    import names
     import spec
     import tunnel
-    return mtab, names, spec, tunnel
-
-
-def task_call(f, *a, **kw):
-    """Errors from specs and plugins (RelayError, SpecError) → Bad: the hub gets the reason."""
-    _, N, S, _ = mods()
-    try:
-        return f(*a, **kw)
-    except (N.RelayError, S.SpecError) as e:
-        raise Bad(str(e)) from None
+    return mtab, spec, tunnel
 
 
 def reach(name):
@@ -675,26 +482,18 @@ def reach(name):
 
 
 def op_export(A):
-    """spec: a resolved spec → what sending this task needs (sites/names.py export, on the store data dir):
-    dict(params, views, outs, cleanup, texts={relative path: base64}, files=[[relative path, bytes, mtime ns, real path on the store]],
-    links=[[link in a workspace copy, its target, real path on the store]])."""
-    N = mods()[1]
-    D = store_dir(A)
-    ex = task_call(N.export, A["spec"], D)
-    files = []
-    for rel, p in ex["files"]:
-        x = os.stat(p)
-        files.append([rel, x.st_size, x.st_mtime_ns, p])
-    texts = {k: base64.b64encode(v if isinstance(v, bytes) else v.encode()).decode() for k, v in ex["texts"].items()}
-    return dict(params=ex["params"], views=ex["views"], outs=ex["outs"], cleanup=ex["cleanup"], texts=texts, files=files,
-                links=ex.get("links") or [], **({"mounted_dirs": ex["mounted_dirs"], "writable": ex["writable"]} if "mounted_dirs" in ex else {}), **({"spec": ex["spec"]} if "spec" in ex else {}))
+    import mounted
+    try:
+        return mounted.export(A["spec"], store_dir(A))
+    except (OSError, ValueError) as e:
+        raise Bad(str(e)) from None
 
 
 def op_push(A):
     """to: executor; files [[relative path, path here]]; into: "data" or "pkgs" → put each file at that relative path under the
     executor's R/<into> (tunnel.push: a file already there with the same size and mtime is skipped; same host: hard link when
     possible, unless copy: a workspace copy, whose step may change its files in place) → relative paths not transferred."""
-    T = mods()[3]
+    T = mods()[2]
     R = root()
     troot = reach(A["to"])
     if A["into"] not in ("data", "pkgs"):
@@ -709,176 +508,25 @@ def op_push(A):
             os.makedirs(os.path.dirname(q), exist_ok=True)
             os.symlink(os.path.realpath(p), q)
             rels.append(r)
-        return T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels), link=not A.get("copy"), inputs=A["into"] == "data")
+        def check_versions():
+            versions = A.get("versions", {})
+            for rel, path in A["files"]:
+                if rel in versions and os.stat(path).st_ctime_ns != versions[rel]:
+                    raise Bad(f"read-only source changed during staging: {path}")
+        check_versions()
+        failed = T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels), link=not A.get("copy"), inputs=A["into"] == "data")
+        check_versions()
+        return failed
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def place(src, D, written, sp, links=()):
-    """Move verified results (under src, same relative paths as the data dir) into data dir D, markers last: regular files →
-    files matching fetch.extra in out's parent (keep existing ones) → output symlinks (links [(relative path, target relative
-    to the data dir)], written as relative links) → flush them and their dirs to disk → MANIFEST.json → done markers (in
-    reverse done order, first item last) → flush the markers' dirs. After a power cut a marker never points at missing data."""
-    S = mods()[2]
-    o = S.outputs(sp)
-    rout = o["outs"][0]
-    par = os.path.dirname(rout)
-    rank = {f"{rout}/{alt}": n for n, item in enumerate(o["done"]) for alt in item}
-    first, parent, man, done = [], [], [], []
-    for w in written:
-        group = (done if w in rank else man if w == f"{rout}/{proto.MANIFEST}" else parent
-                 if os.path.dirname(w) == par and any(fnmatch.fnmatch(os.path.basename(w), x) for x in o["extra"]) else first)
-        group.append(w)
-    marker_links = {w: target for w, target in links if w in rank or w == f"{rout}/{proto.MANIFEST}"}
-    targets = dict(links)
-    for marker, target in marker_links.items():
-        seen = {marker}
-        while target in targets and target not in seen:
-            seen.add(target)
-            target = targets[target]
-        if target in seen or not (os.path.exists(os.path.join(src, target))
-                                  or os.path.exists(os.path.join(D, target))):
-            raise Bad(f"completion link {marker} has no available result target: {target}")
-    done.extend(w for w in marker_links if w in rank)
-    if f"{rout}/{proto.MANIFEST}" in marker_links:
-        man.append(f"{rout}/{proto.MANIFEST}")
-    done.sort(key=lambda w: -rank[w])
-
-    def mv(w):
-        p = os.path.join(D, w)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        os.replace(os.path.join(src, w), p)
-
-    def put_link(rel, to):
-        p = os.path.join(D, rel)
-        C.atomic_link(os.path.relpath(os.path.join(D, to), os.path.dirname(p)), p)
-
-    def publish(w):
-        if w in marker_links:
-            put_link(w, marker_links[w])
-        else:
-            mv(w)
-
-    moved = list(first)
-    for w in first:
-        mv(w)
-    for w in parent:
-        if not os.path.exists(os.path.join(D, w)):
-            mv(w)
-            moved.append(w)
-    for rel, to in links:
-        if rel not in marker_links:
-            put_link(rel, to)
-    markers = man + done
-    # Flush marker bodies in staging before moving their names into view.
-    data = [os.path.join(D, w) for w in moved]
-    data.extend(os.path.join(src, w) for w in markers if w not in marker_links)
-    W.commit_markers(D, data, moved + [r for r, _ in links] + markers, markers, publish)
-
-
-def durable_result_receipt(path, record):
-    """Acknowledge only after both the receipt's body and its directory entry are durable."""
-    C.atomic_write(path, json.dumps(record), mode=0o600)
-    flush_result_receipt(path)
-
-
-def flush_result_receipt(path):
-    parent = os.path.dirname(path)
-    C.fsync_paths([path, parent, os.path.dirname(parent)])
-
-
-def read_result_receipt(path):
-    check_inbox(path)
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (FileNotFoundError, ValueError):
-        return None
-
-
 def op_pull(A):
-    """frm: executor; spec; items [[relative path, bytes, mtime ns]], links [[relative path, target relative to the data dir]]:
-    outputs listed by list over there → fetch into .relay_in/<safe key> under the store data dir (skip files from a previous
-    partial fetch with matching size and mtime), verify against the spec (names.import_), then place them in the data dir
-    (place, markers last) → dict(files, links). The listing comes from the executor: a path that is not one of this task's
-    results (spec.owns; links only inside the output dirs) stops the fetch before anything is written."""
-    _, N, S, T = mods()
-    D = store_dir(A)
-    sp = A["spec"]
-    if sp.get("ws"):
-        import mounted
-        try:
-            return mounted.publish(A, D, sp, T, sys.modules[__name__])
-        except ValueError as e:
-            raise Bad(str(e)) from None
-    o = S.outputs(sp)
-    links = [(rel_ok(r), rel_ok(t)) for r, t in A["links"]]
-    off = [r for r, _ in links if not any(C.under(r, x) for x in o["outs"])]
-    if off:
-        raise Bad(f"links for {sp['key']} are not inside the output dirs: {off[:3]}")
-    want = {rel_ok(r): [n, m] for r, n, m in A["items"]}
-    off = [r for r in want if not S.owns(o, r)]
-    if off:
-        raise Bad(f"files listed for {sp['key']} are not its results: {off[:3]}")
-    token = A.get("token")
-    signature = proto.result_receipt(token, A["frm"], sp, A["items"], A["links"]) if token else None
-    # Keep one receipt per task and Store, rather than one permanent file per attempt.
-    receipt_id = hashlib.sha256(json.dumps([D, sp["key"]]).encode()).hexdigest()
-    if os.environ.get("TASKQ_ROOT"):
-        receipt_dir = os.path.join(root(), proto.ROOT["state"], "result-receipts")
-    else:
-        receipt_dir = os.path.join(D, ".relay-receipts")
-    receipt_path = os.path.join(receipt_dir, receipt_id + ".json")
-    paths = [os.path.join(D, r) for r in (want.keys() | dict(links).keys())]
-
-    def already_published():
-        record = read_result_receipt(receipt_path)
-        if not isinstance(record, dict) or not isinstance(record.get("result"), dict):
-            return None
-        if record["result"].get("receipt") != signature:
-            return None
-        try:
-            if marker_identity(D, paths) != record.get("observed"):
-                return None
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        # A crash or fsync error may leave a readable but unconfirmed receipt.
-        flush_result_receipt(receipt_path)
-        return record["result"]
-
-    if signature:
-        with result_lock(D):
-            if result := already_published():
-                return result
-    troot = reach(A["frm"])
-    name = proto.safe(sp["key"])
-    if token:
-        name += "." + hashlib.sha256(token.encode()).hexdigest()
-    inbox = os.path.join(D, proto.RELAY_INBOX, name)
-    out = inbox + ".real"
-    check_inbox(out)
-    fetch(T, A["frm"], f"{troot}/{proto.ROOT['data']}", inbox, want)
-    shutil.rmtree(out, ignore_errors=True)
-    os.makedirs(inbox, exist_ok=True)
-    written = task_call(N.import_, sp, inbox, out, D, links=[r for r, _ in links])
-    if set(written) != set(want):
-        raise Bad(f"{sp['key']}: fetched inventory differs from the executor listing, not publishing")
-    result = dict(files=len(written), links=len(links))
-    with result_lock(D):
-        if signature and (committed := already_published()):
-            result = committed
-        else:
-            place(out, D, written, sp, links)
-            if signature:
-                check_inbox(receipt_path)
-                # Removing staging links can change the ctime of the published inode.
-                for d in (inbox, out):
-                    shutil.rmtree(d, ignore_errors=True)
-                result["receipt"] = signature
-                durable_result_receipt(receipt_path, dict(result=result, observed=marker_identity(D, paths)))
-    for d in (inbox, out):
-        shutil.rmtree(d, ignore_errors=True)
-    return result
+    import mounted
+    try:
+        return mounted.publish(A, store_dir(A), A["spec"], mods()[2], sys.modules[__name__])
+    except ValueError as e:
+        raise Bad(str(e)) from None
 
 
 def check_inbox(inbox):
@@ -887,30 +535,16 @@ def check_inbox(inbox):
 
 
 def fetch(T, frm, src, inbox, want):
-    """Reuse verified files from a previous attempt, removing stale entries without following links."""
+    """The inbox is fresh. Verify content before changing anything in the Store."""
+    if not want:
+        return
     check_inbox(inbox)
-    want = dict(want)
-    if os.path.exists(inbox):
-        for path, st in C.walk_files(inbox):
-            rel = os.path.relpath(path, inbox)
-            if stat.S_ISREG(st.st_mode) and W.same([st.st_size, st.st_mtime_ns], want.get(rel)):
-                del want[rel]
-            else:
-                os.unlink(path)
-    for rel in want:
-        path = os.path.join(inbox, rel)
-        if os.path.isdir(path):
-            # Previous attempts can leave now-empty directories where the new
-            # inventory expects files. Never discard cached files or follow links.
-            for root, _, _ in os.walk(path, topdown=False, followlinks=False):
-                os.rmdir(root)
-    if want:
-        bad = T.pull(frm, src, inbox, [(r, *v) for r, v in want.items()])
-        if bad:
-            raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
-        missing = absent(inbox, [(r, *v) for r, v in want.items()])
-        if missing:
-            raise Bad(f"{len(missing)} files missing or changed after transfer ({missing[:3]})")
+    bad = T.pull(frm, src, inbox, [(r, *v[:2]) for r, v in want.items()])
+    if bad:
+        raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
+    missing = absent(inbox, [(r, *v) for r, v in want.items()])
+    if missing:
+        raise Bad(f"{len(missing)} files missing or changed after transfer ({missing[:3]})")
 
 
 def op_sent(A):
@@ -930,14 +564,14 @@ def op_sent(A):
 def op_collect(A):
     """specs → how these tasks look in the store data dir (spec.py collect, the same as in executor status); wait: max seconds
     to wait."""
-    S = mods()[2]
+    S = mods()[1]
     return S.collect([S.at_store(s) for s in A["specs"]], store_dir(A), wait=A.get("wait"))
 
 
 def op_facts(A):
     """items [dict(spec, since, tags)] → results and logs for each task in the store data dir (spec.facts: the same as the
     executor queue computes locally); the hub queue uses it to decide state."""
-    S = mods()[2]
+    S = mods()[1]
     return S.facts([dict(it, spec=S.at_store(it["spec"])) for it in A["items"]], store_dir(A))
 
 
@@ -987,7 +621,7 @@ def op_backup(A):
 
 
 def copy_trees(target, into, groups, host, cache, full):
-    T = mods()[3]
+    T = mods()[2]
     cacheable = not any(C.inside(cache, path) for path in groups.get(host, {}))
     try:
         for name, paths in groups.items():

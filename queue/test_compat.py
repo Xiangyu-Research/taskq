@@ -459,7 +459,10 @@ queued = json.loads(status)
 t = next(t for t in queued["tasks"] if t["key"] == key)
 out = "out/" + key
 if mode == "publish":
-    site_ops.place(stage, data, [out + "/data.txt", out + "/ok.txt"], t["spec"])
+    # Restore the previous release's completed files before comparing both readers.
+    os.makedirs(os.path.join(data, out), exist_ok=True)
+    for name in ("data.txt", "ok.txt"):
+        os.replace(os.path.join(stage, out, name), os.path.join(data, out, name))
 else:
     import relay
     remote = {"taskq": {"tasks": [{"key": key, "state": "done", "spec": t["spec"]}]},

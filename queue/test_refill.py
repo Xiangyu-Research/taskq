@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for refill.py: sending tasks (choose: pick an executor by capacity; places, holders, progress, data_sizes), using fake
+"""Tests for refill.py: sending tasks (choose: pick an executor by capacity; places, holders, progress, mount budgets), using fake
 queue state and contacting no machine.
 
     python3 queue/test_refill.py
@@ -116,11 +116,9 @@ ok("only with restart: progress elsewhere does not tie it", got == {"o/4": "site
 got, res = pick([ctq("o/5")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"o/5": ["site-slurm"]},
                 only={"o/5": dict(to="site-res", restart=False)})
 ok("only without restart, half-done elsewhere: not sent there", got == {})
-got, _ = pick([ctq("i/1", inputs=["in/a"])], [site("site-res", dict(gpu=1)), site("site-slurm2", dict(gpu=1), ready=["in/a"])],
-              sizes={"in/a": 5.0})
-ok("inputs already there first (whatever the preference)", got == {"i/1": "site-slurm2"})
-got, res = pick([ctq("i/2", inputs=["in/b"])], [site("site-res", dict(gpu=1))], sizes={"in/b": None})
-ok("input not on the store: not sent, say which is missing", got == {} and "input not on the store: in/b" in res["why"]["i/2"])
+with patch("mounted.export", side_effect=OSError("absent mount")):
+    got, res = pick([ctq("i/2", plan_id="p")], [site("site-res", dict(gpu=1))])
+    ok("missing mount blocks dispatch", got == {} and "absent mount" in res["why"]["i/2"])
 got, res = pick([ctq("cpu/a", device="cpu", res=dict(cpus=10)), ctq("cpu/b", device="cpu", res=dict(cpus=8))],
                 [site("site-res", dict(cpu=1))])
 ok("CPU limit applies before reserving a ready slot", got == {"cpu/b": "site-res"} and "only 8" in res["why"]["cpu/a"])
@@ -138,23 +136,20 @@ ok("Slurm caps apply per slot", not R.worker_fit(dict(kind="gpu", slots=2, cpus=
 
 # space: after inputs + outputs (out_gb, default proto.OUT_GB) at least keep remains; executors on one disk share the budget
 disk = (("fake", "dev1"), 50.0)
-got, res = pick([ctq("g/1", inputs=["in/c"]), ctq("g/2", order=2, inputs=["in/d"])],
-                [site("site-res", dict(gpu=5), root=disk, keep=15), site("site-slurm", dict(gpu=5), root=disk, keep=15)],
-                sizes={"in/c": 20.0, "in/d": 20.0})
-ok("space: the first fits (50-20-10>=15), the second on the same disk fits nowhere (recorded in noroom: relay reports tqroom; merely full is not recorded)",
-   got == {"g/1": "site-res"} and "no room" in res["why"]["g/2"]
-   and "site-slurm: no room" in res["why"]["g/2"] and res["blocked"] == {"g/2": "noroom"})
-got, _ = pick([ctq("g/3", inputs=["in/c"], out_gb=1)], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=5)],
-              sizes={"in/c": 20.0})
-ok("space: the spec's out_gb is used when set", got == {"g/3": "site-res"})
-got, res = pick([ctq("g/4", inputs=["in/c"], out_gb=1)], [site("site-res", dict(gpu=1), root=(("a", 1), 25.0), keep=5)],
-                sizes={"in/c": 20.0})
-ok("space: inputs and outputs are both charged to the root (25-20-1 < 5)", got == {} and "no room" in res["why"]["g/4"])
-got, res = pick([ctq("g/5", inputs=["in/c"])], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=15, busy=True)],
-                sizes={"in/c": 20.0})
-ok("space: an executor holding tasks of its own gets the space back when they finish, so too little space is a wait, not noroom",
-   got == {} and "no room" in res["why"]["g/5"] and "noroom" not in res["blocked"].values())
-w = site("site-res", dict(gpu=1), root=(("a", 1), 20.0), keep=15).fit(ctq("z/1"), dict(device="gpu", env="base"), {}, {}, None)
+with patch("mounted.export", return_value=(20e9, {})):
+    got, res = pick([ctq("g/1", plan_id="p"), ctq("g/2", order=2, plan_id="p")],
+                    [site("site-res", dict(gpu=5), root=disk, keep=15), site("site-slurm", dict(gpu=5), root=disk, keep=15)])
+    ok("space: the first fits (50-20-10>=15), the second on the same disk fits nowhere (recorded in noroom: relay reports tqroom; merely full is not recorded)",
+       got == {"g/1": "site-res"} and "no room" in res["why"]["g/2"]
+       and "site-slurm: no room" in res["why"]["g/2"] and res["blocked"] == {"g/2": "noroom"})
+    got, _ = pick([ctq("g/3", plan_id="p", out_gb=1)], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=5)])
+    ok("space: the spec's out_gb is used when set", got == {"g/3": "site-res"})
+    got, res = pick([ctq("g/4", plan_id="p", out_gb=1)], [site("site-res", dict(gpu=1), root=(("a", 1), 25.0), keep=5)])
+    ok("space: inputs and outputs are both charged to the root (25-20-1 < 5)", got == {} and "no room" in res["why"]["g/4"])
+    got, res = pick([ctq("g/5", plan_id="p")], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=15, busy=True)])
+    ok("space: an executor holding tasks of its own gets the space back when they finish, so too little space is a wait, not noroom",
+       got == {} and "no room" in res["why"]["g/5"] and "noroom" not in res["blocked"].values())
+w = site("site-res", dict(gpu=1), root=(("a", 1), 20.0), keep=15).fit(ctq("z/1"), dict(device="gpu", env="base"), {}, None)
 ok("space: fit returns a structured reason (kind noroom, the text unchanged for display)", w is not None and w.kind == "noroom"
    and str(w).startswith("no room (after "))
 idle = {"gpu": [dict(key="old/1", nice=100, out=10.0), dict(key="old/2", nice=100, out=10.0)]}
@@ -185,14 +180,13 @@ for first in (1, 20):
 
 # Pending input bytes are not in free space yet; wait on the whole shared disk, never on a distinct disk.
 shared, independent = (("fixture", "staging"), 100.0), (("fixture", "independent"), 100.0)
-new = [ctq("swap/shared-wait", place=["site-slurm"], inputs=["fresh"], out_gb=10),
-       ctq("swap/independent-go", place=["site-slurm2"], inputs=["fresh"], out_gb=10)]
-for pending, free, size, fits in ((True, 100.0, 60, False), (True, 70.0, 60, False), (True, 200.0, 60, True),
-                                  (True, 100.0, None, False), (False, 50.0, 60, True), (False, 100.0, 60, True)):
+new = [ctq("swap/shared-wait", place=["site-slurm"], out_gb=10),
+       ctq("swap/independent-go", place=["site-slurm2"], out_gb=10)]
+for pending, free, fits in ((True, 100.0, False), (True, 200.0, False), (False, 50.0, True)):
     root = (shared[0], free)
-    group = [site("site-res", dict(gpu=1), root=root, keep=20, reserved=10, pending_inputs=["pending"] if pending else []),
+    group = [site("site-res", dict(gpu=1), root=root, keep=20, reserved=10, staging=pending),
              site("site-slurm", dict(gpu=1), root=root, keep=20), site("site-slurm2", dict(gpu=1), root=independent, keep=20)]
-    got, res = pick(new, group, sizes={"fresh": 5, "pending": size})
+    got, res = pick(new, group)
     ok("zero/partial staging stays reserved on the physical disk without blocking independently budgeted tasks",
        got.get("swap/independent-go") == "site-slurm2" and bool(got.get("swap/shared-wait")) == fits, (got, res))
 
@@ -219,8 +213,6 @@ got, res = pick([ctq("b/1")], [site("site-res", dict(gpu=1), block=lambda k, sp:
 ok("blocked executor is not used", got == {"b/1": "site-slurm"})
 ok("nice beats half-done", list(pick([ctq("o/1", nice=60), ctq("o/2", nice=50, order=2)], [site("site-res", dict(gpu=1))],
                                      held={"o/1": ["site-res"]})[0]) == ["o/2"])
-ok("data_sizes: bytes measured on the store -> GB; missing or no match -> None",
-   R.data_sizes(["a", "b", "c", "a"], lambda ps: {"a": dict(n=2, size=3e9), "b": dict(n=0, size=0)}) == {"a": 3.0, "b": None, "c": None})
 import hubstate as HS  # noqa: E402
 _sites, _paused = HS.sites, R.M.paused
 HS.sites = lambda: {"site-res": {"tasks": {"h/e": {"ran": True}}}, "site-slurm": {"tasks": {"h/b": {"resumable": True}, "h/d": {"ran": False}}},

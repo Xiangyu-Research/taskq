@@ -1,13 +1,11 @@
 """Worker in a Slurm job: the job id is the worker name, slots from this machine's jobs gpu entry, read from the machine table
-when the job starts (default 1); memory from the allocation, plus time limit, node-local staging dir, exit after IDLE_MAX seconds
+when the job starts (default 1); memory from the allocation, plus time limit, exit after IDLE_MAX seconds
 idle, and stop claiming (then end) once 2 tasks failed shortly after starting within FAIL_WINDOW (one bad node)."""
 import os
 import re
-import shutil
 import subprocess
 import time
 
-import proto
 
 
 def active(w):
@@ -25,7 +23,6 @@ def setup(w):
     w.term_rc, w.term_why = 143, "likely the time limit"
     w.end_text = "not known yet, checking later"
     w.get_end = end_time
-    w.stage_root = os.path.join(e.get("TMPDIR") or "/tmp", proto.STAGE_DIR_PREFIX + w.W)
     w.said = set()
     w.idle_mark = None
 
@@ -47,10 +44,6 @@ def end_time(w):
         if t > w.t0:
             return int(t)
     return 0
-
-
-def env(w, env):
-    env["TASKQ_STAGE_ROOT"] = w.stage_root
 
 
 def idle(w, why, now, since, err_since):
@@ -78,7 +71,3 @@ def idle(w, why, now, since, err_since):
             w.said.add(why)
         return w.POLL
     return None
-
-
-def on_exit(w):
-    shutil.rmtree(w.stage_root, ignore_errors=True)

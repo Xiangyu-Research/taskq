@@ -171,7 +171,7 @@ def failed_scan(path):
 
 
 with patch.object(os, "scandir", failed_scan):
-    for read in (lambda: list(C.source_files(src)), lambda: C.source_glob(src, "*/*.txt")):
+    for read in (lambda: list(C.source_files(src)), lambda: list(C.source_files(src, dirs=[]))):
         try:
             read()
         except PermissionError:

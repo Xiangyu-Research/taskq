@@ -33,7 +33,6 @@ CREATE INDEX progress_t ON progress(t);
 CREATE TABLE stored(key TEXT PRIMARY KEY);
 CREATE TABLE site(name TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE placed(site TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(site, key));
-CREATE TABLE linkset(id TEXT PRIMARY KEY, links TEXT NOT NULL);
 CREATE TABLE relay(name TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE task(key TEXT PRIMARY KEY, ord INTEGER NOT NULL, nice INTEGER NOT NULL, exp TEXT, recipe TEXT, params TEXT NOT NULL,
                   spec TEXT, added REAL);
@@ -45,7 +44,7 @@ CREATE TABLE intent(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT, args T
                     deadline REAL, note TEXT, by TEXT);
 CREATE INDEX intent_state ON intent(state);
 """
-VERSION = 13
+VERSION = 14
 
 
 def path():

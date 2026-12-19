@@ -164,7 +164,7 @@ for items in (["site-res:/a", "site-res:/a/b"], ["hub:/x", "/srv/hub"], ["site-r
     ok(f"overlap or collision: {items}", paths(items)[1])
 
 # Simulate source and destination nodes under the fixture directory without network or a home-directory fallback.
-tunnel = site_ops.mods()[3]
+tunnel = site_ops.mods()[2]
 source, target = Path(T, "source"), Path(T, "target")
 source.mkdir()
 target.mkdir()

@@ -10,6 +10,7 @@ import mounted as mounts_io
 import proto as P
 import schema
 import ws
+import ws_files
 
 
 def pin_options(argv, takes):
@@ -220,7 +221,55 @@ def freeze_batch(batch, read):
             plans[path] = freeze(path, batch[path], needs) if path in batch else read(path)
     except graphlib.CycleError as e:
         raise ws.WsError("after dependencies make a cycle: " + " -> ".join(e.args[1])) from None
+    check_sources({p: plans[p] for p in batch}, {}, plans.get)
     return {p: plans[p] for p in batch}
+
+
+def check_sources(new, existing, read):
+    """Require an explicit dependency in either direction, including through intermediate plans."""
+    from functools import cache
+    @cache
+    def ancestors(path):
+        seen, todo = set(), [path]
+        while todo:
+            p = todo.pop()
+            for dep in (new.get(p) or read(p) or {}).get("needs", {}):
+                if dep not in seen:
+                    seen.add(dep)
+                    todo.append(dep)
+        return seen
+
+    index = ws.MountIndex()
+    for path, sp in existing.items():
+        index.add(path, sp)
+    for path, plan in new.items():
+        sp = plan["steps"][0]
+        for other, source in index.conflicts(path, sp):
+            if other not in ancestors(path) and path not in ancestors(other):
+                raise ws.WsError(f"overlapping writable source {source} in {path} and {other}; declare an after dependency")
+        index.add(path, sp)
+
+
+def check_pending(new, db=None):
+    import taskq
+    from functools import cache
+    @cache
+    def read(path):
+        return ws.saved(path, db)
+    active = {x[0] for k in ws.relay_keys() if (x := ws.parse_key(k))}
+    existing = {}
+    for t in taskq.read_tasks() if taskq.have_queue() else ():
+        sp = t.get("spec") or {}
+        if not sp.get("plan_id") or not (x := ws.parse_key(t["key"])):
+            continue
+        path = x[0]
+        if path not in new and path not in existing and (path in active or not ws_files.complete(
+                sp["ws"], ws.done_rel(ws.step_id(path, sp["params"]["n"])))):
+            existing[path] = sp
+    for path in active - existing.keys() - new.keys():
+        if plan := read(path):
+            existing[path] = plan["steps"][0]
+    check_sources(new, existing, read)
 
 
 def submit(a, path):
@@ -254,6 +303,7 @@ def submit(a, path):
             batch[p] = load(p, data, doc, virtual=virtual, locks=locks)
     plans = freeze_batch(batch, read)
     tasks, preview = [], []
+    submitted = {}
     for p in paths:
         plan = resume.get(p) or plans[p]
         n = len(plan["steps"])
@@ -266,11 +316,13 @@ def submit(a, path):
         if p in resume:
             list(ws.waits_of(p, lambda dep: plans.get(dep) or read(dep)))
             mounts_io.workspace(ws.directory(p), data, step["params"]["mounted"])
+        submitted[p] = plan
         tasks.append(dict(nice=a.nice, spec=step))
         preview.extend(plan["steps"][len(done):])
     if not tasks:
         print("every pipeline is already done", file=sys.stderr)
         return P.EXIT["ws_done"]
+    check_pending(submitted)
     rc, _, errors = taskq.add_tasks(tasks, dry_run=True)
     if rc:
         print("\n".join(errors.values()), file=sys.stderr)
@@ -289,6 +341,7 @@ def submit(a, path):
         for p, previous in observed.items():
             if ws.saved(p, db) != previous:
                 raise ws.WsError(f"submitted plan changed during validation: {p}")
+        check_pending(submitted, db)
         rc, msgs, errors = taskq.add_tasks(tasks)
         if not rc:
             for p, plan in plans.items():

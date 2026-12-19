@@ -335,21 +335,16 @@ ok("sites: one row per executor, the last write wins", HS.sites() == {"a": dict(
 
 
 def place(st):
-    HS.put_files("L1", ["p"])
-    st.setdefault("keys", {}).setdefault("a", {})["k1"] = dict(recipe="r", files="L1")
-    st["keys"]["a"]["k2"] = dict(recipe="r", files="L2")
-    HS.put_files("L2", ["q"])
-    HS.put_files("L9", ["z"])  # named by no record
+    st.setdefault("keys", {}).setdefault("a", {})["k1"] = dict(private="mounted/p", shared=[])
+    st["keys"]["a"]["k2"] = dict(private="mounted/q", shared=[])
     st["cold"] = {"a": {"v/w": 1}}
     return "out"
 
 
-ok("update_relay: returns what fn returned; records, cold paths and every file list kept (a write sweeps nothing)",
-   HS.update_relay(place) == "out" and HS.relay() == dict(keys={"a": {"k1": dict(recipe="r", files="L1"), "k2": dict(recipe="r", files="L2")}},
+ok("update_relay: returns what fn returned; placements and cold paths share a transaction",
+   HS.update_relay(place) == "out" and HS.relay() == dict(keys={"a": {"k1": dict(private="mounted/p", shared=[]), "k2": dict(private="mounted/q", shared=[])}},
                                                          cold={"a": {"v/w": 1}})
-   and HS.files("L1") == ["p"] and HS.files("L9") == ["z"] and HS.files("nope") == [])
-ok("sweep_files: removes only the file lists no record names",
-   HS.sweep_files() == 1 and HS.files("L1") == ["p"] and HS.files("L2") == ["q"] and HS.files("L9") == [] and HS.sweep_files() == 0)
+)
 
 
 def bad(st):
@@ -361,10 +356,10 @@ try:
     HS.update_relay(bad)
 except RuntimeError:
     pass
-ok("update_relay: fn fails half way -> nothing changes (one transaction)", set(HS.relay()["keys"]["a"]) == {"k1", "k2"} and HS.files("L2") == ["q"])
+ok("update_relay: fn fails half way -> nothing changes (one transaction)", set(HS.relay()["keys"]["a"]) == {"k1", "k2"})
 HS.update_relay(lambda st: st["keys"]["a"].pop("k2"))
-ok("update_relay: a dropped record goes; the file list only it named stays until sweep_files",
-   set(HS.relay()["keys"]["a"]) == {"k1"} and HS.files("L2") == ["q"] and HS.sweep_files() == 1 and HS.files("L2") == [])
+ok("update_relay: a dropped record goes; other records survive",
+   set(HS.relay()["keys"]["a"]) == {"k1"})
 
 # newer schema → read-only
 db.execute(f"PRAGMA user_version={D.VERSION + 1}")
@@ -493,7 +488,12 @@ D.set_meta(c, ws.plan_key("/a"), dict(steps=[sp], needs={}))
 D.set_meta(c, ws.plan_key("/b"), dict(steps=[dict(sp, key="b@1", cmd="?", plan_id="v2")], needs={"/a": 1}))
 c.execute("INSERT INTO task(key,ord,nice,params,spec) VALUES('a@1',2,3,?,?)", (json.dumps(sp["params"]), json.dumps(sp)))
 c.execute("INSERT INTO claim VALUES('a','token',1)")
-c.execute("INSERT INTO placed VALUES('site','a@1','immutable')")
+private = ws.mounted_copy("a@1")
+frozen = dict(store=dict(sp, out=private), version=1)
+placed = dict(frozen=frozen, outs=[private], cleanup=[private], files="id", views=["mounted/input-directory"],
+              placed=[private + "/data", "mounted/input-file"], claim_token="token", staged=10, fetch_status="pending")
+c.execute("CREATE TABLE linkset(id TEXT PRIMARY KEY, links TEXT NOT NULL)")
+c.execute("INSERT INTO placed VALUES('site','a@1',?)", (json.dumps(placed),))
 try:
     migrate.upgrade_db(c, print)
 except migrate.Stop:
@@ -509,6 +509,9 @@ ok("bind the precise upstream plan, recover literal commands and retain submitte
    and "names" not in json.loads(c.execute("SELECT spec FROM task").fetchone()[0])
    and json.loads(c.execute("SELECT spec FROM task").fetchone()[0])["place"] == ["cpu"]
    and c.execute("SELECT * FROM claim").fetchone() == ("a", "token", 1)
-   and c.execute("SELECT * FROM placed").fetchone() == ("site", "a@1", "immutable"))
+   and json.loads(c.execute("SELECT body FROM placed").fetchone()[0]) == dict(
+       private=private, shared=["mounted/input-directory", "mounted/input-file"], frozen=frozen,
+       claim_token="token", staged=10, fetch_status="pending")
+   and not c.execute("SELECT name FROM sqlite_master WHERE name='linkset'").fetchall())
 c.close()
 fixture.finish()
