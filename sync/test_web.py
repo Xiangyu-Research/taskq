@@ -422,7 +422,8 @@ ok("no record yet: nothing under the mount, signed-in header or not, and a brows
 bind_policy(D, LIVEF, LP, ("127.0.0.1",))
 s, page, h = ask(port, U, **USER)
 ok("the record names this address: the page for a signed-in person, without a restart; never stored, and allowed to load only its own files",
-   s == 200 and b"<title>taskq</title>" in page and h["Content-Type"].startswith("text/html") and h["Cache-Control"] == "no-store"
+   s == 200 and "<title>任务调度</title>".encode() in page and b'<html lang="zh-CN">' in page
+   and h["Content-Type"].startswith("text/html") and h["Cache-Control"] == "no-store"
    and "default-src 'none'" in h["Content-Security-Policy"] and h["X-Frame-Options"] == "DENY" and h["X-Content-Type-Options"] == "nosniff")
 ok("the page's script and style sheet, each with its type",
    [(r[0], r[2]["Content-Type"].split(";")[0]) for r in (ask(port, U + n, **USER) for n in ("app.js", "style.css"))] == [(200, "text/javascript"), (200, "text/css")])

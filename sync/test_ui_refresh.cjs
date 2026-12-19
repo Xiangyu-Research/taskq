@@ -33,7 +33,7 @@ const context = vm.createContext({
   clearTimeout: fn => timers.delete(fn),
 });
 const code = fs.readFileSync(path.join(__dirname, "ui", "app.js"), "utf8");
-const boundary = code.indexOf('  const dark = matchMedia(');
+const boundary = code.indexOf('  document.querySelector(".skip")');
 assert.notEqual(boundary, -1);
 vm.runInContext(code.slice(0, boundary) + "  globalThis.fixture = { S, reload };\n})();", context);
 const {S, reload} = context.fixture;
@@ -46,13 +46,13 @@ async function test() {
   response = Promise.resolve(reply(old, {etag: '"safe"'}));
   await reload();
   assert.equal(S.docs.summary.etag, '"safe"');
-  const stamp = nodes.get("updated").children[1].attrs.get("datetime");
+  assert.equal(nodes.has("updated"), false);
   response = Promise.resolve(reply({...old, now: old.now + 300, failPaint: true}, {etag: '"unpaintable"'}));
   await reload();
   assert.equal(S.error.kind, "document");
   assert.equal(S.docs.summary.etag, '"safe"');
-  assert.equal(nodes.get("updated").children[1].attrs.get("datetime"), stamp);
-  assert.match(nodes.get("banner-text").textContent, /Showing/);
+  assert.equal(S.docs.summary.now, old.now);
+  assert.match(nodes.get("banner-text").textContent, /当前显示的是/);
   assert.deepEqual(painted, [old.now, old.now]);
 
   let release;
@@ -72,7 +72,7 @@ async function test() {
   response = Promise.resolve(reply({error: {kind: "bad_request", text: "Bad fixture link"}}, {status: 400}));
   await reload();
   assert.equal(S.error.kind, "bad_request");
-  assert.equal(nodes.get("banner-act").textContent, "Open task list");
+  assert.equal(nodes.get("banner-act").textContent, "打开任务列表");
   assert.equal(timers.size, 0);
   const stopped = requests.length;
   callbacks.get("visibilitychange")();

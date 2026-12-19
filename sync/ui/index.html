@@ -1,41 +1,32 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>taskq</title>
+<title>任务调度</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='2' fill='%23000'/%3E%3Cpath d='M6 11L16 6L26 11L16 16ZM6 16L16 21L26 16M6 21L16 26L26 21' fill='none' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 <script src="app.js" defer></script>
 </head>
 <body>
-<a class="skip" href="#view">Skip to content</a>
+<a class="skip" href="#view">跳到正文</a>
 <header>
-  <div class="wrap bar">
-    <a class="brand" href="#" aria-label="taskq overview">taskq</a>
-    <nav class="tabs" aria-label="Views">
-      <a href="#" data-view="overview">Overview</a>
-      <a href="#tasks" data-view="tasks">Tasks</a>
-      <a href="#jobs" data-view="jobs">Jobs</a>
-      <a href="#machines" data-view="machines">Machines</a>
-      <a href="#transfers" data-view="transfers">Transfers</a>
-      <a href="#activity" data-view="activity">Activity</a>
-    </nav>
-    <div class="stamp muted">
-      <span id="updated"></span>
-      <button class="icon-btn refresh" id="refresh" type="button" aria-label="Refresh now" title="Refresh now"></button>
-    </div>
-    <button id="find" type="button" aria-label="Search all tasks" aria-keyshortcuts="/">Search tasks<kbd>/</kbd></button>
-    <button id="theme" class="icon-btn" type="button"></button>
-  </div>
+  <nav class="wrap tabs" aria-label="主导航">
+    <a href="#" data-view="overview">概览</a>
+    <a href="#tasks" data-view="tasks">任务</a>
+    <a href="#jobs" data-view="jobs">作业</a>
+    <a href="#machines" data-view="machines">机器</a>
+    <a href="#transfers" data-view="transfers">传输</a>
+    <a href="#activity" data-view="activity">动态</a>
+  </nav>
 </header>
 <div class="wrap">
   <div id="banner" class="banner" role="alert" hidden>
     <span id="banner-text"></span>
     <button id="banner-act" type="button"></button>
   </div>
-  <main id="view" tabindex="-1" aria-busy="true"><p class="muted">Reading the hub…</p></main>
+  <main id="view" tabindex="-1" aria-busy="true"><p class="muted">正在读取调度中心数据…</p></main>
 </div>
 </body>
 </html>

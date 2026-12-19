@@ -101,7 +101,7 @@ Use `--project DIR` to select an optional `.taskq.toml` site configuration.
 
 ## Web console
 
-Open `/ui/` on the hub file service. The console is read-only.
+Open `/ui/` on the hub file service. The read-only console uses Simplified Chinese and follows the system light or dark theme.
 
 Set the pipeline `name` and optional step `name` to describe the work. The console shows those names and numbers multi-step pipelines.
 Search by name or key. Hover over a task to see its key or open the task to copy it.
@@ -111,11 +111,11 @@ Use the exact key and integer `added` from `taskq hub get tasks`, for example
 `{"work/demo@1":{"added":1780000000,"title":"Validate sample predictions"}}`.
 Names apply only to that submission and leave the queue and submitted files unchanged.
 
-- **Overview** shows the last 24 hours of completions, upcoming finishes and machine capacity.
-- **Tasks** shows each task’s pipeline, dependencies, current step and execution details.
-- **Tasks → Recently finished** orders tasks by the last observed transition to done. If the first reading already showed done, the finish time is unknown.
-- **Jobs** lists Hub operations, environment builds and executor jobs. **Machines** links each environment to its machine’s build history.
-- **Transfers** shows live output and history. **Activity** shows switches, pending operations, problems and events.
+- **概览** shows the last 24 hours of completions, upcoming finishes and machine capacity.
+- **任务** shows each task’s pipeline, dependencies, current step and execution details.
+- **任务 → 最近完成** orders tasks by the last observed transition to done. If the first reading already showed done, the finish time is unknown.
+- **作业** lists Hub operations, environment builds and executor jobs. **机器** lists machines. Open a machine to see its environments and build history.
+- **传输** shows live output and history. **动态** shows switches, pending operations, problems and events.
 
 New submissions record `TASKQ_BY` (defaults to `user@host`). Set it to a distinct name for each agent that shares an account.
 Automatic stages are attributed to TaskQ. Historical submissions without a recorded caller have no submitter label.

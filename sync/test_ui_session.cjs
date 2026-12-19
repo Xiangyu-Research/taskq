@@ -52,12 +52,11 @@ function init(handler, clipboard = {writeText:async () => {}}) {
   const ctx = vm.createContext({
     AbortController, URL, URLSearchParams, document, window, history,navigator:{clipboard},
     location:{pathname:"/ui/",search:"",hash:"#task?key=private-fixture"},
-    fetch:handler, matchMedia:() => ({matches:false,addEventListener() {}}),
+    fetch:handler,
     setTimeout(fn,ms) { const id = ++nextTimer; pending.set(id,[clock+ms,fn]); return id; },
     clearTimeout(id) { pending.delete(id); },
-    localStorage:{getItem:() => null,setItem() {}},
   });
-  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, stamp, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn, route, transfer, generation, jobDisplay, historyResult, retainedHistory, scrollAnchor, locateAnchor, copyButton, clearCopyFeedback};\n})();"), ctx);
+  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn, route, transfer, generation, jobDisplay, historyResult, retainedHistory, scrollAnchor, locateAnchor, copyButton, clearCopyFeedback};\n})();"), ctx);
   return { ...ctx.fixture, document, history, el:id => document.getElementById(id), advance(ms) {
     clock += ms;
     for (const [id,[when,fn]] of [...pending]) if (when <= clock) { pending.delete(id); fn(); }
@@ -75,7 +74,6 @@ function seed(f) {
   f.S.view = {root,name:"task",need:() => ["task",{key:"private-fixture"}]};
   f.S.docs["task?key=private-fixture"] = old;
   f.el("view").append(root);
-  f.el("updated").append("private pass history");
   return old;
 }
 (async () => {
@@ -95,10 +93,9 @@ function seed(f) {
   assert.equal(f.S.view, null);
   assert.deepEqual(Object.keys(f.S.docs), []);
   assert.doesNotMatch(f.el("view").textContent, /private/);
-  assert.equal(f.el("updated").textContent, "");
-  assert.equal(f.document.title, "taskq · Signed out");
+  assert.equal(f.document.title, "登录已失效");
   assert.equal(f.history.last, "/ui/");
-  assert.equal(f.el("refresh").disabled, true);
+  assert.equal(f.S.noRetry, true);
   await assert.rejects(f.get("summary"), e => e.kind === "signed_out");
 
   const lost = init(async () => response(404));
@@ -129,15 +126,15 @@ function seed(f) {
   });
   const shown = seed(timed);
   const reading = timed.reload();
-  assert.equal(timed.el("refresh").disabled,true);
+  assert.equal(timed.el("view").attrs["aria-busy"],"true");
   timed.advance(20001);
   await reading;
   assert.ok(timedSignal.aborted);
-  assert.equal(timed.el("refresh").disabled,false);
+  assert.equal(timed.S.pending,null);
   assert.equal(timed.el("view").attrs["aria-busy"],"false");
   assert.equal(timed.S.error.kind,"timeout");
   assert.equal(timed.S.docs["task?key=private-fixture"],shown);
-  assert.match(timed.el("banner-text").textContent,/Showing/);
+  assert.match(timed.el("banner-text").textContent,/当前显示的是/);
 
   const body = init(async () => {
     const headers = response(200, {version:7, now:1});
@@ -163,24 +160,24 @@ function seed(f) {
     {name:"one",label:"fixture",running:[],slots:3,count:{},held:[]},
     {name:"two",label:"slurm",running:[],scheduler:"slurm",jobs:{running:3,queued:8},count:{},held:[]},
   ]});
-  assert.match(panels.textContent,/Activity unknown/);
-  assert.match(panels.textContent,/Slot availability unknown/);
-  assert.match(panels.textContent,/3 jobs · 8 queued/);
-  assert.doesNotMatch(panels.textContent,/Idle|slots free/);
+  assert.match(panels.textContent,/运行状态未知/);
+  assert.match(panels.textContent,/空闲槽位未知/);
+  assert.match(panels.textContent,/3 个作业运行中 · 8 个排队中/);
+  assert.doesNotMatch(panels.textContent,/空闲$|空闲槽位 [0-9]/);
   f.learn({words:[["ready","ready"],["pending","pending"],["done","done"]]});
   for (const [params,tasks,expected] of [
-    ["", [], /Cannot confirm tasks/],
-    ["", [{word:"ready",key:"only-observed"}], /1 known task/],
-    ["q=missing", [{word:"ready",key:"only-observed"}], /Cannot confirm tasks/],
+    ["", [], /无法确认任务/],
+    ["", [{word:"ready",key:"only-observed"}], /已知 1 个任务/],
+    ["q=missing", [{word:"ready",key:"only-observed"}], /无法确认任务/],
   ]) {
     const view = f.Tasks(new URLSearchParams(params));
     view.paint({now:1, queue_ok:false, tasks});
     assert.match(view.root.textContent, expected);
-    assert.doesNotMatch(view.root.textContent,/The queue is empty|No matching tasks|0 of 0/);
+    assert.doesNotMatch(view.root.textContent,/队列为空|没有匹配的任务|匹配 0/);
   }
   const noRows = f.Tasks(new URLSearchParams("word=retired-state&sort=frac&dir=bogus"));
   noRows.paint({now:1,queue_ok:true,tasks:[]});
-  assert.match(noRows.root.textContent,/The queue is empty/);
+  assert.match(noRows.root.textContent,/队列为空/);
   assert.doesNotMatch(f.history.last,/bogus|retired-state/);
   const validZero = f.Tasks(new URLSearchParams("word=retired-state,pending&dir=bogus&sort=frac"));
   validZero.paint({now:1,queue_ok:true,tasks:[{word:"ready",key:"known"}]});
@@ -200,21 +197,20 @@ function seed(f) {
   assert.equal(moving.S.docs["task?key=private-fixture"].age,75);
 
   const midnight = new Date(2026,10,8,23,59).getTime()/1000;
-  f.stamp({now:midnight, checked:midnight, age:120});
-  assert.match(f.el("updated").textContent,/11-08 23:59/);
+  assert.match(f.when(midnight,midnight+120),/11-08 23:59/);
 
   const siteLabels = {hub:"H", labels:{one:"First"},now:10,transfers:[]};
   const stageJob = {id:8, record:"generation-a", step:"relay_stage",name:"deliver-fixture",state:"done",started:5,to:"one"};
   const nextJob = {...stageJob,record:"generation-b"};
-  assert.match(f.historyResult(stageJob),/delivery unconfirmed/);
-  assert.match(f.historyResult({...stageJob,step:"relay_fetch"}),/Completed/);
+  assert.match(f.historyResult(stageJob),/尚未确认送达/);
+  assert.match(f.historyResult({...stageJob,step:"relay_fetch"}),/已完成/);
   assert.notEqual(f.generation(stageJob,siteLabels),f.generation(nextJob,siteLabels));
   assert.notEqual(f.jobDisplay(stageJob,siteLabels),f.jobDisplay({...stageJob,state:"lost"},siteLabels));
   const jobs = [{...nextJob,id:9},stageJob];
   assert.equal(f.retainedHistory(jobs,1,new Set([stageJob.record]),siteLabels).length,2);
   assert.equal(f.retainedHistory(jobs,1,new Set(["trimmed"]),siteLabels).length,1);
   const fetchJob = {...stageJob,step:"relay_fetch"};
-  assert.match(f.route(fetchJob,siteLabels,"job").textContent,/from First/);
+  assert.match(f.route(fetchJob,siteLabels,"job").textContent,/来自 First/);
   const blocked = {...stageJob,channel:"one",waiting:"staging",total:null,sent:0};
   const holder = {...stageJob,id:7,channel:"one",waiting:null,total:100};
   assert.doesNotMatch(f.transfer(blocked,{...siteLabels,transfers:[blocked,holder]},true).textContent,/#7/);
@@ -223,25 +219,25 @@ function seed(f) {
   assert.equal(f.locateAnchor(["new f","new g"],anchor),-1);
   const delayedCopies = [];
   const c = init(async () => response(200), {writeText:v => new Promise((yes,no) => delayedCopies.push({yes,no,v}))});
-  const one = c.copyButton("first","Copy log","active-record");
+  const one = c.copyButton("first","复制日志","active-record");
   const firstCopy = one.click();
   one.click();
   assert.equal(delayedCopies.length,1,"the same pending target is coalesced");
-  const repainted = c.copyButton("new tail","Copy log","active-record");
-  assert.equal(repainted.textContent,"Copying…");
+  const repainted = c.copyButton("new tail","复制日志","active-record");
+  assert.equal(repainted.textContent,"正在复制…");
   delayedCopies[0].yes();
   await firstCopy;
-  assert.equal(repainted.textContent,"Copied");
+  assert.equal(repainted.textContent,"已复制");
   c.advance(1000);
   const later = repainted.click();
   delayedCopies[1].no();
   await later;
   c.advance(600);
-  assert.equal(repainted.textContent,"Copy failed","the previous reset cannot shorten the next feedback");
+  assert.equal(repainted.textContent,"复制失败","the previous reset cannot shorten the next feedback");
   c.advance(900);
-  assert.equal(repainted.textContent,"Copy log");
+  assert.equal(repainted.textContent,"复制日志");
   c.clearCopyFeedback();
-  assert.equal(c.copyButton("none","Copy log","new-record").textContent,"Copy log");
+  assert.equal(c.copyButton("none","复制日志","new-record").textContent,"复制日志");
 
   let malformedCalls = 0;
   const failure = init(async () => { malformedCalls++; return response(400,{error:{kind:"bad_request",text:"fixture bad link"}}); });
@@ -249,11 +245,11 @@ function seed(f) {
   await failure.reload();
   failure.advance(24000);
   assert.equal(malformedCalls,1);
-  assert.match(failure.el("banner-act").textContent,/Open task list/);
+  assert.match(failure.el("banner-act").textContent,/打开任务列表/);
   const invalidJson = init(async () => response(200,null,{"Content-Type":"text/plain"}));
   await seed(invalidJson);
   await invalidJson.reload();
-  assert.match(invalidJson.el("banner-text").textContent,/response could not be read/);
+  assert.match(invalidJson.el("banner-text").textContent,/无法读取调度中心的响应/);
   assert.doesNotMatch(invalidJson.el("banner-text").textContent,/200 OK/);
 
   let completeRead, coalesced = 0;
@@ -268,7 +264,7 @@ function seed(f) {
   assert.equal(coalesced,1);
   completeRead(response(304,null,{Age:"10"}));
   await pendingRead;
-  assert.equal(common.el("refresh").disabled,false);
+  assert.equal(common.S.pending,null);
 
   const draw = init(async () => response(200,{task:{key:"but-unrenderable"},version:7,now:9},{ETag:"must-not-be-used"}));
   const good = seed(draw);
@@ -279,6 +275,6 @@ function seed(f) {
   await draw.reload();
   assert.equal(draw.S.docs["task?key=private-fixture"],good);
   assert.equal(draw.S.view.root.textContent,good.task.key);
-  assert.match(draw.el("banner-text").textContent,/could not be displayed.*Showing/);
+  assert.match(draw.el("banner-text").textContent,/无法显示调度中心的响应.*当前显示的是/);
   console.log("PASS: deterministic console session, rendering, retry, copy, sorting and transfer browser state");
 })().catch(e => { console.error(e); process.exitCode = 1; });
