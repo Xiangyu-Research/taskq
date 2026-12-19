@@ -1,6 +1,5 @@
 # Example project: settings (fields: taskq machines fields PROJECT_FIELDS); dirs are relative to this dir
 config = "config"
-bundle = ["bin"]
 state = "~/.taskq/example/state/"  # hub queue and records live here, other projects untouched
 name = "Example"
 

@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
-"""Check a user's config: machine table, project file, plugins, experiment table (fields against schema.py's tables), order (dependencies),
-that every task and step turns into a command to run, that a step's inputs_cmd lists its inputs, that raw data is on the store and
-that an executor bundle can be built. Changes nothing; only the raw group connects to the store (read-only).
+"""Check the machine table, settings, plugins and executor runtime without running tasks.
 
     python3 queue/check.py [--quick] [--only group...]
 
-  --quick  skip inputs, raw and bundle (the slowest groups, which need the store)
-  --only   only these groups (machines project plugins experiments flow tasks steps inputs raw bundle)
+  --quick  skip building the executor runtime
+  --only   only these groups (machines project plugins bundle)
 Exit code 0 = no problems, 1 = problems. Problems (and notes) go to stderr, each group's result to stdout.
 """
 import argparse
 import ast
-import fnmatch
 import glob
 import json
 import os
 import re
-import shlex
 import shutil
 import sys
 import tempfile
@@ -323,7 +319,8 @@ def check_project(r):
         conf = cfg.project_conf()
         if conf is None:
             source = PR.SETTINGS_FILE
-            conf = cfg.account_settings()
+            # Account-only file selections are validated by account_settings itself.
+            conf = {k: v for k, v in cfg.account_settings().items() if k in schema.PROJECT_FIELDS}
     except Exception as e:  # noqa: BLE001
         r.bad(g, f"cannot read {source}: {type(e).__name__}: {e}")
         return
@@ -407,91 +404,18 @@ def check_plugins(r):
 def check_bundle(r):
     import relay_bundle as B
     g = "bundle"
-    skip = ("*/test_*", "*/tests/*", "*/testdata/*")
     r.checked(g)
     out = tempfile.mkdtemp(prefix="check_bundle.")
     try:
         files = B.contents(None)
-        tests = sorted(f for f in files if any(fnmatch.fnmatch(f, p) for p in skip))
         B.build(None, out=out)
     except Exception as e:  # noqa: BLE001
         r.bad(g, f"cannot build a bundle: {e}")
         return
     finally:
         shutil.rmtree(out, ignore_errors=True)
-    if tests:
-        r.note(g, f"the bundle has test files ({len(tests)}, e.g. {tests[0]}); add unwanted ones to .taskq.toml bundle_skip")
     for f in missing_plugins(files):
         r.bad(g, f"plugin {f} is not in the bundle: executors and the store load plugins from their bundle")
-    for f, why, by in named_but_left_out(files, B.left_out(None)):
-        r.bad(g, f"{f} is named in {by}, but the bundle leaves it out ({why}): executors would not have it; "
-                 + ("give it a suffix the bundle takes (.txt, .json, …)" if why == "suffix" else f"keep it under {B.SMALL_MAX >> 20} MB"))
-
-
-def preflight(specs, ref="origin/main"):
-    return [msg for messages in preflight_by_key(specs, ref).values() for msg in messages]
-
-
-def preflight_by_key(specs, ref="origin/main"):
-    """Specs about to be added to the hub queue -> [problems that would only show on the executor]: a {name} left unfilled in cmd or
-    inputs_cmd ({data} and {repo} are filled there), a repo file named there that the bundle (built from ref) leaves out or does not
-    have. Grouped by key. Missing Git/bundle rules skip bundle checks but never the remote path checks."""
-    import relay_bundle as B
-    import spec as S
-    problems = {}
-    for sp in specs:
-        if "out" in sp and not sp.get("ws"):
-            try:
-                S.export_dirs(sp)
-            except S.SpecError as e:
-                problems[sp["key"]] = [str(e)]
-    try:
-        tops, skip = B.rules(ref)
-        shipped = {e[0] for e in B.project_entries(ref, tops=tops) if e[1].startswith("100") and B._wanted(e[0], e[3], skip)}
-        gone = B.left_out(ref)
-    except Exception:  # noqa: BLE001
-        return problems
-    for sp in specs:
-        out = problems.get(sp["key"], [])
-        for field in ("cmd", "inputs_cmd"):
-            cmd = sp.get(field) or ""
-            for name in sorted(set(re.findall(r"(?<!\$)\{([A-Za-z_]\w*)\}", cmd)) - {"data", "repo"}):
-                out.append(f"{sp['key']}: {{{name}}} in its {field} is not filled in (no param or name {name})")
-            try:
-                words = shlex.split(cmd)
-            except ValueError:
-                words = cmd.split()
-            for w in words:
-                w = w.split("=", 1)[1] if "=" in w else w
-                w = w.removeprefix("{repo}/")
-                w = os.path.normpath(w) if w and not w.startswith(("-", "/", "~")) and "{" not in w and "$" not in w else ""
-                if not w or w.startswith(".."):
-                    continue
-                if w in gone:
-                    out.append(f"{sp['key']}: {w} in its {field} is left out of the bundle ({gone[w]}); executors would not have it")
-                elif os.path.isfile(os.path.join(B.REPO, w)) and w not in shipped:
-                    source = ref if B.git_project() else B.REPO
-                    out.append(f"{sp['key']}: {w} in its {field} is not in the bundle built from {source} (check bundle and bundle_skip)")
-        if out:
-            problems[sp["key"]] = list(dict.fromkeys(out))
-    return problems
-
-
-def named_but_left_out(files, gone):
-    """Tracked files the bundle leaves out by suffix or size (gone: {path: why}; bundle_skip is deliberate) whose name appears in a code file
-    in the bundle -> [(path, why, that file)]."""
-    import relay_bundle as B
-    code = [(p, t) for p, (t, _) in files.items() if p.endswith(B.CODE)]
-    out = []
-    for f, why in sorted(gone.items()):
-        ext = os.path.splitext(f)[1].lower()
-        if why == "bundle_skip" or not ext or ext in PR.BUNDLE_DOCS:
-            continue
-        base = os.path.basename(f)
-        hit = next((p for p, t in code if base in t), None)
-        if hit:
-            out.append((f, why, hit))
-    return out
 
 
 def missing_plugins(files):

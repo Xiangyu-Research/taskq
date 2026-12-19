@@ -153,12 +153,10 @@ BUNDLE_REF = "origin/main"  # commit to build bundles from (pinned in tests; pus
 
 
 def bundle_key(commit, core, config=None):
-    """Include both the rules and the site files that come from outside git."""
+    """Key the runtime by its source revision and the exact configuration snapshot."""
     if config is None:
         config = RB.config_files(commit)
-    resolved = getattr(config, "rules", None)
-    rules = hashlib.sha256(repr(RB.rules(commit) if resolved is None else resolved).encode()).hexdigest()[:12]
-    return f"{commit}:{core}:{rules}:{RB.bundle_id(config)}"
+    return f"{core}:{RB.bundle_id(config)}"
 
 
 def wanted_bundle():

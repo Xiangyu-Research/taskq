@@ -1,8 +1,7 @@
 config = "config"
 plugins = ["plugins"]
-bundle = ["../.."]
 entry = "bin/loop.sh"
-cron = [["5,35 * * * *", "health"], ["30 8-20/2 * * *", "registry"]]
+cron = [["5,35 * * * *", "health"], ["15 9-21/3 * * *", "report_demo"]]
 name = "Demo"
 
 [task_vars.site-res]

@@ -166,13 +166,13 @@ ok("setting: TASKQ_PROJECT naming a dir without .taskq.toml -> error, no default
    "has no .taskq.toml" in setting_in(os.path.join(T, "c_empty"), "cfg.setting('name')"))
 c2 = project("c_bad", 'name = "x\n')
 ok("setting: a .taskq.toml that cannot be parsed -> error", "ERR" in setting_in(c2, "cfg.setting('name')"))
-short = project("short", 'bundle = "bin"\nbundle_skip = "*.bak"\n[task_unset]\nhub = "NAME"\n')
+short = project("short", 'plugins = "bin"\n[task_unset]\nhub = "NAME"\n')
 ok("one string per list field is normalized once",
-   setting_in(short, "(cfg.setting('bundle'), cfg.setting('bundle_skip'), cfg.setting('task_unset'))", TASKQ_REPO=short)
-   == repr((["bin"], ["*.bak"], {"hub": ["NAME"]})))
-cp = project(os.path.join("rr", "proj"), 'bundle = ["bin", "/abs/x"]\n')
+   setting_in(short, "(cfg.setting('plugins'), cfg.setting('task_unset'))", TASKQ_REPO=short)
+   == repr((["bin"], {"hub": ["NAME"]})))
+cp = project(os.path.join("rr", "proj"), 'plugins = ["bin", "/abs/x"]\n')
 ok("setting: paths are relative to the project dir, given relative to the repo root; absolute ones stay",
-   setting_in(cp, "cfg.setting('bundle')", TASKQ_REPO=os.path.join(T, "rr"))
+   setting_in(cp, "cfg.setting('plugins')", TASKQ_REPO=os.path.join(T, "rr"))
    == repr(["proj/bin", "/abs/x"]))
 ca = project("c_auto", "[auto]\nrevive = false\n")
 ok("auto: each part on unless set false", setting_in(ca, "[cfg.auto(k) for k in ('advance', 'revive')]") == "[True, False]"
@@ -285,8 +285,8 @@ ok("when both databases exist choose the new one, never mix in old jobs",
 ok("explicit database and state overrides still win",
    setting_in(cs, "(cfg.state('jobs'), __import__('db').path())", HOME=old_home, TASKQ_STATE="~/s", TASKQ_DB="/chosen.db")
    == repr((os.path.join(old_home, "s/jobs"), "/chosen.db")))
-ccr = project("c_cron", 'cron = [["5 * * * *", "a"], ["@daily", "b"]]\nbundle = ["x", "y"]\n')
-r, r2 = cfg_get(ccr, "get", "cron"), cfg_get(ccr, "get", "bundle", TASKQ_REPO=ccr)
+ccr = project("c_cron", 'cron = [["5 * * * *", "a"], ["@daily", "b"]]\nplugins = ["x", "y"]\n')
+r, r2 = cfg_get(ccr, "get", "cron"), cfg_get(ccr, "get", "plugins", TASKQ_REPO=ccr)
 ok("cfg.py get: a list of lists one per line, a flat list still joins with spaces", r.stdout == "5 * * * * a\n@daily b\n" and r2.stdout == "x y\n")
 cc = project("c_cron2", 'cron = [["5 * * * *", "a"], ["30 8-20/2 * * *", "b", "site-res"], ["@daily", "c", "hub"]]\n')
 r, r2, r3 = cfg_get(cc, "cron"), cfg_get(cc, "cron", "site-res"), cfg_get(cc, "cron", "site-slurm")

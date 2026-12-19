@@ -99,7 +99,7 @@ ROOT = dict(
 )
 # where the scheduler core sits inside a bundle (relative to the bundle root): queued Slurm jobs and worker commands find the launcher there
 BUNDLE_CORE = "scripts/taskq"
-BUNDLE_DOCS = (".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".ipynb", ".html", ".tex", ".bib", ".docx", ".pptx", ".xlsx")  # left out of the bundle by design: taskq check does not look for code naming them
+
 JOBS = "jobs"  # the hub's jobs dir in its state dir (transfers, fetches, backups, env builds; queue/jobs.py)
 JOB_FILES = dict(meta=".json", pid=".pid", log=".log", stop=".stop", rc=".rc")  # one job's files in a jobs dir: <id><suffix>
 JOB_NEXT = ".next"  # a jobs dir's id counter

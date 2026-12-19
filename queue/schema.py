@@ -60,8 +60,7 @@ AUTO_SWITCHES = proto.AUTO_SWITCHES
 PROJECT_FIELDS = {
     "config": ("str?", None, f"config dir (machines.py, specs/); None = the site settings dir {proto.CONFIG_DIR}"),
     "plugins": ("strs", (), "plugin dirs"),
-    "bundle": ("strs", (), "extra dirs or files carried in the executor bundle"),
-    "bundle_skip": ("strs", (), "left out of the bundle (fnmatch wildcards over paths from the project root)"),
+
     "entry": ("str?", None, "main loop entry (relative to the repo of each machine in cron)"),
     "cron": ("cron", (), "[[time, subcommand(, machine)], ...]: taskq site setup puts each into the agent clock of its machine (default the hub), calling entry in that machine's repo (cloned from the hub repo's git origin when missing)"),
     "state": ("str", proto.HUB_STATE_DIR + "/", "state dir (also overrides account state when explicitly set)"),
@@ -72,7 +71,7 @@ PROJECT_FIELDS = {
     "task_vars": ("strmaps", {}, "[task_vars.<machine>] tables of NAME = \"value\": env vars set for this project's tasks run on that machine (a value already set is kept); never for workspace steps"),
     "task_unset": ("strsmap", {}, "[task_unset] table of <machine> = [NAME, ...]: env vars dropped from this project's tasks run on that machine (set for the whole job, the task computes its own); never for workspace steps"),
 }
-PROJECT_PATHS = ("config", "plugins", "bundle")  # relative to the dir holding .taskq.toml
+PROJECT_PATHS = ("config", "plugins")  # relative to the dir holding .taskq.toml
 
 
 _INPUTS_CMD = ("str?", None, "command that prints inputs too (one path per line relative to the data dir), run on the store to list what to send")

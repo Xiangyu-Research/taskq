@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Tests for relay_bundle.py: taking files, secrets, bundle contents and worker zipapp, bundle name,
 a full run of taskq.py and site_ops.py from the bundle, and the bundled worker running a few test_worker*.sh cases.
-Bundles are built from the worktree (commit=None) into a temp root; config is the test one (testdata/; its bundle setting is the
-dir holding the scheduler code). Commands in the bundle do not get the local TASKQ_CONFIG or TASKQ_PLUGINS: config and plugins
+Bundles are built from the worktree (commit=None) into a temp root; site settings come from testdata/. Commands in the bundle do not get the local TASKQ_CONFIG or TASKQ_PLUGINS: config and plugins
 come from the bundle's .taskq.toml, TASKQ_MACHINE says which machine it is and TASKQ_ROOT gives the root.
     python3 queue/test_relay_bundle.py
 """
@@ -32,7 +31,7 @@ import relay_bundle as B  # noqa: E402
 import spec as S  # noqa: E402
 
 NAME = "site-slurm2"
-STEP = f"{BQ}/testdata/bin/step.sh"  # inside the bundle
+STEP = f"{BQ}/testdata/bin/step.sh"  # must stay outside the bundle
 DROP = ("TASKQ_DATA", "TASKQ_DIR", "TASKQ_MACHINE", "TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_ROOT", "TASKQ_STATE", "TASKQ_DB")
 
 
@@ -53,22 +52,15 @@ def run(cmd, env=None, **kw):
 
 def test_source_files_from_commit():
     files = B.source_files("HEAD")
-    for f in (f"{BQ}/taskq.py", f"{BQ}/worker_start.sh", f"{BQ}/consume.py", STEP, f"{BQ}/testdata/fixture.py",
-              f"{BQ}/testdata/config/machines.py", f"{QR}/testdata/fixture.py"):
-        assert f in files, f
-    assert B._wanted("x/a.R", 10) and not B._wanted("x/big.json", B.SMALL_MAX + 1) and not B._wanted("x/__pycache__/a.py", 1)
-    assert not any(f.startswith(("papers/", "admin/", "talks/")) for f in files)
-    assert not any("__pycache__" in f for f in files) and all(len(files[f][0]) <= B.SMALL_MAX for f in files if f.endswith(B.SMALL))
-    (_, mode, oid, _, repo, _), = B._entries("HEAD", ["queue/testdata/bin/step.sh"], CORE)  # core files come from the core repo
+    assert set(files) == B.RUNTIME_B and STEP not in files
+    (_, mode, oid, _, repo, _), = B._entries("HEAD", ["queue/worker_start.sh"], CORE)
     head = subprocess.run(["git", "-C", repo, "cat-file", "blob", oid], capture_output=True).stdout
-    assert head and files[STEP] == (head, mode == "100755")
-    ok("take files from a commit: code (including .R) and small data files under the bundle setting, content and executable bit match the commit (.sh is made executable in the bundle), and no papers/ etc")
+    assert head and files[f"{BQ}/worker_start.sh"] == (head, mode == "100755")
+    ok("the core commit contributes exactly the worker runtime with its executable bits")
 
 
 def test_source_files_submodule(T):
-    """Project files come from the project repo commit (other submodules at their pinned commit; the core submodule is
-    skipped); core files come from HEAD in the core repo (not the project repo's pinned commit), placed under BUNDLE_CORE/ in
-    the bundle. The same core files are taken whether the core is nested in the repo or outside it."""
+    """Nested and external core checkouts ship identical runtime files, regardless of project submodules."""
     env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
     BC = B.BC
 
@@ -110,58 +102,49 @@ def test_source_files_submodule(T):
     put(core, (("q/b.py", "B = 2\n", False),))
     g("commit", "-qam", "c2", cwd=core)
     put(core, (("q/a.sh", "echo wd\n", True),))
-    saved = B.REPO, B.CORE, B.TOPS, B.RUNTIME, B.RUNTIME_B
+    saved = B.REPO, B.CORE, B.RUNTIME, B.RUNTIME_B
     try:
-        B.TOPS, B.RUNTIME = ("cfg", "x", "scripts"), ("q/a.sh", "big.json")
+        B.RUNTIME = ("q/a.sh", "q/b.py", "big.json")
         B.RUNTIME_B = frozenset(f"{BC}/{f}" for f in B.RUNTIME)
         got = {}
         for way, repo, c in (("nested", sup, emb), ("outside", flat, core)):
             B.REPO, B.CORE = repo, c
             got[way] = (B.source_files("HEAD"), B.source_files(None), B.read("HEAD", "x/y.py"), B.core_version("HEAD"))
     finally:
-        B.REPO, B.CORE, B.TOPS, B.RUNTIME, B.RUNTIME_B = saved
+        B.REPO, B.CORE, B.RUNTIME, B.RUNTIME_B = saved
     files, wd, y, ver = got["nested"]
-    assert sorted(files) == ["cfg/m.py", "scripts/queue/worker_start.sh", f"{BC}/big.json", f"{BC}/q/a.sh", f"{BC}/q/b.py",
-                             f"{BC}/q/hub_only.py", "x/lib/l.py", "x/y.py"], sorted(files)  # the bundle setting covers the core: the whole core
+    assert sorted(files) == [f"{BC}/big.json", f"{BC}/q/a.sh", f"{BC}/q/b.py"], sorted(files)
     assert files[f"{BC}/q/b.py"] == (b"B = 2\n", False) and files[f"{BC}/q/a.sh"] == (b"echo a\n", True), files
     assert wd[f"{BC}/q/a.sh"] == (b"echo wd\n", True) and sorted(wd) == sorted(files), wd
     assert y == "Y = 3\n" and re.fullmatch(r"[0-9a-f]{7,}", ver)
     files2, wd2, _, _ = got["outside"]
-    assert sorted(files2) == ["cfg/m.py", "scripts/queue/worker_start.sh", f"{BC}/big.json", f"{BC}/q/a.sh", "x/lib/l.py", "x/y.py"], \
-        sorted(files2)
-    assert {k: v for k, v in files.items() if k not in (f"{BC}/q/b.py", f"{BC}/q/hub_only.py")} == files2 and wd2[f"{BC}/q/a.sh"] == (b"echo wd\n", True)
-    ok("taking files: project files from the commit (other submodules at their pinned commit; core submodule skipped), core files from the core repo HEAD (not the pinned commit) under "
-       f"{BC}/; commit=None reads both worktrees; with the core outside the repo only RUNTIME is taken")
+    assert files == files2 and wd == wd2
+    ok("only the runtime is taken from the core HEAD, even for a nested core and unrelated project submodules")
 
 
-def test_rules_from_commit(T):
-    """Bundle dirs and skips come from the repo's own .taskq.toml at the commit being bundled, not from the settings this process
-    loaded (a hub that loaded an older one builds the bundle the commit describes); commit None, or a project file outside the
-    repo root (TASKQ_PROJECT, as in these tests), uses the loaded ones."""
-    assert not B.own_project() and B.rules("HEAD") == (B.TOPS, B.SKIP)
+def test_settings_from_commit(T):
+    assert not B.own_project()
     d = os.path.join(T, "rules")
     os.makedirs(d)
     env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
     pf = os.path.join(d, B.PROJECT_FILE)
     with open(pf, "w") as f:
-        f.write('bundle = "bin"\nbundle_skip = "*.bak"\n\n[task_vars.m1]\nX = "1"\n\n[task_unset]\nm2 = ["Y"]\n')
+        f.write('[task_vars.m1]\nX = "1"\n\n[task_unset]\nm2 = ["Y"]\n')
     for a in (("init", "-q", "-b", "main"), ("add", "-A"), ("commit", "-qm", "c")):
         subprocess.run(["git", *a], cwd=d, env=env, check=True, capture_output=True)
     with open(pf, "w") as f:
-        f.write('bundle = ["b"]\n')
+        f.write('name = "changed"\n')
     saved, proj = B.REPO, os.environ["TASKQ_PROJECT"]
     B.REPO, os.environ["TASKQ_PROJECT"] = d, d
     try:
-        own, at_commit, wd = B.own_project(), B.rules("HEAD"), B.rules(None)
+        assert B.own_project()
         text = B.project_file("HEAD")
     finally:
         B.REPO, os.environ["TASKQ_PROJECT"] = saved, proj
-    assert own and at_commit == (("bin",), ("*.bak",)) and wd == (B.TOPS, B.SKIP), (own, at_commit, wd)
     pj = cfg._project()
     assert pj.loads(text)["task_vars"] == {"m1": {"X": "1"}} \
         and pj.loads(text)["task_unset"] == {"m2": ["Y"]}, text
-    ok("bundle dirs and bundle_skip are read from the repo's own .taskq.toml at the bundled commit; commit None or a project file "
-       "elsewhere uses the loaded settings; the bundle takes that file as committed, task_vars and task_unset included")
+    ok("project environment settings come from the selected commit")
 
 
 def test_secrets():
@@ -241,7 +224,7 @@ def test_bundle(T):
         if os.path.isfile(os.path.join(CORE, f)):
             assert f"{B.BC}/{f}" in files | packed, f"{f} is not in the bundle (not tracked by git?)"
     for f in (f"{BQ}/site_ops.py", f"{BQ}/schema.py", f"{BQ}/worker_start.sh",
-              f"{BQ}/testdata/bin/toy_train.sh", STEP, f"{BQ}/testdata/fixture.py", B.VERSION, B.PROJECT_FILE):
+              B.VERSION, B.PROJECT_FILE):
         assert f in files, f
     for f, (raw, exe) in src.items():
         if f in packed:
@@ -390,28 +373,13 @@ def test_runtime_imports():
 
 
 def test_scope_and_id(T):
-    """The bundle has only the scheduler files executors need (RUNTIME) plus the bundle setting minus bundle_skip; the name depends
-    only on content. Here bundle is replaced with testdata (as the project) and bundle_skip with */bin/*, */test_* and
-    run_task.sh from RUNTIME."""
-    saved = B.TOPS, B.SKIP
-    B.TOPS, B.SKIP = (f"{QR}/testdata",), ("*/test_*", "*/bin/*", "*/run_task.sh")
-    try:
-        src = B.source_files(None)
-        files = B.contents(None)
-        bid = B.bundle_id(files)
-    finally:
-        B.TOPS, B.SKIP = saved
-    for f in B.RUNTIME:
-        if os.path.isfile(os.path.join(CORE, f)):
-            assert f"{B.BC}/{f}" in src, f
-    assert f"{BQ}/run_task.sh" in src, "RUNTIME files are not affected by bundle_skip"
-    for f in (f"{BQ}/relay.py", f"{BQ}/advance.py", f"{BQ}/relay_transfer.py", f"{BQ}/README.md",
-              f"{BQ}/test_relay_bundle.py", STEP, f"{BQ}/testdata/bin/toy_train.sh"):
-        assert f not in src, f
-    assert not [f for f in src if f.startswith(B.BC + "/") and not f.startswith(f"{BQ}/testdata/") and f not in B.RUNTIME_B], src
-    assert f"{QR}/testdata/fixture.py" in src
-    ok("bundle contents: all of RUNTIME is there (bundle_skip ignores them); hub-only files (relay.py, advance.py, relay_transfer.py), docs, tests and "
-       "bundle_skip matches are not")
+    src = B.source_files(None)
+    files = B.contents(None)
+    bid = B.bundle_id(files)
+    assert set(src) == B.RUNTIME_B
+    for f in (f"{BQ}/relay.py", f"{BQ}/test_relay_bundle.py", STEP, f"{QR}/testdata/fixture.py"):
+        assert f not in files, f
+    ok("hub-only files, project scripts and test fixtures stay out of the runtime")
 
     def id_with(change):
         f = dict(files)
@@ -422,11 +390,10 @@ def test_scope_and_id(T):
         return lambda f: f.__setitem__(path, (f[path][0] + "\n# x\n", f[path][1]))
     assert id_with(lambda f: None) == bid
     assert id_with(edit(f"{BQ}/run_task.sh")) != bid
-    assert id_with(edit(f"{QR}/testdata/fixture.py")) != bid
     assert id_with(edit(B.conf_path("machines.py"))) != bid, "config is included as is: a change changes the bundle"
     assert id_with(lambda f: f.__setitem__(f"{BQ}/run_task.sh", (f[f"{BQ}/run_task.sh"][0], False))) != bid
     assert id_with(lambda f: f.__setitem__(B.VERSION, ("0000000\n", False))) == bid, "the core commit is not part of the bundle name"
-    ok("bundle name: content only (16 chars); changing run_task.sh used by executors, a project file, config or the executable bit changes it; changing the core commit (VERSION) does not")
+    ok("bundle name: content only (16 chars); changing run_task.sh used by executors, config or the executable bit changes it; changing the core commit (VERSION) does not")
 
 
 WORKER_CASES = {"test_worker.sh": "1", "test_worker_stop.sh": "3 4b", "test_worker_code.sh": "6e"}
@@ -456,10 +423,10 @@ def test_worker_in_bundle(T):
             dict(TASKQ_ROOT=R, TASKQ_MACHINE="site-slurm"))
     assert r.returncode == 0 and r.stdout.strip() == "2", r
     fake = os.path.join(path, os.path.dirname(B.conf_rel()))  # FAKE from the bundle machine table (testdata/)
-    for d in {fake, os.path.join(path, BQ, "testdata")}:  # fake venvs (bin/activate is not code, so not in the bundle) for the bundle's config and for fixture.sh's
-        shutil.copytree(os.path.join(fixture.FIX, "venv"), os.path.join(d, "venv"), dirs_exist_ok=True)
-    shutil.copy(os.path.join(fixture.FIX, B.PROJECT_FILE), os.path.join(path, BQ, "testdata"))  # TASKQ_PROJECT of fixture.sh there (.toml is not code)
-    shutil.copy(os.path.join(fixture.FIX, "sample.py"), os.path.join(path, BQ, "testdata"))
+    # Install the test harness only after checking the actual deployed bundle.
+    shutil.copytree(fixture.FIX, os.path.join(path, BQ, "testdata"), dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(os.path.join(fixture.FIX, "venv"), os.path.join(fake, "venv"), dirs_exist_ok=True)
     fx ='source "$HERE/testdata/fixture.sh"'
     bare = 'PATH=$(python3 "$HERE/testdata/fixture.py" path "$PATH") || exit 1; export PATH'  # no TASKQ_CONFIG or TASKQ_PLUGINS
     procs = {}
@@ -503,7 +470,7 @@ def main():
     T = fixture.tmpdir(prefix="test_relay_bundle.")
     try:
         test_source_files_from_commit()
-        test_rules_from_commit(T)
+        test_settings_from_commit(T)
         test_secrets()
         test_runtime_imports()
         test_source_files_submodule(T)

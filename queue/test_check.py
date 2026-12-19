@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Test check.py: the fixed config has no problems; broken copies (machine table, project file, env descriptions), broken plugins and
-broken experiment tables (edited in-process) are all reported; raw data is checked against the store's data dir (really runs
-site_ops probe).
+"""Check the standalone fixture and broken machine, environment and plugin configurations.
 
     python3 queue/test_check.py
 """
@@ -26,7 +24,6 @@ def run(*a, env=None):
 
 import check as C  # noqa: E402
 import relay_bundle as B  # noqa: E402
-_files = B.contents(None)
 account = os.path.expanduser("~/.taskq/plugins/demo/readers")
 os.makedirs(account)
 with open(os.path.join(account, "extra.py"), "w") as f:
@@ -36,12 +33,10 @@ with patch.dict(os.environ, TASKQ_PLUGINS=os.path.dirname(account)):
     ok("bundle: check account progress readers at their packaged location",
        C.missing_plugins({}) == [reader] and C.missing_plugins(B.config_files()) == [])
 
-_named = C.named_but_left_out({"a/run.sh": ("cat $HERE/model.digest; see LICENSE and notes.md\n", True), "a/x.py": ("open('big.json')", False)},
-                              {"a/model.digest": "suffix", "a/LICENSE": "suffix", "a/notes.md": "suffix", "a/big.json": "too large",
-                               "a/skip.py": "bundle_skip", "a/unused.dat": "suffix"})
-ok("bundle: tracked files left out by suffix or size and named in bundled code are reported (not docs, extensionless names, bundle_skip)",
-   _named == [("a/big.json", "too large", "a/x.py"), ("a/model.digest", "suffix", "a/run.sh")])
-ok("bundle: left_out lists none of the bundle's files", not set(B.left_out(None)) & set(_files))
+with open(os.path.join(fixture.tmpdir(), ".taskq.toml"), "w") as f:
+    f.write('bundle = ["src"]\nbundle_skip = "*.py"\n')
+rc, _, err = run("--only", "project", env={"TASKQ_PROJECT": os.path.dirname(f.name)})
+ok("project code packaging settings are rejected", rc == 1 and all("unknown field " + k in err for k in ("bundle ", "bundle_skip")), err)
 
 FAST = ("machines", "project", "plugins")
 rc, out, err = run("--quick")
@@ -73,7 +68,7 @@ def edit(name, old, new, d=cfgdir):
 
 pdir = fixture.tmpdir()
 shutil.copy(os.path.join(fixture.FIX, ".taskq.toml"), pdir)
-edit(".taskq.toml", '["30 8-20/2 * * *", "registry"]', '["30 8-20/2 * * *", "registry", "nosuch"], ["0 * * * *", "x", "site-slurm"]', d=pdir)
+edit(".taskq.toml", '["15 9-21/3 * * *", "report_demo"]', '["15 9-21/3 * * *", "report_demo", "nosuch"], ["0 * * * *", "x", "site-slurm"]', d=pdir)
 edit(".taskq.toml", 'name = "Demo"\n', 'name = "Demo"\norigin = "git@example.org:demo/demo.git"\n\n[auto]\nledger = true\nadvance = "yes"\n', d=pdir)
 edit(".taskq.toml", 'site-res = ["DEMO_UNSET"]\n', 'site-res = ["DEMO_UNSET", "1X"]\nnosuch = ["X"]\n\n[task_vars.nosuch2]\nY = "1"\n', d=pdir)
 edit("machines.py", "dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),")
@@ -134,7 +129,7 @@ ok("root without scheduler: only store and hub may", "MACHINES['loc2']: root is 
 ok("worker_env not among envs; an env entry other than spec or venv", "MACHINES['site-res']: worker_env 'nope' is not among this machine's envs" in err
    and "env old in MACHINES['site-res'] must be" in err)
 ok("cron setting: an entry on a machine not in the table, or on one without a repo",
-   ".taskq.toml cron entry ['30 8-20/2 * * *', 'registry', 'nosuch'] runs on 'nosuch', not a machine" in err
+   ".taskq.toml cron entry ['15 9-21/3 * * *', 'report_demo', 'nosuch'] runs on 'nosuch', not a machine" in err
    and ".taskq.toml cron entry ['0 * * * *', 'x', 'site-slurm'] runs on site-slurm, which has no repo" in err)
 ok("unknown pip placeholder in an env description, check.py does not compile", "['bogus']" in err and "env description alt2: SyntaxError" in err)
 ok("ready: below 0 on an executor, set on a machine that is no executor", "MACHINES['site-slurm2']: ready must be 0 or more, got -1" in err
@@ -271,34 +266,4 @@ with open(os.path.join(imp, "bad_import.py"), "w", encoding="utf-8") as f:
     f.write("import taskq_api\nimport refill\n")
 rc, out, err = run("--only", "plugins", env={"TASKQ_PLUGINS": os.environ["TASKQ_PLUGINS"] + os.pathsep + imp})
 ok("a plugin imports a core module directly: reported (import taskq_api only)", "bad_import.py imports core ['refill'] directly" in err)
-# preflight: what taskq add refuses before an executor would find out
-PF = fixture.tmpdir()
-for f in ("scripts/run.py", "notshipped.py"):
-    os.makedirs(os.path.dirname(os.path.join(PF, f)) or PF, exist_ok=True)
-    open(os.path.join(PF, f), "w").close()
-saved = (B.rules, B.project_entries, B._wanted, B.left_out, B.REPO)
-B.rules = lambda ref: (["scripts"], [])
-B.project_entries = lambda ref, tops=None: [("scripts/run.py", "100644", "blob", 10)]
-B._wanted = lambda path, size, skip: True
-B.left_out = lambda ref: {"data/big.npy": "over bundle_max_mb"}
-B.REPO = PF
-got = C.preflight([dict(key="k1", cmd="python3 scripts/run.py --cfg {cfg} --x=data/big.npy notshipped.py /abs/y {data}/z ${HOME}/w")])
-ok(f"preflight: an unfilled {{name}}, a file the bundle leaves out (with why) and one it does not have; {{data}}, absolute paths, $vars pass ({got})",
-   len(got) == 3 and "{cfg} in its cmd is not filled in" in got[0] and "data/big.npy in its cmd is left out of the bundle (over bundle_max_mb)" in got[1]
-   and "notshipped.py in its cmd is not in the bundle" in got[2])
-ok("preflight: a spec using only shipped files passes", C.preflight([dict(key="k2", cmd="python3 scripts/run.py", inputs_cmd="ls {data}")]) == [])
-repo_alias = C.preflight([dict(key="typed", cmd="python3 {repo}/notshipped.py --cfg={repo}/data/big.npy",
-                              inputs_cmd="python3 {repo}/notshipped.py {data}/big.npy")])
-ok("known repository-root file aliases are checked in commands and inputs commands without checking data-root paths",
-   len(repo_alias) == 3 and any("notshipped.py in its inputs_cmd" in msg for msg in repo_alias) and
-   any("data/big.npy in its cmd" in msg for msg in repo_alias), repo_alias)
-B.rules = lambda ref: (_ for _ in ()).throw(RuntimeError("no git"))
-ok("preflight: its own error refuses nothing", C.preflight([dict(key="k3", cmd="python3 notshipped.py {nope}")]) == [])
-shallow = [dict(key="short", out="one"), dict(key="secondary", out="two/main", fetch=dict(also=["one"])),
-           dict(key="ok", out="two/main")]
-got = C.preflight_by_key(shallow)
-ok("preflight: shallow main and extra remote output rejected even if no Git bundle",
-   set(got) == {"short", "secondary"} and all("at least two levels" in msg[0] for msg in got.values()), got)
-B.rules, B.project_entries, B._wanted, B.left_out, B.REPO = saved
-
 fixture.finish()

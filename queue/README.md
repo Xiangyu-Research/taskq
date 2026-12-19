@@ -37,9 +37,9 @@ each part runs, where files live, and how to add things.
   shared (through the container's mounts), commands through that machine's agent. An executor that sees the store's files keeps its data dir (`R/data`) apart from the
   store's data dir: neither may be the other or inside it (`taskq check`), or finished results there would count as already on the
   store and the executor's copy, the only one, would be deleted.
-- Executors run bundles built by the hub (`queue/relay_bundle.py`: the core files executors need go into `scripts/taskq/` inside the
-  bundle, plus the config dir (one outside the repo: its `*.py` and `specs/`) and the dirs listed in `.taskq.toml`'s `bundle`,
-  minus `bundle_skip`, both read from `.taskq.toml` at the commit being bundled); the bundle name is a content hash; it is pushed
+- The hub builds the executor runtime with `queue/relay_bundle.py`. Core files go into `scripts/taskq/` inside the
+  bundle with the machine table, environment specs and progress readers. Project scripts and inputs travel in workspaces.
+  The bundle name is a content hash. The runtime is pushed
   to `R/code/<bundle>` and `R/code/current` points at the one in use.
 
 ## Switches and config
@@ -82,7 +82,7 @@ side to expand. An executor's `ready` (default 1) is how many unclaimed tasks wi
 ### Project file
 
 `.taskq.toml` at the project root (TOML; fields in PROJECT_FIELDS, dirs relative to the project root): where the config dir, plugins
-are, what executor bundles carry (`bundle`, `bundle_skip`), the main loop `entry` and the `cron`
+are, the main loop `entry` and the `cron`
 entries that call it, the state dir, the push title prefix `name`, the `quiet_hours` (hub time) in which only urgent problems are
 pushed, the `[auto]` table, and env vars for the project's tasks per machine (`task_vars`, `task_unset`). Every command reads it
 again, so a pushed change applies from the next pass.
@@ -137,7 +137,7 @@ machine with any drain already is left alone, so a drain set by hand is never ch
 ### Plugins
 
 Plugins are found by filename under `~/.taskq/plugins/` and its direct subdirectories (overrides are `TASKQ_PLUGINS`, separated by `:`, or a legacy `plugins` list); only these names are read per kind, and they import only
-`taskq_api` (`queue/taskq_api.py`). Plugins dirs inside the repo are carried in the executor bundle without listing them:
+`taskq_api` (`queue/taskq_api.py`). Only progress readers travel to executors. Labels stay on the hub.
 
 | file | exports | purpose |
 |---|---|---|

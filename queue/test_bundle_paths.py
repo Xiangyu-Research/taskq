@@ -114,7 +114,7 @@ def child_conf(site):
         own = cfg._project().loads(B.project_text(None))
     finally:
         B.own_project, B.project_file = keep
-    assert own == {"config": "config", "plugins": B.plugin_tops(), "name": "N", "auto": {"advance": False}}, own
+    assert own == {"config": "config", "plugins": [os.path.relpath(fixture.PLUGINS, cfg.REPO)], "name": "N", "auto": {"advance": False}}, own
     print(f"PASS:{cfg.CORE_REL}: a config dir outside the repo puts machines.py and env specs, checks and locks under config/ in the bundle, "
           "not its state files, notes/ or other dirs; the bundle's .taskq.toml (generated, or the repo's own without config) names config")
 
@@ -127,46 +127,47 @@ def child_account():
     assert B.project_ref("origin/main") == ""
     if not cfg.standalone():
         files = B.contents(None)
-        assert "src/run.py" in files and "src/skip.py" not in files and "outside.py" not in files
+        assert "src/run.py" not in files and "src/skip.py" not in files and "outside.py" not in files
         assert "config/credentials.json" not in files
         assert not any("/plugins/" in name for name in files)
         assert cfg._project().loads(files[B.PROJECT_FILE][0])["plugins"] == []
-        print("PASS:a project without Git uses only its explicit bundle paths and plugin list")
-        from unittest.mock import patch
-        real_walk, real_lstat = os.walk, os.lstat
-        out = Path(cfg.REPO) / "bad-bundle-output"
-
-        def expect_refusal(expected):
-            try:
-                B.build(None, out=out)
-            except B.BundleError as e:
-                assert expected in str(e) and not out.exists(), str(e)
-            else:
-                raise AssertionError("partial bundle published")
-
-        def interrupted(path, *a, **k):
-            if os.path.basename(path) == "src":
-                k["onerror"](PermissionError(13, "fixture permission denied", os.path.join(path, "unreadable")))
-            return real_walk(path, *a, **k)
-
-        with patch.object(B.os, "walk", interrupted):
-            expect_refusal("cannot enumerate bundle path src/unreadable")
-
-        def disappeared(path, *a, **k):
-            if os.fspath(path) == os.path.join(cfg.REPO, "src", "run.py"):
-                raise FileNotFoundError(2, "fixture file disappeared", path)
-            return real_lstat(path, *a, **k)
-
-        with patch.object(B.os, "lstat", disappeared):
-            expect_refusal("cannot inspect bundle path src/run.py")
-        assert B.contents(None)[B.PROJECT_FILE] == files[B.PROJECT_FILE]
-        print("PASS:unreadable and disappearing entries never publish a partial non-Git bundle; recovery reproduces the snapshot")
+        print("PASS:a project without Git supplies only site configuration and readers")
         return
     root = Path(cfg.REPO)
     if not cfg.settings_file():
         assert set(B.contents(None)) == B.RUNTIME_B | {B.VERSION, B.PROJECT_FILE, "config/machines.py"}
         print("PASS:without a project or workflow, just the runtime, machine table and bundle metadata")
         return
+    files = B.contents(None)
+    from unittest.mock import patch
+    real_walk, real_lstat = os.walk, os.lstat
+    out = Path(cfg.REPO) / "bad-bundle-output"
+
+    def expect_refusal(expected):
+        try:
+            B.build(None, out=out)
+        except B.BundleError as e:
+            assert expected in str(e) and not out.exists(), str(e)
+        else:
+            raise AssertionError("partial bundle published")
+
+    def interrupted(path, *a, **k):
+        if os.path.basename(path) == "src":
+            k["onerror"](PermissionError(13, "fixture permission denied", os.path.join(path, "unreadable")))
+        return real_walk(path, *a, **k)
+
+    with patch.object(B.os, "walk", interrupted):
+        expect_refusal("cannot enumerate bundle path src/unreadable")
+
+    def disappeared(path, *a, **k):
+        if os.fspath(path) == os.path.join(cfg.REPO, "src", "run.py"):
+            raise FileNotFoundError(2, "fixture file disappeared", path)
+        return real_lstat(path, *a, **k)
+
+    with patch.object(B.os, "lstat", disappeared):
+        expect_refusal("cannot inspect bundle path src/run.py")
+    assert B.contents(None)[B.PROJECT_FILE] == files[B.PROJECT_FILE]
+    print("PASS:unreadable and disappearing entries never publish a partial non-Git bundle; recovery reproduces the account snapshot")
     import spec
     assert "account" in spec.PROGRESS
     external = B.config_files()
@@ -196,7 +197,7 @@ assert cfg.setting("task_vars") == {"m": {"X": "1"}}
     subprocess.run([sys.executable, "-c", verify], cwd=bundle / B.BC / "queue", env=env, check=True)
     for invalid in ("../config", "/tmp", "src/link.py"):
         try:
-            B.project_entries(None, [invalid])
+            B._local_entries([invalid])
         except B.BundleError:
             continue
         raise AssertionError(invalid)
@@ -234,7 +235,7 @@ def test_account(home):
     put(".taskq/runtime/src/.git/config.py")
     put(".taskq/runtime/private.py")
     run(home)
-    project = put("project/.taskq.toml", 'config = "config"\nbundle = ["src", "config"]\nbundle_skip = "*/skip.py"\nplugins = []\n').parent
+    project = put("project/.taskq.toml", 'config = "config"\nplugins = []\n').parent
     put("project/config/machines.py", "MACHINES = {}")
     put("project/config/credentials.json", "{}")
     put("project/src/run.py")
@@ -244,7 +245,7 @@ def test_account(home):
 
 
 def test_git_plugin_cache(home):
-    """A fixed git commit, plugin dirs already covered by one parent, and changing selector order."""
+    """A fixed git commit, plugin dirs with private files, and changing selector order."""
     from unittest.mock import patch
     from testdata import fixture
     fixture.use()
@@ -253,13 +254,21 @@ def test_git_plugin_cache(home):
     B = R.RB
     repo = home / "git"
     repo.mkdir(parents=True)
-    cfgdir = home / "conf"
+    cfgdir = repo / "conf"
     cfgdir.mkdir()
     (cfgdir / "machines.py").write_text("MACHINES = {}\n")
-    (repo / ".taskq.toml").write_text('bundle = ["mods"]\nplugins = ["mods/a", "mods/b"]\n')
+    (cfgdir / "private.py").write_text("raise RuntimeError")
+    (cfgdir / "specs").mkdir()
+    (cfgdir / "specs/base.yml").write_text("base")
+    (cfgdir / "specs/notes.json").write_text("{}")
+    (repo / "private.py").write_text("raise RuntimeError")
+    (repo / ".taskq.toml").write_text('config = "conf"\nplugins = ["mods/a", "mods/b"]\n')
     dirs = [repo / "mods" / x for x in ("a", "b")]
     for i, d in enumerate(dirs):
         d.mkdir(parents=True)
+        (d / "readers").mkdir()
+        (d / "readers/progress.py").write_text("PROGRESS = {}")
+        (d / "readers/test_private.py").write_text("raise RuntimeError")
         (d / "recipes.py").write_text(f"RECIPES = {{'fixture{i}': {{}}}}\n")
 
     def call(*argv):
@@ -269,6 +278,8 @@ def test_git_plugin_cache(home):
     call("add", ".")
     call("-c", "user.name=fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "fixture")
     commit = call("rev-parse", "HEAD")
+    (cfgdir / "specs/base.yml").unlink()
+    (dirs[0] / "readers/progress.py").write_text("raise RuntimeError")
     order = list(dirs)
     state = {}
 
@@ -283,9 +294,10 @@ def test_git_plugin_cache(home):
         file = Path(path) / B.PROJECT_FILE
         assert cfg._project().loads(file.read_text())["plugins"] == ["mods/a", "mods/b"]
         frozen = B.config_files(commit)
-        same_ids = B.rules(commit)
+        assert set(frozen) == {".taskq.toml", "conf/machines.py", "conf/specs/base.yml",
+                               "mods/a/readers/progress.py", "mods/b/readers/progress.py"}, sorted(frozen)
+        assert frozen["mods/a/readers/progress.py"][0] == b"PROGRESS = {}"
         order.reverse()
-        assert B.rules(commit) == same_ids
         after, path = R.wanted_bundle()
         assert after != before
         assert cfg._project().loads((Path(path) / B.PROJECT_FILE).read_text())["plugins"] == ["mods/b", "mods/a"]

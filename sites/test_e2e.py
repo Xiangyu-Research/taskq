@@ -153,10 +153,8 @@ UNBUILT = {n for n, m in MACHINES.items() if (m.get("envs") or {}).get("toy") ==
 ENV_PROBLEMS = {}
 with open(os.path.join(CONF, "machines.py"), "w") as f:
     f.write(f'"""Machine table for the end-to-end test ({LAYOUT}): written by test_e2e.py."""\nMACHINES = {MACHINES!r}\n')
-_core_rel = os.path.relpath(CORE, os.environ["TASKQ_REPO"])
-_bundle = os.path.relpath(os.path.join(os.environ["TASKQ_REPO"], os.path.dirname(_core_rel) or "."), PROJ)
 with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
-    f.write(f"state = {json.dumps(HS + '/')}\nbundle = {json.dumps([_bundle])}\n"
+    f.write(f"state = {json.dumps(HS + '/')}\n"
             + 'name = "e2e"\n\n[auto]\nadvance = true\nrevive = false\n')
 
 os.environ.update(
