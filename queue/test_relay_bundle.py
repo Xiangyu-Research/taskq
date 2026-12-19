@@ -210,9 +210,12 @@ def test_bundle(T):
         files |= {os.path.relpath(os.path.join(d, f), path) for f in fs}
     want = B.contents(None)
     app, entry = f"{BQ}/worker.pyz", f"{BQ}/consume.py"
+    shipped = {k: (open(os.path.join(path, k), "rb").read(), os.access(os.path.join(path, k), os.X_OK)) for k in files}
+    assert bid == B.bundle_id(shipped) == B.bundle_id(want)
+    ok("the deployed zip and launcher bytes contribute to the bundle ID")
     src = B.source_files(None)
     packed = {k for k in src if k.startswith(f"{BQ}/consumers/") or k == entry}
-    assert files == set(want) - packed | {app, entry} and not links
+    assert files == set(want) and not links
     with zipfile.ZipFile(os.path.join(path, app)) as z:
         assert {n: z.read(n) for n in z.namelist()} == {
             "__main__.py" if k == entry else k[len(BQ)+1:]: src[k][0] for k in packed}
@@ -325,6 +328,18 @@ def test_in_bundle(T, bid, path):
         return r.returncode, json.loads(out[-1][len(proto.JSON_MARK):]) if out else None, r.stderr
     rc, st, err = op("status", {})
     assert rc == 0 and st["bundle"] == bid and st["taskq"]["tasks"] == [], (rc, err[-2000:])
+    switch = """import os, site_ops, sys
+os.unlink('current')
+os.symlink('other', 'current')
+assert site_ops.executing_bundle() == sys.argv[1]
+"""
+    try:
+        r = run(["python3", "-c", f"import sys; sys.path.insert(0, 'current/{BQ}')\n" + switch, bid], env, cwd=os.path.dirname(cur))
+        assert r.returncode == 0, r
+    finally:
+        os.unlink(cur)
+        os.symlink(bid, cur)
+    ok("a concurrent switch of current cannot relabel the executing bundle")
     assert op("states", {})[:2] == (0, {})
     D = os.path.join(T, "store_data")
     os.makedirs(D)
@@ -335,7 +350,7 @@ def test_in_bundle(T, bid, path):
     import ws
     sp.update(ws=D, out=ws.mounted_copy(key), key=key)
     sp["params"]["mounted"]["mounts"] = [dict(mode="ro", source=D + "-missing/dataset.json", target="data")]
-    rc, got, err = op("export", dict(data=D, spec=sp), **sto)
+    rc, got, err = op("inventory", dict(data=D, spec=sp), **sto)
     assert rc != 0 and "dataset.json" in err and not re.search(r"ModuleNotFoundError|ImportError", err), err[-2000:]
     ok("bundled executor status and states, store collect and mounted export")
 
@@ -464,6 +479,20 @@ def test_prune(T):
     ok(f"bundles on the hub: keep ones in use and the newest {proto.CODE_KEEP}, remove the rest; remove half-built temp dirs after a day")
 
 
+def test_deploy(path):
+    import relay
+    active = dict(since=123, state="claimed")
+    assert relay.claim_times({"taskq": {"tasks": [active, dict(state="free")]}}) == [123]
+    for row in (dict(state="done", worker_held=True), dict(state="claimed"), dict(worker=1),
+                dict(control_error=True), dict(active, claim_confirmed=False),
+                *(dict(active, since=t) for t in (None, -1, True, float("nan"), "123"))):
+        assert relay.claim_times({"taskq": {"tasks": [active, row]}}) is None, row
+    ok("one uncertain lease protects every previous runtime, including a finished task still held by its worker")
+    archive = relay.bundle_archive(path)
+    assert archive[0] and relay.bundle_archive(path) is archive
+    ok("all sites reuse the archive and digest of the same runtime")
+
+
 def main():
     T = fixture.tmpdir(prefix="test_relay_bundle.")
     try:
@@ -473,6 +502,7 @@ def main():
         test_runtime_imports()
         test_source_files_submodule(T)
         bid, path = test_bundle(T)
+        test_deploy(path)
         test_in_bundle(T, bid, path)
         test_scope_and_id(T)
         test_worker_in_bundle(T)

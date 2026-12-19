@@ -4,8 +4,8 @@ machine's root (local machines too). Root R is TASKQ_ROOT; store operations also
 only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
-                                on failure: non-zero exit, error on stderr. Operations: status, states, have, place,
-                                list, drop, gc, env_mark, env_states, export, pull, sent, collect, facts,
+                                on failure: non-zero exit, error on stderr. Operations: status, states, queue, prepare_copy,
+                                list, drop, gc, env_mark, env_states, export, pull, baseline, collect, facts,
                                 backup, push
 """
 import hashlib
@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import common as C  # noqa: E402
@@ -70,27 +70,78 @@ def absent(data, files):
     return missing
 
 
-def workspace_copy(a, *, place):
-    """Check the complete private tree before pushing and again under the placement lock."""
+def busy_copies(a, missing):
+    """Check the exact queue instance before a repair or read-only stopped-copy handover."""
+    import taskq
+    key, repair = a["key"], a.get("repair")
+    added = repair["added"] if repair else a["stopped"]
+    state = proto.S_INPUT if repair else proto.S_STOPPED
+    idle = {t["key"]: t for t in local_status()["tasks"]
+            if t["state"] == state and not (t.get("worker") or t.get("worker_held") or t.get("control_error"))}
+    row = idle.get(key)
+    if not row or not added or row.get("added") != added or not taskq.ST().no_claim(key):
+        return [key]
+    if not repair:
+        return []
+    if not row.get("input_since") or row["input_since"] != repair["input_since"]:
+        return [key]
+    touched = {"/".join(r.split("/")[:2]) for r in missing}
+    users = {other for root in touched for other in repair["users"].get(root, ())}
+    return sorted(k for k in users if k not in idle or not taskq.ST().no_claim(k))
+
+
+def op_prepare_copy(a):
+    """Check the inventory under the data lock. Only a complete copy can be placed."""
+    import mounted
+    import taskq
+    import ws
     R = root()
     data = sub(R, "data")
-    out = rel_ok(a["out"], 2)
-    roots = {out, *a["shared"]}
-    if any(os.path.dirname(rel_ok(p, 2)) != proto.WS_COPIES for p in roots):
+    out = a["out"]
+    if out != ws.mounted_copy(a["key"]) or not all(proto.copy_root(p, shared=True) for p in a["shared"]):
         raise Bad("invalid workspace root")
+    roots = {out, *a["shared"]}
+    repair, verify = "repair" in a, "stopped" in a
+    existing = repair or verify
+    if (repair and verify) or (existing and "rw_targets" not in a):
+        raise Bad("ambiguous execution copy request")
+    rw = {os.path.join(out, rel_ok(t)) for t in a.get("rw_targets", ())}
+    def writable(r):
+        return any(C.under(r, target) for target in rw)
+
     files = {r for r, *_ in a["files"]}
     links = dict(a["links"])
+    raw = dict(a.get("rw_links", ()))
     dirs = set(a["dirs"])
-    members = files | links.keys() | dirs
+    members = files | links.keys() | raw.keys() | dirs
+    if any(rel_ok(p, 2) != p or "/".join(p.split("/")[:2]) not in roots for p in members):
+        raise Bad("invalid workspace inventory path")
     dirs.update(d for r in members for d in W.parents(r) if d != proto.WS_COPIES)
-    if (files & links.keys() or dirs & (files | links.keys()) or out not in dirs
-            or any(rel_ok(p, 2) != p or "/".join(p.split("/")[:2]) not in roots for p in members)
-            or any(not C.under(r, out) or (t not in members and t not in dirs) or C.under(r, t) for r, t in links.items())):
+    if (files & (links.keys() | raw.keys()) or dirs & (files | links.keys() | raw.keys()) or out not in dirs
+            or any(not C.under(r, out) or writable(r) or (t not in members and t not in dirs) or C.under(r, t)
+                   for r, t in links.items()) or any(not writable(r) or r in rw for r in raw)):
         raise Bad("inconsistent workspace inventory")
+    # For a live copy the writable tree is owned by the task. Do not even create
+    # directories there: an intentionally deleted target is part of its result.
+    payload = a["files"]
+    if existing:
+        payload = [row for row in payload if not writable(row[0])]
+        dirs = {d for d in dirs if not writable(d)}
+    else:
+        for top in rw:
+            try:
+                mounted.check_links({os.path.relpath(r, top): dest for r, dest in raw.items() if C.under(r, top)})
+            except ValueError as e:
+                raise Bad(str(e)) from None
     with lock(R):
+        if not existing and taskq.find_task(a["key"]):
+            raise Bad("refusing to replace a queued execution copy")
         if os.path.islink(os.path.join(data, proto.WS_COPIES)):
             raise Bad("invalid copy directory")
+        if existing and not os.path.isdir(os.path.join(data, out)):
+            raise Bad("missing execution copy")
         metadata = {os.path.join(out, p) for p in (proto.WS_DIR, proto.WS_DONE)}
+        required = members | metadata | dirs
         # A killed runner may leave its reservation. It still blocks completion
         # and is replaced by begin only after this exact step is allowed to run.
         marker = rel_ok(a["marker"]) if "marker" in a else ""
@@ -99,14 +150,19 @@ def workspace_copy(a, *, place):
             with os.scandir(os.path.join(data, d)) as entries:
                 for entry in entries:
                     rel = os.path.join(d, entry.name)
-                    if (rel in dirs or rel in metadata) and entry.is_dir(follow_symlinks=False):
+                    if existing and rel in rw:
+                        if entry.is_symlink():
+                            raise Bad(f"linked writable root: {rel}")
+                    elif (rel in dirs or rel in metadata) and entry.is_dir(follow_symlinks=False):
                         inspect(rel)
-                    elif rel in links and entry.is_symlink():
+                    elif (rel in links or rel in raw) and entry.is_symlink():
                         continue
                     elif rel == pending and entry.is_file(follow_symlinks=False):
                         st = entry.stat(follow_symlinks=False)
                         if st.st_size or st.st_nlink != 1 or st.st_uid != os.geteuid():
                             raise Bad(f"invalid completion reservation: {rel}")
+                    elif existing and C.under(d, out) and d not in metadata and rel not in required:
+                        continue  # unrelated scratch left by this task
                     elif rel not in files or not entry.is_file(follow_symlinks=False):
                         raise Bad(f"workspace copy contains unexpected entries: {rel}; keeping the copy for inspection")
         for r in roots:
@@ -116,27 +172,34 @@ def workspace_copy(a, *, place):
                     raise Bad(f"unexpected mount type: {r}")
                 if r in dirs:
                     inspect(r)
-        missing = absent(data, a["files"])
-        if not place:
-            return dict(missing=missing, free=shutil.disk_usage(data).free)
+        missing = absent(data, payload)
+        free = shutil.disk_usage(data).free
+        if existing and (busy := busy_copies(a, missing)):
+            return dict(busy=busy)
+        if repair and any(C.under(r, out) and os.path.lexists(os.path.join(data, r)) for r in missing):
+            raise Bad("refusing to replace a changed private file")
         if missing:
-            return dict(missing=missing)
+            return dict(missing=missing, free=free)
         for d in sorted(dirs):
-            os.makedirs(os.path.join(data, d), exist_ok=True)
-        for r, t in links.items():
-            C.atomic_link(os.path.relpath(t, os.path.dirname(r)), os.path.join(data, r))
-        for r in links:
+            path = os.path.join(data, d)
+            if not verify:
+                os.makedirs(path, exist_ok=True)
+            elif not os.path.isdir(path):
+                raise Bad(f"missing workspace directory: {d}")
+        targets = {r: os.path.relpath(t, os.path.dirname(r)) for r, t in links.items()}
+        if not existing:
+            targets.update(raw)
+        for r, text in targets.items():
+            path = os.path.join(data, r)
+            if os.path.islink(path) and os.readlink(path) == text:
+                continue
+            if verify or (repair and os.path.lexists(path) and links[r] not in a["shared"]):
+                raise Bad(f"workspace link changed: {r}")
+            C.atomic_link(text, path)
+        for r in targets:
             if not os.path.exists(os.path.join(data, r)):
                 raise Bad(f"dangling or cyclic workspace link: {r}")
-        return dict(missing=[], private_bytes=C.du([os.path.join(data, out)])[0])
-
-
-def op_have(A):
-    return workspace_copy(A, place=False)
-
-
-def op_place(A):
-    return workspace_copy(A, place=True)
+        return dict(missing=[], free=free, private_bytes=C.du([os.path.join(data, out)])[0])
 
 
 def op_list(A):
@@ -156,62 +219,66 @@ def op_list(A):
         st = os.lstat(p)
         if not stat.S_ISREG(st.st_mode):
             raise Bad(f"not a regular file: {p}")
-        items.append([os.path.relpath(p, data), st.st_size, st.st_mtime_ns])
+        meta = [st.st_size, st.st_mtime_ns]
+        items.append([os.path.relpath(p, data), *meta, mounted.fingerprint(p, meta)])
     return dict(done=done, items=items, links=links, mounted_dirs=dirs)
 
 
-def remove(D, rel):
-    """Remove D/rel (a file, link or dir; at least two levels; never through a link out of D) and then its empty parents →
-    bytes freed (regular files with no other link), or None when it was not there."""
-    p = os.path.join(D, rel_ok(rel, 2))
-    if not os.path.lexists(p):
-        return None
-    if not C.inside(os.path.dirname(p), D):
-        raise Bad(f"{rel} is reached through a link out of the data dir")
-    freed = 0
-    if os.path.isdir(p) and not os.path.islink(p):
-        for dp, dns, fns in os.walk(p, topdown=False):
-            for f in fns + [n for n in dns if os.path.islink(os.path.join(dp, n))]:
-                q = os.path.join(dp, f)
-                x = os.lstat(q)
-                os.remove(q)
-                freed += x.st_blocks * 512 if stat.S_ISREG(x.st_mode) and x.st_nlink == 1 else 0
-            for n in dns:
-                q = os.path.join(dp, n)
-                if os.path.isdir(q) and not os.path.islink(q):
-                    os.rmdir(q)
-        os.rmdir(p)
-    else:
-        x = os.lstat(p)
-        os.remove(p)
-        freed = x.st_blocks * 512 if stat.S_ISREG(x.st_mode) and x.st_nlink == 1 else 0
-    d = os.path.dirname(p)
-    while len(os.path.relpath(d, D).split("/")) >= 2:
+def remove(data, rel, *, shared=None):
+    """Remove an entire copy, never following the mounted directory or its contents through symlinks."""
+    if not proto.copy_root(rel, shared=shared):
+        raise Bad(f"bad path: {rel}")
+    try:
+        fd = os.open(os.path.join(data, proto.WS_COPIES), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    try:
+        name = os.path.basename(rel)
         try:
-            os.rmdir(d)
-        except OSError:
-            break
-        d = os.path.dirname(d)
-    return freed
+            os.unlink(name, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        except IsADirectoryError:
+            shutil.rmtree(name, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def op_drop(A):
-    """paths: paths to remove (relative to the data dir, at least two levels); remove empty parents too. logs: prefix of part
-    log names (safe key)."""
-    D = sub(root(), "data")
-    n = 0
-    for rel in A["paths"]:
+    """Acknowledge only when the private copy and its own part logs are gone."""
+    R = root()
+    data, key = sub(R, "data"), A["logs"]
+    logs = os.path.join(data, proto.TASK_LOGS)
+    with lock(R):
+        if W.via_link(data, proto.TASK_LOGS) or not key or "/" in key:
+            raise Bad("invalid task log path")
+        for rel in A["paths"]:
+            remove(data, rel, shared=False)
         try:
-            if remove(D, rel) is not None:
-                n += 1
-        except Bad:
-            continue
-    for p in proto.part_files(D, A["logs"]):
-        os.remove(p)
-    return n
+            fd = os.open(logs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return True
+        try:
+            for f in os.listdir(fd):
+                if proto.is_part_log(f, key):
+                    os.unlink(f, dir_fd=fd)
+        finally:
+            os.close(fd)
+    return True
 
 
 # ---------------- status ----------------
+def op_queue(A):
+    """Queue edits return one result per requested task from the executing bundle."""
+    import taskq
+    action = A["action"]
+    try:
+        rows = taskq.executor_edits(action, A["requests"])
+    except (taskq.DiskError, ValueError) as e:
+        raise Bad(str(e)) from None
+    return dict(action=action, bundle=executing_bundle(), rows=rows)
+
+
 def local_status():
     import taskq
     try:
@@ -220,19 +287,20 @@ def local_status():
         raise Bad(str(e)) from None
     if status.get("unreadable_rows"):
         raise Bad("cannot read a complete task queue")
+    for row in status["tasks"]:
+        if row["state"] == proto.S_STOPPED:
+            try:
+                row["stopped"] = taskq.stopped_info(row["key"], strict=True)
+            except (OSError, ValueError):
+                row["stopped"] = None
+            if not row["stopped"]:
+                row["control_error"] = True
     status.pop("version")
     return status
 
 
-def op_states(A):
-    tasks = local_status()["tasks"]
-    if A and (keys := A.get("idle_inputs")):
-        import taskq
-        # These tasks cannot be claimed until the staging lock holder clears
-        # their input markers. A stale or unreadable claim is not permission.
-        idle = {t["key"] for t in tasks if t["state"] == proto.S_INPUT and not t.get("worker") and not t.get("control_error")}
-        return all(k in idle and taskq.ST().no_claim(k) for k in keys)
-    return {t["key"]: t["state"] for t in tasks}
+def op_states(_):
+    return {t["key"]: t["state"] for t in local_status()["tasks"]}
 
 
 def env_states(R, A):
@@ -332,6 +400,11 @@ def live_logs(data, tasks, clipped=None):
     return out
 
 
+def executing_bundle():
+    """Identify the executing code even when code/current changes during a command."""
+    return os.path.basename(os.path.dirname(HERE).removesuffix("/" + proto.BUNDLE_CORE))
+
+
 def op_status(A):
     """A: sched (the executor type), env_root, envs and optional resource flags."""
     R = root()
@@ -358,31 +431,28 @@ def op_status(A):
                 seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(data).st_dev,
                 overrides_digest=C.observed_controls(os.path.join(R, proto.ROOT["overrides"])),
                 envs_st=envs_st, now=int(time.time()), out_by_task=outputs_used(data, sp),
-                bundle=os.path.basename(os.path.realpath(sub(R, "current"))))
+                bundle=executing_bundle())
 
 
 # ---------------- cleanup ----------------
 def op_gc(A):
-    """soft_gb; free (bytes, measured when absent); cold: input paths no staged task uses, oldest first. Under the lock remove
-    them in that order while free space is below soft_gb → dict(freed, removed (also ones already gone), free)."""
+    """Recheck actual free space under the placement lock after each cold root."""
     R = root()
-    D = sub(R, "data")
-    soft = int(A["soft_gb"] * 1e9)
+    data, soft = sub(R, "data"), int(A["soft_gb"] * 1e9)
+    removed = []
     with lock(R):
-        free0 = A["free"] if A.get("free") is not None else shutil.disk_usage(D).free
-        out = dict(freed=0, removed=[], free=free0)
+        free = initial = shutil.disk_usage(data).free
         for rel in A["cold"]:
-            if free0 + out["freed"] >= soft:
+            if free >= soft:
                 break
             try:
-                n = remove(D, rel)
+                remove(data, rel)
             except Bad as e:
-                print(f"gc: not removing {rel}: {e}", file=sys.stderr)
+                print(f"gc: {e}", file=sys.stderr)
                 continue
-            out["freed"] += n or 0
-            out["removed"].append(rel)
-    out["free"] = free0 + out["freed"]
-    return out
+            removed.append(rel)
+            free = shutil.disk_usage(data).free
+    return dict(freed=max(0, free - initial), removed=removed, free=free)
 
 
 # ---------------- env ----------------
@@ -447,17 +517,6 @@ def store_dir(A):
     return os.path.realpath(os.path.expanduser(A["data"]))
 
 
-def result_lock(data):
-    """Serialize result publication with conditional completion-marker removal."""
-    if os.environ.get("TASKQ_ROOT"):
-        suffix = hashlib.sha256(os.fsencode(data)).hexdigest()[:20]
-        path = os.path.join(root(), proto.ROOT["state"], "result-" + suffix + ".lock")
-    else:
-        path = os.path.join(data, ".relay-publish.lock")
-    check_inbox(path)
-    return C.flock(path)
-
-
 def core_path(*parts):
     return os.path.join(os.path.dirname(HERE), *parts)
 
@@ -483,7 +542,7 @@ def reach(name):
     return M.machine(name)["root"].rstrip("/")
 
 
-def op_export(A):
+def op_inventory(A):
     import mounted
     try:
         return mounted.export(A["spec"], store_dir(A))
@@ -491,10 +550,9 @@ def op_export(A):
         raise Bad(str(e)) from None
 
 
-def op_push(A):
+def op_send(A):
     """to: executor; files [[relative path, path here]]; into: "data" or "pkgs" → put each file at that relative path under the
-    executor's R/<into> (tunnel.push: a file already there with the same size and mtime is skipped; same host: hard link when
-    possible, unless copy: a workspace copy, whose step may change its files in place) → relative paths not transferred."""
+    executor's R/<into>. Only packages may hard link. Workspace copies are always independent."""
     T = mods()[2]
     R = root()
     troot = reach(A["to"])
@@ -516,14 +574,14 @@ def op_push(A):
                 if rel in versions and os.stat(path).st_ctime_ns != versions[rel]:
                     raise Bad(f"read-only source changed during staging: {path}")
         check_versions()
-        failed = T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels), link=not A.get("copy"), inputs=A["into"] == "data")
+        failed = T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels), link=A["into"] == "pkgs", inputs=A["into"] == "data")
         check_versions()
         return failed
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def op_pull(A):
+def op_publish(A):
     import mounted
     try:
         return mounted.publish(A, store_dir(A), A["spec"], mods()[2], sys.modules[__name__])
@@ -549,18 +607,24 @@ def fetch(T, frm, src, inbox, want):
         raise Bad(f"{len(missing)} files missing or changed after transfer ({missing[:3]})")
 
 
-def op_sent(A):
+def op_baseline(A):
     """Fence result publication with the assignment and initial writable inventory."""
-    if A.get("virtual"):
+    if "new_token" in A and (A.get("verify") or not A["new_token"]):
+        raise Bad("invalid baseline reassignment")
+    if A.get("virtual") and not (A.get("verify") or A.get("new_token")):
         os.makedirs(A["ws"], exist_ok=True)
     if not os.path.isdir(A["ws"]):
         raise Bad(f"no workspace dir {A['ws']}")
     with lock(root()):
-        if "writable" not in A:
-            raise Bad("missing writable mount inventory")
+        if not A.get("token") or "writable" not in A:
+            raise Bad("missing claim token or writable mount inventory")
+        if os.path.islink(os.path.join(A["ws"], proto.WS_DIR)):
+            raise Bad("linked workspace metadata")
         import mounted
-        mounted.remember(A)
-    return True
+        try:
+            return mounted.remember(A)
+        except ValueError as e:
+            raise Bad(str(e)) from None
 
 
 def op_collect(A):

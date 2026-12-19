@@ -1,4 +1,4 @@
-"""Remote operations for executors and the store: rsh (one shell command), rtq (remote taskq.py), op (one site_ops.py
+"""Remote operations for executors and the store: rsh (one shell command), edit (remote queue), op (one site_ops.py
 operation) and store_op. Hub-side bookkeeping is in relay_store.py, staging and fetching in relay_transfer.py, planning in
 relay.py.
 The remote root R layout, marker files and timing constants are in proto.py (ROOT, MKDIRS, QUEUE, claim_alive); operations
@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+from typing import NamedTuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
@@ -67,11 +68,6 @@ def err_tail(text, n=300, own=()):
     return f"{hit[:n]} …… {tail}" if hit and hit not in tail else tail
 
 
-def queue_error(result, n=150):
-    """A queue edit's failure output, including a skipped remote command."""
-    return err_tail(result[1] if result else "ssh unreachable", n)
-
-
 def root(name):
     return M.machine(name)["root"].rstrip("/")
 
@@ -128,17 +124,46 @@ def code_dir(name):
     return f"{R.q(root(name))}/{proto.ROOT['current']}"
 
 
-def rtq(name, args, timeout=180, input=None, *, identify_bundle=False):
-    """Remote taskq.py; optionally return the actual working bundle with this result."""
-    guard = 'printf "@@BUNDLE %s\n" "$(basename -- "$(pwd -P)")"' if identify_bundle else None
-    rc, out, err = rsh(name, f"{prefix(name, guard)} python3 {cfg.bundle_rel('queue', 'taskq.py')} {args}", input=input, timeout=timeout)
-    if rc in (proto.EXIT["timeout"], 255):
-        return None
-    if not identify_bundle:
-        return rc, (out + err).strip()
-    first, _, rest = out.partition("\n")
-    actual = re.fullmatch(r"@@BUNDLE ([0-9a-f]{16,64})", first)
-    return rc, ((rest if actual else out) + err).strip(), actual.group(1) if actual else None
+class Edit(NamedTuple):
+    status: str
+    message: str = ""
+    bundle: str | None = None
+    added: float | None = None
+
+
+def _edits(name, action, requests):
+    """Only an explicit, matching reply can confirm an edit or a refusal."""
+    try:
+        result = op(name, "queue", dict(action=action, requests=requests), timeout=180)
+        bundle, rows = result["bundle"], result["rows"]
+        if (result["action"] != action or not isinstance(bundle, str) or not bundle
+                or not isinstance(rows, dict) or rows.keys() != requests.keys()):
+            raise ValueError("mismatched queue reply")
+        replies = {}
+        for key, row in rows.items():
+            reply = Edit(bundle=bundle, **row)
+            if (reply.status not in ("ok", "absent", "refused", "spec_refused")
+                    or reply.status == "spec_refused" and action not in ("add", "verify")
+                    or reply.status == "absent" and action == "add"
+                    or not isinstance(reply.message, str)):
+                raise ValueError("invalid queue result")
+            if reply.status == "ok" or action == "remove" and reply.status == "absent":
+                request = requests[key]
+                expected = request["idle"][0] if request.get("idle") is not None else request.get("added", reply.added)
+                if type(reply.added) not in (int, float) or not 0 < reply.added < float("inf") or reply.added != expected:
+                    raise ValueError("unconfirmed executor task")
+            replies[key] = reply
+        return replies
+    except (RuntimeError, OSError, LookupError, ValueError, TypeError, subprocess.SubprocessError) as e:
+        return dict.fromkeys(requests, Edit("unknown", err_tail(str(e))))
+
+
+def edit(name, action, key, **args):
+    return _edits(name, action, {key: args})[key]
+
+
+def verify(name, specs):
+    return _edits(name, "verify", {spec["key"]: dict(spec=spec) for spec in specs})
 
 
 def run_lines(argv, input, timeout, say):

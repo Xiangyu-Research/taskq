@@ -151,7 +151,7 @@ for order in [mounts, mounts[::-1]]:
     assert "echo {data} {repo}" in spec.shell_lines(spec.sendable(step), str(data))
     ex = mounted.export(step, str(data))
     mounted.check_copy(ex, step["params"]["mounted"]["mounts"])
-    for field in ("files", "dirs", "links"):
+    for field in ("files", "dirs", "rw_links"):
         with raises(ValueError, "incomplete writable mount"):
             mounted.check_copy(dict(ex, **{field: []}), step["params"]["mounted"]["mounts"])
     item = step["out"] + "/first/item"

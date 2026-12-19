@@ -254,14 +254,24 @@ with patch.object(taskq, "_DB", retry_store), patch.object(taskq, "here", return
     stamp = time.time()
     for k in ("release/first", "release/busy"):
         retry_store.claim_put(k, dict(worker="site-res", assigned="site-res", token="fixture", since=stamp, beat=stamp))
-    running = [dict(key="release/busy", step="relay_fetch", state="running")]
-    with patch.object(jobs, "jobs", return_value=running):
-        rc, out, err = fixture.capture(taskq.main, ["release", "--worker", "site-res", "--token", "fixture",
-                                                 "release/first", "release/busy"])
-    ok("bulk Hub release with a busy fetch leaves every lease intact",
-       rc != 0 and "fetch still running" in err
-       and retry_store.claim("release/first") and retry_store.claim("release/busy")
-       and not retry_store.get("released", "release/first"))
+    def blocked(message):
+        rc, _, err = fixture.capture(taskq.main, ["release", "--worker", "site-res", "--token", "fixture",
+                                                  "release/first", "release/busy"])
+        return (rc != 0 and message in err and retry_store.claim("release/first")
+                and retry_store.claim("release/busy") and not retry_store.get("released", "release/first"))
+
+    jobs_dir = os.path.join(T, "fetch-jobs")
+    os.mkdir(jobs_dir)
+    with patch.object(taskq.cfg, "state", return_value=jobs_dir):
+        jobs.write_json(jobs.path(jobs_dir, 1, "meta"), dict(id=1, name="relay_fetch:release/busy", started=stamp))
+        ok("bulk Hub release with a busy fetch leaves every lease intact", blocked("fetch still running"))
+        with patch.object(jobs, "ids", side_effect=PermissionError("fixture directory unreadable")):
+            ok("an unreadable job directory retains all claims", blocked("cannot confirm fetch"))
+        jobs.write_json(jobs.path(jobs_dir, 1, "pid"), [])
+        ok("an unreadable fetch PID retains all claims", blocked("cannot confirm fetch"))
+        jobs.write_json(jobs.path(jobs_dir, 1, "pid"), dict(main=[61023, 123], wrapper=[61024, 123]))
+        with patch.object(jobs.C, "proc_stat", side_effect=PermissionError("fixture process unreadable")):
+            ok("an unreadable process retains all claims", blocked("cannot confirm fetch"))
 holder = sqlite3.connect(retry_store.p, isolation_level=None)
 holder.execute("BEGIN IMMEDIATE")
 budget_start = time.monotonic()

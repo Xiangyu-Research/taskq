@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Where the core sits and paths in commands: commands sent to executors and the store (taskq.py there, site_ops.py ops, the
+"""Where the core sits and paths in commands: commands sent to executors and the store (site_ops.py ops, the
 sbatch and worker_start.sh for Slurm jobs, the resident worker's job) use only the bundle's fixed location proto.BUNDLE_CORE and
 no ..; the hub's jobs (relay.py stage / fetch) use the core's absolute path with the same filenames.
 Run once per install layout:
@@ -32,25 +32,17 @@ def child():
     remote = {}
 
     got = []
-    keep = RM.rsh
-    RM.rsh = lambda name, cmd, **kw: got.append(cmd) or (0, "", "")
-    try:
-        RM.rtq("site-res", "status --json")
-    finally:
-        RM.rsh = keep
-    remote["rtq"] = got[0]
-    assert f"{BC}/queue/taskq.py" in got[0], got
-
-    got = []
     keep = RM.site_argv, RM.C.run
     RM.site_argv = lambda name, cmd, timeout=300: got.append(cmd) or ["true"]
     RM.C.run = lambda *a, **kw: (0, proto.JSON_MARK + "1", "")
     try:
         assert RM.op("site-slurm", "states") == 1
         RM.store_op("done", dict(items={}))
+        assert RM.edit("site-res", "stop", "k", added=1).status == "unknown"
     finally:
         RM.site_argv, RM.C.run = keep
-    remote["site_ops"], remote["store site_ops"] = got
+    remote["site_ops"], remote["store site_ops"], remote["queue edit"] = got
+    assert got[-1].endswith("site_ops.py queue")
     assert all(f"{BC}/queue/site_ops.py" in c and f"/{proto.ROOT['current']} &&" in c for c in got), got
 
     got = []
@@ -74,7 +66,7 @@ def child():
     rp = cfg.local("queue", "relay.py")
     assert len(hubq) == 2 and f"python3 -u {rp} stage site-res" in hubq[0] and f"python3 -u {rp} fetch site-res" in hubq[1], hubq
     assert os.path.isabs(rp) and os.path.isfile(rp) and ".." not in rp, rp
-    print(f"PASS:{cfg.CORE_REL}: commands sent to executors and the store (taskq.py, site_ops.py, job submission, resident worker) use only {BC}/... and no ..; "
+    print(f"PASS:{cfg.CORE_REL}: commands sent to executors and the store (site_ops.py, job submission, resident worker) use only {BC}/... and no ..; "
           "hub jobs use the core's absolute path")
 
 
@@ -111,7 +103,7 @@ def child_conf(site):
     keep = B.own_project, B.project_file
     B.own_project, B.project_file = (lambda: True), (lambda c: 'plugins = ["p"]\nname = "N"\n\n[auto]\nadvance = false\n')
     try:
-        own = cfg._project().loads(B.project_text(None))
+        own = cfg._project().loads(B.project_text(None, list(B.plugin_paths())))
     finally:
         B.own_project, B.project_file = keep
     assert own == {"config": "config", "plugins": [os.path.relpath(fixture.PLUGINS, cfg.REPO)], "name": "N", "auto": {"advance": False}}, own
@@ -134,7 +126,8 @@ def child_account():
         print("PASS:a project without Git supplies only site configuration and readers")
         return
     if not cfg.settings_file():
-        assert set(B.contents(None)) == B.RUNTIME_B | {B.VERSION, B.PROJECT_FILE, "config/machines.py"}
+        runtime = {f for f in B.RUNTIME_B if not f.startswith(f"{B.BC}/queue/consumers/")}
+        assert set(B.contents(None)) == runtime | {f"{B.BC}/queue/worker.pyz", B.VERSION, B.PROJECT_FILE, "config/machines.py"}
         print("PASS:without a project or workflow, just the runtime, machine table and bundle metadata")
         return
     files = B.contents(None)
@@ -281,6 +274,8 @@ def test_git_plugin_cache(home):
     commit = call("rev-parse", "HEAD")
     (cfgdir / "specs/base.yml").unlink()
     (dirs[0] / "readers/progress.py").write_text("raise RuntimeError")
+    (dirs[1] / "readers/progress.py").unlink()
+    (dirs[1] / "readers/local.py").write_text("raise RuntimeError")
     order = list(dirs)
     state = {}
 

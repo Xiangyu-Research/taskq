@@ -33,8 +33,10 @@ class Transfer(NamedTuple):
         parser.add_argument("name")
         parser.add_argument("key")
         if self.verb == "stage":
-            parser.add_argument("--nice", type=int)
-            parser.add_argument("--no-add", action="store_true")
+            mode = parser.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--nice", type=int)
+            mode.add_argument("--verify-only", action="store_true")
+            mode.add_argument("--repair", nargs=2, type=float, metavar=("ADDED", "INPUT_SINCE"))
             parser.add_argument("--env-pins", type=json.loads)
         parser.add_argument("--token")
         if self.verb == "fetch":
@@ -43,9 +45,14 @@ class Transfer(NamedTuple):
 
     def command(self, site, key, action):
         arg = shlex.quote(key)
-        suffix = " --no-add" if self.op == "restage" else f" --nice {int(action['nice'])}" if self.op == "stage" else ""
-        if self.op == "stage" and action.get("env_pins"):
-            suffix += " --env-pins " + shlex.quote(json.dumps(action["env_pins"], separators=(",", ":")))
+        suffix = ""
+        if self.op == "restage":
+            added, since = action["idle"]
+            suffix = f" --repair {float(added)} {float(since)}"
+        elif self.op == "stage":
+            suffix = " --verify-only" if action.get("verify") else f" --nice {int(action['nice'])}"
+            if action.get("env_pins"):
+                suffix += " --env-pins " + shlex.quote(json.dumps(action["env_pins"], separators=(",", ":")))
         return f"{self.verb} {site} {arg}{suffix}"
 
 
@@ -65,6 +72,31 @@ def failed(job):
     return job is not None and job["state"] in ("failed", "stopped")
 
 
+def _transfers(rows):
+    """Lost processes neither consume retry budget nor supersede earlier evidence."""
+    for job in rows:
+        step, key = job.get("step"), job.get("key")
+        if step in proto.TASK_TRANSFER_STEPS and key and job["state"] != "lost":
+            yield (step, key, job.get("to"), job.get("claim_token"), job.get("placement")), job
+
+
+def retry_records(rows):
+    """Keep failures for each current transfer, including while its next attempt runs."""
+    latest, count, keep = {}, {}, set()
+    for generation, job in _transfers(reversed(rows)):
+        step, key, site, token, placement = generation
+        # Normal publication, partial sync and orphan recovery have separate histories.
+        channel = step, key, site, placement is not None, token is not None
+        current, state = latest.setdefault(channel, (generation, job["state"]))
+        if current != generation or state == "done" or not failed(job):
+            continue
+        n = count.get(channel, 0)
+        if n <= len(proto.XFER_WAITS):
+            keep.add(job["id"])
+            count[channel] = n + 1
+    return keep
+
+
 class History:
     """Index Hub jobs (oldest first) by transfer identity, for one site or the current assignments."""
 
@@ -72,23 +104,19 @@ class History:
         self.io: dict[tuple, list[Row]] = {}
         self.staging = set()
         self.code = code
-        for job in rows:
-            step, key = job.get("step"), job.get("key")
-            if step not in proto.TASK_TRANSFER_STEPS or not key or job.get("state") == "lost":
-                continue
+        for (step, key, target, token, placement), job in _transfers(rows):
             task = queue.get(key) or {}
             owner = site or task.get("assigned")
-            if not owner or job.get("to") != owner:
+            if not owner or target != owner:
                 continue
             if step == STAGE.step and job["state"] == "running":
                 self.staging.add(key)
-            if job.get("claim_token") == task.get("claim_token"):
-                self.io.setdefault((step, key, job.get("placement")), []).append(job)
+            if token == task.get("claim_token"):
+                self.io.setdefault((step, key, placement), []).append(job)
 
     def recent(self, op: Transfer, key, since, placement=None):
-        # A normal fetch and its claim are both timestamped on the Hub. Only
-        # executor observations (such as missing inputs) need clock skew tolerance.
-        start = since if op == FETCH else since - 60
+        # Only the executor's missing-input timestamp can differ from the Hub clock.
+        start = since - 60 if op == RESTAGE else since
         return (j for j in reversed(self.io.get((op.step, key, placement), ())) if j["started"] >= start)
 
     def last(self, op: Transfer, key, since, placement=None) -> Row | None:
@@ -101,8 +129,10 @@ class History:
         if not failed(latest):
             return (Phase.DONE if latest["state"] == "done" else Phase.WAIT), latest
         waits = proto.XFER_WAITS
-        count = sum(failed(j) for j in self.recent(op, key, max(since, self.code), placement))
+        count = sum(failed(j) and j["started"] >= self.code for j in self.recent(op, key, since, placement))
         if latest["state"] == "stopped" or count > len(waits):
             return Phase.STUCK, latest
-        due = latest["ended"] + waits[max(count, 1) - 1]
+        if not count:
+            return Phase.START, latest
+        due = latest["ended"] + waits[count - 1]
         return (Phase.START if now >= due else Phase.WAIT), latest

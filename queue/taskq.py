@@ -931,10 +931,39 @@ def _finish_lease(key, worker, why):
     ST().claim_drop(key)
 
 
+def release_assignment(site, key, token):
+    """Release only this Hub assignment. A stale or missing token cannot authorize a swap."""
+    try:
+        with Lock():
+            lease = claim_info(key)
+            if not token or not lease or lease.get("assigned") != site or lease.get("token") != token:
+                return "the original assignment is no longer current"
+            if why := ST().check_keys([key]) or assignment_release_block(key):
+                return why
+            with _commit(key, lease):
+                ST().drop("failtail", key)
+                _finish_lease(key, site, "back")
+    except SystemExit as e:
+        return str(e)
+    return None
+
+
 def _uncertain_lease(key, lease):
     if lease is None:
         return not ST().no_claim(key)
     return not (lease.get("worker") or lease.get("assigned"))
+
+
+def assignment_release_block(key):
+    """Under the Hub queue lock, keep ownership until publication has ceased."""
+    import jobs
+    try:
+        jobs.require_idle(cfg.state(proto.JOBS), f"relay_fetch:{key}")
+    except jobs.Busy:
+        return f"{key}: fetch still running, retry release after it finishes"
+    except RuntimeError as e:
+        return f"{key}: cannot confirm fetch has ended, retry release ({e})"
+    return None
 
 
 def _release(a, key, lease):
@@ -945,11 +974,8 @@ def _release(a, key, lease):
         if lease is None and (a.failed or a.skip):
             print(f"{key}: this round's claim is gone (expired and claimed elsewhere, or already released); not recording failure / skip")
         return
-    if owned and lease.get("assigned"):
-        import jobs
-        if any(j.get("key") == key and j.get("step") == "relay_fetch" and j["state"] in ("starting", "running")
-               for j in jobs.jobs(cfg.state(proto.JOBS))):
-            return _err(f"{key}: fetch still running, retry release after it finishes", REFUSED)
+    if owned and lease.get("assigned") and (why := assignment_release_block(key)):
+        return _err(why, REFUSED)
     tail = _record_tail(key, lease, a) if owned and a.failed else None
     with _commit(key, lease):
         if a.skip:
@@ -1189,7 +1215,7 @@ def _valid_nice(n):
 NICE_RANGE = "nice must be a signed 64-bit integer"
 
 
-def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=False):
+def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=False, receipts=None):
     """Queue frozen steps. A duplicate delivery confirms the exact original definition.
     For advancement, a None error marks a stale selection skipped without raising an alert.
     """
@@ -1224,6 +1250,8 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
     if not pending:
         return (X["spec_refused"] if errors else 0), messages, errors
     with nullcontext() if dry_run else Lock():
+        if receipts is not None and not have_queue():
+            raise DiskError("executor queue unavailable")
         tasks = read_tasks() if not dry_run or have_queue() else []
         have = {t["key"]: t for t in tasks}
         if receive:
@@ -1234,9 +1262,13 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
                 row = pending.pop(key)
                 if key in have and frozen.identical(have[key].get("spec"), row["spec"]):
                     messages.append(f"exists, skipped: {key}")
+                    if receipts is not None:
+                        receipts[key] = dict(status="ok", added=have[key]["added"])
                 else:
                     why = "not in queue" if key not in have else "different frozen definition"
                     refused[key] = f"{proto.VERIFY_REFUSED}{key}: {why}"
+                    if receipts is not None:
+                        receipts[key] = dict(status="absent" if key not in have else "refused", message=why)
             if verify_only or refused or not pending:
                 rc = X["spec_refused"] if errors else REFUSED if refused else 0
                 return rc, messages, {**refused, **errors}
@@ -1288,12 +1320,82 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
                                 data={"by": actor}) for row in inserted])
             else:
                 write_tasks(tasks)
+            if receipts is not None:
+                receipts.update({t["key"]: dict(status="ok", added=t["added"]) for t in inserted})
     return (X["spec_refused"] if errors else 0), messages, errors
 
 
 def _err(msg, rc):
     print(msg, file=sys.stderr)
     return rc
+
+
+def executor_edits(action, requests):
+    """Apply one conditional edit, or verify a batch against one executor queue read."""
+    if (_DB or not cfg.on_executor() or not requests or action != "verify" and len(requests) != 1
+            or any(S.bad_key(k) for k in requests)):
+        raise ValueError("invalid executor queue request")
+    if action in ("add", "verify"):
+        if any(r["spec"]["key"] != k for k, r in requests.items()):
+            raise ValueError("inconsistent task identity")
+        rows = {}
+        new = [dict(nice=r["nice"] if action == "add" else 0, spec=r["spec"]) for r in requests.values()]
+        try:
+            _, _, errors = add_tasks(new, receive=True, verify_only=action == "verify", receipts=rows)
+        except S.SpecError as e:  # add validates a single step
+            return {next(iter(requests)): dict(status="spec_refused", message=str(e))}
+        for k, error in errors.items():
+            rows.setdefault(k, dict(status="spec_refused", message=error))
+        return rows
+    (key, args), = requests.items()
+    return {key: _executor_edit(action, key, **args)}
+
+
+def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=None, stopped=None, input_since=None):
+    if idle is not None:
+        if action != "remove" or len(idle) != 2 or idle[1] not in proto.UNCLAIMED:
+            raise ValueError("invalid idle check")
+        added = idle[0]
+    if type(added) not in (float, int) or not 0 < added < math.inf:
+        raise ValueError("invalid executor submission")
+    if action == "remove":
+        rc = remove_keys([key], idle=idle, added=added)
+        return dict(status={0: "ok", GONE: "absent", REFUSED: "refused"}[rc], added=added,
+                    message="task not removed" if rc == REFUSED else "")
+    with Lock():
+        if not have_queue():
+            raise DiskError("executor queue unavailable")
+        tasks = read_tasks()
+        task = next((t for t in tasks if t["key"] == key), None)
+        if task is None:
+            return dict(status="absent", message="task no longer in queue")
+        if task.get("added") != added:
+            return dict(status="refused", message="executor submission changed")
+        if collisions := qstore.collisions([key], (t["key"] for t in tasks)):
+            return dict(status="refused", message=collisions[key])
+        if action == "set-nice":
+            if not _valid_nice(nice):
+                raise ValueError(NICE_RANGE)
+            task["nice"] = nice
+            write_tasks(tasks)
+        elif action == "stop":
+            if stopped_info(key, strict=True) is None:
+                with queue_publish_fence():
+                    write_stop(key, "stopped-from-hub-queue")
+        else:
+            kind = _MARK_EDITS[action][0]
+            if action == "input-ok":
+                mark = input_info(key, strict=True)
+                matches = mark and mark[0] == input_since and ST().no_claim(key)
+            elif action == "forget":
+                matches = failure and frozen.identical(failure, fail_tail(key, strict=True))
+            else:
+                matches = stopped and stopped == stopped_info(key, strict=True)
+            if action != "resume" and stopped_info(key, strict=True) is not None:
+                matches = False
+            if not matches or not clear_mark(kind, key):
+                return dict(status="refused", message="executor control changed")
+    return dict(status="ok", added=added)
 
 
 def receive(a):
@@ -1378,14 +1480,16 @@ def _idle_lease(key):
     return claim_info(key), released
 
 
-def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None):
+def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None, added=None):
     """Check files outside the lock and revalidate the whole selection and ownership before deleting."""
     by = ({k: selected[k] for k in requested} if selected is not None
           else {t["key"]: t for t in read_tasks(keys=requested)})
+    if idle is not None or added is not None:
+        key, = requested
+        if key in by and by[key].get("added") != (idle[0] if idle is not None else added):
+            return _err(f"not removed: {key} changed since planning", REFUSED)
     if idle is not None and by:
         key, = by
-        if by[key].get("added") != idle[0]:
-            return _err(f"not removed: {key} changed since planning", REFUSED)
         lease = _idle_lease(key)
     try:
         F = facts([dict(t) for t in by.values()])
@@ -1397,6 +1501,8 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
         if run and (run["final"] or run["resumable"] or S.progress_of(run)["epochs"]):
             return _err(f"not removed: {key} has progress", REFUSED)
     with Lock():
+        if added is not None and not have_queue():
+            raise DiskError("executor queue unavailable")
         tasks = read_tasks(keys=requested if _DB else None)
         current = {t["key"]: t for t in tasks}
         if any(current.get(k) != by.get(k) for k in requested):

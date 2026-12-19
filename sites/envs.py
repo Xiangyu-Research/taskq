@@ -480,7 +480,7 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     """Build env on that machine → (exit code, the last lines of output). dry: return the command and script only. v:
     variant (default from the table entry). Check the space first (not enough → no build, write .failed,
     exit 1); for an executor the hub first pushes the lock's files from its wheelhouse into the executor's package dir
-    (site_ops push into pkgs); any not put there → EnvError, no build. A machine not reachable now
+    (site_ops send into pkgs); any not put there → EnvError, no build. A machine not reachable now
     (relay_remote.unreachable) → EnvError (no fresh connection). run(machine, command, timeout, input=) → (rc, out, err)
     runs the build there (default common.run_on); run_op replaces relay_remote.op (tests)."""
     import relay_remote as RM
@@ -516,7 +516,7 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
             mark(name, env, h, "clear", run_op=run_op, owner=owner)
             raise
         try:
-            bad = (run_op or RM.op)(M.hub(), "push", dict(to=name, files=[[pkg_rel(k), p] for k, p in sorted(files.items())], into="pkgs"),
+            bad = (run_op or RM.op)(M.hub(), "send", dict(to=name, files=[[pkg_rel(k), p] for k, p in sorted(files.items())], into="pkgs"),
                                     timeout=proto.MOVE_TIMEOUT, say=say)
         except (RuntimeError, OSError) as e:
             raise EnvError(f"packages were not confirmed on {name}; the build reservation stays in place: {e}") from None

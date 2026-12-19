@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import time
+from unittest import TestCase
 from unittest.mock import patch
 
 from testdata import fixture
@@ -65,38 +66,40 @@ assert remove((idle[0], "stale")) == 0
 fixture.passed("release during the disk read, bad controls and new claims block withdrawal, confirmed stale leases can yield")
 
 
-def remote(name, command):
-    assert name == site and "--if-idle" in command
-    rc, stdout, stderr = taskq.run(command)
-    return rc, (stdout + stderr).strip()
+def remote(name, action, k, **args):
+    assert name == site and action == "remove" and key == k
+    assert tuple(args["idle"]) == idle
+    return RT.RM.Edit(**taskq.executor_edits(action, {key: args})[key])
 
 
 idle = plan()
 expected = ("assignment", 123)
-placement = dict(claim_token=expected[0], staged=expected[1], private=key)
+placement = dict(claim_token=expected[0], staged=expected[1], private="mounted/" + "1" * 64)
 RT.ST.update_state(lambda st: st.update(keys={site: {key: placement}}), "keys")
-with patch.object(RT.RM, "op") as paths:
-    for reply in ((2, "unknown option"), (taskq.GONE, "unsupported"), None):
-        with patch.object(RT.RM, "rtq", return_value=reply):
+with patch.object(RT.RM, "op", return_value=True) as paths:
+    for status in ("refused", "absent"):
+        with patch.object(RT.RM, "edit", return_value=RT.RM.Edit(status)):
             assert RT.drop_remote(site, key, expected=expected, idle=idle)
         paths.assert_not_called()
+    with patch.object(RT.RM, "edit", return_value=RT.RM.Edit("unknown")), TestCase().assertRaises(RT.Unconfirmed):
+        RT.drop_remote(site, key, expected=expected, idle=idle)
     # Lost request: a new result must survive a retry even if the caller saw an empty queue.
     fixture.write(out / "DONE")
-    with patch.object(RT.RM, "rtq", remote):
+    with patch.object(RT.RM, "edit", remote):
         assert RT.drop_remote(site, key, gone=True, expected=expected)
     assert taskq.find_task(key)
     paths.assert_not_called()
     (out / "DONE").unlink()
 
-    def lost_reply(name, command):
-        assert remote(name, command)[0] == 0
-        return None
+    def lost_reply(*args, **kw):
+        assert remote(*args, **kw).status == "ok"
+        return RT.RM.Edit("unknown")
 
-    with patch.object(RT.RM, "rtq", lost_reply):
-        assert RT.drop_remote(site, key, expected=expected, idle=idle)
+    with patch.object(RT.RM, "edit", lost_reply), TestCase().assertRaises(RT.Unconfirmed):
+        RT.drop_remote(site, key, expected=expected, idle=idle)
     paths.assert_not_called()
-    with patch.object(RT.RM, "rtq", remote):
+    with patch.object(RT.RM, "edit", remote):
         assert RT.drop_remote(site, key, gone=True, expected=expected) is None
     paths.assert_called_once()
     assert taskq.find_task(key) is None
-fixture.passed("old executors fail closed and lost requests or replies retain the executor's idle check on retry")
+fixture.passed("only a guarded retry accepts absence and lost requests retain the executor idle check")

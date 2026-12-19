@@ -1,0 +1,164 @@
+"""Isolated Store publication tests with real completion markers and mount contents."""
+import errno
+import json
+import os
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from testdata import fixture
+
+fixture.use()
+import mounted as M  # noqa: E402
+import proto as P  # noqa: E402
+import site_ops as O  # noqa: E402
+
+raises = TestCase().assertRaisesRegex
+base = Path(fixture.tmpdir())
+root, local, data, remote = [base / name for name in ("ws", "outputs", "store", "executor")]
+os.environ["TASKQ_ROOT"] = str(remote)
+key, out, marker = "job", "mounted/job", P.WS_DONE + "/1"
+files = remote / "data" / out / "out"
+log = P.task_log(key, "100")
+spec = dict(ws=str(root), out=out, done=[marker], key=key,
+            params=dict(step=1, mounted=dict(virtual=False, mounts=[dict(mode="rw", source=str(local), target="out")])))
+
+
+def request(partial=None):
+    listing = O.op_list(dict(out=out, marker=marker, key=key, rw_targets=["out"]))
+    return dict(listing, frm="source", token="t", partial=partial)
+
+
+def pull(frm, src, inbox, items):
+    for rel, *_ in items:
+        p = Path(inbox) / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(Path(src) / rel, p)
+    return []
+
+
+def publish(req, transfer=pull):
+    with patch.object(O, "reach", return_value=str(remote)):
+        return M.publish(req, str(data), spec, SimpleNamespace(pull=transfer), O)
+
+
+def replay(req, proof):
+    with patch.object(O, "fetch", side_effect=AssertionError), patch.object(M.C, "atomic_write", side_effect=AssertionError):
+        assert publish(req) == dict(files=0, links=0, deleted=[], receipt=proof)
+
+
+fixture.write(local / "old", "delete")
+fixture.write(files / "first", "one")
+fixture.write(remote / "data" / log, "log")
+(files / "link").symlink_to("first")
+(files / "dir").mkdir()
+sent = dict(ws=str(root), token="t", to="source", step=1, writable={"out": M.tree(local, hashes=False)})
+M.remember(sent)
+check = dict(sent, verify=True, writable={"out": M.tree(local)})
+assert M.remember(check)
+assert not M.remember(dict(check, writable={}))
+check["writable"]["out"][0]["old"][0] += 1
+assert not M.remember(check)
+fixture.passed("baseline verification uses all evidence recorded at admission without inventing a digest")
+req = request("failed-1")
+first = publish(req)
+assert first["deleted"] == [str(local / "old")] and (local / "link").read_text() == "one"
+replay(req, first["receipt"])
+second = publish(dict(req, partial="failed-2"))
+assert first["receipt"] != second["receipt"] and not (root / marker).exists()
+fixture.passed("a retried partial publish neither transfers nor rewrites, each failure has its own proof")
+
+fixture.write(files / "second", "two")
+req = request("stopped-3")
+replace = os.replace
+
+
+def cross_device(src, dst):
+    if str(dst) == str(local / "second") and str(src).startswith(str(root)):
+        raise OSError(errno.EXDEV, "another volume")
+    return replace(src, dst)
+
+
+copy = shutil.copy2
+
+
+def crash(src, dst):
+    if str(dst).startswith(str(local)):
+        fixture.write(dst, "half")
+        raise RuntimeError("killed")
+    return copy(src, dst)
+
+
+with patch.object(M.os, "replace", cross_device), patch.object(M.shutil, "copy2", crash), raises(RuntimeError, "killed"):
+    publish(req)
+part, = local.glob(".taskq-*.tmp")
+assert part.read_text() == "half"
+held = local / "saved"
+part.rename(held)
+fixture.write(part, "user")
+with raises(ValueError, "temporary file replaced"):
+    publish(req)
+assert part.read_text() == "user"
+held.replace(part)
+extra = local / "second.1234.tmp"
+fixture.write(extra, "user")
+with raises(ValueError, "changed outside"):
+    publish(req)
+assert extra.read_text() == "user" and not part.exists()
+extra.unlink()
+with patch.object(M.os, "replace", cross_device):
+    publish(req)
+assert (local / "second").read_text() == "two"
+fixture.passed("interrupted cross-volume publication recovers only its exact temporary inode")
+
+fixture.write(remote / "data" / out / marker)
+req = request()
+write = M.C.atomic_write
+original = (root / P.WS_SENT).read_text()
+
+
+def reassign(*args):
+    pull(*args)
+    M.remember(dict(ws=str(root), token="new", to="source", step=1, writable={"out": M.tree(local)}))
+
+
+with raises(ValueError, "generation changed"):
+    publish(req, reassign)
+assert not (root / marker).exists()
+(root / P.WS_SENT).write_text(original)
+fixture.passed("an assignment change while pulling prevents publication")
+
+
+def interrupt(path, payload, **kw):
+    if path == str(root / P.WS_SENT) and "publishing" not in json.loads(payload):
+        raise RuntimeError("lost reply")
+    return write(path, payload, **kw)
+
+
+with patch.object(M.C, "atomic_write", interrupt), raises(RuntimeError, "lost reply"):
+    publish(req)
+assert (root / marker).is_file()
+with patch.object(O, "fetch", side_effect=AssertionError):
+    final = publish(req)
+replay(req, final["receipt"])
+fixture.passed("marker before receipt recovers through verification and completed results are replayed read-only")
+req = dict(req, placement="orphan")
+with patch.object(O, "fetch", side_effect=AssertionError):
+    orphan = publish(req)
+assert orphan["receipt"] != final["receipt"]
+replay(req, orphan["receipt"])
+with raises(ValueError, "already published"):
+    publish(dict(req, placement="changed-generation"))
+(local / "dir").rmdir()
+with raises(ValueError, "published files"):
+    publish(req)
+(local / "dir").mkdir()
+fixture.write(data / log, "bad")
+with raises(ValueError, "published log"):
+    publish(req)
+(root / marker).unlink()
+with raises(ValueError, "published completion marker"):
+    publish(req)
+fixture.passed("a stale receipt, missing directory, modified log or deleted marker never authorizes cleanup")

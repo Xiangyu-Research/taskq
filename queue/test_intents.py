@@ -211,6 +211,34 @@ def pending_rm(k):
     return it_of(k, "rm")
 
 
+for first, second in (("rm", "rm"), ("rm", "move"), ("move", "rm"), ("move", "move")):
+    k = f"safe/{first}-resume-{second}"
+    sample.enqueue(k)
+    assert not tq("take", "--worker", "site-res", k)[0]
+    assert not cli(first, k, *(["--to", "site-slurm"] if first == "move" else []))
+    old = I.rows(key=k)[0]
+    assert not tq("resume", k)[0]
+    assert not cli(second, k, *(["--to", "site-slurm2"] if second == "move" else []))
+    past, now = I.rows(key=k, everything=True)
+    ok(f"{first}, resume, {second}: only the last command owns the stop",
+       past["id"] == old["id"] and past["state"] == "dropped" and now["kind"] == second and I._owns_stop(now))
+    assert not tq("release", "--worker", "site-res", k)[0]
+    I.run()
+    if second == "rm":
+        assert k not in keys() and it_of(k, "rm")["state"] == "done"
+    else:
+        assert not taskq.stopped_info(k) and I.only()[k]["to"] == "site-slurm2"
+        assert not cli("intents", "--drop", str(now["id"]))
+
+k = "safe/restop-remove"
+sample.enqueue(k)
+pending_rm(k)
+assert not tq("stop", "--why", "manual", k)[0]
+assert not cli("rm", k)
+assert not cli("intents", "--drop", str(it_of(k, "rm")["id"]))
+ok("dropping a renewed removal restores the intervening manual stop", taskq.stopped_info(k).endswith("manual"))
+
+
 for mode in ("resume", "restop", "replace", "drop", "expiry", "concurrent-drop"):
     k = "safe/" + mode
     sample.enqueue(k)

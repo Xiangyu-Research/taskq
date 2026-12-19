@@ -19,8 +19,8 @@ each part runs, where files live, and how to add things.
         ┌──────────────────────┼─────────────────────────┐
    store (role store)      executor (resident)           executor (Slurm)
    data dir = home of results  root R: code/ queue/      root R: same
-   site_ops: probe, export,    data/ pkgs/ state/        sites/slurm.py submits worker jobs
-   pull, collect, backup       worker (consume.py)       a worker (consume.py) runs in the job
+   site_ops: inventory, send,    data/ pkgs/ state/        sites/slurm.py submits worker jobs
+   publish, collect, backup    worker (consume.py)       a worker (consume.py) runs in the job
         │                      resident, run as a job          │
         └── data moves directly between the store and executors (sync/tunnel.py, or a local copy on the same machine), never through the hub's disk ──┘
    backup machine (role backup): scheduled copies of backup_paths from the store (queue/backup.py)
@@ -284,7 +284,7 @@ table). This file and `../README.md` refer to them by name.
 | `SUMMARY_WINDOW` | 24 h | taskq status (monitor/summary.py): "due in the next" / "last" window |
 | `SUMMARY_RUNS` | 30 d | finish estimate (taskq status, the overview): a step's typical run time is the median of its runs that ended done within this |
 | `SUMMARY_PACE` | 7 d | finish estimate: the pace is the running task-hours per day within this |
-| `META_TIMEOUT` | 10 min | a staging's file lists, checks and small writes (export, have, place; no bulk data) may take this long plus META_PER_FILE per input file, at most META_MAX; then they fail and the staging is retried (only the push of the data itself may take days; its tunnel, sync/tunnel.py, stops after an hour without progress) |
+| `META_TIMEOUT` | 10 min | a staging's file lists, checks and small writes (prepare_copy, no bulk data) may take this long plus META_PER_FILE per input file, at most META_MAX; then they fail and the staging is retried (only the push of the data itself may take days; its tunnel, sync/tunnel.py, stops after an hour without progress) |
 | `META_MAX` | 2 h | the most META_TIMEOUT grows to |
 | `STAGE_HOLD` | 1 h | a staging (or cleanup) holding an executor's staging lock this long is reported (site:<machine>:stagelock) until it lets go |
 | `STAGE_POLL` | 30 s | a staging waiting for that lock asks this often whether the hub queue still wants its task (stopped or removed: it gives up) |
@@ -310,7 +310,10 @@ definitions after a task leaves the queue. Skip records are lines in one mark pe
 task in their original order. The Hub uses task keys directly. Only file queues and logs encode keys as filenames.
 A submission is identified by its key and `added` timestamp. Priority can change independently. To change
 a queued definition, remove the old task and submit again. `taskq site resend` verifies the staged inventory
-and the executor's frozen definition before recording a missing acknowledgement. It cannot insert or replace a task.
+and the executor's frozen definition before recording a missing acknowledgement. The relay does the same automatically
+when admission lost its reply, even if the worker has started or finished. Verification cannot insert or replace a task.
+The executor returns a structured receipt per key. A later edit checks the original executor submission time under
+the queue lock. An unknown outcome keeps the assignment until a fresh observation resolves it.
 
 A Hub assignment names its executor in `assigned` and keeps its claim token until release.
 Local workers keep their distinct `worker`, `host` and heartbeat fields. A worker that still holds
@@ -530,7 +533,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    - stopped in the hub queue before it reached that queue: the staging does not send it (it asks the hub queue before the transfer,
      every `STAGE_POLL` while it waits for the executor's staging lock, and again before placing and adding), and the claim is
      released only once its staging has ended;
-   - its spec refused by that queue at staging (`add` exits `EXIT["spec_refused"]`: its bundle cannot read it) -> the staged inputs are
+   - its spec refused by that queue at staging (an explicit `spec_refused` reply to `queue`) -> the staged inputs are
      dropped and the claim is released without counting a failure; that executor does not take it again until it switches bundles
      (relay state `refused`, also listed as `held` per machine in `taskq status`); bad there (its bundle cannot read the queued spec)
      -> released without counting a failure and dropped there, to be sent again with a fresh spec;
@@ -538,10 +541,10 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      finished -> `fetch` first, and `drop` only once the store has the results; otherwise stopped or dropped there;
    - a failed `stage` / `fetch` / `restage` (mostly not the task's fault: tunnel down, busy disk timing out) is queued again by a pass
      after each wait in `XFER_WAITS` (from the failed run's end), and reported once those are used up, counting failures
-     within one claim since the bundle last changed (a new bundle gets fresh tries); stopped by hand is not retried; an old failed one queued again later is not reported by a pass. Input work
-     for one executor (`have` -> `push` -> `place`, and cleanup's `gc`) runs one at a time (a lock per executor on the hub), so
-     stagings sharing files do not send the same file twice and cleanup never removes a file a staging has just found there. A
-     staging's file lists and checks (`export`, `have`, `place`) each get `META_TIMEOUT` plus `META_PER_FILE` per file, at most
+     for the same assignment and operation since that executor's last observed bundle change; stopped by hand is not retried; an old failed one queued again later is not reported by a pass. Input work
+     for one executor (`prepare_copy`, then `send` and a second `prepare_copy` only for missing files, and cleanup's `gc`) runs one at a time (a lock per executor on the hub), so
+     stagings sharing files do not send the same file twice and cleanup never removes a file a staging has just found there. The
+     Store inventory and result listing get `META_MAX`. Each copy check gets `META_TIMEOUT` plus `META_PER_FILE` per file, at most
      `META_MAX`; running out fails the stage, which is retried as above. Only the push of the data may take days (its tunnel stops
      after an hour without progress). The holder of that lock writes its task, pid and start into the lock file; held longer than
      `STAGE_HOLD`, it is the problem `site:<machine>:stagelock` naming the task (or the cleanup), until it lets go.
@@ -692,6 +695,9 @@ operations is at the top of site_ops.py.
 - Fetch checks the assignment against the Store’s sent inventory. If the claim is gone, an exact placement receipt
   also fences publication. The Store verifies the incoming files in a temporary directory, checks for concurrent edits,
   mirrors rw changes and deletions, then writes the completion marker last. A partial sync never publishes success.
+  Replies bind the result listing to the assignment or orphan placement and, for partial results, the failed or stopped attempt.
+  If the reply is lost, a retry verifies the published contents before acknowledging them. A completion marker alone
+  cannot authorize removal of an executor's finished copy.
 
 - **backups** (`queue/backup.py`). On a backup machine set `backup_paths` to a list like
   `["store1:/data/results", "lab1:/data/results", "lab1:/scratch/results"]`, using names from the machine table.

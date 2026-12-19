@@ -177,9 +177,8 @@ def _lock_noowner(base):
 
 
 def test_gc_stage():
-    """Cleanup runs in the pass while a staging (a hub job) holds the executor's input lock between have and place: a file have
-    found there may still be listed cold (another task's drop put it there after the staging warmed it), so cleanup must not
-    remove anything until the staging has recorded its task; after that the record keeps the path, and only other cold paths go."""
+    """Cleanup cannot collect a root while staging is preparing or registering it."""
+    active, old = [TR.record(k)["shared"][0] for k in ("race", "old")]
     name, held, go = "site-res", os.path.join(TMP, "held"), os.path.join(TMP, "go")
     code = (f"import os,sys,time\nsys.path.insert(0,{HERE!r})\nimport relay_transfer as RT\n"
             f"with RT.target_lock({name!r}):\n    open({held!r},'w').close()\n"
@@ -193,19 +192,19 @@ def test_gc_stage():
                 break
             time.sleep(0.02)
         assert os.path.exists(held), "the staging process did not take the lock"
-        ST.update_state(lambda st: st.setdefault("cold", {}).update({name: {"ds/x": 1.0, "old/y": 2.0}}))
+        ST.update_state(lambda st: st.setdefault("cold", {}).update({name: {active: 1.0, old: 2.0, "unknown/root": 0}}))
         with TR.patched(relay.RM, op=lambda n, what, data=None, **kw: calls.append((n, what, data)) or dict(freed=0, removed=data["cold"], free=0)):
             with RT.target_lock(name, wait=False) as mine:
                 assert mine is False, "the lock is held by the staging process"
             assert relay.cleanup(name, dict(free=0)) == ([], False) and not calls, calls
-            ST.update_state(lambda st: (ST.warm(st, name, ["ds/x"]), st.setdefault("keys", {}).setdefault(name, {}).update(
-                {"k/race": dict(private="mounted/race", shared=["ds/x"])})))
+            ST.update_state(lambda st: (ST.warm(st, name, [active]), st.setdefault("keys", {}).setdefault(name, {}).update(
+                {"k/race": TR.record("race")})))
             open(go, "w").close()
             p.wait(timeout=30)
-            ST.update_state(lambda st: st["cold"][name].update({"ds/x": 0.5}))
+            ST.update_state(lambda st: st["cold"][name].update({active: 0.5}))
             msgs, freed = relay.cleanup(name, dict(free=0))
-            assert [c[2]["cold"] for c in calls] == [["old/y"]] and freed, (calls, msgs)
-            assert ST.cold_of(ST.load_state(), name) == {"ds/x": 0.5}, ST.load_state().get("cold")
+            assert [c[2]["cold"] for c in calls] == [[old]] and freed, (calls, msgs)
+            assert ST.cold_of(ST.load_state(), name) == {active: 0.5, "unknown/root": 0}, ST.load_state().get("cold")
     finally:
         if p.poll() is None:
             p.kill()

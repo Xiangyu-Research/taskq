@@ -14,8 +14,8 @@ a pass.
 At most one job of a name is running: start refuses another (Busy), so a worker is never started twice. The wrapper
 (jobs.py _run) runs the command with bash in a session of its own, waits for it and writes N.rc; stop signals the command's main
 process only (a worker stops its own trainings), stop_all (taskq jobs stop, for the hub's jobs) every process left in that session's
-process group, also after the main process ended. Ended jobs older than proto.JOB_KEEP are pruned at each start, except the newest of
-a name when it failed: it stays until that name runs again or it is removed.
+process group, also after the main process ended. Each start prunes ended jobs older than proto.JOB_KEEP, keeping the evidence
+for transfer retries and the newest failure of other jobs.
 
     jobs.py start <dir> --name <name> [--set k=v ...] [--cwd <dir>] -- <command>   start; prints the id
     jobs.py list <dir> [--json]                                                     every job, oldest first
@@ -110,40 +110,49 @@ def ids(d, *, strict=False):
 
 
 def get(d, jid, now=None, *, strict=False, name=None):
-    """Job fields, or None when gone or a different name. Strict reads are used only for admission."""
-    def read(what):
-        p = path(d, jid, what)
-        return read_json(p, strict=True) if strict else read_json(p)
-
-    meta = read("meta")
+    """Unknown process state reserves the name. Strict callers refuse the whole operation."""
+    meta = read_json(path(d, jid, "meta"), strict=strict)
     if not isinstance(meta, dict):
         return None
     if strict and not isinstance(meta.get("name"), str):
         raise ValueError(f"job {jid} has no readable name")
     if name is not None and meta["name"] != name:
         return None
-    rc, pids, stop = read("rc"), read("pid") or {}, read("stop")
-    j = dict(meta, rc=None, ended=None, pid=(pids.get("main") or [None])[0], stop=(stop or {}).get("t"))
-    if not isinstance(rc, dict):
-        if strict and pids and not pids.get("main") and not pids.get("wrapper"):
-            raise ValueError(f"job {jid} has no readable process identity")
-        def running(what):
-            p = pids.get(what)
-            return alive(p, strict=True) if strict else alive(p)
 
-        if running("main") or running("wrapper") or (not pids and (now or time.time()) - meta.get("started", 0) < STARTING):
-            return dict(j, state="running")
-        # The wrapper can finish and publish its final state while we check PID liveness.
+    def read(what):
+        return read_json(path(d, jid, what), strict=True)
+
+    j = dict(meta, rc=None, ended=None, pid=None, stop=None)
+    try:
         rc, stop = read("rc"), read("stop")
-        if strict and not pids and not rc:
-            raise ValueError(f"cannot confirm whether job {jid} ever started")
+        # A terminal record is definitive even when writing the PID file itself failed.
+        pids = read_json(path(d, jid, "pid"), strict=rc is None) or {}
+        if isinstance(pids, dict) and isinstance(pids.get("main"), list) and pids["main"]:
+            j["pid"] = pids["main"][0]
         j["stop"] = (stop or {}).get("t")
-    if isinstance(rc, dict):
-        j.update(rc=rc.get("rc"), ended=rc.get("ended"))
-        j["state"] = "done" if j["rc"] == 0 and not stop else "stopped" if stop else "failed"
-    else:
-        j["state"] = "lost"
-    return j
+        if rc is None:
+            if not pids and (now or time.time()) - meta.get("started", 0) < STARTING:
+                return dict(j, state="running")
+            if pids and not (pids.get("main") and pids.get("wrapper")):
+                raise ValueError(f"job {jid} has no readable process identity")
+            if alive(pids.get("main"), strict=True) or alive(pids.get("wrapper"), strict=True):
+                return dict(j, state="running")
+            # A wrapper may finish while we check PID liveness.
+            rc, stop = read("rc"), read("stop")
+            j["stop"] = (stop or {}).get("t")
+            if rc is None:
+                if not pids:
+                    raise ValueError(f"cannot confirm whether job {jid} ever started")
+                # No exit record after a reboot. Preserve an explicit manual stop.
+                return dict(j, state="stopped" if stop else "lost", ended=j["stop"])
+        if type(rc.get("rc")) is not int or type(rc.get("ended")) not in (int, float):
+            raise ValueError(f"job {jid} has no readable exit record")
+        state = "stopped" if stop else "done" if rc["rc"] == 0 else "failed"
+        return dict(j, state=state, rc=rc["rc"], ended=rc["ended"])
+    except (OSError, ValueError, TypeError):
+        if strict:
+            raise
+        return dict(j, state="running", unconfirmed=True)
 
 
 def jobs(d, now=None):
@@ -162,25 +171,36 @@ def add(step, key, cmd, to, label, **meta):
                  wake=cfg.state(P.WAKE), **meta)
 
 
+def require_idle(d, name):
+    """Return the scanned ids only if no job can still be running under this name."""
+    try:
+        try:
+            existing = ids(d, strict=True)
+        except FileNotFoundError:
+            return []  # the job directory has never been created
+        for jid in reversed(existing):
+            j = get(d, jid, strict=True, name=name)
+            if j and j["state"] == "running":
+                raise Busy(f"{name} is already running (job {jid})")
+        return existing
+    except (OSError, ValueError, TypeError, IndexError) as e:
+        raise RuntimeError(f"cannot confirm existing jobs for {name}: {e}") from e
+
+
 def start(d, name, cmd, cwd=None, env=None, **meta):
     """Start cmd (a bash command line) as job name → its id; meta goes into N.json (wake: see above). Raises Busy when a job of
     that name is running, RuntimeError when the wrapper could not start the command."""
     os.makedirs(d, exist_ok=True)
     with Lock(d):
         nxt = os.path.join(d, P.JOB_NEXT)
+        existing = require_idle(d, name)
         try:
-            existing = ids(d, strict=True)
-            for old_id in reversed(existing):
-                j = get(d, old_id, strict=True, name=name)
-                if j and j["state"] == "running":
-                    raise Busy(f"{name} is already running (job {old_id})")
-            try:
-                with open(nxt) as f:
-                    jid = int(f.read().strip())
-            except FileNotFoundError:
-                jid = 1
-        except (OSError, ValueError, TypeError, IndexError) as e:
-            raise RuntimeError(f"cannot confirm existing jobs for {name}: {e}") from e
+            with open(nxt) as f:
+                jid = int(f.read().strip())
+        except FileNotFoundError:
+            jid = 1
+        except (OSError, ValueError) as e:
+            raise RuntimeError(f"cannot read the next job id: {e}") from e
         jid = max([jid] + [i + 1 for i in existing])
         C.atomic_write(nxt, f"{jid + 1}\n")
         write_json(path(d, jid, "meta"), dict(meta, id=jid, name=name, cmd=cmd, cwd=os.path.abspath(cwd or os.getcwd()), started=time.time()))
@@ -203,7 +223,7 @@ def start(d, name, cmd, cwd=None, env=None, **meta):
         if ended:
             raise RuntimeError(f"job {jid} ({name}) did not start: {tail(d, jid, 3).strip()}")
         if time.monotonic() >= deadline:
-            # The detached wrapper might still start. Keep the reservation until STARTING elapses.
+            # The detached wrapper might still start. Leave the reservation for a confirmed outcome.
             raise RuntimeError(f"job {jid} ({name}): timed out waiting for the wrapper to report startup")
         time.sleep(0.02)
     prune(d)
@@ -275,7 +295,7 @@ def stop(d, which, sig="TERM"):
         return None
     with Lock(d):
         j = find(d, which)
-        if not j or j["state"] != "running":
+        if not j or j["state"] != "running" or j.get("unconfirmed"):
             return None
         write_json(path(d, j["id"], "stop"), dict(t=time.time(), signal=sig))
         pids = read_json(path(d, j["id"], "pid")) or {}
@@ -301,7 +321,7 @@ def stop_all(d, which):
         return None
     with Lock(d):
         j = find(d, which)
-        if not j:
+        if not j or j.get("unconfirmed"):
             return None
         main = (read_json(path(d, j["id"], "pid")) or {}).get("main")
         if not main and j["state"] == "running":
@@ -345,31 +365,13 @@ def remove(d, jid, *, expected=None, now=None):
     return True
 
 
-def transfer_retry_records(rows):
-    """Keep the bounded failure evidence of a site's newest observed task transfer generation."""
-    latest, count, keep = {}, {}, set()
-    budget = len(P.XFER_WAITS) + 1
-    for job in reversed(rows):
-        if job.get("step") not in P.TASK_TRANSFER_STEPS or job["state"] == "lost":
-            continue
-        placement = job.get("placement")
-        key = (job["name"], job.get("to"), bool(placement))
-        gen = (job.get("claim_token"), placement)
-        newest = latest.setdefault(key, (gen, job["state"]))
-        if newest[0] == gen and newest[1] in ("failed", "stopped") and job["state"] in ("failed", "stopped"):
-            n = count.get(key, 0)
-            if n < budget:
-                keep.add(job["id"])
-                count[key] = n + 1
-    return keep
-
-
 def prune(d, now=None):
-    """Remove old ended jobs unless they document a recent transfer's retry decision or the newest failure of other work."""
+    """Keep retry evidence while retiring old jobs."""
+    from relay_flow import retry_records
     now = now or time.time()
     js = jobs(d, now)
     newest = {j["name"]: j["id"] for j in js}
-    keep = transfer_retry_records(js)
+    keep = retry_records(js)
     for j in js:
         if j["state"] == "running" or now - (j["ended"] or j["started"]) <= P.JOB_KEEP:
             continue

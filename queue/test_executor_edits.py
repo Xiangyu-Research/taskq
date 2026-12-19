@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Exercise the Relay's conditional queue protocol against an isolated executor."""
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+from testdata import fixture
+
+fixture.use()
+root = Path(fixture.tmpdir())
+site, key = "site-res", "test/job"
+os.environ.update(TASKQ_MACHINE=site, TASKQ_ROOT=str(root), TASKQ_DIR=str(root / "queue"))
+fixture.store_bundle(root)
+(root / "data").mkdir()
+(root / "queue").mkdir()
+queue = root / "queue" / "tasks.jsonl"
+queue.touch()
+
+import relay_remote as RM  # noqa: E402
+import site_ops  # noqa: E402
+import taskq  # noqa: E402
+from testdata.sample import step  # noqa: E402
+
+RM.M.MACHINES[site]["root"] = str(root)
+
+
+def spec(k):
+    return taskq.S.sendable(step(dict(key=k, cmd="true", env="base", out=k, done="DONE")))
+
+
+sp = spec(key)
+other = spec("test/other")
+result = RM.edit(site, "add", key, spec=sp, nice=6)
+assert result.status == "ok" and result.bundle and result.added, result
+added = result.added
+assert RM.edit(site, "add", key, spec=sp, nice=9) == result
+assert RM.edit(site, "add", key, spec=dict(sp, cmd="false"), nice=6).status == "refused"
+assert RM.edit(site, "add", key, spec={"key": key}, nice=6).status == "spec_refused"
+rows = RM.verify(site, [sp, other, {"key": "test/invalid"}])
+assert rows[key] == result and rows["test/other"].status == "absent" and rows["test/invalid"].status == "spec_refused", rows
+assert taskq.find_task(key)["nice"] == 6 and not taskq.find_task("test/other")
+fixture.passed("a mixed verify batch identifies existing, missing and invalid steps without editing the queue")
+
+assert RM.edit(site, "set-nice", key, added=added + 1, nice=2).status == "refused"
+assert RM.edit(site, "set-nice", key, added=added, nice=1).status == "ok" and taskq.find_task(key)["nice"] == 1
+assert RM.edit(site, "stop", key, added=added).status == "ok"
+stamp = site_ops.local_status()["tasks"][0]["stopped"]
+assert stamp and RM.edit(site, "resume", key, added=added, stopped="old").status == "refused"
+assert RM.edit(site, "resume", key, added=added, stopped=stamp).status == "ok"
+assert RM.edit(site, "resume", key, added=added, stopped=stamp).status == "refused"
+failure = {"time": "2026-01-01 00:00:00", "lines": ["new failure"], "job": "123"}
+assert taskq.write_fail_tail(key, failure)
+assert RM.edit(site, "forget", key, added=added, failure=failure).status == "refused"
+assert RM.edit(site, "forget", key, added=added, failure=taskq.fail_tail(key)).status == "ok"
+assert taskq.fail_tail(key) is None
+fixture.passed("the executor rechecks its submission, stop and exact failure under lock")
+
+store = taskq.ST()
+store.put("inputs", key, "1234.5\tworker\tinput missing\n")
+assert store.claim_new(key, {"worker": "123", "beat": 1})
+assert RM.edit(site, "input-ok", key, added=added, input_since=1234.5).status == "refused"
+store.claim_drop(key)
+assert RM.edit(site, "input-ok", key, added=added, input_since=1233).status == "refused"
+assert RM.edit(site, "input-ok", key, added=added, input_since=1234.5).status == "ok"
+assert RM.edit(site, "input-ok", key, added=added, input_since=1234.5).status == "refused"
+assert RM.edit(site, "remove", key, added=added + 1).status == "refused"
+assert RM.edit(site, "remove", key, idle=(added, "stale")).status == "refused"
+assert RM.edit(site, "remove", key, idle=(added, "free")).status == "ok"
+assert RM.edit(site, "remove", key, idle=(added, "free")).status == "absent"
+fixture.passed("input repairs match the marker and require no claim, conditional removal confirms absence")
+
+frame = taskq.proto.JSON_MARK + json.dumps(dict(action="stop", bundle="abcd", rows={key: dict(status="ok", added=added)})) + "\n"
+for rc, out in ((137, frame), (124, frame), (2, "cannot verify: " + key), (255, ""), (0, frame + frame),
+                (0, frame[:-3]), (0, frame.replace("stop", "resume")), (0, frame.replace(key, "another")),
+                (0, frame.replace("ok", "spec_refused")), (0, frame.replace(str(added), "false"))):
+    with patch.object(RM.C, "run", return_value=(rc, out, frame)):
+        assert RM.edit(site, "stop", key, added=added).status == "unknown"
+with patch.object(RM.C, "run", return_value=(0, frame, "traceback\n" + frame)):
+    assert RM.edit(site, "stop", key, added=added).status == "ok"
+fixture.passed("only matching stdout results count, with malformed frames and abnormal exits treated as unknown")
+
+with patch.object(RM.C, "run", return_value=(1, "", "usage: site_ops.py <place|sent|status>")) as run:
+    assert RM.edit(site, "add", key, spec=sp, nice=0).status == "unknown"
+    assert run.call_count == 1 and run.call_args.args[0][-1].endswith("site_ops.py queue")
+assert RM.edit(site, "remove", key).status == "unknown"
+assert RM.edit(site, "remove", key, idle=(added, "claimed")).status == "unknown"
+fixture.passed("older executors receive no fallback edits, missing or invalid guards never confirm removal")
+
+queue.unlink()
+assert RM.edit(site, "remove", key, idle=(added, "free")).status == "unknown"
+assert RM.verify(site, [sp])[key].status == "unknown"
+assert RM.edit(site, "add", key, spec=sp, nice=0).status == "unknown" and not queue.exists()
+fixture.passed("an unavailable executor queue is never an empty queue")

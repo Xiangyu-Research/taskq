@@ -136,57 +136,63 @@ def placement():
 
 
 # ---------------- relay ----------------
-def _relay(db, fields, before=None):
-    """Read just the requested records. Most scheduling operations never need the large cold input list."""
-    where = " WHERE name IN (" + ",".join("?" for _ in fields) + ")" if fields else ""
+def _relay(db, fields, site, key, before=None):
+    """Read the requested state. Only placements are indexed by (site, key)."""
+    if key is not None and site is None:
+        raise ValueError("a placement key requires its site")
     st = {}
-    for name, body in db.execute("SELECT name, body FROM relay" + where, fields):
-        st[name] = json.loads(body)
-        if before is not None:
-            before["relay", name, ""] = body
+    metadata = [f for f in fields if f != "keys"]
+    if metadata or not fields:
+        where = " WHERE name IN (" + ",".join("?" for _ in metadata) + ")" if metadata else ""
+        for name, body in db.execute("SELECT name, body FROM relay" + where, metadata):
+            st[name] = json.loads(body)
+            if before is not None:
+                before["relay", name, ""] = body
     if not fields or "keys" in fields:
         st["keys"] = {}
-        for site, key, b in db.execute("SELECT site, key, body FROM placed"):
-            st["keys"].setdefault(site, {})[key] = json.loads(b)
+        where, args = "", ()
+        if site is not None:
+            where, args = (" WHERE site=?", (site,)) if key is None else (" WHERE site=? AND key=?", (site, key))
+        for name, task, body in db.execute("SELECT site, key, body FROM placed" + where, args):
+            st["keys"].setdefault(name, {})[task] = json.loads(body)
             if before is not None:
-                before["placed", site, key] = b
+                before["placed", name, task] = body
     return st
 
 
-def _rows(st):
-    rows = {("relay", n, ""): _dump(v) for n, v in st.items() if n != "keys"}
-    rows.update({("placed", site, key): _dump(r) for site, recs in (st.get("keys") or {}).items() for key, r in recs.items()})
-    return rows
-
-
-def relay(*fields):
-    """-> relay's bookkeeping as one dict: keys {executor: {task key: record}}, plus last_ok, cold, refused, bundle_since,
-    bundle_for."""
+def relay(*fields, site=None, key=None):
+    """Return a single snapshot. site and key restrict only the placements under keys."""
     with _db() as db:
-        return _relay(db, fields) if db else {}
+        return _relay(db, fields, site, key) if db else {}
 
 
-def update_relay(fn, *fields, connection=None):
-    """fn(state) edits relay() in place, in one transaction (other writers wait); only rows that changed are written -> what fn
-    returned."""
+def update_relay(fn, *fields, connection=None, site=None, key=None):
+    """Edit relay() in one transaction. Use site alone when checking shared roots across placements."""
     # A lease check can already hold the Hub's SQLite writer. Do not open a second writer.
     if connection is not None and not connection.in_transaction:
         raise RuntimeError("relay update requires an active queue transaction")
     with (nullcontext(connection) if connection is not None else _db(write=True)) as db:
         before = {}
-        st = _relay(db, fields, before)
+        st = _relay(db, fields, site, key, before)
         out = fn(st)
         if fields and st.keys() - set(fields):
             raise ValueError("relay update changed a field it did not load")
-        after = _rows(st)
-        removed = before.keys() - after.keys()
-        changed = {k: v for k, v in after.items() if before.get(k) != v}
-        for table, cols in (("relay", ("name",)), ("placed", ("site", "key"))):
-            args = lambda row: row[1:1 + len(cols)]  # noqa: E731  one key encoding for both edits
-            where = " AND ".join(f"{c}=?" for c in cols)
-            db.executemany(f"DELETE FROM {table} WHERE {where}", (args(row) for row in removed if row[0] == table))
-            fields = ",".join(cols)
-            bind = ",".join("?" for _ in range(len(cols) + 1))
-            db.executemany(f"INSERT INTO {table}({fields},body) VALUES({bind}) ON CONFLICT({fields}) DO UPDATE SET body=excluded.body",
-                           ((*args(row), value) for row, value in changed.items() if row[0] == table))
+        placed = st.get("keys") or {}
+        if site is not None and (placed.keys() - {site} or key is not None and placed.get(site, {}).keys() - {key}):
+            raise ValueError("relay update changed a placement outside its scope")
+        after = {("relay", n, ""): _dump(v) for n, v in st.items() if n != "keys"}
+        after.update({("placed", n, k): _dump(r) for n, records in placed.items() for k, r in records.items()})
+        for table, name, task in before.keys() - after.keys():
+            if table == "relay":
+                db.execute("DELETE FROM relay WHERE name=?", (name,))
+            else:
+                db.execute("DELETE FROM placed WHERE site=? AND key=?", (name, task))
+        for (table, name, task), body in after.items():
+            if before.get((table, name, task)) == body:
+                continue
+            if table == "relay":
+                db.execute("INSERT INTO relay(name,body) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET body=excluded.body", (name, body))
+            else:
+                db.execute("INSERT INTO placed(site,key,body) VALUES(?,?,?) ON CONFLICT(site,key) DO UPDATE SET body=excluded.body",
+                           (name, task, body))
         return out

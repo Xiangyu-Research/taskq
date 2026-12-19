@@ -403,7 +403,7 @@ def transfers(now, d=None):
         elif m := re.search(r"tunnel transfer of .*? GB (to|from) ([^: ]+):", text[text.rfind("tunnel transfer of "):]):
             receiving, channel = m[1] == "from", m[2]
         source, destination = (channel, host) if receiving else (host, channel)
-        key = j.get("key") if job["step"] in ("relay_stage", "relay_fetch") else None
+        key = j.get("key") if job["step"] in P.TASK_TRANSFER_STEPS else None
         rows.append(cut(P.API_TRANSFER, dict(job, **moving(text), waiting=waiting, channel=channel, log=recent_log(data),
                                              key=key, source=source, destination=destination)))
     history.sort(key=lambda j: (j["ended"] or j["started"] or 0, j["id"]), reverse=True)

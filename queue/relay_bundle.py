@@ -12,6 +12,7 @@ content-addressed, and the hub keeps bundles in use plus the newest proto.CODE_K
 import argparse
 import fnmatch
 import hashlib
+import io
 import os
 import shutil
 import stat
@@ -20,7 +21,6 @@ import sys
 import tempfile
 import time
 import zipfile
-from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
@@ -87,7 +87,7 @@ RUNTIME = (
     "queue/setup.sh", "queue/jobs.py", "queue/layout.py", "queue/proto.py", "queue/project.py", "sites/mtab.py",
     "sites/executors.py", "sites/resident.py", "sites/slurm.py", "sites/remote.py",
     "monitor/gpu_log.sh", "monitor/show.py", "queue/tasklog.py", "queue/relay_flow.py", "bin/taskq",
-    # used by store operations (site_ops export, push, pull, collect; workspace copies and merges)
+    # used by store operations (site_ops inventory, send, publish, collect; workspace copies and merges)
     "sync/tunnel.py", "sync/agent_box.py", "sync/agent.py", "sync/xssh",
     "queue/ws_files.py", "queue/ws.py", "queue/mounted.py", "queue/pipeline.py")
 CODE = (".py", ".sh", ".R", ".sbatch")
@@ -245,12 +245,17 @@ def project_file(commit):
         return None
 
 
-def plugin_paths():
+def plugin_paths(commit=None):
     """Yield (bundle dir, required files, external). Only progress readers run on executors."""
     for i, d in enumerate(cfg.plugin_dirs()):
         rel = _repo_dir(d)
-        files = {}
-        files.update(("readers/" + name, path) for name, path in cfg.readers(d))
+        if rel is not None and commit is not None:
+            prefix = os.path.normpath(os.path.join(rel, "readers")) + "/"
+            files = {"readers/" + base: path for path, mode, *_ in _entries(commit, [prefix], REPO)
+                     if mode.startswith("100") and "/" not in (base := path[len(prefix):])
+                     and base.endswith(".py") and not base.startswith((".", "test_"))}
+        else:
+            files = {"readers/" + name: path for name, path in cfg.readers(d)}
         if files or rel is not None:
             yield rel or f"{BC}/plugins/{i}", files, rel is None
 
@@ -267,7 +272,7 @@ def config_files(commit=None):
             with open(path, "rb") as f:
                 out[dest] = (f.read(), False)
 
-    plugins = list(plugin_paths())
+    plugins = list(plugin_paths(commit))
     if account := cfg.account_settings():
         entries = _local_entries(account.get("bundle", []))
         out.update(_load([e for e in entries if _wanted(e[0], e[3], account.get("bundle_skip", []))]))
@@ -302,7 +307,7 @@ def config_files(commit=None):
     return out
 
 
-def project_text(commit, plugins=None):
+def project_text(commit, plugins):
     """Pin config and plugins to the bundle, including the case where no plugins are installed."""
     from schema import PROJECT_FIELDS
     toml = project_file(commit if git_project() else None) if own_project() else None
@@ -315,7 +320,7 @@ def project_text(commit, plugins=None):
         if unknown:
             raise BundleError(f"{PROJECT_FILE}: unknown settings {', '.join(sorted(unknown))}")
     conf["config"] = conf_rel() or "."
-    conf["plugins"] = [name for name, _, _ in (plugin_paths() if plugins is None else plugins)]
+    conf["plugins"] = [name for name, _, _ in plugins]
     return P.dump(conf)
 
 
@@ -344,7 +349,7 @@ def check(d, files):
 
 # ---------------- building ----------------
 def contents(commit="origin/main", core=CORE_REF, config=None):
-    """→ {path in the bundle: (text, executable)}. Site configuration comes from commit, worker code from core
+    """→ {path in the bundle: (text or archive bytes, executable)}. Site configuration comes from commit, worker code from core
     (commit None reads both worktrees)."""
     core = None if commit is None else core
     out = {}
@@ -359,12 +364,11 @@ def contents(commit="origin/main", core=CORE_REF, config=None):
     if conf_path("machines.py") not in out:
         raise BundleError(f"the bundle has no {conf_path('machines.py')}: the config dir {cfg.config_dir()} has no machines.py"
                           + (" tracked by git" if config_in_repo() else ""))
-    if PROJECT_FILE not in out:
-        out[PROJECT_FILE] = (project_text(commit), False)
     hits = secret_hits(out)
     if hits:
         raise BundleError("the bundle contains something that looks like a secret: " + "; ".join(f"{f}:{n} {w}…" for f, n, w in hits[:10]))
     out[VERSION] = (core_version(core) + "\n", False)
+    pack_worker(out)
     return out
 
 
@@ -378,29 +382,35 @@ def bundle_id(files):
     return h.hexdigest()[:16]
 
 
-def pack_worker(queue):
-    """Zip the checked sources once. Old workers still probe consume.py before switching."""
-    entry = queue / "consume.py"
-    if not entry.exists() or "worker.pyz" not in entry.read_text():
-        return  # building an older core
-    plugins = queue / "consumers"
-    app = queue / "worker.pyz"
-    app.write_bytes(b"#!/usr/bin/env python3\n")
+def pack_worker(files):
+    """Include the exact archive and self-test launcher in the content identity."""
+    prefix = f"{BC}/queue/"
+    entry = prefix + "consume.py"
+    if entry not in files or "worker.pyz" not in files[entry][0]:
+        return  # explicit builds of an older core
+    app = io.BytesIO()
+    app.write(b"#!/usr/bin/env python3\n")
+    consumers = sorted(f for f in files if f.startswith(prefix + "consumers/") and f.endswith(".py"))
     with zipfile.ZipFile(app, "a") as z:
-        for src in [entry, *sorted(plugins.glob("*.py"))]:
-            name = "__main__.py" if src == entry else f"consumers/{src.name}"
-            z.writestr(zipfile.ZipInfo(name), src.read_bytes(), zipfile.ZIP_DEFLATED)
-            if src != entry:
-                src.unlink()
-    plugins.rmdir()
-    app.chmod(0o755)
-    entry.write_text('import os, runpy\nrunpy.run_path(os.path.join(os.path.dirname(__file__), "worker.pyz"), run_name="__main__")\n')
+        for src in [entry, *consumers]:
+            text, _ = files.pop(src)
+            try:
+                compile(text.encode(), src, "exec")
+            except SyntaxError as e:
+                raise BundleError(f"cannot compile {src}: {e}") from None
+            name = "__main__.py" if src == entry else src[len(prefix):]
+            z.writestr(zipfile.ZipInfo(name), text, zipfile.ZIP_DEFLATED)
+    files[prefix + "worker.pyz"] = (app.getvalue(), True)
+    files[entry] = ('import os, runpy\nrunpy.run_path(os.path.join(os.path.dirname(__file__), "worker.pyz"), run_name="__main__")\n', False)
 
 
 def build(commit="origin/main", out=None, core=CORE_REF, config=None):
     """Build a bundle → (bundle name, path). commit=None: read the worktree (tests only). Reuse a bundle with the same name
     (touch it; prune uses the mtime to decide age)."""
-    files = contents(commit, core, config)
+    return publish(contents(commit, core, config), out)
+
+
+def publish(files, out):
     bid = bundle_id(files)
     out = os.path.expanduser(out or OUT)
     path = os.path.join(out, bid)
@@ -413,11 +423,10 @@ def build(commit="origin/main", out=None, core=CORE_REF, config=None):
         for rel, (text, exe) in files.items():
             p = os.path.join(tmp, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "w", encoding="utf-8") as f:
-                f.write(text)
+            with open(p, "wb") as f:
+                f.write(text.encode() if isinstance(text, str) else text)
             os.chmod(p, 0o755 if exe else 0o644)
         check(tmp, sorted(files))
-        pack_worker(Path(tmp) / BC / "queue")
         os.chmod(tmp, 0o755)
         os.rename(tmp, path)
     except BaseException:

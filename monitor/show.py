@@ -62,6 +62,7 @@ def gather(key, q=None, rows=None):
     import intents as I
     import problems as PR
     import refill
+    import relay_store as ST
     import switches
     import taskq
     import taskstate as TS
@@ -110,7 +111,10 @@ def gather(key, q=None, rows=None):
         decision = pl.get("tasks", {}).get(key)
         if decision and decision.get("added") == x["added"]:
             out["placement"] = dict(decision, time=hm(pl.get("t")))
-    out["in_use"] = {n: r[key].get("why") for n, r in (HS.relay("in_use").get("in_use") or {}).items() if key in r}
+    out["in_use"] = {}
+    for n, waits in HS.relay("in_use").get("in_use", {}).items():
+        if key in waits and (users := ST.in_use_by(HS.relay("keys", "in_use", site=n), n, key)):
+            out["in_use"][n] = ST.hold_reason(users, refill.M.label(n))
     machines = set(places) | {(out.get("claim") or {}).get("assigned")} - {None}
     out["switches"] = [dict(name=r["name"], target=r["target"], value=r.get("value"), why=switches.why(r)) for r in switches.rows()
                        if r["name"] == "queue" or (r["name"] in ("pause", "drain") and r["target"].split("/")[0] in machines)]

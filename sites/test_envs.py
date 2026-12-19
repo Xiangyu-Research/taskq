@@ -614,8 +614,8 @@ pushed = [[]]  # what the push returns (rels still bad) or raises
 
 
 def run_op(name, what, data, timeout=None, say=None):
-    if what == "push":
-        calls.append(("push", name, data))
+    if what == "send":
+        calls.append(("send", name, data))
         if isinstance(pushed[0], Exception):
             raise pushed[0]
         return pushed[0]
@@ -636,7 +636,7 @@ with patch.object(E, "read_lock", wraps=E.read_lock) as reads:
     rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
     ok("a build reads each lock once for the reservation, packages and generated script",
        [call.args[0] for call in reads.call_args_list] == [M.lock_path("tiny"), M.lock_path("pbase")], reads.call_args_list)
-ok("executor: check space (site_ops env_mark) → push the packages → run", rc == 0 and [c[0] for c in calls] == ["mark", "push", "run", "mark"]
+ok("executor: check space (site_ops env_mark) → push the packages → run", rc == 0 and [c[0] for c in calls] == ["mark", "send", "run", "mark"]
    and calls[0][3] == "env_mark", calls)
 ok("executor: the hub pushes each package from its wheelhouse into the executor's pkgs as <first two>/<sha256>",
    calls[1][1] == M.hub() and calls[1][2] == dict(to="lsite", files=[[rel, f"{WH}/{rel}"]], into="pkgs"), calls)
@@ -652,7 +652,7 @@ ok("dry run: says how many packages go where, from the hub's wheelhouse", rc == 
 for rejected, ret in ((True, [rel]), (False, RuntimeError("push failed on hub: tunnel down"))):
     calls.clear()
     pushed[0] = ret
-    expected = [("mark", "reserve"), ("push", M.hub())] + ([("mark", "clear")] if rejected else [])
+    expected = [("mark", "reserve"), ("send", M.hub())] + ([("mark", "clear")] if rejected else [])
     wanted = wpk["fn"] if rejected else "reservation stays in place"
     try:
         E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
@@ -674,7 +674,7 @@ def run_unknown(name, cmd, timeout, input=None):
 
 rc, out = E.build("lsite", "tiny", run=run_unknown, run_op=run_op, say=lambda *_: None)
 ok("an unconfirmed build exit does not release the executor's reservation",
-   rc == proto.EXIT["timeout"] and [c[0] for c in calls] == ["mark", "push", "run"]
+   rc == proto.EXIT["timeout"] and [c[0] for c in calls] == ["mark", "send", "run"]
    and "reservation stays in place" in out, (calls, out))
 calls.clear()
 M.MACHINES["lhubx"] = dict(label="like the hub", hostname=r"lh-host", ssh=None, root="/h/x", envs={"tiny": "spec"})
@@ -854,7 +854,7 @@ for drop in (False, True):
     ok(f"base env with no extra packages builds and cleans up (drop={drop})", proc.returncode == 0, proc.stdout + proc.stderr)
 rc, out = E.build("toff", "tiny")
 ok("offline build on this machine: exit 0", rc == 0, out)
-ok("a local executor takes the executor path: env_mark here, then push on the hub", ops_run == [("toff", "env_mark"), (M.hub(), "push"), ("toff", "env_mark")], ops_run)
+ok("a local executor takes the executor path: env_mark here, then push on the hub", ops_run == [("toff", "env_mark"), (M.hub(), "send"), ("toff", "env_mark")], ops_run)
 ok("local executor: once built, the packages it used are gone from this machine's pkgs, the wheelhouse keeps them",
    not os.path.exists(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}") and os.path.isfile(f"{WH}/{rel}"))
 okf = f"{LD}/root/state/envs/tiny.ok"

@@ -74,10 +74,11 @@ fixture.passed("an unstaged claim cannot start empty transfer jobs while every e
 export = mounted.export(spec, str(data))
 cache, = export["shared"]
 missing = next(f[0] for f in export["files"] if f[0].startswith(cache + "/"))
-placements = {t["key"]: dict(shared=[cache], claim_token="fresh", frozen=RT.frozen_placement(t["spec"], t["spec"]))
+placements = {t["key"]: dict(shared=[cache], claim_token="fresh", staged=1, accepted=True, remote_added=t["added"],
+                              frozen=RT.frozen_placement(t["spec"], t["spec"]))
               for t in (left, right)}
 state = dict(keys={site: placements}, in_use={site: {key: dict(by=[peer])}})
-remote = [dict(key=k, state="input", nice=row["nice"]) for k in placements]
+remote = [dict(key=t["key"], state="input", added=t["added"], input_since=123, nice=row["nice"]) for t in (left, right)]
 store.claim_new(key, dict(assigned=site, token="fresh", since=100))
 executor = Path(fixture.tmpdir())
 (executor / "data").mkdir()
@@ -87,18 +88,33 @@ for k in placements:
     other.put("inputs", k, "123\tmissing")
 
 
+copy = executor / "data" / export["out"]
+copy.mkdir(parents=True)
+fixture.write(copy / "scratch", "unrelated")
+idle = (left["added"], 123)
+
+
 def meta(name, what, request, n):
-    if what == "export":
+    if what == "inventory":
         return export
-    if what == "have":
-        return dict(missing=[missing], free=10**13)
-    if what == "states":
-        rc, result, error = fixture.site_op(what, str(executor), request, env=dict(
-            TASKQ_QSTORE="files", TASKQ_MACHINE=site, TASKQ_DIR=other.d, TASKQ_DATA=str(executor / "data")))
-        assert not rc, error
-        return result
-    assert what == "place"
-    return dict(missing=[], private_bytes=123)
+    assert what == "prepare_copy"
+    rc, result, error = fixture.site_op(what, str(executor), request, env=dict(
+        TASKQ_QSTORE="files", TASKQ_MACHINE=site, TASKQ_DIR=other.d, TASKQ_DATA=str(executor / "data")))
+    assert not rc, error
+    return result
+
+
+def send(what, request, **kw):
+    if what == "baseline":
+        assert request["verify"]
+        return True
+    import shutil
+    assert what == "send"
+    for rel, source in request["files"]:
+        dst = executor / "data" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, dst)
+    return []
 
 
 def edit(fn, *args, **kw):
@@ -106,20 +122,24 @@ def edit(fn, *args, **kw):
 
 
 with (patch.object(RT.ST, "load_state", return_value=state), patch.object(RT.ST, "update_state", side_effect=edit),
-      patch.object(RT, "meta_op", side_effect=meta), patch.object(RT.RM, "store_op", return_value=[]) as push,
-      patch.object(RT.RM, "rtq", return_value=(0, "ok")) as clear):
+      patch.object(RT, "meta_op", side_effect=meta), patch.object(RT.RM, "store_op", side_effect=send) as push,
+      patch.object(RT.RM, "edit", return_value=RT.RM.Edit("ok", added=left["added"])) as clear):
     assert other.claim_new(peer, dict(worker="active", beat=1))
     for status in ("claimed", "input"):
         remote[1].update(state=status, worker="active")
         actions, errors = relay.plan(snapshot(row, peer_row), site, dict(taskq=dict(tasks=remote)), state)
         assert not actions and not errors, (actions, errors)
-        assert RT.stage(site, key, add=False, token="fresh") is None
-        assert not push.called and not clear.called
+        assert RT.stage(site, key, idle=idle, token="fresh") is None
+        assert all(c.args[0] == "baseline" for c in push.call_args_list) and not clear.called
     remote[1].update(worker=None)
     other.claim_drop(peer)
     actions, errors = relay.plan(snapshot(row, peer_row), site, dict(taskq=dict(tasks=remote)), state)
-    assert dict(op="restage", key=key) in actions and not errors
-    assert RT.stage(site, key, add=False, token="fresh") == key
-    assert [c.args[0] for c in push.call_args_list] == ["push", "sent"]
-    assert clear.call_count == 1 and "input-ok" in clear.call_args.args[1]
-fixture.passed("only idle missing-input peers may share a repair and the input marker clears after the push")
+    assert dict(op="restage", key=key, idle=idle) in actions and not errors, (actions, errors)
+    assert RT.stage(site, key, idle=(idle[0], 124), token="fresh") is None
+    assert not clear.called
+    push.reset_mock()
+    assert RT.stage(site, key, idle=idle, token="fresh") == key
+    assert [c.args[0] for c in push.call_args_list] == ["baseline", "send"]
+    clear.assert_called_once_with(site, "input-ok", key, added=idle[0], input_since=123)
+    assert (copy / "scratch").read_text() == "unrelated" and (executor / "data" / missing).exists()
+fixture.passed("only idle missing-input peers may share a repair and the original marker clears after the push")

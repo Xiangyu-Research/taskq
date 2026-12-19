@@ -201,19 +201,27 @@ WS_SEP = "@"                  # task key of a step: <workspace dir path without 
 WS_COMMANDS = "commands"  # state metadata for directory-free submissions
 WS_COPIES = "mounted"  # executor-private step copies, distinct from source data
 WS_RECIPE = "ws"              # the recipe of workspace steps (queue/ws.py)
+_COPY_ROOT = re.compile(re.escape(WS_COPIES) + r"/(input-)?[0-9a-f]{64}")
+
+
+def copy_root(rel, *, shared=None):
+    """Only whole private copies and versioned shared inputs can be placed or collected."""
+    m = isinstance(rel, str) and _COPY_ROOT.fullmatch(rel)
+    return bool(m) and (shared is None or bool(m[1]) == shared)
+
 
 # ---------------- key -> filename ----------------
 SAFE = "__"
 
 
-def result_receipt(token, site, spec, items, links, dirs=None):
-    """Stable identity for this generation, result specification and listed inventory."""
+def result_receipt(token, site, spec, items, links, dirs, *, partial=None):
+    """Bind one exact result listing to its assignment or orphan and, for partials, its failure."""
     import hashlib
     import json
 
-    fields = [token, site, spec, sorted(items), sorted(links)]
-    if dirs is not None:
-        fields.append(sorted(dirs))
+    fields = [token, site, spec, sorted(items), sorted(links), sorted(dirs)]
+    if partial:
+        fields.append(partial)
     encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -269,7 +277,7 @@ RETRY_CLASSES = ("killed", "oom")
 RETRY_WAITS = (30 * 60, 90 * 60, 270 * 60)  # a failure of a class in RETRY_CLASSES is run again on its executor after each wait
 WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a resident worker that failed is started again after each wait (resident.plan)
 XFER_WAITS = (0, 0)          # retry waits for a failed transfer of one claim since the last bundle change (relay_flow.History.status)
-META_TIMEOUT = 10 * 60       # a staging's file lists, checks and small writes (export, have, place; no bulk data) may take this long plus
+META_TIMEOUT = 10 * 60       # a staging's file lists, checks and small writes (prepare_copy, no bulk data) may take this long plus
                              # META_PER_FILE per input file, at most META_MAX; then they fail and the staging is retried (only the push of
                              # the data itself may take days; its tunnel, sync/tunnel.py, stops after an hour without progress)
 META_PER_FILE = 0.05         # seconds added to META_TIMEOUT per input file
@@ -1003,7 +1011,7 @@ DB = "taskq.db"  # under the state dir
 REPATH_PENDING = "repath_pending"  # SQLite meta entry tracking incomplete workspace migration
 LAST = "last"  # under the state dir: <name>.json, the last recorded value of common.changed
 DB_COMPACT = (0.5, 64 << 20)  # the daily upkeep pass compacts the database (VACUUM) when free pages are over this share and this many bytes
-STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one input transfer (have → push → place) at a time
+STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one input transfer (prepare_copy → send → verify) at a time
 PASS = "pass"  # in the passes' state dir (<state>/health): pass.lock is held (flock) by the running pass (and by self migrate), one at a time; text "pid start-time"
 HUB_RUN = "hub-run"  # in the state dir: hub-run.json (taskq hub run's heartbeat and loop state), hub-run.lock (one per account)
 WAKE = "wake"  # in the state dir: one empty file per reason to run a pass (hubstate.poke), consumed by taskq hub run

@@ -96,7 +96,7 @@ _d = os.environ.get("E2E_ORDER")
 if _d and sys.argv and sys.argv[0].endswith("site_ops.py") and len(sys.argv) > 1:
     with open(os.path.join(_d, "ops.log"), "a") as f:
         f.write("%s\\t%s\\t%d\\n" % (os.environ.get("TASKQ_MACHINE", ""), sys.argv[1], os.getpid()))
-    if sys.argv[1] == "pull":
+    if sys.argv[1] == "publish":
         _rep = os.replace
         def _r(a, b, *k, **kw):
             _rep(a, b, *k, **kw)
@@ -288,7 +288,7 @@ def register_bundle(bid, *, first=False):
         return subprocess.run(["git", "-C", path, "rev-parse", name], capture_output=True, text=True).stdout.strip()
     if first:
         relay.BUNDLE_REF = ref(REPO, "origin/main")
-    key = relay.bundle_key(relay.BUNDLE_REF, ref(cfg.CORE, RB.CORE_REF))
+    key = relay.bundle_key(ref(cfg.CORE, RB.CORE_REF), RB.config_files(relay.BUNDLE_REF))
     ST.update_state(lambda st: st.setdefault("bundle_for", {}).update({key: bid}))
     return bid
 
@@ -335,7 +335,7 @@ def hub_start(d, name, cmd, cwd=None, env=None, **meta):
         args = shlex.split(cmd)
         a = parser.parse_args(args[args.index("stage") + 1:])
         assert (a.name, a.key, a.token) == (meta["to"], meta["key"], token)
-        RT.stage(a.name, a.key, nice=a.nice, add=not a.no_add, say=LOG.append, token=token, env_pins=a.env_pins)
+        RT.stage(a.name, a.key, nice=a.nice, say=LOG.append, token=token, env_pins=a.env_pins, verify=a.verify_only, idle=a.repair)
     elif meta["step"] == "relay_fetch":
         RT.fetch(meta["to"], meta["key"], say=LOG.append, token=token,
                  partial=meta.get("placement") if "--partial " in cmd else None,
@@ -580,7 +580,7 @@ def step_stage():
          all(t["state"] == "claimed" and t["assigned"] == NAME and t["claim_token"] and not t["worker"] for t in bt.values())
          and sorted(t["state"] for t in rs["taskq"]["tasks"]) == ["free"] * 5,
          lambda: ([(t["key"], t["state"]) for t in rs["taskq"]["tasks"]], LOG[n0:][-20:]))
-    pushes = [o for o in ops() if o[1] == "push"]
+    pushes = [o for o in ops() if o[1] == "send"]
     step("data goes from the store (hub) to the executor: push runs on the store, over the tunnel",
          pushes and all(m == HUB for m, _ in pushes) and any("tunnel transfer" in x for x in LOG[n0:]), (pushes, LOG[n0:][-20:]))
     fs, sg = input_files(), stages(n0)
@@ -591,10 +591,10 @@ def step_stage():
          len(k1["shared"]) == 2 and k1["inventory"] and k1["private"] == ws.mounted_copy(SLOW)
          and sorted(t["key"] for t in rs["taskq"]["tasks"]) == KEYS, k1)
     step("no worker started over there yet (nothing was ready when this pass began)", worker_jobs(RROOT) == [], worker_jobs(RROOT))
-    n1, before, npush = len(LOG), input_files(), len([o for o in ops() if o[1] == "push"])
-    RT.stage(NAME, SLOW, nice=50, add=False, say=LOG.append, token=k1["claim_token"])
-    step("restaging t1 sends nothing already there: no push, every input file untouched",
-         stages(n1) == [(SLOW, 2, 0)] and len([o for o in ops() if o[1] == "push"]) == npush and input_files() == before,
+    n1, before, npush = len(LOG), input_files(), len([o for o in ops() if o[1] == "send"])
+    RT.stage(NAME, SLOW, verify=True, say=LOG.append, token=k1["claim_token"])
+    step("rechecking the admission of t1 is read only: no push, every input file untouched",
+         stages(n1) == [] and len([o for o in ops() if o[1] == "send"]) == npush and input_files() == before,
          lambda: (stages(n1), input_files(), before))
     check()
     js = worker_jobs(RROOT)
@@ -633,10 +633,11 @@ def step_stop():
          os.path.exists(os.path.join(remote_out(SLOW), "ckpt_02.json")) and not os.path.exists(os.path.join(remote_out(SLOW), "DONE")),
          os.listdir(remote_out(SLOW)))
     D = os.path.join(RROOT, "data")
-    wb(os.path.join(D, "guest/e2e/old/a.txt"), text_of(1))
+    old = proto.WS_COPIES + "/input-" + "a" * 64
+    wb(os.path.join(D, old, "a.txt"), text_of(1))
     used = sorted({p for k in keys().values() for p in ST.inputs_of(k)})
     before = input_files()
-    ST.update_state(lambda st: st.setdefault("cold", {}).setdefault(NAME, {}).update({p: 0 for p in used + ["guest/e2e/old"]}))
+    ST.update_state(lambda st: st.setdefault("cold", {}).setdefault(NAME, {}).update({p: 0 for p in used + [old]}))
     M.MACHINES[NAME]["budget"] = (1e6, 0)
     try:
         notes, freed = relay.cleanup(NAME, dict(free=0))
@@ -644,7 +645,7 @@ def step_stop():
         M.MACHINES[NAME]["budget"] = (0, 0)
         ST.update_state(lambda st: [ST.cold_of(st, NAME).pop(p, None) for p in used])
     step("cleanup with little free space while tasks still need their inputs (relay.cleanup): the unused cold path goes, no input a staged task uses, even one marked cold",
-         freed and not os.path.exists(os.path.join(D, "guest/e2e/old")) and "guest/e2e/old" not in ST.cold_of(ST.load_state(), NAME)
+         freed and not os.path.exists(os.path.join(D, old)) and old not in ST.cold_of(ST.load_state(), NAME)
          and as_store(before) and input_files() == before, lambda: (notes, before, input_files()))
     # Simulate the wrapper exiting after the checkpoint but before removing
     # its reservation. The next attempt must resume and publish its own result.
@@ -666,7 +667,7 @@ def step_finish():
         return all(t["state"] == "done" for t in bt.values()) and not ks
     wait(all_done, 300, "all 5 done, fetched back, removed over there", every=2, act=check)
     step("when one done task is deleted, the other tasks' inputs stay", bool(seen_drop), "never saw a delete while others stayed")
-    pulls = [o for o in ops() if o[1] == "pull"]
+    pulls = [o for o in ops() if o[1] == "publish"]
     step("fetch runs on the store (hub)", pulls and all(m == HUB for m, _ in pulls), pulls)
     for i, k in enumerate(KEYS, 1):
         out = os.path.join(HD, f"guest/e2e/r/t{i}")
@@ -726,7 +727,7 @@ def step_stop_in_transfer():
     push = RM.store_op
 
     def half(what, data, *a, **kw):
-        if what != "push":
+        if what != "send":
             return push(what, data, *a, **kw)
         push(what, dict(data, files=data["files"][:1]), *a, **kw)
         return []
@@ -744,7 +745,7 @@ def step_stop_in_transfer():
 
     def stop_after(what, data, *a, **kw):
         r = push(what, data, *a, **kw)
-        if what == "push":
+        if what == "send":
             central(f"stop --why test {K8}")
         return r
     n0, nops = len(LOG), len(ops())
@@ -755,7 +756,7 @@ def step_stop_in_transfer():
         RM.store_op = push
     t = hub_tasks()[K8]
     step("the next pass sends only the file not there yet; stopped in the hub queue while it was moving: it arrived, nothing was placed or added over there",
-         stages(n0) == [(K8, 2, 1)] and there() == list(ins) and absent() and (NAME, "place") not in ops()[nops:]
+         stages(n0) == [(K8, 2, 1)] and there() == list(ins) and absent() and ops()[nops:].count((NAME, "prepare_copy")) == 1
          and t["state"] == "stopped" and t["assigned"] == NAME and any(f"{K8} is stopped" in x and "not sending it" in x for x in LOG[n0:]),
          lambda: (t, stages(n0), there(), keys().get(K8), LOG[n0:][-10:]))
     check()
@@ -832,7 +833,7 @@ def step_local():
     step("the local executor claimed t7, its cached inputs have separate inodes on the same disk",
          t7["assigned"] == HUB and K7 in keys(HUB) and sorted(fs) == ["guest/e2e/code/toy.py", "guest/e2e/d2/a.txt"]
          and all(v is not None and v[2] != os.stat(os.path.join(HD, p)).st_ino for p, v in fs.items())
-         and {m for m, o in ops()[n0:] if o == "push"} == {HUB} and not any("tunnel transfer" in x for x in LOG[nlog:]), (t7, fs, LOG[nlog:][-8:]))
+         and {m for m, o in ops()[n0:] if o == "send"} == {HUB} and not any("tunnel transfer" in x for x in LOG[nlog:]), (t7, fs, LOG[nlog:][-8:]))
     wait(lambda: hub_tasks()[K7]["state"] == "done", 300, "local executor finishes t7 and fetches it back", every=2, act=check)
     out = os.path.join(HD, "guest/e2e/r/t7")
     res = json.load(open(os.path.join(out, "result.json")))
@@ -1527,7 +1528,7 @@ def main_store():
     by = {}
     for m, o in ops():
         by.setdefault(o, set()).add(m)
-    want = ("export", "push", "pull", "sent", "collect", "facts")
+    want = ("inventory", "send", "publish", "baseline", "collect", "facts")
     step("store operations (export, push, pull, sent, collect, facts) all run on the store", all(by.get(o) == {"store"} for o in want), by)
     step("the hub runs no site_ops operation itself (it has no root)", not any(m == HUB for m, _ in ops()), by)
     step("the store sends straight to the executor (over the tunnel)", any("tunnel transfer" in x and "site-res:" in x for x in LOG[n0:]), LOG[n0:][-30:])

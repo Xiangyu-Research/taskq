@@ -1,0 +1,109 @@
+"""One placement operation for initial copies, idle input repair and stopped-copy verification."""
+import os
+import shutil
+from pathlib import Path
+from unittest import TestCase
+from unittest.mock import patch
+
+from testdata import fixture
+
+fixture.use_hub()
+
+import mounted  # noqa: E402
+import site_ops as SO  # noqa: E402
+import taskq  # noqa: E402
+import ws  # noqa: E402
+import ws_files  # noqa: E402
+
+root = Path(fixture.tmpdir())
+raises = TestCase().assertRaisesRegex
+os.environ["TASKQ_ROOT"] = str(root)
+data = root / "data"
+workspace = data / "ws"
+source = workspace / "save"
+(source / "sub/dir").mkdir(parents=True)
+(source / "x").write_text("outer")
+(source / "sub/x").write_text("inner")
+(source / "alias").symlink_to("sub/dir")
+(source / "ref").symlink_to("alias/../x")
+(workspace / "plain").write_text("original")
+cache = data / "cache"
+cache.write_text("input")
+mounts = [dict(source=str(source), target="rw", mode="rw"), dict(source=str(cache), target="ro", mode="ro")]
+key = "test"
+out = ws.mounted_copy(key)
+spec = dict(ws=str(workspace), key=key, out=out, params=dict(mounted=dict(mounts=mounts, virtual=False)))
+ex = mounted.export(spec, str(data))
+mounted.check_copy(ex, mounts)
+request = dict(key=key, out=out, dirs=ex["dirs"], shared=ex["shared"], links=ex["links"], rw_links=ex["rw_links"],
+               rw_targets=["rw"], files=[[r, n, m, h] for r, n, m, _, h, _ in ex["files"]])
+dest = data / out
+shared, = ex["shared"]
+expected = {f[0] for f in ex["files"]}
+with patch.object(taskq, "find_task", return_value=dict(key=key)), raises(SO.Bad, "queued"):
+    SO.op_prepare_copy(request)
+with raises(SO.Bad, "workspace root"):
+    SO.op_prepare_copy(dict(request, key="other"))
+assert not dest.exists()
+fixture.passed("a fresh send rejects existing queue entries and mismatched copy identities")
+assert set(SO.op_prepare_copy(request)["missing"]) == expected and not dest.exists()
+for r, _, _, src, *_ in ex["files"]:
+    (data / r).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, data / r)
+assert not SO.op_prepare_copy(request)["missing"]
+assert os.readlink(dest / "rw/ref") == "alias/../x" and (dest / "rw/ref").read_text() == "inner"
+fixture.passed("writable links retain the original text and resolve symlink components before parent components")
+for dest_text in ("../../outside", "/etc", "ref", "alias/../../../outside", "alias/../.."):
+    with raises(ValueError, "writable"):
+        mounted.check_links({"alias": "sub/dir", "ref": dest_text})
+fixture.passed("unsafe or cyclic links are rejected before changing a copy")
+
+(dest / "rw/x").write_text("checkpoint")
+(dest / "rw/sub/x").unlink()
+(dest / "scratch").write_text("keep")
+(data / shared).unlink()
+peer = dict(key="other", state="claimed")
+task = dict(key=key, state="input", added=2, input_since=3)
+repair = dict(request, repair=dict(added=2, input_since=3, users={shared: ["other"]}))
+with (patch.object(SO, "local_status", return_value=dict(tasks=[task, peer])),
+      patch.object(taskq.ST(), "no_claim", return_value=True) as idle):
+    assert SO.op_prepare_copy(repair) == dict(busy=["other"])
+    task["input_since"] = 8
+    assert SO.op_prepare_copy(repair) == dict(busy=[key])
+    task["input_since"], peer["state"] = 3, "input"
+    idle.return_value = False
+    assert SO.op_prepare_copy(repair) == dict(busy=[key])
+    idle.return_value = True
+    assert SO.op_prepare_copy(repair)["missing"] == [shared]
+    shutil.copy2(cache, data / shared)
+    assert not SO.op_prepare_copy(repair)["missing"]
+    assert (dest / "rw/x").read_text() == "checkpoint" and not (dest / "rw/sub/x").exists()
+    fixture.passed("a repair checks the exact input event and peers, preserving modified and deleted checkpoints")
+    original = (dest / "plain").stat()
+    (dest / "plain").write_text("modified")
+    with raises(SO.Bad, "changed private"):
+        SO.op_prepare_copy(repair)
+    (dest / "plain").write_text("original")
+    os.utime(dest / "plain", ns=(original.st_atime_ns, original.st_mtime_ns))
+    fixture.passed("input repair refuses to replace a changed private file")
+    task["state"] = "stopped"
+    verify = dict(request, stopped=2)
+    assert not SO.op_prepare_copy(verify)["missing"]
+    (dest / "ro").unlink()
+    with raises(SO.Bad, "link changed"):
+        SO.op_prepare_copy(verify)
+    assert not (dest / "ro").exists()
+    fixture.passed("checking a stopped copy never changes its links")
+
+sent = dict(ws=str(workspace), to="site", step=1, token="a", writable=ex["writable"])
+assert SO.op_baseline(sent)
+assert SO.op_baseline(dict(sent, verify=True))
+with raises(SO.Bad, "invalid baseline"):
+    SO.op_baseline(dict(sent, verify=True, new_token="b"))
+assert not SO.op_baseline(dict(sent, writable={}, new_token="b"))
+assert ws_files.read_sent(str(workspace))["token"] == "a"
+assert SO.op_baseline(dict(sent, new_token="b"))
+assert SO.op_baseline(dict(sent, new_token="b"))
+assert not SO.op_baseline(dict(sent, verify=True))
+assert ws_files.read_sent(str(workspace))["token"] == "b"
+fixture.passed("sent verification and reassignment are conditional on the original writable inventory and owner")

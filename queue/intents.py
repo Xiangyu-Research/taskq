@@ -40,11 +40,25 @@ def rows(db=None, everything=False, key=None, kind=None):
 
 def current(it, hub, *, resuming=False):
     """One active operation still applies to this submission and owns any stop it made."""
-    if not _same_task(it, hub):
+    added = it["args"].get("added")
+    if added is None or hub.get(it["key"], {}).get("added") != added:
         return False
     if resuming or it["kind"] == "rm" or it["args"].get("stop"):
         return _owns_stop(it)
     return True
+
+
+def _active(db, selected):
+    """Retire overtaken intents before accepting another command in the same transaction."""
+    active = {}
+    for it in rows(db, key=next(iter(selected)) if len(selected) == 1 else None):
+        if it["key"] not in selected:
+            continue
+        if current(it, selected):
+            active[it["key"]] = it
+        else:
+            save(db, it, "dropped", "task or stop changed meanwhile")
+    return active
 
 
 def only(db=None, *, resuming=False, hub=None):
@@ -110,12 +124,6 @@ def _stopping(ci):
     return f"stopped; the hub stops it on {s} at its next pass" if s else f"stopped on {_where(ci)}"
 
 
-def _same_task(it, hub):
-    """A recycled key or an older, unbound intent cannot affect a new task."""
-    added = it["args"].get("added")
-    return added is not None and hub.get(it["key"], {}).get("added") == added
-
-
 def _stop(it):
     reason = "taskq rm" if it["kind"] == "rm" else f"taskq move to {it['args']['to']}"
     it["args"]["stop"] = taskq.write_stop(it["key"], reason, owner=it["id"])
@@ -129,7 +137,7 @@ def _owns_stop(it):
 def undo(it):
     """Restore only the exact stop this operation displaced on this task instance."""
     k = it["key"]
-    if _same_task(it, _hub([k])) and _owns_stop(it):
+    if current(it, _hub([k]), resuming=True):
         if (previous := it["args"].get("previous")) is not None:
             taskq.ST().put("stopped", k, previous)
         else:
@@ -193,7 +201,7 @@ def cmd_rm(a):
         current = _hub(selected)
         if any(t.get("added") is None or current.get(k, {}).get("added") != t["added"] for k, t in selected.items()):
             return taskq._err("not removed: task changed during selection", taskq.REFUSED)
-        active = {it["key"]: it for it in rows(db) if _same_task(it, selected)}
+        active = _active(db, selected)
         for k, it in active.items():
             if it["kind"] == "move":
                 return taskq._err(f"not removed: {k} has a move under way (taskq intents --drop {it['id']} first)", taskq.REFUSED)
@@ -224,9 +232,8 @@ def cmd_move(a):
     with D.tx(db):
         if taskq.find_task(a.key) != t or t.get("added") is None or _claim(a.key) != ci:
             return taskq._err(f"not moved: {a.key} changed during validation", taskq.REFUSED)
-        for it in rows(db, key=a.key):
-            if it["kind"] in ("move", "rm") and _same_task(it, {a.key: t}):
-                return taskq._err(f"not moved: {a.key} already has a {it['kind']} under way (taskq intents --drop {it['id']} first)", taskq.REFUSED)
+        if it := _active(db, {a.key: t}).get(a.key):
+            return taskq._err(f"not moved: {a.key} already has a {it['kind']} under way (taskq intents --drop {it['id']} first)", taskq.REFUSED)
         taskq.ST().keep_lines("skips", a.key, lambda ln: taskq.skip_record(ln)[1] != a.to)
         note = f"sent only to {a.to}"
         if ci:
@@ -269,7 +276,7 @@ def _finish_rm(db, it):
     k = it["key"]
 
     def ready(hub):
-        return (_same_task(it, hub) and _owns_stop(it) and taskq.ST().no_claim(k)
+        return (current(it, hub) and taskq.ST().no_claim(k)
                 and db.execute("SELECT 1 FROM intent WHERE id=? AND state=?", (it["id"], ACTIVE)).fetchone())
 
     rc = taskq.remove_keys([k], guard=ready, on_removed=lambda: save(db, it, "done", "released, removed"))
@@ -293,11 +300,9 @@ def _step(db, it, now, dry):
                 return None, False, None
         if it["kind"] not in ("rm", "move"):
             raise ValueError(f"unknown intent {it['kind']}")
-        if not _same_task(it, _hub([k])):
-            return finish("dropped", "task removed or replaced")
+        if not current(it, _hub([k])):
+            return finish("dropped", "task or stop changed meanwhile")
         removing = it["kind"] == "rm"
-        if (removing or a.get("stop")) and not _owns_stop(it):
-            return finish("dropped", "stop changed meanwhile")
         ci = _claim(k)
         if it["deadline"] and now > it["deadline"]:
             h = f"{(now - it['t']) / 3600:.0f} h"

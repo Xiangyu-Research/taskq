@@ -14,6 +14,7 @@ from budget import GB  # noqa: E402
 import proto  # noqa: E402
 import relay_transfer as RT  # noqa: E402
 import site_ops as SO  # noqa: E402
+import ws  # noqa: E402
 
 
 class BudgetTests(unittest.TestCase):
@@ -51,8 +52,8 @@ class BudgetTests(unittest.TestCase):
         root = fixture.tmpdir()
         data = SO.sub(root, "data")
         os.makedirs(data)
-        out = proto.WS_COPIES + "/test"
-        request = dict(out=out, shared=[], links=[], dirs=[out], files=[])
+        out = ws.mounted_copy("test")
+        request = dict(key="test", out=out, shared=[], links=[], dirs=[out], files=[])
         with patch.object(SO, "root", return_value=root), patch.object(SO, "local_status", return_value={"tasks": []}), \
                 patch.object(SO.shutil, "disk_usage", return_value=SimpleNamespace(free=GB)) as usage, \
                 patch("spec.collect", return_value={}):
@@ -61,7 +62,7 @@ class BudgetTests(unittest.TestCase):
                 status = SO.op_status({})
             self.assertEqual((status["free"], status["dev"], status["out_by_task"]), (GB, 88, {}))
             self.assertNotIn("out_used", status)
-            self.assertEqual(SO.op_have(request)["free"], GB)
+            self.assertEqual(SO.op_prepare_copy(request)["free"], GB)
             self.assertEqual(SO.op_gc(dict(cold=[], soft_gb=10))["free"], GB)
             self.assertEqual([c.args[0] for c in usage.call_args_list], [data] * 3)
 
@@ -74,18 +75,20 @@ class BudgetTests(unittest.TestCase):
         self.assertTrue(budget.transfer_issue({}, files, {}, 0))
 
     def test_input_grew_before_push(self):
-        out = proto.WS_COPIES + "/test"
+        out = ws.mounted_copy("test")
         spec = dict(out=out, out_gb=1, done=[proto.WS_DONE + "/1"])
         export = dict(out=out, shared=[], dirs=[out], links=[], writable={},
                       files=[[out + "/new", 8 * GB, 0, "src", None, None]])
         have = dict(free=8 * GB, missing=[out + "/new"])
         with patch.multiple(RT, lookup=lambda _: spec, pipeline_mounts=lambda _: dict(mounts=[]),
-                            waiting=lambda *_: False, remote_spec=lambda *_: {}, target_lock=lambda *a, **kw: nullcontext(True)), \
-                patch.object(RT, "meta_op", side_effect=[export, have]), \
+                            waiting=lambda *_: False, check_claim=lambda *_: None, unwanted=lambda *_: False,
+                            remote_spec=lambda *_: {}, target_lock=lambda *a, **kw: nullcontext(True)), \
+                patch.object(RT, "meta_op", side_effect=[export, have, export, dict(free=0, missing=[])]), \
                 patch.object(RT.ST, "update_state"), patch.object(RT.ST, "load_state", return_value={}), \
                 patch.object(RT.RM, "store_op") as push, patch.dict(RT.M.MACHINES["site-res"], budget=(0, 0)):
-            with self.assertRaisesRegex(RT.RelayError, "no room"):
-                RT.stage("site-res", "test", add=False, say=lambda _: None)
+            for cache in ("missing", "complete"):
+                with self.subTest(cache=cache), self.assertRaisesRegex(RT.RelayError, "no room"):
+                    RT.stage("site-res", "test", token="active", nice=1, say=lambda _: None)
             push.assert_not_called()
 
 

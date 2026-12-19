@@ -7,8 +7,7 @@ local sshd on 127.0.0.1 (CI's ssh job starts one). Set but unusable (unreachable
   common.run       quoting ($, quotes, newlines; ~ expanded on the other side), stdin, exit codes, ssh failure 255, the remote
                    timeout ends a stuck command over there by itself
   health.run_on    a script on stdin through bash -s
-  relay_remote     rsh; op (site_ops.py of a hand-built bundle under a temp root: have; an operation it lacks -> its usage line);
-                   rtq (taskq.py add --frozen-stdin and status --json in that bundle, the way the hub sends tasks)
+  relay_remote     rsh, op (prepare_copy and queue edits in a temporary bundle, including an unsupported operation)
   tunnel.listing   the size and mtime of files there through one ssh command (names with spaces and quotes)
 
 Uses the production ssh command line (common.ssh_argv; TASKQ_SSH unset), not test options. Writes only
@@ -16,7 +15,6 @@ temp dirs on this machine (also reached through ssh); kills nothing.
     TQTEST_SSH_HOST=<destination> python3 queue/test_real_ssh.py
 """
 import hashlib
-import json
 import os
 import secrets
 import shlex
@@ -102,15 +100,15 @@ fixture.store_bundle(ROOT)
 RM.M.MACHINES[NAME].update(ssh=HOST, root=ROOT, ssh_master=False)
 rc, out, err = RM.rsh(NAME, 'printf "%s|%s" "$(pwd)" "$PATH"', input="")
 ok("relay_remote.rsh: runs over ssh in the login dir", rc == 0 and out.split("|")[0] == home)
-copy = proto.WS_COPIES + "/ssh"
+copy = proto.WS_COPIES + "/" + hashlib.sha256(b"ssh/a").hexdigest()
 path = os.path.join(ROOT, proto.ROOT["data"], copy, "a.txt")
 os.makedirs(os.path.dirname(path))
 with open(path, "wb") as f:
     f.write(b"12345")
 meta = [5, os.stat(path).st_mtime_ns, C.sha256(path)]
 files = [[copy + "/" + name, *meta] for name in ("a.txt", "absent.txt")]
-res = RM.op(NAME, "have", dict(out=copy, files=files, dirs=[copy], links=[], shared=[]), timeout=120)
-ok("relay_remote.op have: the bundle checks a workspace inventory over ssh and returns only the missing path",
+res = RM.op(NAME, "prepare_copy", dict(key="ssh/a", out=copy, files=files, dirs=[copy], links=[], shared=[]), timeout=120)
+ok("relay_remote.op prepare_copy: the bundle checks a workspace inventory over ssh and returns only the missing path",
    res["missing"] == [copy + "/absent.txt"])
 try:
     RM.op(NAME, "no_such_operation", {}, timeout=120)
@@ -123,11 +121,11 @@ open(os.path.join(ROOT, proto.ROOT["queue"], "tasks.jsonl"), "w").close()
 from testdata.sample import step  # noqa: E402
 sp = S.sendable(step(dict(key="ssh/a", cmd="echo 'hi there' > out.txt", env="base", out="out/ssh", done="out.txt",
                                           device="cpu")))
-r1 = RM.rtq(NAME, "add --nice 0 --frozen-stdin", input=json.dumps(sp))
-r2 = RM.rtq(NAME, "status --json")
-st = S.json_in(r2[1]) if r2 else None
-ok("relay_remote.rtq: taskq.py add --frozen-stdin over ssh (spec on stdin), status --json reads it back",
-   r1 and r1[0] == 0 and r2 and r2[0] == 0 and st and [t["key"] for t in st["tasks"]] == ["ssh/a"]
+r1 = RM.edit(NAME, "add", sp["key"], nice=0, spec=sp)
+r2 = RM.verify(NAME, [sp])[sp["key"]]
+st = RM.op(NAME, "status", dict(sched="resident"))["taskq"]
+ok("relay_remote.edit: add and verify one frozen definition over ssh, status reads it back",
+   r1.status == r2.status == "ok" and r1.added == r2.added and [t["key"] for t in st["tasks"]] == ["ssh/a"]
    and st["tasks"][0]["spec"]["cmd"] == sp["cmd"])
 
 # ---------------- tunnel.listing: size and mtime of files there, in one ssh command ----------------

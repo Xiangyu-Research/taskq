@@ -21,6 +21,11 @@ import proto as P  # noqa: E402
 CLI = [sys.executable, os.path.join(HERE, "jobs.py")]
 
 
+def expired_pids():
+    previous = [os.getpid(), J.ticks(os.getpid()) + 1]
+    return dict(main=previous, wrapper=previous)
+
+
 def wait_state(d, jid, want, t=10):
     t0 = time.time()
     while time.time() - t0 < t:
@@ -185,7 +190,25 @@ class Jobs(unittest.TestCase):
                 J.start(self.d, "w", "true")
             with self.assertRaises(J.Busy):
                 J.start(self.d, "w", "true")
-        self.assertEqual(J.get(self.d, 2, now=time.time() + J.STARTING + 1)["state"], "lost")
+        after = time.time() + P.JOB_KEEP + J.STARTING + 1
+        job = J.get(self.d, 2, now=after)
+        self.assertTrue(job["unconfirmed"] and job["state"] == "running")
+        J.prune(self.d, now=after)
+        with patch.object(J.time, "time", return_value=after), self.assertRaisesRegex(RuntimeError, "ever started"):
+            J.start(self.d, "w", "true")
+
+    def test_stopped_before_reboot(self):
+        from relay_flow import History, FETCH, Phase
+        started = time.time() - P.JOB_KEEP - 30
+        J.write_json(J.path(self.d, 1, "meta"), dict(id=1, name="relay_fetch:k", step=FETCH.step, key="k",
+                                                     to="site", started=started, claim_token="token"))
+        J.write_json(J.path(self.d, 1, "stop"), dict(t=started + 10, signal="TERM"))
+        J.write_json(J.path(self.d, 1, "pid"), expired_pids())
+        J.prune(self.d)
+        history = History(J.jobs(self.d), {"k": dict(claim_token="token")}, "site", time.time())
+        phase, job = history.status(FETCH, "k", started, time.time())
+        self.assertIs(phase, Phase.STUCK)
+        self.assertEqual((job["state"], job["ended"]), ("stopped", started + 10))
 
     def test_prune(self):
         ids = []
@@ -249,10 +272,14 @@ class Jobs(unittest.TestCase):
             J.start(self.d, name, "true")
         J.write_json(meta, dict(id=1, name=name, started=time.time() - J.STARTING - 1))
         J.write_json(pid, [])
+        self.assertTrue(J.get(self.d, 1)["unconfirmed"])
+        self.assertIsNone(J.stop_all(self.d, 1))
+        self.assertFalse(J.remove(self.d, 1))
         with self.assertRaisesRegex(RuntimeError, "cannot confirm existing jobs"):
             J.start(self.d, name, "true")
         J.write_json(pid, dict(main=[61023, 123], wrapper=[61024, 123]))
         with patch.object(J.C, "proc_stat", side_effect=PermissionError("fixture process unreadable")):
+            self.assertTrue(J.get(self.d, 1)["unconfirmed"])
             with self.assertRaisesRegex(RuntimeError, "cannot confirm existing jobs"):
                 J.start(self.d, name, "true")
         self.assertFalse(os.path.exists(os.path.join(self.d, P.JOB_NEXT)))
@@ -260,14 +287,58 @@ class Jobs(unittest.TestCase):
         J.write_json(J.path(self.d, 1, "rc"), dict(rc=0, ended=time.time()))
         self.assertEqual(J.start(self.d, name, "true"), 2)
 
+    def test_keep_prior_failures_while_last_retry_runs(self):
+        from relay_flow import History, STAGE, Phase
+        started = time.time() - P.JOB_KEEP - 100
+        meta = dict(name="relay_stage:k", step=STAGE.step, key="k", to="site", claim_token="token")
+        for jid in range(1, len(P.XFER_WAITS) + 1):
+            J.write_json(J.path(self.d, jid, "meta"), dict(meta, id=jid, started=started + jid))
+            J.write_json(J.path(self.d, jid, "rc"), dict(rc=1, ended=started + jid))
+        # start() prunes old records after the wrapper reports its pid.
+        last = J.start(self.d, cmd="while [ ! -f go ]; do sleep .05; done; exit 1", cwd=self.d, **meta)
+        try:
+            self.assertEqual(J.ids(self.d), list(range(1, last + 1)))
+        finally:
+            with open(os.path.join(self.d, "go"), "w"):
+                pass
+        wait_state(self.d, last, "failed")
+        history = History(J.jobs(self.d), {"k": dict(claim_token="token")}, "site")
+        self.assertIs(history.status(STAGE, "k", started, time.time())[0], Phase.STUCK)
+
+    def test_retry_clocks(self):
+        from relay_flow import History, STAGE, RESTAGE, FETCH, Phase
+        for op in (STAGE, RESTAGE, FETCH):
+            for offset in (1, 59):
+                rows = [dict(step=op.step, key="key", to="site", state="failed", started=500-offset, ended=499)
+                        for _ in range(len(P.XFER_WAITS) + 1)]
+                history = History(rows, {}, "site")
+                self.assertIs(history.status(op, "key", 500, 600)[0], Phase.STUCK if op is RESTAGE else Phase.START)
+                history = History(rows, {}, "site", code=500)
+                with patch.object(P, "XFER_WAITS", (3600, 3600)):
+                    self.assertIs(history.status(op, "key", 100, 600)[0], Phase.START)
+                rows[-1]["state"] = "stopped"
+                self.assertIs(history.status(op, "key", 100, 600)[0], Phase.STUCK)
+
+    def test_pruning_separates_normal_partial_and_orphan_fetches(self):
+        from relay_flow import FETCH, retry_records
+        fetch = dict(step=FETCH.step, key="fixture/key", to="site", claim_token="token", state="failed")
+        rows = [dict(fetch, id=1), dict(fetch, id=2, placement="failed-8"),
+                dict(fetch, id=3, placement="orphan", claim_token=None), dict(fetch, id=4, state="lost")]
+        self.assertEqual(retry_records(rows), {1, 2, 3})
+        rows.append(dict(fetch, id=5, placement="failed-8", state="done"))
+        self.assertEqual(retry_records(rows), {1, 3})
+        rows.append(dict(fetch, id=6, claim_token="next"))
+        self.assertEqual(retry_records(rows), {3, 6})
+
     def test_late_terminal_record_is_not_lost_or_pruned(self):
         now = time.time()
         for jid, rc, stop, state in ((1, 0, None, "done"), (2, 2, None, "failed"), (3, 2, {"t": now}, "stopped")):
             J.write_json(J.path(self.d, jid, "meta"), dict(id=jid, name=f"fixture-{jid}", started=now - P.JOB_KEEP - 20))
+            J.write_json(J.path(self.d, jid, "pid"), expired_pids())
             old = J.get(self.d, jid, now)
             self.assertEqual(old["state"], "lost")
 
-            def finish(_):
+            def finish(*args, **kwargs):
                 if stop:
                     J.write_json(J.path(self.d, jid, "stop"), stop)
                 J.write_json(J.path(self.d, jid, "rc"), dict(rc=rc, ended=now))

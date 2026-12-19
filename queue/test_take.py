@@ -83,11 +83,11 @@ snapshot = dict(taskq={"hub": dict(tasks=[planned])})
 
 
 def sent(op, **kw):
-    def edit(*args):
+    def edit(*args, **kwargs):
         assert not taskq.ST().conn().in_transaction
-        return 0, ""
-    with patch.object(relay.RM, "rtq", side_effect=edit) as remote:
-        messages = relay.execute(site, [dict(op=op, key=key, **kw)], snapshot)
+        return relay.RM.Edit("ok")
+    with patch.object(relay.RM, "edit", side_effect=edit) as remote:
+        messages = relay.execute(site, [dict(op=op, key=key, added=7, stopped="stamp", **kw)], snapshot)
         if remote.called:
             assert "failed" not in " ".join(messages), messages
         return remote.called
@@ -104,6 +104,71 @@ assert not taskq.run(["resume", key])[0]
 ok("a stale remote priority is discarded", not sent("rnice", nice=99) and sent("rnice", nice=planned["nice"]))
 with patch.object(taskq, "stopped_info", side_effect=OSError("fixture read failure")):
     ok("unknown control state cannot stop or restart a task", not sent("rresume") and not sent("rstop"))
+
+failure = dict(job="job1", occurred=3, lines=["failed"])
+forget = dict(op="forget", key=key, added=7, failure=failure, why="automatic retry")
+copy = dict(op="failtail", key=key, tail=dict(failure, machine=site))
+ok("a failure on another executor has its own identity", relay.newer_tail(site, failure, dict(failure, machine=other)))
+ok("an old report cannot replace a newer Hub failure", not relay.newer_tail(site, failure, dict(copy["tail"], occurred=4)))
+ok("rereading the same failure keeps Hub diagnostics and avoids duplicate alerts",
+   not relay.newer_tail(site, failure, dict(copy["tail"], lines=["more details"])))
+for cmd in (["stop", key], ["rm", key], ["move", key, "--to", other]):
+    if cmd[0] == "stop":
+        assert not taskq.run(cmd)[0]
+    else:
+        assert not intents.main(cmd)
+    with patch.object(relay.RM, "edit") as remote:
+        relay.execute(site, [forget, dict(forget, asked=True)], snapshot)
+        ok(f"{cmd[0]} after planning blocks automatic and manual retries", not remote.called)
+    if cmd[0] == "stop":
+        assert not taskq.run(["resume", key])[0]
+    else:
+        drop(key)
+
+
+def fail_again(*args, **kwargs):
+    assert not taskq.ST().conn().in_transaction
+    assert taskq.write_fail_tail(key, dict(copy["tail"], occurred=4))
+    return relay.RM.Edit("ok")
+
+
+with patch.object(relay.RM, "edit", side_effect=fail_again) as remote:
+    relay.execute(site, [copy, forget], snapshot)
+    remote.assert_called_once_with(site, "forget", key, added=7, failure=failure)
+    ok("a failure reported during retry survives its receipt", taskq.fail_tail(key)["occurred"] == 4 and not relay.events.retries(key, site))
+    relay.execute(site, [copy, forget], snapshot)
+    ok("a stale pass cannot overwrite a newer failure before retrying", taskq.fail_tail(key)["occurred"] == 4 and remote.call_count == 1)
+
+
+def update_during_retry(*args, **kwargs):
+    assert taskq.write_fail_tail(key, dict(copy["tail"], lines=["new diagnostics"]))
+    return relay.RM.Edit("ok")
+
+
+assert taskq.write_fail_tail(key, copy["tail"])
+with patch.object(relay.RM, "edit", side_effect=update_during_retry):
+    relay.execute(site, [forget], snapshot)
+    ok("a retry receipt cannot erase concurrent changes even with the same timestamp",
+       taskq.fail_tail(key)["lines"] == ["new diagnostics"] and not relay.events.retries(key, site))
+
+assert taskq.write_fail_tail(key, copy["tail"])
+with patch.object(relay.RM, "edit", return_value=relay.RM.Edit("ok")):
+    relay.execute(site, [forget], snapshot)
+    ok("a confirmed retry clears only the observed failure and records one attempt", not taskq.failed(key) and len(relay.events.retries(key, site)) == 1)
+
+
+def replace_claim(*args, **kwargs):
+    with taskq.Lock():
+        taskq.ST().claim_put(key, dict(taskq.claim_info(key), token="other"))
+    return relay.RM.Edit("ok")
+
+
+with patch.object(relay.RM, "edit", side_effect=replace_claim):
+    relay.execute(site, [copy, forget], snapshot)
+    ok("a late receipt cannot clear a successor's record or charge it a retry", taskq.failed(key) and len(relay.events.retries(key, site)) == 1)
+with taskq.Lock():
+    taskq.ST().claim_put(key, dict(taskq.claim_info(key), token="fixture"))
+    taskq.clear_mark("failtail", key)
 assert not taskq.run(["release", "--worker", site, "--token", "fixture", key])[0]
 ok("a spare copy is still protected until it can be removed", relay.remote_edit_current(
     site, dict(op="rstop", key=key), dict(planned, assigned=None, claim_token=None)))

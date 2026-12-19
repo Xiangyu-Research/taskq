@@ -5,7 +5,6 @@ import fcntl
 import json
 import os
 import re
-import shlex
 import sys
 import time
 
@@ -84,45 +83,66 @@ def check_claim(name, key, token):
 
 
 def accept(name, sent):
-    """A reply can only confirm the still-current assignment and placement."""
+    """Confirm the exact assignment, placement and executor row under one Hub transaction."""
     def record(st):
         placed = ST.keys_of(st, name)
-        for key, (token, staged) in sent.items():
-            row = placed.get(key)
-            if row and (row.get("claim_token"), row.get("staged")) == (token, staged):
-                check_claim(name, key, token)
-                row["accepted"] = True
+        for key, (token, staged, added) in sent.items():
+            row = placed.get(key) or {}
+            if (row.get("claim_token"), row.get("staged"), row.get("remote_added", added)) != (token, staged, added):
+                raise RelayError(f"{key}: placement changed before acceptance")
+            check_claim(name, key, token)
+            row.update(accepted=True, remote_added=added)
 
     with taskq.Lock():
         store = taskq.ST()
-        ST.update_state(record, "keys", connection=store.conn() if store.db else None)
+        ST.update_state(record, "keys", site=name, key=next(iter(sent)) if len(sent) == 1 else None,
+                        connection=store.conn() if store.db else None)
 
 
 def unwanted(name, key, say=print):
-    """Does the hub queue no longer want this task sent to the executor (stopped, released or claimed elsewhere)? Says why."""
     why = taskq.unwanted(key, name)
     if why:
         say(f"{key} is {why} in the hub queue; not sending it to {M.label(name)}")
     return bool(why)
 
 
-def stage(name, key, nice=None, add=True, say=print, token=None, env_pins=None):
-    """Serialize staging, protect mounted roots from GC and recheck ownership before queueing."""
+def confirm_sent(name, real, token, ex, **opts):
+    record = dict(ws=real["ws"], step=real["params"]["step"], to=name, token=token,
+                  virtual=real["params"]["mounted"]["virtual"], writable=ex["writable"], **opts)
+    if RM.store_op("baseline", record) is not True:
+        raise RelayError(f"{real['key']}: Store could not confirm the writable baseline")
+
+
+def check_stopped(name, request, ex):
+    """The last partial fetch must have published every checkpoint before we rebind a stopped copy."""
+    from mounted import entries, flatten, matches
+    key, out = request["key"], request["out"]
+    result = meta_op(name, "list", {k: request[k] for k in ("key", "out", "marker", "rw_targets")}, None)
+    actual = entries({r: v for r, *v in result["items"] if C.under(r, out)}, result["mounted_dirs"], dict(result["links"]))
+    expected = flatten(out, ex["writable"])
+    if result["done"] or actual.keys() != expected.keys() or not all(matches(v, expected[r]) for r, v in actual.items()):
+        raise RelayError(f"{key}: stopped executor results differ from the Store; keeping the copy")
+
+
+def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=False, idle=None):
+    """Only initial admission may create a copy. Verification, repair and resumption retain existing work."""
+    if not token:
+        raise RelayError(f"{key}: missing assignment token")
+    if verify:
+        return resend(name, say, only=key, token=token)
     real = lookup(key)
 
     def cancelled():
         check_claim(name, key, token)
-        if add and (why := taskq.assignment_block(name, real)):
+        if why := taskq.assignment_block(name, real):
             say(f"{key}: staging paused before queueing: {why}")
             return True
-        return add and unwanted(name, key, say)
+        return unwanted(name, key, say)
 
-    if cancelled():
-        return None
+    if cancelled() or waiting(key, say):
+        return
     mounted = pipeline_mounts(real)
-    if waiting(key, say):
-        return None
-    ex = meta_op(None, "export", dict(spec=real), 0)
+    ex = meta_op(None, "inventory", dict(spec=real), None)
     if ex.get("out") != real["out"]:
         raise RelayError("store did not return a mounted inventory")
     from mounted import check_copy
@@ -130,99 +150,159 @@ def stage(name, key, nice=None, add=True, say=print, token=None, env_pins=None):
         check_copy(ex, mounted["mounts"])
     except (KeyError, ValueError) as e:
         raise RelayError(f"invalid Store inventory: {e}") from None
-    private = ST.safe_rel(real["out"])
-    shared = [ST.safe_rel(r) for r in ex["shared"]]
+    private = ST.safe_rel(real["out"], shared=False)
+    shared = [ST.safe_rel(r, shared=True) for r in ex["shared"]]
     roots = [private, *shared]
-    request = dict(out=private, marker=real["done"][0], shared=shared, dirs=ex["dirs"], links=ex["links"],
+    request = dict(key=key, out=private, marker=real["done"][0], shared=shared, dirs=ex["dirs"], links=ex["links"],
+                   rw_links=ex.get("rw_links", []), rw_targets=list(ex["writable"]),
                    files=[[r, n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]])
-    src = {r: (p, ct) for r, _, _, p, _, ct in ex["files"]}
-    checked = kept = False
-    try:
-        with target_lock(name, say, who=key, give_up=cancelled) as held:
-            if not held or cancelled() or waiting(key, say):
-                return None
-            staged = ST.keys_of(ST.load_state("keys"), name)
-            if key in staged:
-                # A retry or a missing-input repair must keep the original environment pins.
-                if not identical(saved_definition(key, staged[key], worker=False), real):
-                    raise RelayError(f"{key}: a different frozen definition is still staged on {name}")
-                submitted = saved_definition(key, staged[key], worker=True)
-            else:
-                submitted = remote_spec(real, name, env_pins)
-            if any(private in ST.paths_of(k) or k.get("private") in shared for r, k in staged.items() if r != key):
-                raise RelayError(f"private copy for {key} overlaps another placement")
-            ST.update_state(lambda st: ST.warm(st, name, roots), "cold")
-            have = meta_op(name, "have", request, len(src))
-            miss = have["missing"]
-            checked = True
-            say(f"{key}: {len(src)} input files, {len(miss)} not over there yet")
-            if miss:
-                changed = {"/".join(r.split("/")[:2]) for r in miss} & set(shared)
-                users = sorted(r for r, k in staged.items() if r != key and changed & ST.inputs_of(k))
-                # A missing shared cache may have put all its users into input.
-                # Only this lock holder can repair it and clear an input marker.
-                if users and (add or meta_op(name, "states", dict(idle_inputs=[key, *users]), len(users)) is not True):
-                    hold(name, key, users, say)
-                    return None
-                import budget
-                if issue := budget.transfer_issue(have, request["files"], real, M.machine(name)["budget"][1]):
-                    raise RelayError(f"{key}: {issue} on {M.label(name)} before transfer")
-                bad = RM.store_op("push", dict(to=name, files=[[r, src[r][0]] for r in miss], into="data", copy=True,
-                                               versions={r: src[r][1] for r in miss if src[r][1] is not None}),
-                                  timeout=proto.MOVE_TIMEOUT, say=say)
-                if bad:
-                    raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
-            if cancelled():  # stopped or released while its data was moving (which can take hours)
-                return None
-            reply = meta_op(name, "place", request, len(src))
-            if left := reply["missing"]:
-                raise RelayError(f"{len(left)} input files of {key} are missing after transfer: {left[:3]}")
-            if cancelled():
-                return None
-            frozen = frozen_placement(real, submitted)
-            staged_at = time.time()
+    inventory = inventory_id(ex)
 
-            def rec(st):
+    with target_lock(name, say, who=key, give_up=cancelled) as held:
+        if not held or cancelled() or waiting(key, say):
+            return
+        staged = ST.keys_of(ST.load_state("keys", site=name), name)
+        old = staged.get(key)
+        if old:
+            if not identical(saved_definition(key, old, worker=False), real):
+                raise RelayError(f"{key}: a different frozen definition is still staged on {name}")
+            if old.get("dropped") or old.get("drop_pending") or not ST.placement_id(name, key, old):
+                raise RelayError(f"{key}: cannot reuse this placement")
+            submitted = saved_definition(key, old, worker=True)
+        else:
+            submitted = remote_spec(real, name, env_pins)
+        if any(private in ST.paths_of(k) or k.get("private") in shared for r, k in staged.items() if r != key):
+            raise RelayError(f"private copy for {key} overlaps another placement")
+        previous = ST.inputs_of(old or {})
+        if idle is not None:
+            if (not old or old.get("claim_token") != token or old.get("accepted") is False or len(idle) != 2
+                    or old.get("remote_added", idle[0]) != idle[0]):
+                raise RelayError(f"{key}: repair requires the original accepted placement")
+            if "remote_added" not in old:
+                reply = RM.edit(name, "verify", key, spec=submitted)
+                if reply.status != "ok" or reply.added != idle[0]:
+                    raise RelayError(f"{key}: cannot verify the original executor submission")
+            confirm_sent(name, real, token, ex, verify=True)
+            if set(shared) - previous:
+                # A link switch may succeed even when its reply never arrives.
+                def protect(st):
+                    ST.keys_of(st, name)[key]["shared"] = sorted(previous.union(shared))
+                ST.update_state(protect, "keys", site=name, key=key)
+            users = {p: [r for r, k in staged.items() if r != key and p in ST.inputs_of(k)] for p in shared}
+            request["repair"] = dict(added=idle[0], input_since=idle[1], users=users)
+        elif old:
+            # A concurrent stage may have queued this task after the planner saw an empty queue.
+            reply = RM.edit(name, "verify", key, spec=submitted)
+            if reply.status == "ok":
+                if old.get("claim_token") == token:
+                    verify_baseline(name, old, real, ex)
+                    accept(name, {key: (token, old["staged"], reply.added)})
+                    return key
+                if (not old.get("claim_token") or old.get("accepted") is False
+                        or old.get("remote_added", reply.added) != reply.added or not previous.issuperset(shared)):
+                    raise RelayError(f"{key}: cannot identify the stopped copy")
+                request["stopped"] = reply.added
+                verified = meta_op(name, "prepare_copy", request, len(ex["files"]))
+                if verified.get("busy") or verified["missing"]:
+                    raise RelayError(f"{key}: cannot confirm the stopped copy")
+                check_stopped(name, request, ex)
+                if cancelled():
+                    return
+                confirm_sent(name, real, old["claim_token"], ex, new_token=token)
+                def rebind(st):
+                    row = ST.keys_of(st, name)[key]
+                    check_claim(name, key, token)
+                    row.update(accepted=True, claim_token=token, remote_added=reply.added, staged=time.time(), inventory=inventory)
+                    row["shared"] = shared
+                    for field in ("synced_failure", "fetch_status", "orphan_receipt"):
+                        row.pop(field, None)
+                    ST.chill(st, name, previous - set(shared))
+                ST.update_state(rebind, "keys", "cold", site=name)
+                return key
+            if reply.status != "absent" or old.get("accepted") is not False or old.get("claim_token") != token:
+                raise RelayError(f"{key}: cannot confirm the earlier placement: {reply.message}")
+
+        first = meta_op(name, "prepare_copy", request, len(ex["files"]))
+        if users := first.get("busy"):
+            if key not in users:
+                hold(name, key, users, say)
+            return
+        kept = False
+        try:
+            reply = place_inputs(name, key, real, request, ex, first, staged, cancelled, say)
+            if not reply:
+                return
+            staged_at = time.time()
+            def record(st):
+                rows = st.setdefault("keys", {}).setdefault(name, {})
+                if idle is None:
+                    rows[key] = dict(private=private, private_bytes=reply["private_bytes"], claim_token=token,
+                                     frozen=frozen_placement(real, submitted), accepted=False)
+                rows[key].update(shared=shared, staged=staged_at, inventory=inventory)
                 unhold(st, name, key)
                 ST.warm(st, name, roots)
-                st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
-                    private=private, shared=shared, private_bytes=reply["private_bytes"], inventory=inventory_id(ex),
-                    staged=staged_at, claim_token=token, frozen=frozen, accepted=False)
-            ST.update_state(rec, "keys", "in_use", "cold")
+                ST.chill(st, name, previous - set(shared))
+            ST.update_state(record, "keys", "in_use", "cold", site=name)
             kept = True
-            RM.store_op("sent", dict(ws=real["ws"], step=real["params"]["step"], to=name,
-                                     virtual=mounted["virtual"], token=token, writable=ex["writable"]))
-            if cancelled():
-                return None
-            if add:
-                r = RM.rtq(name, f"add --nice {int(nice)} --frozen-stdin", input=json.dumps([submitted]), identify_bundle=True)
-                if r is not None and (r[0] == proto.EXIT["spec_refused"] or
-                                      r[0] == proto.EXIT["refused"] and r[1].startswith(proto.VERIFY_REFUSED)):
-                    refuse(name, key, RM.err_tail(r[1]), say, bundle=r[2])
-                    return None
-            else:  # restage: clear the missing-input marker so the task can claim again
-                r = RM.rtq(name, f"input-ok -- {shlex.quote(key)}")
-            if r is None or r[0]:
-                label = M.label(name)
-                edit = f"add to the {label} queue" if add else f"clear the missing-input marker on {label}"
-                raise RuntimeError(f"could not {edit}: {RM.queue_error(r, 300)}")
-            if add and not any(line == f"exists, skipped: {key}"
-                               or re.fullmatch(r"added:\s+-?\d+\s+" + re.escape(key) + r" \(.*\)", line)
-                               for line in r[1].splitlines()):
-                raise RelayError(f"{key}: executor did not acknowledge its staged definition")
+        finally:
+            if not kept:
+                ST.update_state(lambda st: ST.chill(st, name, roots), "keys", "cold", site=name)
+        if idle is None:
+            confirm_sent(name, real, token, ex)
+        if cancelled():
+            return
+        if idle is None:
+            reply = RM.edit(name, "add", key, spec=submitted, nice=int(nice))
+            if reply.status == "spec_refused":
+                task = taskq.find_task(key)
+                check_claim(name, key, token)
+                refuse(name, key, RM.err_tail(reply.message), say, bundle=reply.bundle, task=task)
+                return
+        else:
+            reply = RM.edit(name, "input-ok", key, added=idle[0], input_since=idle[1])
+        if reply.status != "ok":
+            raise RelayError(f"{key}: executor did not confirm the queue edit: {reply.message}")
+        accept(name, {key: (token, staged_at, reply.added)})
+        say(reply.message)
+        return key
 
-            accept(name, {key: (token, staged_at)})
-            say(r[1] if add else r[1] or "no missing-input marker over there")
-            return key
-    finally:
-        if checked and not kept:
-            ST.update_state(lambda st: ST.chill(st, name, roots), "keys", "cold")
+
+def place_inputs(name, key, real, request, ex, check, staged, cancelled, say):
+    """An intact cache costs one scan. Never skip the second check after a push."""
+    import budget
+    files, miss = request["files"], check["missing"]
+    say(f"{key}: {len(files)} input files, {len(miss)} not over there yet")
+    if issue := budget.transfer_issue(check, files, real, M.machine(name)["budget"][1]):
+        raise RelayError(f"{key}: {issue} on {M.label(name)} before transfer")
+    if cancelled():
+        return
+    if not miss:
+        return check
+    if "repair" not in request:
+        changed = {"/".join(r.split("/")[:2]) for r in miss} & set(request["shared"])
+        users = sorted(r for r, k in staged.items() if r != key and changed & ST.inputs_of(k))
+        if users:
+            hold(name, key, users, say)
+            return
+    src = {r: (p, ct) for r, _, _, p, _, ct in ex["files"]}
+    bad = RM.store_op("send", dict(to=name, files=[[r, src[r][0]] for r in miss], into="data",
+                                   versions={r: src[r][1] for r in miss if src[r][1] is not None}),
+                      timeout=proto.MOVE_TIMEOUT, say=say)
+    if bad:
+        raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
+    if cancelled():
+        return
+    reply = meta_op(name, "prepare_copy", request, len(src))
+    if reply.get("busy") or cancelled():
+        return
+    if left := reply["missing"]:
+        raise RelayError(f"{len(left)} input files of {key} are missing after transfer: {left[:3]}")
+    return reply
 
 
 def meta_op(name, what, data, n):
-    """A staging's file lists, checks and small writes (export on the store when name is None; have, place over there), each
-    bounded by proto.META_TIMEOUT and n files → its result; running out of time or failing → RelayError (the staging is retried)."""
-    t = min(proto.META_MAX, proto.META_TIMEOUT + proto.META_PER_FILE * n) if n else proto.META_MAX
+    """Bound the check by file count, using META_MAX for an inventory of unknown size."""
+    t = min(proto.META_MAX, proto.META_TIMEOUT + proto.META_PER_FILE * n) if n is not None else proto.META_MAX
     try:
         return RM.store_op(what, data, timeout=t) if name is None else RM.op(name, what, data, timeout=t)
     except RM.OldBundle:
@@ -237,7 +317,7 @@ def lock_path(name):
 
 @contextlib.contextmanager
 def target_lock(name, say=print, wait=True, who=None, give_up=None):
-    """Input work for one executor (have → push → place → record, and cleanup's gc) runs one at a time across hub processes:
+    """Input work for one executor (prepare_copy → send → verify → record, and cleanup's gc) runs one at a time across hub processes:
     cleanup never removes a file a staging has just found there. Yields True once held; wait=False yields False at once when
     another holds it. While waiting, give_up() is asked every proto.STAGE_POLL: true → yields False. The holder writes
     who (its task key; None: cleanup), its pid and since into the lock file (lock_holder)."""
@@ -298,30 +378,30 @@ def lock_problem(name, now=None):
         machine=name, key=who, pid=h.get("pid"), hours=round(held / 3600, 1))}
 
 
-def refused(st, name):
-    """Tasks whose spec the executor's queue refused at staging → {key: dict(bundle in use there then, err, since)}."""
-    return ((st or {}).get("refused") or {}).get(name) or {}
+def refused(st, name, *, tasks=None, bundle=None):
+    """A rejection applies only to the same submission running against the same bundle."""
+    rows = ((st or {}).get("refused") or {}).get(name) or {}
+    return {key: row for key, row in rows.items()
+            if (bundle is None or row.get("bundle") == bundle) and (tasks is None or
+                (key in tasks and row.get("added") == tasks[key].get("added")
+                 and row.get("plan_id") == (tasks[key].get("spec") or {}).get("plan_id")))}
 
 
-def keep_refused(st, name, bundle):
-    """Forget the executor's refusals made with a bundle other than the one now in use (it reads specs anew)."""
-    if bundle and refused(st, name):
-        st["refused"][name] = {k: r for k, r in st["refused"][name].items() if r.get("bundle") == bundle}
+def keep_refused(st, name, bundle, *, tasks=None):
+    if bundle and name in (st.get("refused") or {}):
+        st["refused"][name] = refused(st, name, tasks=tasks, bundle=bundle)
 
 
-def refuse(name, key, err, say=print, *, bundle=None):
-    """Record a refusal against evidence from the executing bundle, not a later symlink."""
-    if not bundle:
-        raise RelayError(f"{key}: spec refused by an unknown bundle; retry after reading the executor")
-    active = RM.current_bundle(name)
-    err = proto.log_line(err)
-    if active != bundle:
+def refuse(name, key, err, say=print, *, bundle, task):
+    if not bundle or not task or task.get("added") is None:
+        raise RelayError(f"{key}: spec refused without a verifiable bundle or submission")
+    if RM.current_bundle(name) != bundle:
         say(f"{key}: an earlier bundle refused the spec; do not mark the current bundle as refusing it")
         return
-
+    err = proto.log_line(err)
     def record(st):
-        st.setdefault("refused", {}).setdefault(name, {})[key] = dict(bundle=bundle, err=err, since=time.time())
-
+        st.setdefault("refused", {}).setdefault(name, {})[key] = dict(bundle=bundle, err=err, since=time.time(),
+                                                                      added=task["added"], plan_id=(task.get("spec") or {}).get("plan_id"))
     ST.update_state(record, "refused")
     say(f"the {M.label(name)} queue (bundle {bundle}) refused the spec for {key}: {err}; handed back until it switches bundles")
 
@@ -354,20 +434,19 @@ def waiting(key, say=print):
 
 
 def holds(st, name):
-    """Tasks whose staging to name waits for others there to finish (in_use) → {key: dict(by, why, since)}."""
+    """Tasks whose staging to name waits for others there to finish (in_use) → {key: dict(by, since)}."""
     return ((st or {}).get("in_use") or {}).get(name) or {}
 
 
-def hold(name, key, users, say=print, *, why=None):
-    why = why or f"files it needs changed on the store while {', '.join(users[:3])} on {M.label(name)} still reads the old ones; sent once they finish"
-    ST.update_state(lambda st: st.setdefault("in_use", {}).setdefault(name, {}).update({key: dict(by=users, why=why, since=time.time())}), "in_use")
-    say(f"{key}: {why}")
+def hold(name, key, users, say=print):
+    ST.update_state(lambda st: st.setdefault("in_use", {}).setdefault(name, {}).update({key: dict(by=users, since=time.time())}), "in_use")
+    say(f"{key}: {ST.hold_reason(users, M.label(name))}")
 
 
 def unhold(st, name, key):
     """Forget key's hold on name, and holds none of whose tasks is staged there any more."""
-    h, keys = holds(st, name), ST.keys_of(st, name)
-    for k in [k for k, v in h.items() if k == key or not any(b in keys for b in v.get("by") or [])]:
+    h = holds(st, name)
+    for k in [k for k in h if k == key or not ST.in_use_by(st, name, k)]:
         h.pop(k)
     if "in_use" in st and not h:
         st["in_use"].pop(name, None)
@@ -379,48 +458,54 @@ def inventory_id(ex):
     """Bind resends to the exact directories, links, paths and file versions used for staging."""
     members = [[r, n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]]
     body = [ex["out"], ex["shared"], ex["dirs"], sorted(ex["links"]), sorted(members)]
+    if ex.get("rw_links"):
+        body.append(sorted(ex["rw_links"]))
     return hashlib.sha256(json.dumps(body, separators=(",", ":")).encode()).hexdigest()
 
 
-def resend(name, say=print):
-    """Recover lost acknowledgements without adding or editing any executor task."""
-    with target_lock(name, wait=False) as held:
+def verify_baseline(name, row, real, ex):
+    if not row.get("inventory") or inventory_id(ex) != row["inventory"]:
+        raise RelayError(f"{real['key']}: no matching inventory; keeping the executor copy")
+    confirm_sent(name, real, row["claim_token"], ex, verify=True)
+
+
+def resend(name, say=print, *, only=None, token=None):
+    """Read-only verification recovers a lost acceptance even after the Worker starts or finishes."""
+    with target_lock(name, say, wait=only is not None, who=only) as held:
         if not held:
             raise RelayError(f"{name}: staging is active; try resending after it finishes")
-        return _resend(name, say)
-
-
-def _resend(name, say):
-    keys = ST.keys_of(ST.load_state("keys"), name)
-    specs, sent = [], {}
-    for key, k in keys.items():
-        try:
-            if k.get("dropped") or k.get("drop_pending") or not k.get("claim_token") or not ST.placement_id(name, key, k):
-                raise RelayError("no verifiable placement")
-            check_claim(name, key, k["claim_token"])
-            real = saved_definition(key, k, worker=False)
-            spec = S.sendable(saved_definition(key, k, worker=True))
-            if not k.get("inventory") or inventory_id(RM.store_op("export", dict(spec=real))) != k["inventory"]:
-                raise RelayError("no matching inventory; stage it again")
-        except (RelayError, RuntimeError, S.SpecError, KeyError) as e:
-            say(f"{key} not verified: {e}")
-            continue
-        specs.append(spec)
-        sent[key] = (k["claim_token"], k["staged"])
-    if not specs:
-        say("no staged tasks to verify")
-        return
-    r = RM.rtq(name, "add --nice 0 --frozen-stdin --verify-only", input=json.dumps(specs))
-    if r is None or (r[0] and (r[0] not in (proto.EXIT["spec_refused"], proto.EXIT["refused"])
-                               or not any(line.startswith(proto.VERIFY_REFUSED) for line in r[1].splitlines()))):
-        raise RuntimeError(f"could not verify specs on {M.label(name)}: {RM.queue_error(r, 300)}")
-    replies = set(r[1].splitlines())
-    matched = {k: v for k, v in sent.items() if f"exists, skipped: {k}" in replies}
-    if not r[0] and len(matched) != len(sent):
-        raise RelayError(f"{name}: executor did not confirm every frozen definition")
-    if matched:
-        accept(name, matched)
-    say(r[1])
+        rows = ST.keys_of(ST.load_state("keys", site=name, key=only), name)
+        if only is not None and (not token or rows.get(only, {}).get("claim_token") != token):
+            raise RelayError(f"{only}: no matching placement")
+        specs = []
+        for key, row in rows.items():
+            try:
+                if row.get("dropped") or row.get("drop_pending") or not row.get("claim_token") or not ST.placement_id(name, key, row):
+                    raise RelayError("no verifiable placement")
+                check_claim(name, key, row["claim_token"])
+                real = saved_definition(key, row, worker=False)
+                spec = S.sendable(saved_definition(key, row, worker=True))
+                verify_baseline(name, row, real, meta_op(None, "inventory", dict(spec=real), None))
+            except (RelayError, RuntimeError, S.SpecError, KeyError) as e:
+                if only is not None:
+                    raise
+                say(f"{key} not verified: {e}")
+                continue
+            specs.append(spec)
+        if not specs:
+            say("no staged tasks to verify")
+            return
+        replies = RM.verify(name, specs)
+        matched = {}
+        for key, reply in replies.items():
+            if reply.status == "ok":
+                matched[key] = (rows[key]["claim_token"], rows[key]["staged"], reply.added)
+            elif only is not None or reply.status == "unknown":
+                raise RelayError(f"{key}: cannot verify executor copy: {reply.message}")
+            say(reply.message)
+        if matched:
+            accept(name, matched)
+        return only
 
 
 # ---------------- fetch (queued in the hub's IO group; data moves between the store and the executor) ----------------
@@ -435,10 +520,8 @@ def pipeline_mounts(real):
 
 
 def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
-    """Results finished over there → the store data dir (site_ops list on the remote side, pull on the store, verify, place).
-    Any failure (not done, cannot list, pull or verify) raises RelayError. Use the frozen placement even after the Hub drops the key.
-    Never drop a completed executor copy before confirming its publication."""
-    k = ST.keys_of(ST.load_state("keys"), name).get(key)
+    """List the frozen executor copy and confirm the Store's receipt before allowing cleanup."""
+    k = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
     if placement and ST.placement_id(name, key, k) != placement:
         raise RelayError(f"{key}: the orphan result's placement is no longer current")
     check_claim(name, key, token)
@@ -447,23 +530,24 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     if not k:
         lookup(key)  # Distinguish a missing task from one awaiting placement.
         raise RelayError(f"no record of {key} staged to {M.label(name)}")
+    if not k.get("claim_token") or bool(token) == bool(placement) or (partial and placement):
+        raise RelayError(f"{key}: fetch requires exactly one assignment or orphan identity")
     real = saved_definition(key, k, worker=False)
     mounted = pipeline_mounts(real)
-    if partial and (placement or not token):
-        raise RelayError("partial sync requires an assigned mounted workspace")
-    if placement and not k.get("claim_token"):
-        raise RelayError("orphan has no original claim token")
     request = dict(out=real["out"], key=key, marker=real["done"][0],
                    rw_targets=[m["target"] for m in mounted["mounts"] if m["mode"] == "rw"])
     try:
-        res = RM.op(name, "list", request)
+        res = RM.op(name, "list", request, timeout=proto.META_MAX)
     except RuntimeError as e:
         raise RelayError(f"could not list outputs of {key}: {e}") from None
     if not res["done"] and not partial:
         raise RelayError(f"{key} is not done on {M.label(name)} yet")
+    if partial and res["done"]:
+        raise RelayError(f"{key}: now complete, not publishing a partial result")
+    proof = proto.result_receipt(token or placement, name, real, res["items"], res["links"], res["mounted_dirs"], partial=partial)
     # cmd_release checks for a running fetch under the same lock. Once accepted here,
     # the assignment cannot change while the store verifies and commits the results.
-    record = (token, k.get("staged")) if not partial and token and k.get("claim_token") == token else None
+    record = (token, k.get("staged")) if not partial and token else None
     with taskq.Lock():
         check_claim(name, key, token)
         if not token and (taskq.claim_info(key) or {}).get("token"):
@@ -474,12 +558,12 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     with contextlib.ExitStack() as guard:
         if placement:
             guard.enter_context(target_lock(name))
-            current = ST.keys_of(ST.load_state("keys"), name).get(key)
+            current = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
             if ST.placement_id(name, key, current) != placement or taskq.claim_info(key) is not None:
                 raise RelayError(f"{key}: the orphan placement changed while listing results")
             ST.orphan_receipt(name, key, placement)
         try:
-            r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"],
+            r = RM.store_op("publish", dict(frm=name, spec=real, items=res["items"], links=res["links"],
                                          token=k.get("claim_token"), placement=placement,
                                          mounted_dirs=res["mounted_dirs"], partial=partial),
                             timeout=proto.MOVE_TIMEOUT, say=say)
@@ -488,8 +572,7 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
         if (not isinstance(r, dict) or any(type(r.get(k)) is not int or r[k] < 0 for k in ("files", "links"))
                 or not isinstance(r.get("deleted"), list)):
             raise RelayError(f"{key}: the Store did not provide a valid completion acknowledgement")
-        proof = proto.result_receipt(token or placement, name, real, res["items"], res["links"], res.get("mounted_dirs")) if token or placement else None
-        if proof and r.get("receipt") != proof:
+        if r.get("receipt") != proof:
             raise RelayError(f"{key}: the Store did not confirm the exact result inventory and generation; update its bundle before retrying")
         if placement:
             if taskq.claim_info(key) is not None:
@@ -504,7 +587,7 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
                 raise RelayError("assignment changed while synchronizing failed task")
             row["synced_failure"] = partial
 
-        ST.update_state(mark_sync, "keys")
+        ST.update_state(mark_sync, "keys", site=name, key=key)
     if record:
         check_claim(name, key, token)
         ST.fetch_receipt(name, key, *record, confirmed=True)
@@ -512,94 +595,106 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
 
 
 # ---------------- drop the remote task ----------------
+class Unconfirmed(RuntimeError):
+    """An executor edit may have committed. Keep its guard and suspend edits on this site."""
+
+
 class PathsLeft(Exception):
     """The remote task was dropped but its paths were not: mark it dropped in the record and relay.plan retries next pass."""
+
+
+def retire_placement(name, key, token, staged):
+    """Under target_lock, release only the original placement and its unused cache entries."""
+    def retire(st):
+        keys = ST.keys_of(st, name)
+        rec = keys.get(key)
+        if not rec or (rec.get("claim_token"), rec.get("staged")) != (token, staged):
+            raise RelayError(f"{key}: placement on {name} changed; retry next pass")
+        del keys[key]
+        unhold(st, name, key)
+        ST.chill(st, name, ST.inputs_of(rec))
+    ST.update_state(retire, "keys", "in_use", "cold", site=name)
+
+
+def executor_absent(name, key):
+    states = RM.op(name, "states", None)
+    return isinstance(states, dict) and key not in states
 
 
 def abandon(name, key, token, staged):
     """A cancelled stage ended without queueing its task. Never touch a successor or delete results."""
     with target_lock(name, wait=False) as held:
-        if not held or key in RM.op(name, "states", None):
+        if not held or not executor_absent(name, key):
             raise RelayError(f"{key}: staging may have queued it on {name}; retry next pass")
-
-        def retire(st):
-            keys = ST.keys_of(st, name)
-            rec = keys.get(key)
-            if not rec:
-                return
-            if (rec.get("claim_token"), rec.get("staged")) != (token, staged):
-                raise RelayError(f"{key}: placement on {name} changed; retry next pass")
-            del keys[key]
-            unhold(st, name, key)
-            ST.chill(st, name, ST.inputs_of(rec))
-        ST.update_state(retire, "keys", "in_use", "cold")
+        retire_placement(name, key, token, staged)
 
 
-def drop_remote(name, key, gone=False, *, expected=None, idle=None):
-    """Drop the remote task (taskq.py remove checks under the lock that nobody claimed it), then remove its outputs, cleanup
-    paths and logs that no other task uses; its input paths no other task uses go cold (cleanup removes them when space runs
-    low; staging reuses them). For idle handbacks, the executor must recheck its own (added, state) and progress.
-    Finally its record goes → error text or None."""
+def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
+    """Remove this executor row, then its private files. Failed cleanup retains the placement."""
     with target_lock(name, wait=False) as held:
         if not held:
             return "the executor's staging lock is busy"
-        return _drop_remote(name, key, gone, expected, idle)
-
-
-def _drop_remote(name, key, gone, expected, idle):
-    supported = ST.keys_of(ST.load_state("keys"), name).get(key) or {}
-    token, staged = supported.get("claim_token"), supported.get("staged")
-    if expected is not None and (not supported or (token, staged) != expected):
-        return "the executor placement changed after planning"
-    retry = token and supported.get("drop_pending") == token
-    # A lost reply can never turn an idle handback into an unconditional removal.
-    retry_idle = retry and "drop_if_idle" in supported
-    command = "remove"
-    if retry_idle or idle is not None:
+        keys = ST.keys_of(ST.load_state("keys", site=name), name)
+        rec = keys.get(key)
+        if not rec or expected is not None and (rec.get("claim_token"), rec.get("staged")) != expected:
+            return "the executor placement changed after planning"
+        token, staged = rec.get("claim_token"), rec.get("staged")
+        if not token or not ST.placement_id(name, key, rec):
+            return "cannot identify the executor placement"
+        retry = rec.get("drop_pending") == token
+        # A lost reply never turns an idle handback into an unconditional removal.
+        retry_idle = retry and "drop_if_idle" in rec
         if retry_idle:
-            idle = supported["drop_if_idle"]
-        if not isinstance(idle, (list, tuple)) or len(idle) != 2:
-            return "invalid idle check"
-        added, state = idle
-        if (not token or not staged or type(added) not in (int, float) or not 0 < added < float("inf")
-                or state not in proto.UNCLAIMED):
-            return "cannot confirm the idle executor task"
-        command += f" --if-idle {added} {state}"
+            idle = rec["drop_if_idle"]
+        if idle is not None or retry_idle:
+            if not isinstance(idle, (list, tuple)) or len(idle) != 2:
+                return "invalid idle check"
+            added, state = idle
+            if state not in proto.UNCLAIMED:
+                return "cannot confirm the idle executor task"
+        original = rec.get("remote_added")
+        if added is not None and original is not None and original != added:
+            return "the executor task changed after staging"
+        if added is None:
+            added = original
 
-    def update(st, pending):
-        row = ST.keys_of(st, name).get(key)
-        if row is None or (row.get("claim_token"), row.get("staged")) != (token, staged):
-            return
-        if pending:
-            row["drop_pending"] = token
-            if idle is not None:
-                row["drop_if_idle"] = idle
-        else:
-            row.pop("drop_pending", None)
-            row.pop("drop_if_idle", None)
+        def mark(phase):
+            def update(st):
+                row = ST.keys_of(st, name).get(key)
+                if not row or (row.get("claim_token"), row.get("staged")) != (token, staged):
+                    raise RelayError(f"{key}: placement changed during removal")
+                if phase == "pending":
+                    row["drop_pending"] = token
+                    row["remote_added"] = added
+                    if idle is not None:
+                        row["drop_if_idle"] = idle
+                else:
+                    row.pop("drop_pending", None)
+                    row.pop("drop_if_idle", None)
+                    if phase == "dropped":
+                        row["dropped"] = time.time()
+            ST.update_state(update, "keys", site=name, key=key)
 
-    if not gone or retry or idle is not None:
-        if token:
-            ST.update_state(lambda st: update(st, True), "keys")
-        r = RM.rtq(name, f"{command} -- {shlex.quote(key)}")
-        # Only a guarded retry can confirm an earlier lost acknowledgement. Never infer it from a usage error.
-        absent = r and r[0] == proto.EXIT["gone"] and (idle is None or retry_idle and r[1] == f"idle check: absent {key}")
-        if not r or (r[0] != 0 and not absent):
-            if r and token:  # definite refusal; a timeout retains the intent for the next pass
-                ST.update_state(lambda st: update(st, False), "keys")
-            return f"task not removed, paths left: {RM.queue_error(r)}"
-    ST.update_state(lambda st: (ST.keys_of(st, name).get(key) or {}).update(dropped=time.time()), "keys")
-    keys = ST.keys_of(ST.load_state("keys"), name)
-    k = keys.get(key) or {}
-    ins = ST.inputs_of(k)
-    paths = ST.droppable(keys, key, ST.paths_of(k) - ins)
-    try:
-        RM.op(name, "drop", dict(paths=paths, logs=proto.safe(key)))
-    except (RuntimeError, OSError) as e:
-        raise PathsLeft(str(e)[-150:]) from e
+        if not gone or (retry and added is not None) or idle is not None:
+            if type(added) not in (int, float) or not 0 < added < float("inf"):
+                return "cannot confirm the executor task"
+            mark("pending")
+            guard = dict(idle=idle) if idle is not None else dict(added=added)
+            reply = RM.edit(name, "remove", key, **guard)
+            if reply.status == "unknown":
+                raise Unconfirmed(f"{key}: executor did not confirm removal")
+            if reply.status != "ok" and not (reply.status == "absent" and (idle is None or retry_idle)):
+                mark("refused")
+                return f"task not removed, paths left: {reply.message or reply.status}"
+        elif not executor_absent(name, key):
+            return "cannot confirm the executor task is gone"
+        mark("dropped")
+        try:
+            paths = ST.droppable(keys, key, ST.paths_of(rec) - ST.inputs_of(rec))
+            if RM.op(name, "drop", dict(paths=paths, logs=proto.safe(key))) is not True:
+                raise PathsLeft("executor did not confirm cleanup")
+        except (RuntimeError, OSError, RelayError) as e:
+            raise PathsLeft(str(e)[-150:]) from e
 
-    def fin(st):
-        ST.keys_of(st, name).pop(key, None)
-        ST.chill(st, name, {p for p in ins if not any(C.under(p, x) for x in paths)})
-    ST.update_state(fin, "keys", "cold")
-    return None
+        retire_placement(name, key, token, staged)
+        return None

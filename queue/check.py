@@ -394,7 +394,7 @@ def check_bundle(r):
     out = tempfile.mkdtemp(prefix="check_bundle.")
     try:
         files = B.contents(None)
-        B.build(None, out=out)
+        B.publish(files, out)
     except Exception as e:  # noqa: BLE001
         r.bad(g, f"cannot build a bundle: {e}")
         return

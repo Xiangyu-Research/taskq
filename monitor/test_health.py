@@ -614,7 +614,8 @@ got = {}
 relay_calls = []
 H.gather, H.update = (lambda **kwargs: (relay_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False, unseen=(), can_write=None, **kwargs: got.update(P))
 rl = types.ModuleType("relay")
-rl.update_code = lambda stuck: (relay_calls.append("code"), stuck.update({"c:d": "e"}))
+rl.wanted_bundle = object
+rl.update_code = lambda stuck, wanted: (relay_calls.append("code"), stuck.update({"c:d": "e"}))
 rl.run_all = lambda s, dry=False, times=None: (relay_calls.append(dry), ([], {"x:y": "z"}))[1]
 sys.modules["relay"] = rl
 adv = types.ModuleType("advance")

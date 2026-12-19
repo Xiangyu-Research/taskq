@@ -350,7 +350,37 @@ try:
 except RuntimeError:
     pass
 ok("update_relay: fn fails half way -> nothing changes (one transaction)", set(HS.relay()["keys"]["a"]) == {"k1", "k2"})
-HS.update_relay(lambda st: st["keys"]["a"].pop("k2"))
+import relay_store as RS  # noqa: E402
+
+# A receipt must read just its placement, even when another row cannot be decoded.
+db.execute("INSERT INTO placed VALUES('b','k1','{')")
+ok("a site snapshot includes all local shared-cache users and the requested metadata",
+   HS.relay("keys", "cold", site="a") == dict(keys={"a": {"k1": dict(private="mounted/p", shared=[]),
+                                                           "k2": dict(private="mounted/q", shared=[])}}, cold={"a": {"v/w": 1}}))
+with D.tx(db):
+    db.execute("UPDATE placed SET body='{' WHERE site='a' AND key='k2'")
+    db.execute("UPDATE placed SET body=? WHERE site='a' AND key='k1'", (json.dumps(dict(claim_token="token", staged=3)),))
+    RS.fetch_receipt("a", "k1", "token", 3, connection=db)
+    pending = json.loads(db.execute("SELECT body FROM placed WHERE site='a' AND key='k1'").fetchone()[0])
+    ok("receipt shares the caller's transaction and cannot see unrelated placement corruption",
+       pending["fetch_status"] == "pending" and "fetch_status" not in HS.relay("keys", site="a", key="k1")["keys"]["a"]["k1"])
+try:
+    RS.fetch_receipt("a", "k1", "token", 2, confirmed=True)
+    raise AssertionError("an old confirmation replaced the current receipt")
+except RS.RelayError:
+    pass
+for outside in ({"b": {"k1": {}}}, {"a": {"k2": {}}}):
+    try:
+        HS.update_relay(lambda st: st.update(keys=outside), "keys", site="a", key="k1")
+        raise AssertionError("scope violation accepted")
+    except ValueError:
+        pass
+ok("scoped writes cannot overwrite a sibling placement or finish a different generation",
+   HS.relay("keys", site="a", key="k1") == {"keys": {"a": {"k1": pending}}}
+   and db.execute("SELECT COUNT(*) FROM placed WHERE body='{'").fetchone() == (2,))
+db.execute("DELETE FROM placed WHERE body='{'")
+HS.update_relay(lambda st: st["keys"]["a"].update(k2={}), "keys", site="a")
+HS.update_relay(lambda st: st["keys"]["a"].pop("k2"), "keys", site="a", key="k2")
 ok("update_relay: a dropped record goes; other records survive",
    set(HS.relay()["keys"]["a"]) == {"k1"})
 

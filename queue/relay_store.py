@@ -12,7 +12,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 cfg.use_config()
-import common as C  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
 import hubstate as HS  # noqa: E402
 import proto  # noqa: E402
@@ -47,7 +46,7 @@ def fetch_receipt(name, key, token, staged, *, confirmed=False, connection=None)
         if row is None or (row.get("claim_token"), row.get("staged")) != (token, staged):
             raise RelayError(f"{key}: placement changed while verifying results")
         row["fetch_status"] = "confirmed" if confirmed else "pending"
-    update_state(set_receipt, "keys", connection=connection)
+    update_state(set_receipt, "keys", site=name, key=key, connection=connection)
 
 
 def orphan_receipt(name, key, placement, proof=None):
@@ -57,16 +56,16 @@ def orphan_receipt(name, key, placement, proof=None):
         if placement_id(name, key, row) != placement:
             raise RelayError(f"{key}: the orphan placement changed before its receipt")
         row["orphan_receipt"] = dict(placement=placement, proof=proof)
-    update_state(update, "keys")
+    update_state(update, "keys", site=name, key=key)
 
 
-def publication_pending(task, placement, fetch):
+def publication_pending(task, placement, fetch, *, remote_done=False):
     """A visible Store marker can precede the exact placement's committed receipt."""
     token = task.get("claim_token")
     if not token or fetch and fetch["state"] == "running":
         return True
     receipt = placement.get("fetch_status") if placement and placement.get("claim_token") == token else None
-    return receipt == "pending" or (receipt != "confirmed" and failed(fetch))
+    return receipt != "confirmed" and (remote_done or receipt == "pending" or failed(fetch))
 
 
 def pending_publications(queue, hub_jobs=None, *, placements=None):
@@ -99,25 +98,24 @@ def cold_of(st, name):
 
 
 def warm(st, name, paths):
-    """Take every cold path overlapping paths (same, parent or child) out of cold (call inside update_state's fn) → those paths."""
+    """A reused or reclaimed root leaves the cold list."""
     cold = cold_of(st, name)
-    paths = set(paths)
-    anc = ancestors(paths)
-    hit = [p for p in cold if overlaps(p, paths, anc)]
-    for p in hit:
-        cold.pop(p)
+    for p in paths:
+        cold.pop(p, None)
     if not cold:
         (st.get("cold") or {}).pop(name, None)
-    return hit
 
 
 def chill(st, name, paths):
-    """Mark the paths in paths that no task on name uses as cold, with the time (call inside update_state's fn) → those paths."""
-    cold = droppable(keys_of(st, name), None, paths)
-    if cold:
+    """Only the last user retires a root. Failed retries keep its original age."""
+    if not paths:
+        return
+    unused = droppable(keys_of(st, name), None, paths)
+    if unused:
         now = time.time()
-        st.setdefault("cold", {}).setdefault(name, {}).update({p: now for p in cold})
-    return cold
+        cold = st.setdefault("cold", {}).setdefault(name, {})
+        for p in unused:
+            cold.setdefault(p, now)
 
 
 def paths_of(k):
@@ -128,29 +126,24 @@ def inputs_of(k):
     return set(k.get("shared") or ())
 
 
-def overlaps(p, used, anc):
-    """True when p equals, contains or is contained by a path in used. anc: all ancestors of the paths in used."""
-    if p in used or p in anc:
-        return True
-    parts = p.split("/")
-    return any("/".join(parts[:i]) in used for i in range(1, len(parts)))
-
-
-def ancestors(paths):
-    return {"/".join(q.split("/")[:i]) for q in paths for i in range(1, len(q.split("/")))}
+def safe_rel(rel, *, shared=None):
+    if not proto.copy_root(rel, shared=shared):
+        raise RelayError(f"bad path: {rel}")
+    return rel
 
 
 def droppable(keys, key, paths, order=None):
-    """Paths in paths that can be removed when dropping key (None: no task is being dropped): keep ones still used by any
-    other task in keys (same, parent or child)."""
-    used = set().union(*[paths_of(k) for r, k in keys.items() if r != key])
-    anc = ancestors(used)
-    return sorted((p for p in paths if not overlaps(p, used, anc)), key=order)
+    """Every copy occupies one whole root, so equality is the only possible overlap."""
+    used = {safe_rel(p) for r, k in keys.items() if r != key for p in paths_of(k)}
+    return sorted({safe_rel(p) for p in paths} - used, key=order)
 
 
-def safe_rel(rel):
-    """A path relative to R/data and inside it (common.rel_under), at least two levels (never remove the first level under data)."""
-    r = C.rel_under(rel, 2)
-    if r is None:
-        raise RelayError(f"bad path: {rel}")
-    return r
+def in_use_by(st, name, key):
+    """Block only on users still holding the copy that caused this wait."""
+    h = (st.get("in_use") or {}).get(name, {}).get(key) or {}
+    keys = keys_of(st, name)
+    return [b for b in h.get("by", ()) if b in keys and (keys[b].get("staged") or 0) <= h.get("since", float("inf"))]
+
+
+def hold_reason(users, label):
+    return f"waiting for {', '.join(users[:3])} on {label} to release shared inputs"

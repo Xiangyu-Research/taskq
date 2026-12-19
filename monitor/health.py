@@ -17,6 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
+from functools import cache
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduling code
@@ -805,12 +806,15 @@ def one_pass(a):
     lap("open")
     front_err = web_front() if not a.dry_run else None
     stuck = {}
+    wanted = None
     if not a.dry_run:  # the store's bundle before anything runs in it
         with pass_step(stuck, "relay", "code"):
             import relay
-            relay.update_code(stuck)
+            wanted = cache(relay.wanted_bundle)
+            relay.update_code(stuck, wanted=wanted)
     lap("code")
     s = gather(observe=True, gpu=False, worker_jobs=False)
+    s["wanted"] = wanted
     s["loop_alerts"] = loop_alerts()
     if front_err:
         s["front_err"] = front_err
