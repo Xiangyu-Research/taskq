@@ -59,14 +59,13 @@ def plan(s):
             stuck[alert_id("ws", "pipeline", prev["key"])] = f"{root}: {key} not queued: {e}"
             continue
         busy.add(root)
-        todo.append(dict(id=key, nice=prev["nice"], params=step["params"], resolved=step))
+        todo.append(dict(nice=prev["nice"], spec=step))
     return todo, stuck
 
 
 def add_steps(steps):
     import taskq
-    tasks = [dict(nice=t["nice"], recipe=proto.WS_RECIPE, params=t["params"], resolved=t["resolved"], exp=None) for t in steps]
-    return taskq.add_tasks(tasks, partial=True)[2]
+    return taskq.add_tasks(steps, partial=True)[2]
 
 
 def run(s, dry=False, say=None):
@@ -75,8 +74,8 @@ def run(s, dry=False, say=None):
     did, lines = [], []
     errors = add_steps(pending) if live and pending else {}
     for t in pending:
-        k = t["id"]
-        what = ws.describe(t["nice"], t["params"])
+        k = t["spec"]["key"]
+        what = ws.describe(t["nice"], t["spec"])
         if k in errors:
             out = errors[k][-200:]
             lines.append(f"error {k}: {out}")

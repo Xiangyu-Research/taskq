@@ -19,11 +19,6 @@ from taskq_api import RelayError, expand, listed_inputs, walk  # noqa: E402
 ABS = P.ABS  # where inputs outside the store data dir go over there
 
 
-def outs(spec):
-    """Output dirs to fetch back (relative to the data dir): spec.outputs' outs (out plus fetch.also)."""
-    return S.outputs(spec)["outs"]
-
-
 def _sub(v, table):
     """Replace absolute paths in a string by table ([(real, replacement)], longest first); a path must not touch a letter, digit, . - _."""
     if isinstance(v, str):

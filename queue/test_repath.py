@@ -198,7 +198,7 @@ with D.tx(d):
     D.set_meta(d, ws.plan_key(W2), dict(ws.saved(W2), needs={}))
 q = queue()
 ok(f"--apply: the steps' keys and params name NEW ({rc} {out} {sorted(q)})",
-   rc == 0 and sorted(q) == [N1, N2] and q[N1]["params"]["ws"] == W2 and q[N1]["params"]["out"] == ws.mounted_copy(N1))
+   rc == 0 and sorted(q) == [N1, N2] and q[N1]["params"]["ws"] == W2 and q[N1]["spec"]["out"] == ws.mounted_copy(N1))
 ok("the frozen plan follows the workspace", ws.saved(W) is None and ws.saved(W2)["steps"][1]["key"] == N2
    and ws.saved(W2)["steps"][1]["params"]["ws"] == W2)
 ok("--apply: progress, stored, mark and intent follow the key; the intent's path too",
@@ -240,8 +240,8 @@ for dest in (os.path.join(DATA, "first"), os.path.join(DATA, "second"), os.path.
             for k, p, s in db().execute("SELECT key, params, spec FROM task")]
     plan = ws.saved(root)
     ok(f"repath to {expected}: task, nested params and every frozen step agree",
-       rc == 0 and len(disk) == 2 and all(p["out"] == sp["out"] == sp["params"]["out"] == ws.mounted_copy(p["key"]) for p, sp in disk)
-       and all(step["out"] == step["params"]["out"] == ws.mounted_copy(step["key"]) and step["ws"] == root
+       rc == 0 and len(disk) == 2 and all(p == sp["params"] and "out" not in p and sp["out"] == ws.mounted_copy(sp["key"]) for p, sp in disk)
+       and all("out" not in step["params"] and step["out"] == ws.mounted_copy(step["key"]) and step["ws"] == root
                and step["params"]["mounted"]["mounts"][0]["source"] == os.path.join(dest, "inputs") for step in plan["steps"]), out)
     tree = dest
 

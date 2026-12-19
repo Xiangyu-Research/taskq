@@ -54,7 +54,9 @@ The optional `~/.taskq/runtime/settings.json` selects files to include in execut
 
 Fields, types, defaults and meanings are in `queue/schema.py`:
 `taskq machines fields [table...]` prints them (MACHINE_FIELDS, WORKER_FIELDS, PROJECT_FIELDS,
-SPEC_FIELDS, PIPELINE_FIELDS, PIPELINE_STEP_FIELDS, PIPELINE_RESOURCE_FIELDS and PIPELINE_MOUNT_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors).
+PIPELINE_FIELDS, PIPELINE_STEP_FIELDS, PIPELINE_RESOURCE_FIELDS and PIPELINE_MOUNT_FIELDS).
+`taskq check` validates configuration. Submit validates pipeline files and command-line steps against the same
+pipeline tables. SPEC_FIELDS describes derived executor values for inspection.
 Fields marked `strs` accept a single string as a one-item list. The loader normalizes both forms before use.
 Changes in the machine table or specs outside the project also invalidate the bundle cache. The bundle uses the same files
 that determined the cache key.
@@ -293,15 +295,17 @@ table). This file and `../README.md` refer to them by name.
 ### Task queues
 
 The hub queue and each executor queue are the same kind of queue (`queue/taskq.py`): `tasks.jsonl` has one task per line (nice `nice`,
-arrival `order`, key, recipe, params), `claims/<key>/` is a claim (heartbeat every `BEAT`, stale after `STALE_BEAT` without one), and
+arrival `order`, key, frozen `spec`, workspace metadata in `params`, and timestamp `added`, plus the protocol fields `recipe` and `exp`), `claims/<key>/` is a claim (heartbeat every `BEAT`, stale after `STALE_BEAT` without one), and
 there are records for failures, skips, missing inputs, releases and stops. Task states are in `proto.STATES`. The hub keeps the same
 records in its database `taskq.db` instead of files (`queue/qstore.py`, tables `task`, `claim`, `mark`, `switch`, `intent`), each
 edit one transaction; executor queues stay files. Only the hub queue has a master switch (the `queue` row of `switch`); an executor's
 queue is always on (to stop a machine, `taskq drain`).
 
-The task row holds the submitted parameters and identity. The hub stores only the differences and explicit references
-to identical fields in the resolved definition. Reading a task restores the full definition without running the current
-plugins. Plans keep their own definitions even after a task leaves the queue. Skip records are lines in one mark per
+Submit freezes each step once. Its `spec` supplies the launch command, environment, device, resource limits,
+output path and completion marker. New `params` hold only the workspace path, step token, step count, mount
+metadata and optional display names. The hub stores references to shared values. Reading a task restores
+its frozen definition without applying current defaults or rereading the pipeline. Plans retain their own
+definitions after a task leaves the queue. Skip records are lines in one mark per
 task in their original order. Database migration leaves active claims and their task rows untouched.
 
 The hub stores an assignment's executor once in `assigned`. Queue readers also expose it as `worker` and `host`.
@@ -335,8 +339,7 @@ of the same queue running it stops and releases it within `STOP_POLL` + `STOP_WA
 the executor in the pass the command starts; `taskq resume` undoes it. After the release the entry stays in the
 executor's queue as `stopped` (its results kept) and does not disappear: check that a stop has finished by the "released" line in
 `taskq events --source relay` or by the hub queue's state. Resumed before the release, the task continues on the same executor;
-resumed after it, the next pass deletes the executor's copy and its results and the hub queue dispatches it again with its current
-params (a way to resend a not-yet-started task with changed params).
+resumed after it, the next pass deletes the executor's copy and its results and the hub queue dispatches the frozen step again.
 
 Operations that need more than one pass are rows of the hub database's `intent` table (`queue/intents.py`), advanced by every
 pass before sending (rm intents again after it) and each change of state logged as an `EV_INTENT` event; `taskq intents` lists
@@ -382,8 +385,8 @@ Fetching results still copies full part logs to the store.
 A worker is `queue/consume.py` (`queue/worker_start.sh` activates the machine table's `worker_env` the same way as a task's env, and
 starts it; without one it runs on `python3` from PATH, and a GPU pad needs `worker_env`): it claims tasks from this
 machine's queue, starts `queue/run_task.sh`, collects exit codes, sends heartbeats, stops and releases. `run_task.sh` activates the env
-from the spec, sets env vars and runs the command at the project root inside the bundle, writing output to the part log; the training
-command must resume from its checkpoint (after a release another worker continues from it). A spec may hold tokens in `vars`, so it
+from the spec, sets env vars and runs the command in its private workspace copy, writing output to the part log.
+The command must resume from its checkpoint after a release. A spec may hold tokens in `vars`, so it
 never goes on a command line, which any user of the node can list: the worker starts `run_task.sh --stdin` with the task's arguments
 on stdin (from a file only its account can read, already unlinked), `run_task.sh` hands them to `spec.py` on stdin.
 The worker log records only the task name. Training never outlives its task: the
@@ -602,6 +605,7 @@ Use `taskq plan` to preview this decision and `taskq show KEY` to inspect a task
 
 Use `[[step]]` with a single `command`, an optional `name`, one optional `env`, and optional
 `[step.resources]` (`gpu` defaults to false, `memory_gb` and `vram_gb` accept positive integers).
+Set `gpu = true` to request `vram_gb`. A comma-separated list in `env` is invalid.
 The project generates combinations and verifies its own results. A nonzero exit fails that step.
 Keep scripts idempotent and resume from files under writable targets. Later steps run in order,
 possibly on another executor. Only confirmed success advances the pipeline.
@@ -611,7 +615,8 @@ TOML path or a submitted workspace key printed by submit. A key waits for the en
 Relative paths start at the pipeline directory. Submit a directory with no pipeline at the top
 to discover mounted pipelines beneath it. Discovery skips hidden and linked directories and stops
 at each pipeline. The hub checks the batch before inserting all first steps in one transaction.
-Existing task keys keep their identity. Use separate directories for distinct runs.
+Use `taskq submit -n` to preview the remaining steps. Preview checks for duplicate keys and busy
+workspaces without queuing tasks or creating environment locks. Use separate directories for distinct runs.
 
 Declare `[[mounts]]` with `source`, `target` and `mode`. Sources must be visible to the store.
 Targets are disjoint relative paths below the workspace, outside its reserved `.taskq` directory.

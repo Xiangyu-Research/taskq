@@ -1942,7 +1942,7 @@ def test_e2e():
 
     def gone(k):
         raise RT.Gone(k)
-    with patched(RT, lookup=gone), patch.object(S, "resolve", side_effect=AssertionError("must not re-read today's recipe")):
+    with patched(RT, lookup=gone), patch("ws.definition", side_effect=AssertionError("must not re-read the pipeline")):
         RT.resend(NAME, say=lambda m: None)
         assert records()[0]["spec"] == recs[0]["spec"]
     recorded = ST.keys_of(ST.load_state(), NAME)[sp["key"]]
@@ -2226,7 +2226,8 @@ command="cat data/input > out/result && rm out/prior && echo temp > ignored"
 command="test -f out/result && mkdir out/empty"
 """)
     path = str(hub)
-    plan = WS.freeze(path, WS.load(path, TN.ROOT), TN.ROOT)
+    import pipeline
+    plan = WS.freeze(path, pipeline.load(path, TN.ROOT))
     HDB.set_meta(HDB.connect(create=True), WS.plan_key(path), plan)
     for index, spec in enumerate(plan["steps"]):
         key = spec["key"]
@@ -2272,7 +2273,7 @@ def test_ws_links():
     shared, outside = os.path.join(TN.ROOT, "shared", "lk"), os.path.join(T, "outside_ds")
     TN.wb(os.path.join(shared, "f.txt"), b"F1")
     TN.wb(os.path.join(outside, "d", "g.txt"), b"G")
-    steps = [dict(cmd=["cat in/f.txt ds/d/g.txt > out.txt"], env=["pt"], device="cpu")]
+    steps = [dict(command="cat in/f.txt ds/d/g.txt > out.txt", env="pt", name=None, resources=dict(gpu=False))]
     specs = {}
     for w in ("wsL1", "wsL2"):
         w = os.path.join(TN.ROOT, "proj", w)
@@ -2284,7 +2285,7 @@ def test_ws_links():
         os.symlink("zdir", os.path.join(w, "adirectory"))
         os.makedirs(os.path.join(w, "zdir"))
         os.symlink("../keep.txt", os.path.join(w, "zdir", "only-link.txt"))
-        sp = S.resolve(proto.WS_RECIPE, WS.params_for(os.path.realpath(w), 1, steps, dict(virtual=False, mounts=[])))
+        sp = WS.execution_spec(os.path.realpath(w), dict(steps=steps, mounted=dict(virtual=False, mounts=[])), 1)
         HDB.set_meta(HDB.connect(create=True), WS.plan_key(sp["ws"]), dict(steps=[sp], needs={}))
         specs[sp["key"]] = sp
     RT.lookup = lambda k: specs[k]
@@ -2354,9 +2355,10 @@ def test_ws_waits():
     a, b = os.path.join(T, "wait_ws", "a"), os.path.join(T, "wait_ws", "b")
     TN.wb(os.path.join(b, proto.WS_FILE), b'[[step]]\ncommand = "x"\nenv = "e"\n')
     TN.wb(os.path.join(a, proto.WS_FILE), b'after = ["../b"]\n[[step]]\ncommand = "x"\nenv = "e"\n')
+    import pipeline
     ka = WS.key_of(os.path.realpath(a), 1)
     HDB.set_meta(HDB.connect(create=True), WS.plan_key(os.path.realpath(a)),
-                 WS.freeze(a, WS.load(a, TN.ROOT), TN.ROOT))
+                 WS.freeze(a, pipeline.load(a, TN.ROOT)))
     why = f"waiting for {os.path.realpath(b)} (0/1 steps done; none of its steps is in the hub queue)"
 
     def probe(what, data, **kw):

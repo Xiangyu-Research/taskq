@@ -1,4 +1,5 @@
 """Mounted submission against an isolated Hub. No test touches a real queue."""
+import json
 import os
 from pathlib import Path
 
@@ -71,11 +72,33 @@ plan = ws.saved(str(one))
 assert plan["steps"][0]["res"] == {"mem": "16G", "gpu_mem": 8}
 assert plan["steps"][1]["device"] == "cpu"
 step = plan["steps"][0]
+assert set(step["params"]) == {"ws", "step", "n", "label", "mounted"}
+assert step["env"] == "base" and plan["steps"][1]["env"] is None
+assert "already queued" in submit(one, "-n", success=False)
+assert "already queued" in submit(one, success=False)
+assert taskq.read_tasks() == tasks and ws.saved(str(one)) == plan
+fixture.ok("preview and submit refuse the same duplicate without replacing a queued step", True)
+
+# A long command still fits the worker wire because there is only one copy.
+long_cmd = "echo " + "z" * (P.SPEC_MAX // 2)
+large = dict(step, cmd=ws.step_cmd(long_cmd, 1))
+assert ws.commands_of(spec.from_sent(json.dumps(spec.sendable(large)))["cmd"]) == [long_cmd]
+old = dict(step, env=["base"], place=["local"], params=dict(step["params"], cmd=step["cmd"], env=["base"],
+           key=step["key"], out=step["out"], done=step["done"], device="gpu", out_gb=P.OUT_GB, place=["local"]))
+assert spec.from_sent(old) == old and "place" not in spec.sendable(old)
+assert spec.from_sent(spec.sendable(old)) == spec.sendable(old)
+queued = ws.with_size(old, 10**9)
+assert queued["params"]["out_gb"] == queued["out_gb"] > old["params"]["out_gb"] == P.OUT_GB
+assert spec.from_sent(queued) == queued
+fixture.ok("sparse steps and existing pinned placements round-trip without rewriting the frozen plan", True)
 no_mounts = {k: v for k, v in step["params"].items() if k != "mounted"}
-for incorrect in (no_mounts, dict(no_mounts, mounted={"virtual": 0, "mounts": []}),
+for incorrect in (no_mounts, dict(step["params"], cmd="false"), dict(step["params"], device="cpu"),
+                  dict(step["params"], n=True), dict(step["params"], ws="/wrong"), dict(step["params"], step=2),
+                  dict(step["params"], typo=True), dict(no_mounts, mounted={"virtual": 0, "mounts": []}),
                   dict(no_mounts, mounted={"virtual": False, "mounts": [], "linked": []}),
                   *(dict(step["params"], **{k: True}) for k in ("gpus", "wait_gpu", "workflow", "step_place", "pick"))):
     invalid = dict(step, params=incorrect)
+    assert taskq.spec_of(dict(key=step["key"], params=incorrect, spec=invalid)) is None
     try:
         spec.from_sent(spec.sendable(invalid))
     except spec.SpecError:
@@ -83,7 +106,7 @@ for incorrect in (no_mounts, dict(no_mounts, mounted={"virtual": 0, "mounts": []
     else:
         raise AssertionError(incorrect)
     try:
-        taskq.add_tasks([dict(recipe=P.WS_RECIPE, resolved=invalid, nice=50)], dry_run=True)
+        taskq.add_tasks([dict(spec=invalid, nice=50)], dry_run=True)
     except spec.SpecError:
         pass
     else:
@@ -99,7 +122,10 @@ assert row["params"]["mounted"]["virtual"] and not Path(row["params"]["ws"]).exi
 assert ws.saved(row["params"]["ws"])["needs"] == {str(two): 1}
 assert pipeline.pin_options(["--mount", "file:input:ro"], ["--mount"])[1] == os.path.abspath("file") + ":input:ro"
 fixture.ok("directory-free command queues only metadata, accepts submitted IDs and pins relative mount paths", True)
-for bad in (script.replace('"rw"', '"other"'), script.replace('target = "out"', 'target = ".taskq/other"'),
+submit("--cmd", "true", "--env", "base,other", success=False)
+submit("--cmd", "bad\x00cmd", success=False)
+submit("--cmd", "true", "--vram-gb", "1", success=False)
+for bad in (script.replace('env = "base"', 'env = "base,other"'), script.replace('"rw"', '"other"'), script.replace('target = "out"', 'target = ".taskq/other"'),
             script.replace("memory_gb = 16", "memory_gb = -1"), script.replace("gpu = true", "gpu = false"),
             script.replace("vram_gb = 8", "hours = 42"), script.replace('env = "base"', 'env = ["a", "b"]')):
     submit(create(data / "bad" / "one", bad), success=False)

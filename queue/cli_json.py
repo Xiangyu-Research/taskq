@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only JSON commands: tests and scripts read config-derived values without importing core modules.
-One JSON line with version; fields are proto MSHOW_*, EXP_STEPS_*, RELAY_* (add-only); --json is optional.
+One JSON line with version; fields are proto MSHOW_*, RELAY_* (add-only); --json is optional.
 Errors: bad spec or plugin check exit 1 on stderr, bad args 2, not in a table 4 (proto.EXIT["gone"]).
 """
 import argparse
@@ -89,7 +89,7 @@ def _spec_arg(text):
     import spec as S
     raw = json.loads(sys.stdin.read() if text == "-" else text, parse_constant=nonfinite, parse_float=finite_float)
     if not isinstance(raw, dict) or "key" not in raw:
-        raise ValueError("expected a resolved spec (the output of taskq spec resolve)")
+        raise ValueError("expected a resolved spec (the output of taskq show KEY --spec --json)")
     s = S.from_sent(raw)
     if not isinstance(s.get("params"), dict):
         raise ValueError("params must be an object")

@@ -35,7 +35,12 @@ def step_id(path, step):
 
 def key_of(path, step):
     """Pipeline identity and step (from 1) -> task key."""
-    return f"{source(path).lstrip('/')}{P.WS_SEP}{step}"
+    return step_key(source(path), step)
+
+
+def step_key(identity, step):
+    """Build a key from an already frozen identity, including on a remote worker."""
+    return f"{identity.lstrip('/')}{P.WS_SEP}{step}"
 
 
 def parse_key(key):
@@ -64,34 +69,38 @@ _RUN = 'bash -c "$(printf %s {} | base64 -d)"'
 _RUN_RE = re.compile(r'bash -c "\$\(printf %s ([A-Za-z0-9+/=]+) \| base64 -d\)"')
 
 
-def step_cmd(cmds, step):
-    """A step's commands -> the one shell command the task runs in the copy: each command with bash in turn, stopping at the first
-    that exits non-zero; the done marker is written (temp file, then rename) only once all of them exited 0. Each command travels
-    base64-encoded, so no {name} in it is read as a template."""
-    marker = shlex.quote(done_rel(step))
-    run = " && ".join(_RUN.format(base64.b64encode(c.encode()).decode()) for c in cmds)
+def step_cmd(command, token):
+    """Encode only at the format-7 boundary. Existing workers expand braces and expect a shell command."""
+    marker = shlex.quote(done_rel(token))
+    run = _RUN.format(base64.b64encode(command.encode()).decode())
     return f"{run} && mkdir -p {P.WS_DONE} && : > {marker}.part && mv -f {marker}.part {marker}"
 
 
 def commands_of(cmd):
-    """step_cmd's output -> the step's commands (for display)."""
+    """Read the launch command of a frozen step, including historical multi-command steps."""
     return [base64.b64decode(b).decode() for b in _RUN_RE.findall(cmd or "")]
 
 
-def params_for(path, step, steps, mounted, label=None):
-    """Build the executor copy identity and parameters for a single step."""
-    s = steps[step - 1]
-    root, token = directory(path), step_id(path, step)
-    p = dict(key=key_of(path, step), ws=root, step=token, n=len(steps), cmd=step_cmd(schema.strings(s["cmd"]), token),
-             env=schema.strings(s["env"]), out=mounted_copy(key_of(path, step)), mounted=mounted, done=[done_rel(token)], device=s["device"])
-    for k in ("res", "out_gb", "vars"):
-        if s.get(k):
-            p[k] = s[k]
-    if label:
-        p["label"] = label
-    if s.get("name"):
-        p["name"] = s["name"]
-    return p
+def execution_spec(path, plan, index):
+    """Project one step onto the worker protocol. params holds workspace metadata only."""
+    step = plan["steps"][index - 1]
+    key, token, root = key_of(path, index), step_id(path, index), directory(path)
+    params = dict(ws=root, step=token, n=len(plan["steps"]), mounted=plan["mounted"])
+    if plan.get("label"):
+        params["label"] = plan["label"]
+    if step["name"]:
+        params["name"] = step["name"]
+    resources = step["resources"]
+    res = {}
+    if "memory_gb" in resources:
+        res["mem"] = f"{resources['memory_gb']}G"
+    if "vram_gb" in resources:
+        res["gpu_mem"] = resources["vram_gb"]
+    # inputs and vars are mandatory on the worker wire, including when empty.
+    return dict(key=key, ws=root, recipe=P.WS_RECIPE, exp=None, params=params,
+                cmd=step_cmd(step["command"], token), env=step["env"],
+                device="gpu" if resources["gpu"] else "cpu", res=res,
+                out=mounted_copy(key), done=[done_rel(token)], inputs=[], vars={}, out_gb=P.OUT_GB)
 
 
 class WsError(ValueError):
@@ -126,38 +135,21 @@ def validate_identity(path, data=None):
     return rel
 
 
-def load(path, data=None, doc=None, lock=True):
-    """Pipeline identity -> label, expanded steps, size and dependencies. lock=False leaves env files unlocked."""
-    path = source(path)
-    root, f = directory(path), pipeline(path)
-    if not os.path.isdir(root):
-        raise WsError(f"{root} is not an existing dir")
-    data = store_data() if data is None else data
-    validate_identity(path, data)
-    if doc is None and not os.path.isfile(f):
-        raise WsError(f"no {os.path.basename(f)} in {root}")
-    if doc is None:
-        doc = definition(path)
-    import pipeline as pipelines
-    return pipelines.load(path, data, doc, lock)
-
-
-def size_of(root, links=None):
+def size_of(root):
     import ws_files as W
     try:
-        return sum(n for n, _ in W.scan(root, links, sendable=True).values())
+        return sum(n for n, _ in W.scan(root, sendable=True).values())
     except (W.Unsent, OSError) as e:
         raise WsError(str(e)) from None
 
 
-def env_files(path, envs, lock=True):
-    """A step's envs -> the same with each env file of the workspace (envs.ws_file) replaced by the env made from it (envs.ws_env,
-    locked there unless lock=False); one that does not lock -> WsError."""
+def environment(path, env, lock=True):
+    """Pin a workspace environment file once, before freezing its step."""
     import cfg
     cfg.mtab()
     import envs as EV
     try:
-        return [EV.ws_env(path, e, lock) if EV.ws_file(e) else e for e in envs]
+        return EV.ws_env(path, env, lock) if EV.ws_file(env) else env
     except EV.EnvError as e:
         raise WsError(str(e)) from None
 
@@ -306,19 +298,17 @@ def mounted_copy(key):
     return f"{P.WS_COPIES}/{hashlib.sha256(key.encode()).hexdigest()}"
 
 
-def freeze(path, w, data, db=None):
+def freeze(path, w, db=None):
     """Resolve once, including the number of steps required from each external pipeline."""
     import spec as S
     cycle(path, w, db)
     needs = {d: count(d, db) for d in sorted(set(w["after"]))}
     steps = []
     for i in range(1, len(w["steps"]) + 1):
-        p = params_for(path, i, w["steps"], w["mounted"], w["label"])
         try:
-            sp = S.resolve(P.WS_RECIPE, p)
+            steps.append(S.from_sent(execution_spec(path, w, i)))
         except S.SpecError as e:
             raise WsError(f"step {i}: {e}") from None
-        steps.append(sp)
     plan = dict(steps=steps, needs=needs)
     version = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:24]
     for sp in steps:
@@ -328,8 +318,11 @@ def freeze(path, w, data, db=None):
 
 def with_size(sp, size):
     """The output allowance is fixed. The size of the copy can change after every step."""
-    reserve = max(1, math.ceil(size * HEADROOM / 1e9 + float(sp.get("out_gb") or 0)))
-    return dict(sp, out_gb=reserve, params=dict(sp["params"], out_gb=reserve))
+    reserve = max(1, math.ceil(size * HEADROOM / 1e9 + float(sp.get("out_gb", P.OUT_GB) or 0)))
+    queued = dict(sp, out_gb=reserve)
+    if "out_gb" in sp["params"]:  # keep existing format-7 copies consistent
+        queued["params"] = dict(sp["params"], out_gb=reserve)
+    return queued
 
 
 def done_steps(path, n):
@@ -374,14 +367,16 @@ def title(t):
     return f"{x['label']}, step {x['step']}/{x['n']}" + (f" ({x['name']})" if x["name"] else "") if x else None
 
 
-def describe(nice, p):
-    """What adding these params does, on one line."""
-    _, i = step_source(p["ws"], p["step"])
-    bits = [f"step {i}/{p['n']}" + (f" ({p['name']})" if p.get("name") else ""), p["device"],
-            f"env {','.join(p['env'])}" if p["env"] else "no env"]
-    if p.get("res"):
-        bits.append("res " + ",".join(f"{n}={v}" for n, v in p["res"].items()))
-    return f"{p['key']} (nice {nice}): {', '.join(bits)}; " + " && ".join(commands_of(p["cmd"]))
+def describe(nice, spec):
+    """Render the same frozen step for submission and automatic advancement."""
+    import spec as S
+    w = of_task(spec)
+    env = ",".join(S.envs_of(spec))
+    bits = [f"step {w['step']}/{w['n']}" + (f" ({w['name']})" if w["name"] else ""), spec["device"],
+            f"env {env}" if env else "no env"]
+    if spec.get("res"):
+        bits.append("res " + ",".join(f"{n}={v}" for n, v in spec["res"].items()))
+    return f"{spec['key']} (nice {nice}): {', '.join(bits)}; " + " && ".join(commands_of(spec["cmd"]))
 
 
 def submit(argv):
@@ -438,9 +433,14 @@ def next_spec(t):
     plan = saved(path)
     if not plan or i >= len(plan["steps"]):
         raise WsError(f"missing submitted plan for {path} step {i + 1}: restore its saved pipeline from backup")
-    sp = plan["steps"][i]
+    import spec as S
+    try:
+        sp = S.from_sent(plan["steps"][i])
+    except S.SpecError as e:
+        raise WsError(f"invalid submitted step {i + 1}: {e}") from None
     version = (t.get("spec") or {}).get("plan_id")
-    if sp["key"] != key_of(path, i + 1) or not version or version != sp["plan_id"]:
+    if (not version or version != sp.get("plan_id") or sp["key"] != key_of(path, i + 1)
+            or sp["ws"] != root or sp["params"]["n"] != len(plan["steps"]) or t["params"]["n"] != len(plan["steps"])):
         raise WsError(f"submitted plan changed for {path}, refusing to mix versions")
     return with_size(sp, size_of(root))
 

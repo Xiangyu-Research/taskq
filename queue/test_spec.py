@@ -5,7 +5,6 @@
 """
 import json
 import os
-import shlex
 import subprocess
 import sys
 import time
@@ -32,7 +31,6 @@ def raises(fn):
 
 
 from testdata.sample import step  # noqa: E402
-ok("unknown recipe rejected", raises(lambda: S.resolve("nope", {})))
 # ---------------- command recipe ----------------
 c = step({"key": "misc/a", "cmd": "python x.py --out {data}/misc/a", "env": "base", "out": "misc/a",
                           "done": ["model.pt"], "inputs": ["other/stuff"]})
@@ -102,7 +100,7 @@ ok("shell: TASK_QUIET is the spec's quiet_min (empty when unset), also from a sp
 ok("a received spec keeps the task name", S.from_sent(S.sendable(g))["key"] == "guest/x")
 ok("params named data or repo (expanded at run time) -> error", raises(lambda: step(dict(G, data=["x"])))
    and raises(lambda: step(dict(G, repo="r"))))
-ok("spec: unknown progress -> error", raises(lambda: step(dict(G, progress="tqdm"))))
+ok("a frozen step needs no local progress plugin to execute", S.from_sent(dict(g, progress="remote_reader"))["progress"] == "remote_reader")
 s = step(dict(G, out="s", done=["check/summary.json", "final.ckpt"], trained=[": Epoch time:"],
               resume=["*.ckpt"], inputs=["prepared/D"], res={"local_inputs": 1}, progress="toy_log"))
 ok("toy: also resume, one GPU, inputs copied locally, progress read by the plugin's reader", s["resume"]
@@ -293,12 +291,10 @@ src = {"src": {"res-host": {"tasks": {"guest/x": dict(final=False, runs=[dict(ep
 ok("refill.progress: a checkpoint alone counts as progress", RF.progress(src, "guest/x") and not RF.progress(src, "guest/y"))
 
 # ---------------- template values in commands, env var names ----------------
-ok("fill: {name} as is, {name:q} shell-quoted (one word); ${X} left to the shell; a plain word is not quoted",
-   S.fill("echo {x:q} {x} ${x} {y:q}", {"x": "a b; c", "y": "plain"}) == "echo 'a b; c' a b; c ${x} plain"
-   and S.fill("{d:q}", {"d": ["a", "b"]}) == shlex.quote(str(["a", "b"])) and S.fill("{d}", {"d": ["a", "b"]}) == ["a", "b"])
-ok("fill: {data:q} is kept at resolve and expanded quoted on the executor",
-   S.fill("ls {data:q}", {}) == "ls {data:q}" and S.expand("ls {data:q} {data}", "/d d") == "ls '/d d' /d d")
-ok("fill: an unknown {name:q} is an error like {name}", raises(lambda: S.fill("x {nope:q}", {"a": "1"})))
+ok("executor expands only data and repo, quotes paths on request and leaves shell variables alone",
+   S.expand({"cmd": ["echo {data:q} {data} ${x} {repo:q}", 1]}, "a b; c", "plain")
+   == {"cmd": ["echo 'a b; c' a b; c ${x} plain", 1]})
+ok("unknown path placeholders are errors", raises(lambda: S.expand("x {nope:q}", "/data")))
 _pw = os.path.join(fixture.tmpdir(), "pwned")
 ok("command recipe: the task's own command is taken as is", step(dict(G, cmd="echo a; echo b | cat"))["cmd"]
    == "echo a; echo b | cat")
@@ -369,9 +365,6 @@ ok("outputs: out and also normalised to relative paths, string done becomes one 
 o2 = S.outputs(dict(out="r", done=[], archive=None))
 ok("outputs: no fetch, empty done, no archive, no key", o2 == dict(outs=["r"], done=[], exclude=[], extra=[], logs=None))
 o3 = S.outputs(dict(out="r", done=["a", "b|c"]))
-ok("done_with: every item required, one alternative in an item suffices", S.done_with(o3, {"a", "c"}.__contains__) and not S.done_with(o3, {"b", "c"}.__contains__))
-ok("done_missing: lists missing items (original form)", S.done_missing(o3, {"a"}.__contains__) == ["b|c"])
-ok("done_with: empty done -> caller's empty", S.done_with(o2, lambda a: False) and not S.done_with(o2, lambda a: False, empty=False))
 import site_ops as SO  # noqa: E402
 ok("done rule: proto.done_items takes a string or a list, None is empty", proto.done_items("x|y") == [["x", "y"]]
    and proto.done_items(["a", "b|c"]) == [["a"], ["b", "c"]] and proto.done_items(None) == [])

@@ -1,4 +1,4 @@
-"""Compile mounted pipelines to the existing frozen workspace plan on the Hub."""
+"""Parse files and command-line submissions into the same pipeline on the Hub."""
 import os
 import sys
 import uuid
@@ -53,16 +53,14 @@ def steps(doc):
         validate(s, schema.PIPELINE_STEP_FIELDS, f"step {i}")
         r = s.get("resources", {})
         validate(r, schema.PIPELINE_RESOURCE_FIELDS, f"step {i} resources")
-        gpu = r.get("gpu", False)
-        res = {}
-        if "memory_gb" in r:
-            res["mem"] = f"{r['memory_gb']}G"
-        if "vram_gb" in r:
-            if not gpu:
-                raise ws.WsError("vram_gb requires gpu = true")
-            res["gpu_mem"] = r["vram_gb"]
-        out.append(dict(name=s.get("name"), cmd=[s["command"]], env=[s["env"]] if s.get("env") else [],
-                        device="gpu" if gpu else "cpu", res=res, out_gb=P.OUT_GB))
+        if "vram_gb" in r and not r.get("gpu"):
+            raise ws.WsError("vram_gb requires gpu = true")
+        env = s.get("env")
+        if env and ("," in env or env != env.strip() or not env.isprintable()):
+            raise ws.WsError(f"step {i}: env must name one environment")
+        if "\0" in s["command"]:
+            raise ws.WsError(f"step {i}: command contains NUL")
+        out.append(dict(name=s.get("name"), command=s["command"], env=env, resources=dict(gpu=False) | r))
     return out
 
 
@@ -80,9 +78,12 @@ def dependency(base, item):
     return path
 
 
-def load(path, data, doc, lock=True, virtual=False):
+def load(path, data, doc=None, lock=True, virtual=False):
     import mounted
     root = ws.directory(path)
+    ws.validate_identity(path, data)
+    if doc is None:
+        doc = ws.definition(path)
     base = os.getcwd() if virtual else root
     st = steps(doc)
     mounts = []
@@ -95,7 +96,8 @@ def load(path, data, doc, lock=True, virtual=False):
     except ValueError as e:
         raise ws.WsError(str(e)) from None
     for s in st:
-        s["env"] = ws.env_files(base, s["env"], lock)
+        if s["env"]:
+            s["env"] = ws.environment(base, s["env"], lock)
     after = [dependency(base, a) for a in schema.strings(doc.get("after"))]
     return dict(label=doc.get("name"), steps=st, bytes=0 if virtual else ws.size_of(root),
                 after=after, mounted=dict(mounts=mounts, virtual=virtual))
@@ -148,9 +150,7 @@ def submit(a, path, doc=None):
         raise ws.WsError(f"no {P.WS_FILE} in {path}")
     staged = ws.staged_dirs(ws.relay_keys())
     for p in paths:
-        ws.validate_identity(p, data)
-        source = doc if doc is not None else ws.definition(p)
-        w = load(p, data, source, lock=not a.dry_run, virtual=virtual)
+        w = load(p, data, doc, lock=not a.dry_run, virtual=virtual)
         root = ws.directory(p)
         if root in staged:
             raise ws.WsError(f"{root} still has a copy on an executor")
@@ -160,26 +160,25 @@ def submit(a, path, doc=None):
             continue
         if done != list(range(1, len(done) + 1)):
             raise ws.WsError(f"{p}: nonconsecutive completion markers")
-        plan = ws.freeze(p, w, data)
+        plan = ws.freeze(p, w)
         sp = ws.with_size(plan["steps"][len(done)], w["bytes"])
         plans[p] = plan
-        tasks.append(dict(nice=a.nice, recipe=P.WS_RECIPE, params=sp["params"], exp=None, resolved=sp))
+        tasks.append(dict(nice=a.nice, spec=sp))
     if not tasks:
         print("every pipeline is already done", file=sys.stderr)
         return P.EXIT["ws_done"]
     if a.dry_run:
-        for path, plan in plans.items():
-            start = len(ws.done_steps(path, len(plan["steps"])))
+        rc, _, errors = taskq.add_tasks(tasks, dry_run=True)
+        if rc:
+            print("\n".join(errors.values()), file=sys.stderr)
+            return rc
+        for task, plan in zip(tasks, plans.values()):
+            start = ws.of_task(task["spec"])["step"] - 1
             for step in plan["steps"][start:]:
-                print("would add " + ws.describe(a.nice, step["params"]))
+                print("would add " + ws.describe(a.nice, step))
         return 0
     store = taskq.ST()
     with D.tx(store.conn() if store.db else D.connect(create=True)) as db:
-        for task in tasks:
-            key = task["params"]["key"]
-            if db.execute("SELECT 1 FROM task WHERE key=?", (key,)).fetchone():
-                print(f"{key} already queued", file=sys.stderr)
-                return P.EXIT["refused"]
         rc, msgs, errors = taskq.add_tasks(tasks)
         if not rc:
             for p, plan in plans.items():

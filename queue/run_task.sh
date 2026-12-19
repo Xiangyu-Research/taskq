@@ -1,10 +1,8 @@
 #!/bin/bash
-# Run one training task: started by an executor's worker (consume.py) on every machine.
-#   run_task.sh <recipe> k=v...   (e.g. run_task.sh command key=demo/a 'cmd=python3 train.py' env=<env> out=demo/a done=DONE)
-#   run_task.sh --spec <JSON>     run a resolved spec (sent to an executor queue by the hub, the format spec.py resolve makes)
-#   run_task.sh --stdin           either form's arguments as one JSON list on stdin (["--spec", "<JSON>"] or ["<recipe>", "k=v", ...]):
-#                                 the worker starts it so, as the spec (tokens in vars) must not appear on a command line, which every
-#                                 user of the node can read; this script hands them to spec.py on stdin too
+# Run one frozen step in the executor copy.
+#   run_task.sh --spec <JSON>
+#   run_task.sh --stdin           the worker passes ["--spec", "<JSON>"] on stdin
+#                                 to keep task arguments out of process listings.
 # From the task spec (queue/spec.py): activate the env (machine table machines.py's envs), set env vars,
 # run the command at the repo root (a workspace step: in its copy, TASK_OUT). Command output goes to the part log <data dir>/logs/tasks/<key>__<job>_part<part>.log (part number
 # TASK_PART); the first line records job, machine, task and code version (read by taskq log and the user's ledger). Job = TASK_JOBTAG,
@@ -35,7 +33,7 @@ if [[ $CORE == */scripts/taskq && -f $CORE/VERSION && -f $CORE/../../.taskq.toml
     unset TASKQ_REPO TASKQ_PROJECT TASKQ_CONFIG TASKQ_PLUGINS TASKQ_STANDALONE
 fi
 if [[ -n ${TASKQ_REPO:-} ]]; then REPO=$TASKQ_REPO; elif [[ $CORE == */scripts/taskq ]]; then REPO=${CORE%/scripts/taskq}; else eval "$(python3 "$CORE/queue/project.py" sh 2> /dev/null)"; REPO=${TASKQ_REPO:-$CORE}; fi
-(( $# >= 1 )) && [[ $1 != --stdin || $# == 1 ]] || { echo "usage: run_task.sh <recipe> k=v... | --spec <JSON> | --stdin (the arguments as a JSON list on stdin)" >&2; exit "$TQ_EXIT_RUN_BAD"; }
+(( $# >= 1 )) && [[ $1 != --stdin || $# == 1 ]] || { echo "usage: run_task.sh --spec <JSON> | --stdin (the arguments as a JSON list on stdin)" >&2; exit "$TQ_EXIT_RUN_BAD"; }
 [[ $1 == --stdin ]] || ARGS_JSON=$(printf '%s\0' "$@" | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split("\0")[:-1]))')
 DATA=$(python3 "$CORE/queue/cfg.py" data)
 [[ -n $DATA ]] || { echo "no data dir here (not the store, and not running under an executor root); export TASKQ_DATA=<data dir>" >&2; exit "$TQ_EXIT_RUN_BAD"; }

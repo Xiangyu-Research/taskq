@@ -182,10 +182,10 @@ PUSH_TOKEN = CONFIG_DIR + "/ntfy_token"  # file holding an access token, sent as
 # ---------------- boot ----------------
 BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (sync/agent.py keeps a copy for @reboot clock entries, it runs alone)
 
-# ---------------- workspaces (queue/ws.py): a task is a workspace dir; each step runs its commands in a copy of it and the workspace dir comes back ----------------
+# ---------------- workspaces (queue/ws.py): each step runs one command in a private copy; only writable mounts return ----------------
 WS_FILE = "pipeline.toml"     # the pipeline file at the top of a workspace (schema.PIPELINE_FIELDS)
-WS_DIR = ".taskq"             # taskq's own files inside a workspace (never sent; what comes back under it is merged like any file)
-WS_DONE = ".taskq/done"       # <WS_DONE>/<step>: in the copy, written by the step's command once every command exited 0; in the workspace dir, written last once the step is back
+WS_DIR = ".taskq"             # taskq's own files inside a workspace (reserved for task metadata)
+WS_DONE = ".taskq/done"       # <WS_DONE>/<step>: in the copy, written by the step's command after the command exits 0; in the workspace dir, written last once the step is back
 WS_SENT = ".taskq/sent.json"  # in the workspace dir: what the current step's copy was sent with, {"step", "to", "files": [[rel, size, mtime_ns]], "links": [[rel, target rel to the data dir]]} (rel to the workspace dir)
 WS_LOGS = ".taskq/logs"       # in the workspace dir: the steps' part logs, brought back with it
 WS_SEP = "@"                  # task key of a step: <workspace dir path without the leading />@<step> (steps count from 1)
@@ -513,8 +513,9 @@ STATUS_DOC = (
 
 _STATUS_QUEUE, _STATUS_ROW, _OVERVIEW, _OVERVIEW_ROW, _OVERVIEW_QUEUE = (dict(fields) for _, fields in STATUS_DOC)
 STATUS_TOP = tuple(_STATUS_QUEUE)
-TASK_FIELDS = tuple(_STATUS_ROW)[:8]  # order through added: on-disk tasks.jsonl
-STATUS_FIELDS = ("spec", *tuple(_STATUS_ROW)[len(TASK_FIELDS):])
+# File queue layout is independent of help text and status field ordering.
+TASK_FIELDS = ("order", "nice", "key", "exp", "recipe", "params", "spec", "added")
+STATUS_FIELDS = ("spec", *(k for k in _STATUS_ROW if k not in TASK_FIELDS))
 OVERVIEW_TOP, OVERVIEW_TASK, OVERVIEW_TASK_QUEUE = map(tuple, (_OVERVIEW, _OVERVIEW_ROW, _OVERVIEW_QUEUE))
 
 

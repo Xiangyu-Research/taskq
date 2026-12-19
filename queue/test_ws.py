@@ -18,6 +18,7 @@ sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto as P  # noqa: E402
 import taskq  # noqa: E402
+import pipeline  # noqa: E402
 import ws  # noqa: E402
 import advance  # noqa: E402
 
@@ -64,7 +65,7 @@ def workspace(rel, pipe=PIPE, files=(("train.py", "x" * 1000),)):
 
 def refused(path, data=DATA):
     try:
-        ws.load(path, data)
+        pipeline.load(path, data)
     except ws.WsError as e:
         return str(e)
     return None
@@ -92,13 +93,13 @@ p = "/data/x/proj/w1"
 ok("key round trip", ws.key_of(p, 3) == "data/x/proj/w1@3" and ws.parse_key(ws.key_of(p, 3)) == (p, 3))
 ok("not a step key: no @, step 0, not a number", [ws.parse_key(k) for k in ("a/b", "a/b@0", "a/b@x", "@1")] == [None] * 4)
 cmds = ["echo {x} > a", "test -f a", "echo \"$HOME\" | wc -c > b"]
-ok("commands survive step_cmd (braces and quotes)", ws.commands_of(ws.step_cmd(cmds, 2)) == cmds)
+ok("commands survive step_cmd (braces and quotes)", ws.commands_of(ws.step_cmd(" && ".join(cmds), 2)) == [" && ".join(cmds)])
 run = fixture.tmpdir()
-r = subprocess.run(["bash", "-c", ws.step_cmd(cmds, 2)], cwd=run, capture_output=True, text=True)
+r = subprocess.run(["bash", "-c", ws.step_cmd(" && ".join(cmds), 2)], cwd=run, capture_output=True, text=True)
 ok("the step's command runs each command in turn and writes the done marker last",
    r.returncode == 0 and open(os.path.join(run, "a")).read() == "{x}\n" and os.path.isfile(os.path.join(run, ws.done_rel(2))))
 run = fixture.tmpdir()
-r = subprocess.run(["bash", "-c", ws.step_cmd(["touch a", "false", "touch b"], 1)], cwd=run, capture_output=True, text=True)
+r = subprocess.run(["bash", "-c", ws.step_cmd("touch a && false && touch b", 1)], cwd=run, capture_output=True, text=True)
 ok("a command that fails stops the step: no later command, no done marker",
    r.returncode != 0 and os.path.isfile(os.path.join(run, "a")) and not os.path.exists(os.path.join(run, "b"))
    and not os.path.exists(os.path.join(run, P.WS_DIR)))
@@ -106,10 +107,10 @@ ok("a command that fails stops the step: no later command, no done marker",
 # ---- 2. load ----
 W1 = workspace("proj/w1")
 write(os.path.join(W1, ws.done_rel(9)), "y" * 5000)
-w = ws.load(W1, DATA)
+w = pipeline.load(W1, DATA)
 assert w["bytes"] == 1000 + len(PIPE) and w["label"] == "demo"
-assert [step["device"] for step in w["steps"]] == ["gpu", "cpu", "cpu"]
-assert w["steps"][-1]["env"] == [] and w["mounted"]["mounts"] == []
+assert [step["resources"]["gpu"] for step in w["steps"]] == [True, False, False]
+assert w["steps"][-1]["env"] is None and w["mounted"]["mounts"] == []
 for bad in ("", "step = []", "[[step]", '[[step]]\ncmd = "x"', '[params]\nx = [1]\n' + SMALL,
             SMALL + "after = []", SMALL + "gather = true", SMALL + 'device = "gpu"', SMALL + "resumable = true",
             SMALL + "hours = 5", SMALL + "vars = {}", SMALL.replace('"a"', '" "'), 'step = "x"'):
@@ -135,7 +136,7 @@ ok("load refuses: the data dir itself", refused(DATA) is not None)
 outside = os.path.join(os.path.realpath(fixture.tmpdir()), "w9")
 write(os.path.join(outside, P.WS_FILE), PIPE)
 ok("load: a workspace outside the data dir is fine", refused(outside) is None
-   and ws.params_for(outside, 1, ws.load(outside, DATA)["steps"], w["mounted"])["out"] == ws.mounted_copy(ws.key_of(outside, 1)))
+   and ws.execution_spec(outside, pipeline.load(outside, DATA), 1)["out"] == ws.mounted_copy(ws.key_of(outside, 1)))
 os.chmod(os.path.join(W1, "train.py"), 0)
 if not os.access(os.path.join(W1, "train.py"), os.R_OK):
     why = refused(W1)
@@ -168,10 +169,10 @@ try:
     WE = workspace("proj/wenv", ENVP, files=(("a.py", ""), ("environment.yml", 'python: "3.12"\npip: [six]\n')))
     rc, out = submit(WE, "-n")
     ok(f"submit -n with an env file: names the env made from it, locks nothing ({out.strip()})", rc == 0 and ", env ws-" in out and locked == [])
-    e = ws.load(WE, DATA)["steps"][0]["env"]
-    ok("load: a step's env file becomes the env made from its content, locked on the hub", len(e) == 1 and P.is_ws_env(e[0])
-       and locked == [(e[0], "default")] and os.path.isfile(M.spec_path(e[0])), (e, locked))
-    ok("load again, same content: same env, no new lock", ws.load(WE, DATA)["steps"][0]["env"] == e and len(locked) == 1)
+    e = pipeline.load(WE, DATA)["steps"][0]["env"]
+    ok("load: a step's env file becomes the env made from its content, locked on the hub", P.is_ws_env(e)
+       and locked == [(e, "default")] and os.path.isfile(M.spec_path(e)), (e, locked))
+    ok("load again, same content: same env, no new lock", pipeline.load(WE, DATA)["steps"][0]["env"] == e and len(locked) == 1)
     wf = workspace("proj/locked", '[[step]]\ncommand = "true"\n' + ENVP, files=(("environment.yml", 'python: "3.12"\npip: [six]\n'),))
     assert submit(wf)[0] == 0
     os.remove(os.path.join(wf, "environment.yml"))
@@ -222,7 +223,7 @@ os.remove(os.path.join(W1, "result"))
 write(os.path.join(W1, P.WS_FILE), good)
 ok(f"advance: step 2 queued at the same nice ({done} {stuck} {say})",
    done == [K2] and stuck == {} and say[0].startswith(f"queued {K2}") and t2.get("nice") == 5
-   and t2["params"].get("env") == ["e2"] and t2["params"].get("name") == "infer")
+   and t2["spec"]["env"] == "e2" and t2["params"].get("name") == "infer")
 ok("advance: next pass, step 2 already queued -> nothing", advance.run(snap()) == ([], {}))
 mark(W1, 2)
 mark(W1, 3)

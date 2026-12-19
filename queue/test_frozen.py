@@ -10,7 +10,6 @@ import db as D  # noqa: E402
 import frozen  # noqa: E402
 import qstore  # noqa: E402
 import schema  # noqa: E402
-import spec  # noqa: E402
 import ws  # noqa: E402
 
 ok = fixture.ok
@@ -28,7 +27,7 @@ copied, values = json.loads(raw)
 ok("task identity and repeated command live only on the row, supplemental and overridden params are frozen",
    not {"key", "exp", "recipe", "cmd", "inputs"} & values.keys() and "inputs" in copied and "cmd" in copied
    and values["params"] == dict(metrics=params["metrics"], device="cpu"))
-with patch.object(spec, "resolve", side_effect=AssertionError("reloaded recipe")), patch.dict(schema.SPEC_FIELDS, {}, clear=True):
+with patch.dict(schema.SPEC_FIELDS, {}, clear=True):
     got = store.read_tasks(keys=[s["key"]])[0][0]
 want = dict(task, spec=s)
 ok("explicit null, nested bool, defaults and original GPU parameters survive independently of schema",

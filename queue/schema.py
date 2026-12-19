@@ -74,17 +74,8 @@ PROJECT_FIELDS = {
 PROJECT_PATHS = ("config", "plugins")  # relative to the dir holding .taskq.toml
 
 
-_INPUTS_CMD = ("str?", None, "command that prints inputs too (one path per line relative to the data dir), run on the store to list what to send")
-_DEVICE = ("device", "gpu", "gpu (needs a GPU) or cpu (CPU only)")
-_PLACE = ("strs?", None, "allowed executors, None allows any executor with a worker of its device")
+# Limits understood by the executor protocol. Pipeline resources are defined below.
 RESOURCE_KEYS = ("cpus", "mem", "gpu_mem", "local_inputs")
-_RES = ("dict", {}, f"resources: {', '.join(RESOURCE_KEYS)} (local_inputs=1 copies inputs to node-local disk after start)")
-_OUT_GB = ("num?", None, "roughly how many GB of output (leaves room when choosing a machine; None = proto.OUT_GB)")
-_TIME = {
-    "quiet_min": ("int?", None, "minutes without observed activity before an advisory, None uses the worker's limit"),
-    "hours": ("num?", None, "estimated hours per run, checked against job limits unless the task can resume"),
-    "resumable": ("bool", False, "continues from its own checkpoint, so a shorter job limit is fine (resume patterns count too)"),
-}
 
 
 def output_dirs(sp):
@@ -93,31 +84,17 @@ def output_dirs(sp):
     return [os.path.normpath(o.strip("/")) for o in [sp["out"], *also]]
 
 
+# The runnable subset of the frozen worker protocol. This is not a second input language.
 SPEC_FIELDS = {
-    "key": ("str", REQUIRED, "task name (queue, claims, ledger all use it; must be unique): parts separated by /, none empty, . or ..; no spaces; not starting with -"),
-    "env": ("strs", REQUIRED, "env name (each machine's envs; several comma-separated or a list)"),
-    "cmd": ("str", REQUIRED, "command run with bash in the project root in the bundle; a rerun continues from the last run (after release another worker continues from the checkpoint)"),
-    "out": ("str", REQUIRED, "output dir (relative to the data dir): fetch and ledger all look here"),
-    "done": ("strs", REQUIRED, "done markers: files under out, every item required; 'a|b' needs one"),
-    "vars": ("dict", {}, "env vars set before running (names: letters, digits and _, not starting with a digit)"),
-    "log": ("str?", "*.log", "logs under out (glob): how long since the last update judges whether someone is working"),
-    "progress": ("str?", None, "progress reader (spec.py PROGRESS, readers/ plugins); `None` or `progress_json`: out/PROGRESS.json if the command writes it"),
-    "resume": ("strs?", None, "checkpoints under out (glob): any one means progress, kept there on release for the same machine to continue; None = none"),
-    "res": _RES,
-    "info": ("str?", None, "training settings reader (ledger params column)"),
-    "metrics": ("dict", {}, "ledger validation metrics: {column: (JSON file under out, key path)}"),
-    "inputs": ("strs", [], "inputs that must exist on the executor (relative to the data dir, wildcards allowed): transferred before sending, checked again before start; an experiment step's inputs are these"),
-    "inputs_cmd": _INPUTS_CMD,
-    "fetch": ("dict", {"exclude": [], "extra": []}, "fetch to the store: exclude (not fetched), extra (next to out, fetched too, e.g. *.json), "
-                                                    "also (other dirs to fetch, relative to the data dir)"),
-    "trained": ("strs", [], "a part log line containing one of these = at least one round finished (lines starting with run_task.sh's "
-                            "DONE_LINE count too)"),
-    "place": _PLACE,
-    "device": _DEVICE,
-    "step": ("str?", None, "experiment step name, None for training"),
-    "out_gb": _OUT_GB,
-    "ws": ("str?", None, "workspace step (queue/ws.py): the workspace dir on the hub; the command runs in its copy at out, and only rw mounts are synchronized"),
-    **_TIME,
+    "key": ("str", REQUIRED, "unique task key"),
+    "ws": ("str", REQUIRED, "absolute workspace directory on the store"),
+    "cmd": ("str", REQUIRED, "worker launch command with atomic completion marker"),
+    "env": ("str?", None, "environment activated for the command"),
+    "device": ("device", "cpu", "worker kind, derived from resources.gpu"),
+    "res": ("dict", {}, "worker resource limits derived from step.resources"),
+    "out": ("str", REQUIRED, "private executor copy, derived from the key"),
+    "done": ("strs", REQUIRED, "completion marker relative to the copy"),
+    "out_gb": ("num?", None, "total disk reservation for this copy when queued"),
 }
 
 # ---------------- a workspace's pipeline file (proto.WS_FILE at the top of the workspace dir; queue/ws.py) ----------------
@@ -165,7 +142,7 @@ TABLES = {  # taskq machines fields prints these
     "MACHINE_FIELDS": "machine table (MACHINES in machines.py, one entry per machine)",
     "WORKER_FIELDS": "resident executor workers (each workers entry)",
     "PROJECT_FIELDS": "the project file (.taskq.toml at the project root)",
-    "SPEC_FIELDS": "resolved fields for a workspace step",
+    "SPEC_FIELDS": "executor fields derived from a pipeline step",
     "PIPELINE_FIELDS": "mounted pipeline",
     "PIPELINE_MOUNT_FIELDS": "mounted pipeline directories and files",
     "PIPELINE_STEP_FIELDS": "mounted pipeline steps",

@@ -29,7 +29,6 @@ import common as _C  # noqa: E402
 import proto as P  # noqa: E402
 import schema  # noqa: E402
 REPO = _cfg.REPO  # the user's repo root (cfg.py)
-BUILTIN = ("data", "repo")  # names expanded for this machine at run time
 FRESH_LOG = P.FRESH_LOG
 SAFE = P.SAFE
 safe = P.safe  # key -> filename (claims, part logs)
@@ -53,57 +52,6 @@ class SpecError(ValueError):
 
 _REF = re.compile(r"(?<!\$)\{(\w+)(:q)?\}")  # {name} puts the value in as is, {name:q} shell-quoted (one word)
 VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")  # an env var name in vars (it becomes a shell variable)
-
-
-def fill(v, names, keep=BUILTIN):
-    """Replace {name} with its value and {name:q} with its value shell-quoted (one shell word whatever it holds); lists and dicts
-    recursively. ${X} belongs to the shell and is left alone; names in keep stay as they are. If the whole value is one {name} and
-    that value is not a string (e.g. done is a list), return the value itself."""
-    if isinstance(v, str):
-        m = _REF.fullmatch(v)
-        if m and not m.group(2) and m.group(1) in names and not isinstance(names[m.group(1)], str):
-            return names[m.group(1)]
-
-        def sub(m):
-            k = m.group(1)
-            if k in names:
-                return shlex.quote(str(names[k])) if m.group(2) else str(names[k])
-            if k in keep:
-                return m.group(0)
-            raise SpecError(f"unknown {{{k}}} (have: {', '.join(sorted(names))})")
-        return _REF.sub(sub, v)
-    if isinstance(v, list):
-        return [fill(x, names, keep) for x in v]
-    if isinstance(v, dict):
-        return {k: fill(x, names, keep) for k, x in v.items()}
-    return v
-
-
-def resolve(recipe, params, exp=None):
-    """Build a validated workspace spec from a pipeline step."""
-    import copy
-    if recipe != P.WS_RECIPE or exp is not None:
-        raise SpecError("only workspace steps can be submitted")
-    required = {"key", "ws", "step", "n", "cmd", "env", "out", "done", "mounted"}
-    missing = required - params.keys()
-    if missing:
-        raise SpecError(f"missing workspace fields: {', '.join(sorted(missing))}")
-    extra = params.keys() - schema.SPEC_FIELDS.keys() - {"n", "name", "label", "mounted"}
-    if extra:
-        raise SpecError(f"unknown workspace fields: {', '.join(sorted(extra))}")
-    s = {k: copy.deepcopy(params.get(k, default)) for k, (_, default, _) in schema.SPEC_FIELDS.items()}
-    # The step token lives in params, not in the worker's progress reader.
-    s["step"] = None
-    s["log"] = params.get("log")
-    if s["place"] is not None:
-        if not schema.is_strs(s["place"]):
-            raise SpecError(f"place must name executors: {s['place']!r}")
-        s["place"] = schema.strings(s["place"])
-    _check(s)
-    s.update(recipe=P.WS_RECIPE, params=dict(params), exp=None)
-    check_pipeline(s)
-    _size_ok(sendable(s))
-    return s
 
 
 def _size_ok(sent):
@@ -143,27 +91,25 @@ def _rel_ok(v, what, name=False):
         raise SpecError(f"bad {what} {v!r}: {why}")
 
 
-def _check(s, progress=True):
-    """Common spec fields: normalise and check inputs, resume, res and progress.
-    progress=False: do not check the progress reader (a spec from the hub was checked already; running a task does not need it and
-    whoever reads progress reports itself). key, cmd, out, done, vars, log and fetch are checked here too, so add (and an
-    executor receiving a spec) rejects bad ones instead of failing later when reading the queue: the task name (bad_key), out,
-    done and fetch paths stay inside the data dir.""" 
+def check_fields(s):
+    """Validate decoded fields. At submission and on receipt, from_sent also checks the wire size."""
+    miss = sorted(SENT_REQUIRED - s.keys())
+    if miss:
+        raise SpecError(f"the spec is missing fields {', '.join(miss)}")
     for k in ("key", "cmd", "out"):
-        if k in s and not (isinstance(s[k], str) and s[k]):
+        if not (isinstance(s[k], str) and s[k]):
             raise SpecError(f"{k} must be a non-empty string: {s[k]!r}")
-    if "key" in s and bad_key(s["key"]):
-        raise SpecError(f"bad task name {s['key']!r}: {bad_key(s['key'])}")
-    if "out" in s:
-        _rel_ok(s["out"], "out")
+    if reason := bad_key(s["key"]):
+        raise SpecError(f"bad task name {s['key']!r}: {reason}")
+    _rel_ok(s["out"], "out")
     if (manifest := s.get("input_manifest")) is not None and not (
             isinstance(manifest, str) and re.fullmatch(re.escape(P.INPUT_MANIFEST_DIR) + r"/[0-9a-f]{64}\.json", manifest)):
         raise SpecError("input_manifest must be a pinned TaskQ input list")
     if isinstance(s.get("done"), str):
         s["done"] = [s["done"]]
-    if "done" in s and not (isinstance(s["done"], list) and s["done"] and all(isinstance(x, str) and x for x in s["done"])):
+    if not (isinstance(s["done"], list) and s["done"] and all(isinstance(x, str) and x for x in s["done"])):
         raise SpecError(f"done must be a non-empty list of filenames: {s['done']!r}")
-    for x in s.get("done") or []:
+    for x in s["done"]:
         for alt in x.split("|"):
             _rel_ok(alt, "done marker (relative to out)")
     for k, typ in (("vars", dict), ("fetch", dict), ("res", dict), ("log", str)):
@@ -179,6 +125,8 @@ def _check(s, progress=True):
         for x in v or []:
             _rel_ok(x, f"fetch.{k} entry", name=name)
     for k in ("inputs", "resume"):
+        if k not in s:
+            continue
         v = s.get(k)
         if isinstance(v, str):
             v = [v]
@@ -191,8 +139,12 @@ def _check(s, progress=True):
         raise SpecError(f"device must be gpu or cpu: {s['device']!r}")
     s["res"] = _resources(s.get("res") or {})
     _check_run(s)
-    if progress and s.get("progress") not in PROGRESS:
-        raise SpecError(f"unknown progress reader {s.get('progress')} (have: {', '.join(k for k in PROGRESS if k)})")
+    pins = s.get("env_pins")
+    if pins is not None:
+        names = set(envs_of(s))
+        if not isinstance(pins, dict) or any(name not in names or not isinstance(digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", digest) is None for name, digest in pins.items()):
+            raise SpecError("invalid pinned environment versions")
 
 
 def _resources(raw):
@@ -239,7 +191,7 @@ def _check_run(s):
         s[k] = n
     if s.get("resumable") is not None:
         s["resumable"] = _switch("resumable", s["resumable"])
-    if "env" in s:
+    if s.get("env") is not None:
         names = envs_of(s)
         s["env"] = names[0] if isinstance(s["env"], str) and len(names) == 1 else names
 
@@ -252,7 +204,7 @@ def _switch(name, value):
 
 
 def kind_of(s):
-    return s.get("device") or schema.SPEC_FIELDS["device"][1]
+    return s.get("device") or "gpu"  # pre-pipeline worker records defaulted to GPU
 
 
 def places(s, available):
@@ -304,7 +256,20 @@ def fits(res, cpus=None, mem_mb_=None, gpu_mem=None):
 
 def expand(v, data, repo=REPO):
     """Expand {data} and {repo} to this machine's paths at run time."""
-    return fill(v, dict(data=data, repo=repo), keep=())
+    if isinstance(v, list):
+        return [expand(x, data, repo) for x in v]
+    if isinstance(v, dict):
+        return {k: expand(x, data, repo) for k, x in v.items()}
+    if not isinstance(v, str):
+        return v
+
+    def sub(m):
+        name = m.group(1)
+        if name not in ("data", "repo"):
+            raise SpecError(f"unknown {{{name}}} (have: data, repo)")
+        path = str(data if name == "data" else repo)
+        return shlex.quote(path) if m.group(2) else path
+    return _REF.sub(sub, v)
 
 
 def listed_inputs(cmd, data, vars=None, timeout=300):
@@ -378,12 +343,6 @@ def owns(o, rel):
 def done_missing(o, exists):
     """Items still missing from outputs' done (proto.done_missing; exists takes a path relative to out)."""
     return P.done_missing(o["done"], exists)
-
-
-def done_with(o, exists, empty=True):
-    """Done: every done item exists. An empty done -> empty (true when judging a finished run, false when adopting a checkpoint
-    from elsewhere)."""
-    return empty if not o["done"] else not done_missing(o, exists)
 
 
 def is_done(s, root):
@@ -900,18 +859,27 @@ def sendable(s):
     return {k: v for k, v in s.items() if k not in SENT_DROP}
 
 
-def from_sent(text):
-    """A sent spec (JSON) -> spec; bad format -> SpecError."""
+def _pipeline_step(s):
+    return bool(s.get("plan_id")) or str(s.get("out")).startswith(P.WS_COPIES + "/")
+
+
+def from_sent(text, *, stored=False):
+    """Shared validation for admission, stored rows and worker input. Old history can lack mounts."""
     try:
-        s = json.loads(text) if isinstance(text, str) else dict(text)
+        s = json.loads(text) if isinstance(text, str) else text
     except (ValueError, TypeError) as e:
         raise SpecError(f"the spec is not a JSON object: {e}")
     if not isinstance(s, dict):
-        raise SpecError(f"the spec is not a JSON object: {s!r:.80}")
+        raise SpecError("the spec is not a JSON object")
+    s = s.copy()
     check_fields(s)
-    if s.get("ws"):
+    # Completed workspaces from before mounted copies have neither a plan nor a private output.
+    params = s.get("params")
+    mounted = isinstance(params, dict) and "mounted" in params
+    if _pipeline_step(s) or (s.get("ws") and (not stored or mounted)):
         check_pipeline(s)
-    _size_ok(sendable(s))
+    if not stored:
+        _size_ok(sendable(s))
     return s
 
 
@@ -928,20 +896,33 @@ def check_pipeline(s):
         mounted.config(s)
     except ValueError as e:
         raise SpecError(str(e)) from None
-
-
-def check_fields(s):
-    """Validate decoded fields. At submission and on receipt, from_sent also checks the wire size."""
-    miss = sorted(SENT_REQUIRED - s.keys())
-    if miss:
-        raise SpecError(f"the spec is missing fields {', '.join(miss)}")
-    _check(s, progress=False)
-    pins = s.get("env_pins")
-    if pins is not None:
-        names = set(envs_of(s))
-        if not isinstance(pins, dict) or any(name not in names or not isinstance(digest, str)
-                or re.fullmatch(r"[0-9a-f]{64}", digest) is None for name, digest in pins.items()):
-            raise SpecError("invalid pinned environment versions")
+    import ws
+    if not _pipeline_step(s) and P.WS_SEP not in str(s.get("key")):
+        return  # non-pipeline worker protocol records
+    if not isinstance(s.get("ws"), str) or not s["ws"].startswith("/") or params.get("ws") != s["ws"]:
+        raise SpecError("missing pipeline identity")
+    copied = ("key", "cmd", "device", "out", "done", "res", "out_gb", "vars")
+    extra = params.keys() - {"ws", "step", "n", "mounted", "name", "label"} - set(copied) - {"place", "env"}
+    if extra:
+        raise SpecError(f"unknown pipeline parameters: {', '.join(sorted(extra))}")
+    if s.get("recipe") != P.WS_RECIPE or s.get("exp") is not None:
+        raise SpecError("invalid pipeline type")
+    try:
+        path, index = ws.step_source(s["ws"], params.get("step"))
+    except ValueError as e:
+        raise SpecError(str(e)) from None
+    n = params.get("n")
+    if (s.get("key") != ws.step_key(path, index) or type(n) is not int or not 1 <= index <= n
+            or s.get("out") != ws.mounted_copy(s["key"]) or s.get("done") != [ws.done_rel(params["step"])]):
+        raise SpecError("inconsistent pipeline key, step or output paths")
+    if "device" not in s or "env" not in s:
+        raise SpecError("missing pipeline device or environment")
+    # Older snapshots also put execution fields in params. Never let those override the step.
+    for k in copied:
+        if k in params and params[k] != s.get(k):
+            raise SpecError(f"conflicting pipeline field {k}")
+    if "env" in params and envs_of(params) != envs_of(s):
+        raise SpecError("conflicting pipeline field env")
 
 
 def lookup(key):

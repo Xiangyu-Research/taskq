@@ -563,7 +563,7 @@ rc, out, _ = addc(sheet)
 tf = records(TQF)
 check("add --recipe command: a command task with its params", rc == 0 and len(tf) == 1 and tf[0]["key"] == "guest/alice/toy"
       and tf[0]["recipe"] == "ws" and tf[0]["nice"] == 40)
-sf = S.resolve(tf[0]["recipe"], tf[0]["params"])
+sf = S.from_sent(tf[0]["spec"])
 check("add --recipe command: inputs, res, resume go into the spec", sf["inputs"] == ["guest/alice/in"]
       and sf["res"] == dict(cpus=8, mem="32G") and sf["device"] == "gpu" and sf["params"]["res"] == sheet["res"] and sf["resume"] == ["ckpt_*.pt"])
 for k in ("b", "c"):

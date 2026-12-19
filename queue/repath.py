@@ -118,7 +118,7 @@ class OutputPaths:
             self.owners.setdefault(os.path.normpath(path), set()).add(owner)
 
     def record(self, key, old, spec, params=None):
-        """A queued or frozen spec. All steps of the same workspace intentionally share one copy."""
+        """A queued or frozen spec. Each step has a private copy derived from its key."""
         import schema
         root = old.get("ws") or (old.get("params") or {}).get("ws")
         target = self.mv.path(root)
@@ -135,7 +135,7 @@ class OutputPaths:
             out = ws.mounted_copy((spec or params)["key"])
             self.changed[root] = out
             for item in (params, spec, (spec or {}).get("params")):
-                if item is not None:
+                if item is not None and "out" in item:
                     item["out"] = out
         current = spec or params or {}
         if current.get("out"):

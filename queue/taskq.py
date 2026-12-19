@@ -326,23 +326,14 @@ def _db_lock(store, tries, *, timeout=None):
 
 
 # ---------------- task specs ----------------
-_specs = {}
-
-
 def spec_of(t):
-    """Task -> spec; None when it cannot be resolved (error in t["bad"]). A sent spec (executor queue, resolved by the hub) is used as is, without looking up the recipe."""
-    frozen = t.get("spec") or t.get("resolved")
+    """Validate the frozen row without consulting current defaults or a mutable pipeline."""
     try:
-        if _DB and isinstance(frozen, dict):
-            s = frozen.copy()
-            S.check_fields(s)
-        else:
-            k = json.dumps(frozen or [t.get("recipe"), t.get("params"), t.get("exp")], sort_keys=True)
-            if k not in _specs:
-                _specs[k] = _resolve_new(t)
-            s = _specs[k]
+        s = S.from_sent(t.get("spec"), stored=True)
         if s["key"] != t["key"]:
-            raise S.SpecError(f"params resolve to task name {s['key']}, which does not match the recorded {t['key']}")
+            raise S.SpecError(f"step key {s['key']} does not match the recorded {t['key']}")
+        if s.get("plan_id") and t.get("params") != s.get("params"):
+            raise S.SpecError("queue metadata differs from its frozen step")
         return s
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         t["bad"] = str(e) if isinstance(e, S.SpecError) else f"{type(e).__name__}: {e}"
@@ -1142,14 +1133,6 @@ def cmd_take(a):
 same_file = qstore.collisions
 
 
-def _resolve_new(t):
-    if t.get("spec"):
-        return S.from_sent(t["spec"])
-    if t.get("resolved"):
-        return t["resolved"]
-    raise S.SpecError("missing frozen task definition")
-
-
 def _valid_nice(n):
     return type(n) is int and -(1 << 63) <= n < (1 << 63)
 
@@ -1157,95 +1140,88 @@ def _valid_nice(n):
 NICE_RANGE = "nice must be a signed 64-bit integer"
 
 
-def add_tasks(new, *, update_only=False, partial=False, dry_run=False):
-    """Add tasks (exp, recipe, params, nice and optional sent spec) -> (exit code, messages, errors by key).
-    Resolve and preflight once outside the lock. Advance (partial) keeps valid tasks when others are bad.
-    Relay resend (update_only) replaces existing specs only and reports each one it cannot resolve."""
-    messages, errors, pairs, delayed = [], {}, [], {}
-    for t in new:
+def add_tasks(new, *, receive=False, update_only=False, partial=False, dry_run=False):
+    """Queue frozen steps. Only an executor receiving a placement may replace a definition."""
+    import ws
+    messages, errors, pending, delayed = [], {}, {}, {}
+    for item in new:
+        raw = item.get("spec")
         try:
-            if not _valid_nice(t.get("nice")):
+            if not _valid_nice(item.get("nice")):
                 raise S.SpecError(NICE_RANGE)
-            step = _resolve_new(t)
-            if t.get("recipe") != proto.WS_RECIPE or step.get("recipe") != proto.WS_RECIPE or not step.get("ws") or t.get("exp"):
+            s = S.from_sent(raw)
+            if s.get("recipe") != proto.WS_RECIPE or not s.get("ws") or s.get("exp") is not None:
                 raise S.SpecError("only workspace steps are accepted")
-            S.check_pipeline(step)
-            pairs.append((t, step))
         except S.SpecError as e:
             if not (partial or update_only):
                 raise
-            raw = t.get("spec") or t["params"]
-            key = raw.get("key", "?") if isinstance(raw, dict) else "?"
+            key = raw.get("key") if isinstance(raw, dict) else None
             if not isinstance(key, str) or S.bad_key(key):
                 key = f"invalid entry {len(errors) + 1}"
             errors[key] = f"{proto.REPLACE_REFUSED}{key}: {e}" if update_only else str(e)
-    by_key, conflicts = {}, set()
-    for t, s in pairs:
+            continue
         key = s["key"]
-        prev = by_key.setdefault(key, (t, s))
-        if prev[0]["nice"] != t["nice"] or prev[1] != s:
-            conflicts.add(key)
+        row = dict(key=key, nice=item["nice"], spec=s, params=s["params"], recipe=proto.WS_RECIPE, exp=None)
+        if pending.setdefault(key, row) != row:
             errors[key] = f"{proto.REPLACE_REFUSED if update_only else 'cannot add: '}{key}: conflicting definitions in this request"
-    if conflicts and not (partial or update_only):
-        return X["spec_refused"], messages, errors
-    pairs = [p for p in by_key.values() if p[1]["key"] not in conflicts]
-    if not pairs:
+            if not (partial or update_only):
+                return X["spec_refused"], messages, errors
+    for key in errors:
+        pending.pop(key, None)
+    if not pending:
         return (X["spec_refused"] if errors else 0), messages, errors
     with nullcontext() if dry_run else Lock():
         tasks = read_tasks() if not dry_run or have_queue() else []
         have = {t["key"]: t for t in tasks}
         orders = {t["key"]: t["order"] for t in tasks}
         order = max(orders.values(), default=0)
-        changed = {}
-        inserted = []
+        changed, inserted = {}, []
         if update_only:
-            for _, s in pairs:
-                if s["key"] not in have:
-                    delayed[s["key"]] = f"not in queue, not replaced: {s['key']}"
-            pairs = [(t, s) for t, s in pairs if s["key"] in have]
-        bad = same_file([s["key"] for t, s in pairs if not (t.get("spec") and s["key"] in have)], orders)
+            for key in pending.keys() - have.keys():
+                delayed[key] = f"not in queue, not replaced: {key}"
+                del pending[key]
+        bad = same_file([key for key in pending if key not in have], orders)
         if bad:
             errors.update({k: "cannot add: " + msg for k, msg in bad.items()})
             if not partial:
                 return X["spec_refused"], messages, errors
-        for t, s in pairs:
-            if s["key"] in bad:
+        for key, row in pending.items():
+            if key in bad:
                 continue
-            if s["key"] in have:
-                old = have[s["key"]]
-                if t.get("spec") and old.get("spec") != t["spec"]:
-                    was = spec_of(dict(old))
-                    outputs_changed = was and (was["out"], was["done"]) != (s["out"], s["done"])
-                    if outputs_changed and (claim_state(s["key"], None) or ("",))[0] == "claimed":
-                        delayed[s["key"]] = f"{proto.REPLACE_REFUSED}{s['key']}: running, out / done changed, not replaced yet (next resend)"
-                        continue
-                    old.update(spec=t["spec"], recipe=t["recipe"], params=t["params"])
-                    changed[s["key"]] = old
-                    if outputs_changed:
-                        old["added"] = time.time()  # outputs changed: older logs do not count as half-done for this run
-                    messages.append(f"{'would replace spec' if dry_run else 'spec replaced'}: {s['key']}")
-                elif not t.get("spec") and not t.get("exp") and _differs(spec_of(old), s):
-                    errors[s["key"]] = f"a task with this name and a different spec exists, not added: {s['key']} (existing {old.get('recipe')} {json.dumps(old.get('params'), ensure_ascii=False)})"
-                else:
-                    messages.append(f"exists, skipped: {s['key']}")
-                continue
-            if s.get("ws") and not t.get("spec"):
-                import ws
-                active = ws.busy(tasks, s["ws"])
-                if active:
-                    errors[s["key"]] = f"{s['ws']} already has a queued step: {active}"
+            s = row["spec"]
+            if key in have:
+                old = have[key]
+                if not receive:
+                    errors[key] = f"{key} already queued"
                     if partial:
                         continue
                     return REFUSED, messages, errors
+                if old.get("spec") == s:
+                    messages.append(f"exists, skipped: {key}")
+                    continue
+                was = spec_of(dict(old))
+                outputs_changed = not was or (was["out"], was["done"]) != (s["out"], s["done"])
+                if outputs_changed and (claim_state(key, None) or ("",))[0] == "claimed":
+                    delayed[key] = f"{proto.REPLACE_REFUSED}{key}: running, out / done changed, not replaced yet (next resend)"
+                    continue
+                old.update(spec=s, recipe=row["recipe"], params=row["params"])
+                changed[key] = old
+                if outputs_changed:
+                    old["added"] = time.time()
+                messages.append(f"spec replaced: {key}")
+                continue
+            if not receive and (active := ws.busy(tasks, s["ws"])):
+                errors[key] = f"{s['ws']} already has a queued step: {active}"
+                if partial:
+                    continue
+                return REFUSED, messages, errors
             order += 1
-            row = dict(t, key=s["key"], order=order, added=time.time())
-            row.pop("resolved", None)
-            row["spec"] = s
+            row.update(order=order, added=time.time())
             tasks.append(row)
             inserted.append(row)
-            have[s["key"]] = changed[s["key"]] = row
+            changed[key] = row
             verb = "would add" if dry_run else "added"
-            messages.append(f"{verb}: {t['nice']:>5} {s['key']} ({t['recipe']}, env {','.join(S.envs_of(s))})")
+            messages.append(f"{verb}: {row['nice']:>5} {key} (ws, env {','.join(S.envs_of(s))})")
         if not dry_run:
             if _DB:
                 _DB.put_tasks(changed.values())
@@ -1262,11 +1238,6 @@ def add_tasks(new, *, update_only=False, partial=False, dry_run=False):
     return (X["spec_refused"] if errors else REFUSED if delayed else 0), messages, {**delayed, **errors}
 
 
-def _differs(a, b):
-    drop = ("exp", "params", "names", "recipe", "archive")
-    return a is None or {k: v for k, v in a.items() if k not in drop} != {k: v for k, v in b.items() if k not in drop}
-
-
 def _err(msg, rc):
     print(msg, file=sys.stderr)
     return rc
@@ -1281,8 +1252,8 @@ def receive(a):
         rows = rows if isinstance(rows, list) else [rows]
         if not rows or not all(isinstance(x, dict) for x in rows):
             raise S.SpecError("expected a list of frozen steps")
-        new = [dict(nice=a.nice, exp=None, recipe=x.get("recipe"), params=x.get("params") or {}, spec=x) for x in rows]
-        rc, messages, errors = add_tasks(new, update_only=a.update_only)
+        new = [dict(nice=a.nice, spec=x) for x in rows]
+        rc, messages, errors = add_tasks(new, receive=True, update_only=a.update_only)
         for msg in messages:
             print(msg)
         for msg in errors.values():
@@ -1546,7 +1517,6 @@ def _status(tasks, full, snapshot):
             row["claim_confirmed"] = False
         if ci.get("idle_since"):
             row["idle_since"] = ci["idle_since"]
-        row.pop("resolved", None)
         if ci.get("assigned") and ci.get("token"):
             row["claim_token"] = ci["token"]
         out.append(row)

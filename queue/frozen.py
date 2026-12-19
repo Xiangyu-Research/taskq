@@ -8,7 +8,6 @@ Partial specs can always be stored as ordinary objects.
 import json
 
 import proto
-import schema
 
 WS_PREFIX = proto.WS_RECIPE + ":"
 
@@ -34,7 +33,7 @@ def _pack(s, identity, submitted):
             or not all(k in s and _same(s[k], v) for k, v in identity.items())):
         return s
     values = {k: v for k, v in s.items() if k not in identity and k != "params"}
-    copied = sorted(k for k in values if k in schema.SPEC_FIELDS and k in params and _same(values[k], params[k]))
+    copied = sorted(k for k in values if k in params and _same(values[k], params[k]))
     for k in copied:
         del values[k]
     extra = {k: v for k, v in params.items() if k not in submitted or not _same(submitted[k], v)}
