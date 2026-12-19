@@ -7,7 +7,7 @@ local sshd on 127.0.0.1 (CI's ssh job starts one). Set but unusable (unreachable
   common.run       quoting ($, quotes, newlines; ~ expanded on the other side), stdin, exit codes, ssh failure 255, the remote
                    timeout ends a stuck command over there by itself
   health.run_on    a script on stdin through bash -s
-  relay_remote     rsh; op (site_ops.py of a hand-built bundle under a temp root: probe; an operation it lacks -> its usage line);
+  relay_remote     rsh; op (site_ops.py of a hand-built bundle under a temp root: have; an operation it lacks -> its usage line);
                    rtq (taskq.py add --spec-stdin and status --json in that bundle, the way the hub sends tasks)
   tunnel.listing   the size and mtime of files there through one ssh command (names with spaces and quotes)
 
@@ -103,22 +103,23 @@ real_conf = RM.conf
 RM.conf = lambda n: dict(real_conf(n), ssh=HOST, root=ROOT, ssh_master=False) if n == NAME else real_conf(n)
 rc, out, err = RM.rsh(NAME, 'printf "%s|%s" "$(pwd)" "$PATH"', input="")
 ok("relay_remote.rsh: runs over ssh in the login dir", rc == 0 and out.split("|")[0] == home)
-DATA = os.path.join(T, "data")
-for p in ("a/1.txt", "a/x y.txt", "b/2.txt"):
-    os.makedirs(os.path.dirname(os.path.join(DATA, p)), exist_ok=True)
-    with open(os.path.join(DATA, p), "w") as f:
-        f.write("12345")
-res = RM.op(NAME, "probe", dict(pats=["a/*.txt", "none/*"], data=DATA, size=True), timeout=120)
-ok("relay_remote.op probe: site_ops.py in the bundle under the root, arguments as JSON on stdin, result read back",
-   res["a/*.txt"]["n"] == 2 and res["a/*.txt"]["size"] > 0 and res["a/*.txt"]["newest"] and res["none/*"]["n"] == 0)
+copy = proto.WS_COPIES + "/ssh"
+path = os.path.join(ROOT, proto.ROOT["data"], copy, "a.txt")
+os.makedirs(os.path.dirname(path))
+with open(path, "wb") as f:
+    f.write(b"12345")
+meta = [5, os.stat(path).st_mtime_ns, C.sha256(path)]
+files = [[copy + "/" + name, *meta] for name in ("a.txt", "absent.txt")]
+res = RM.op(NAME, "have", dict(out=copy, files=files, dirs=[copy], links=[], shared=[]), timeout=120)
+ok("relay_remote.op have: the bundle checks a workspace inventory over ssh and returns only the missing path",
+   res["missing"] == [copy + "/absent.txt"])
 try:
     RM.op(NAME, "no_such_operation", {}, timeout=120)
     got = None
 except RuntimeError as e:
     got = e
 ok("relay_remote.op: an operation the bundle there lacks -> RuntimeError with site_ops' usage line", got is not None and "usage: site_ops.py" in str(got))
-for d in ("queue", "data"):  # an executor root as setup leaves it
-    os.makedirs(os.path.join(ROOT, proto.ROOT[d]))
+os.makedirs(os.path.join(ROOT, proto.ROOT["queue"]))
 open(os.path.join(ROOT, proto.ROOT["queue"], "tasks.jsonl"), "w").close()
 from testdata.sample import step  # noqa: E402
 sp = S.sendable(step(dict(key="ssh/a", cmd="echo 'hi there' > out.txt", env="base", out="out/ssh", done="out.txt",
