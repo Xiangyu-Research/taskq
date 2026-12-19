@@ -75,7 +75,7 @@ class BudgetTests(unittest.TestCase):
 
     def test_input_grew_before_push(self):
         out = proto.WS_COPIES + "/test"
-        spec = dict(out=out, out_gb=1)
+        spec = dict(out=out, out_gb=1, done=[proto.WS_DONE + "/1"])
         export = dict(out=out, shared=[], dirs=[out], links=[], writable={},
                       files=[[out + "/new", 8 * GB, 0, "src", None, None]])
         have = dict(free=8 * GB, missing=[out + "/new"])

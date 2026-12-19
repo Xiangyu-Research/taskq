@@ -86,8 +86,8 @@ with open(FAKE, "w") as f:
     f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nhost=$1; shift\n'
             f'export TMPDIR={T}/tmp_$host; mkdir -p "$TMPDIR"\n'
             f'cd "$HOME" && exec env {" ".join("-u " + v for v in proto.HUB_ONLY_ENV)} bash -c "$*"\n')
-with open(os.path.join(BIN, "nvidia-smi"), "w") as f:  # never touch the real GPUs: every GPU asked for is free (index, memory used)
-    f.write('#!/bin/bash\n[[ $1 == -i && $* == *query-gpu=index,memory.used* ]] && echo "$2, 0"\nexit 0\n')
+with open(os.path.join(BIN, "nvidia-smi"), "w") as f:  # every selected GPU is free
+    f.write('#!/bin/bash\n[[ $1 == -i && $* == *query-gpu=index,uuid,memory.used,memory.total* ]] && echo "$2, GPU-$2, 0, 81920"\nexit 0\n')
 for p in (FAKE, os.path.join(BIN, "nvidia-smi")):
     os.chmod(p, 0o755)
 with open(os.path.join(HOOK, "sitecustomize.py"), "w") as f:  # record only, change nothing: which machine ran which site_ops op; os.replace targets during pull
@@ -163,7 +163,6 @@ os.environ.update(
     TMPDIR=os.path.join(T, "tmp_hub"),  # temp files left by stopped workers go with T
     # test switches for worker (consume.py) and run_task.sh: shorter waits
     TASKQ_POLL="1", TASKQ_IDLE_POLL="1", TASKQ_PATIENCE="0", TASKQ_IDLE_EXIT="6", TASKQ_STOP_POLL="1", TASKQ_STOP_WAIT="5",
-    TASKQ_HEAD_CMD="echo same",
     E2E_ORDER=ORDER, PYTHONPATH=HOOK)
 for v in ("TASKQ_DIR", "TASKQ_DATA", "TASKQ_ROOT", "TASKQ_MACHINE", "TASKQ_STATE", "TUNNEL_LOCK", "TUNNEL_URL", "TUNNEL_BIND"):
     os.environ.pop(v, None)
@@ -647,6 +646,11 @@ def step_stop():
     step("cleanup with little free space while tasks still need their inputs (relay.cleanup): the unused cold path goes, no input a staged task uses, even one marked cold",
          freed and not os.path.exists(os.path.join(D, "guest/e2e/old")) and "guest/e2e/old" not in ST.cold_of(ST.load_state(), NAME)
          and as_store(before) and input_files() == before, lambda: (notes, before, input_files()))
+    # Simulate the wrapper exiting after the checkpoint but before removing
+    # its reservation. The next attempt must resume and publish its own result.
+    pending = os.path.join(D, ws.mounted_copy(SLOW), ws.done_rel(1) + proto.TMP)
+    if not os.path.lexists(pending):
+        wb(pending, b"")
     central(f"resume {SLOW}")
 
 

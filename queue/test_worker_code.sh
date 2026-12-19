@@ -1,5 +1,5 @@
 #!/bin/bash
-# Simulated tests for the worker (worker_start.sh → consume.py, like test_worker.sh): resident outside Slurm, bundles, gpu_stats / pad_now
+# Simulated tests for the worker (worker_start.sh → consume.py, like test_worker.sh): resident outside Slurm, bundles, pad_now
 #   bash queue/test_worker_code.sh        WORKER_TEST_ONLY="6 6e" runs only these cases
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -22,7 +22,7 @@ copy_core() {
 # 6. outside Slurm (a resident worker of site-res, on GPU 1): WORKER_ID is the name, slots from the machine table worker's slots (unset → 1), only the GPU in CUDA_VISIBLE_DEVICES;
 #    idle less than IDLE_EXIT (default 30 minutes) and queue errors do not exit, failures do not stop claiming
 if want 6; then
-mkdir -p "$T/bin6"; printf '#!/bin/bash\necho "$*" >> %q\n[[ $* == *query-gpu=index,memory.used* ]] && echo "1, 0"\nexit 0\n' "$T/nvsmi.args" > "$T/bin6/nvidia-smi"; chmod +x "$T/bin6/nvidia-smi"
+mkdir -p "$T/bin6"; printf '#!/bin/bash\necho "$*" >> %q\n[[ $* == *query-gpu=index,uuid,memory.used,memory.total* ]] && echo "1, GPU-b, 0, 8192"\nexit 0\n' "$T/nvsmi.args" > "$T/bin6/nvidia-smi"; chmod +x "$T/bin6/nvidia-smi"
 fresh_queue 't/a base' 't/b base'
 (TASKQ_CONFIG=$FIXTURE_CFG WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_IDLE_POLL=0.3 PATH=$T/bin6:$PATH exec bash "$HERE/worker_start.sh") > "$T/w6.out" 2>&1 &
 wpid=$!
@@ -85,6 +85,21 @@ waitfor 20 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "bundle changed: execs the new bundle's worker_start.sh while idle and keeps running, no exit and restart" '[[ $rc == 0 ]] && grep -q "switching to new code b and continuing" $T/w6e.out && grep -q "new bundle start site-res-gpu1" $T/w6e.out'
 check "bundle: worker and task log record the bundle name as the code version (not \"unknown+dirty\")" 'grep -q "code a$" $T/w6e.out && grep -q "^end .* t/k" $T/train.log && head -1 $TASKQ_DATA/logs/tasks/t__k__*_part1.log | grep -q ", code a,"'
 check "bundle: the worker touches the bundle it uses (cleanup deletes only ones untouched for 4 days)" '[[ -n $(find "$T/code/a" -maxdepth 0 -mtime -1) ]]'
+fi
+
+# 6s. A temporarily broken candidate must not block otherwise eligible work.
+if want 6s; then
+fresh_queue 't/recover base cpu'
+rm -rf "$T/code"
+copy_core "$T/code/a/scripts/taskq"
+mkdir -p "$T/code/b/scripts/taskq/queue"
+printf '#!/bin/bash\n# taskq-worker-preflight-v1\nexit 1\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
+ln -s b "$T/code/current"
+(unset TASKQ_REPO; WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=2 \
+  timeout 25 bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6s.out" 2>&1
+rc=$?
+check "candidate preflight failure: old worker still processes eligible work and backs off retries" \
+      '[[ $rc == 0 && $(grep -c "could not validate its worker environment; staying on a" "$T/w6s.out") == 1 && $(grep -c "^end .* t/recover$" "$FAKE_LOG") == 1 ]]'
 fi
 
 # 6z. bundle change with unstoppable training still running: hand it to the new bundle on exec, the new code keeps heartbeating, release once it stops
@@ -228,6 +243,42 @@ expected=$(printf '%s\n' "$T/a/bin:$first_path" "$T/b/bin:$first_path" "$first_p
 check "worker_start: A to B to no env to A restores the cold launch PATH without layering" \
       '[[ $rc == 0 && $(cat "$T/ws-chain.out") == "$expected" ]]'
 
+# Preserve cold-launch variables before any interpreter can be trusted.
+python3 - "$HERE" <<'PY2'
+import json, os, pathlib, re, sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import consume as c
+launcher = pathlib.Path(sys.argv[1], "worker_start.sh").read_text()
+assert re.search(r"^_worker_env_keys=\((.*)\)$", launcher, re.M)[1].split() == list(c.proto.WORKER_ORIGIN_KEYS)
+w = c.Worker.__new__(c.Worker)
+w.pending_exits = {}
+w.runs = {20: c.Run(20, "a/b", token="first", sid=21)}
+r = w.runs[20]
+with patch.object(w, "new_core", return_value=None) as lookup:
+    for rc in (1, 137):
+        r.ended, r.rc = True, rc
+        assert not w.switch("next") and not lookup.called and r.rc == rc
+    r.ended = False
+    r.lease_unknown = True
+    assert not w.switch("next") and not lookup.called
+    r.lease_unknown = False
+    w.pending_exits = {"other": ("prev", 200, "release", ())}
+    assert not w.switch("next") and not lookup.called
+w.t0 = w.changed = 1
+w.excl, w.later, w.fail_at, w.idle_since = [], {}, [], 0
+h = w.handoff()
+h["tasks"] += [dict(h["tasks"][0], pid=1), dict(h["tasks"][0], pid=30, sid=0)]
+h["pending_missing"], h["pending_stopped"] = {"missing": "u"}, {"stopped": ["v", 100]}
+os.environ["TASKQ_HANDOFF"] = json.dumps(h)
+w.runs.clear()
+w.adopt()
+assert list(w.runs) == [20] and w.runs[20].token == "first"
+assert {k: v[0] for k, v in w.pending_exits.items()} == {"missing": "u", "stopped": "v"}
+PY2
+rc=$?
+check "handoff: launcher origin keys, settlement deferral, valid identities and inherited pending tokens" '[[ $rc == 0 ]]'
+
 # Probe using the actual candidate core and the activated interpreter; it must not launch the Worker.
 probe="$(TASKQ_CONFIG=$T/cfg-none TASKQ_MACHINE=ws TASKQ_PREFLIGHT_FD=3 bash "$HERE/worker_start.sh" --probe \
     3>"$T/probe-private.json" 2>"$T/probe.log")"
@@ -254,21 +305,11 @@ check "prepared launcher reuses the environment it checked rather than restoring
 
 fi
 
-# gpu_stats / pad_now read real files (fake nvidia-smi): these two functions in consume.py's plugins consumers/gpu_share.py and gpu_pad.py
+# GPU pad reports how much memory can be reclaimed while its record is fresh.
 if want gpu; then
-mkdir -p "$T/bin"; printf '#!/bin/bash\necho "0, GPU-abc, 30000, 81920"\n' > "$T/bin/nvidia-smi"; chmod +x "$T/bin/nvidia-smi"
-GPUCSV=$T/gpu.csv PADBASE=$T/pad
-for i in $(seq 12); do echo "2026/10/18 10:$i, 0, 30000 MiB, 81920 MiB, $(( i <= 2 ? 0 : 60 )) %"; done > "$GPUCSV"
-unset WORKER_TEST_GPU
-gpu_stats() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[1] + "/consumers"); import gpu_share
-print(*gpu_share.gpu_stats(sys.argv[2], sys.argv[3:]))' "$HERE" "$GPUCSV" ${NVSEL[@]+"${NVSEL[@]}"}; }
+PADBASE=$T/pad
 pad_now() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[1] + "/consumers"); import gpu_pad
 print(gpu_pad.pad_now(sys.argv[2]))' "$HERE" "$PADBASE"; }
-NVSEL=()
-check "gpu_stats: only the last 10 utilization records (earlier 0% does not count), memory from nvidia-smi" '[[ $(PATH=$T/bin:$PATH gpu_stats) == "60 10 30000 81920" ]]'
-check "gpu_stats: sample count 0 without records" '[[ $(GPUCSV=$T/none PATH=$T/bin:$PATH gpu_stats) == "0 0 30000 81920" ]]'
-printf '#!/bin/bash\n[[ "$*" == "-i 1 "* ]] && echo "1, GPU-xyz, 5000, 24576" || echo "0, GPU-abc, 30000, 81920"\n' > "$T/bin/nvidia-smi"
-check "gpu_stats: NVSEL=(-i 1) reads only that GPU's memory" '[[ $(NVSEL=(-i 1); PATH=$T/bin:$PATH gpu_stats) == "0 0 5000 24576" ]]'
 echo 12000 > "$PADBASE.mib"
 check "pad_now: <base>.mib just updated, use it" '[[ $(pad_now) == 12000 ]]'
 touch -d "-2 minutes" "$PADBASE.mib"

@@ -6,6 +6,7 @@ fails, turns the failure reason into one the hub classes as out of memory (autom
 """
 import json
 import os
+import shlex
 import sys
 from subprocess import TimeoutExpired
 from unittest.mock import Mock, patch
@@ -44,8 +45,8 @@ ok("cgroup without memory files: None", C.oom_kills(os.path.join(T, "bare", "pro
 count = [4]
 C.oom_kills = lambda *a: count[0]
 w = C.Worker.__new__(C.Worker)
-w.pending_missing, w.missing_retry_at = {}, 0
-r = C.Run(1, "a/b", sid=2)
+w.pending_exits, w.exit_retry_at, w.STOP_POLL = {}, 0, 1
+r = C.Run(23, "a/b", sid=2, token="first")
 ok("a run records the job's OOM kill count when it starts", r.ooms == 4)
 ok("no OOM kill since the run started: no note", w.oom_note(r) == "")
 stall = {"lines": ["Epoch 849", f"{proto.STALL_LINE} 2026-12-01 01:11:50: stalled: no output for 95 min (limit 30 min), job 7 stopped it",
@@ -64,7 +65,7 @@ ok("no run (cannot start run_task.sh): no note", w.oom_note(None) == "")
 
 w.t0 = w.changed = 1
 w.excl, w.later, w.fail_at, w.idle_since = [], {}, [], 0
-w.runs = {1: r}
+w.runs = {r.pid: r}
 h = json.loads(json.dumps(w.handoff()))
 ok("the handoff carries each run's OOM kill count", h["tasks"][0]["ooms"] == 4 and set(h["tasks"][0]) == set(proto.HANDOFF_TASK))
 t = dict(h["tasks"][0])
@@ -74,7 +75,7 @@ r2 = C.Run(int(t["pid"]), t["key"], ooms=t.get("ooms"))
 ok("a run handed over by an older worker counts OOM kills from the handoff on", r2.ooms == 9 and w.oom_note(r2) == "")
 
 count[0] = 4
-w.STALL_MAX, w.STALL_FAILS, w.EARLY_FAIL, w.data, w.W = 1800, 2, 60, T, "7"
+w.STALL_MAX, w.EARLY_FAIL, w.data, w.W = 1800, 60, T, "7"
 r.quiet = 7200
 h = json.loads(json.dumps(w.handoff()))
 ok("the handoff carries each run's own stall limit; without it the worker's limit applies",
@@ -82,7 +83,7 @@ ok("the handoff carries each run's own stall limit; without it the worker's limi
 
 # Renewal failures may recover. Re-exec must not grant a fresh lease window.
 w.POLL, w.TERM_WAIT, w.slots = 1, 1, 3
-w.plugins = []
+w.setup_error, w.device, w.qdir = None, "cpu", T
 w.bundle_cur = lambda: None
 stopped = []
 w.stop_tree = lambda rr: stopped.append(rr.key)
@@ -104,7 +105,7 @@ with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "m
         w.beat(156)
     ok("continued uncertainty stops the task before lease expiry, without releasing it",
        stopped == ["a/b"] and r.why == "lease-unconfirmed")
-    r.why, r.stalled = "", None
+    r.why, r.stop_requested_at = "", None
     w.tq = lambda *_a, **_kw: 0
     w.beat(112)
     ok("a confirmed renewal restores admission and advances the lease observation", w.can_add()[0] and r.lease_seen == 112)
@@ -144,7 +145,7 @@ with patch.object(C.subprocess,"Popen",return_value=child) as start:
 ok("a timed probe is killed once without waiting behind it or starting another while it cannot be reaped",
    rc == again == expected and child.kill.call_count == 1 and child.wait.call_count == 1 and start.call_count == 1
    and child.wait.call_args.kwargs["timeout"] == .2 and blocked)
-w._queue_children = []
+w._queue_children = {}
 w.tq = original
 r.lease_seen, r.lease_unknown = prev_seen, prev_unknown
 
@@ -161,7 +162,7 @@ with patch.object(C, "procs", return_value=[(123, ("S", 0, 2, 2))]), patch.objec
     ok("a GPU active on this task clears the warning", r.idle_since is None)
     gpu.return_value = None
     w.check_activity(r, 20)
-    ok("unreadable GPU stats cannot stop a task", r.idle_since == 16 and r.stalled is None)
+    ok("unreadable GPU stats cannot stop a task", r.idle_since == 16 and r.stop_requested_at is None)
     write(w.task_log(r), "progress")
     w.check_activity(r, 24)
     ok("progress also clears an inactivity warning", r.idle_since is None)
@@ -183,7 +184,7 @@ orphan.ended, orphan.sid_fd = True, rd
 ok("pending handshake keeps the slot after wrapper exit", w.alive(orphan))
 os.write(wr, b"12345\n")
 os.close(wr)
-with patch.object(C, "session_alive", return_value=True):
+with patch.object(C, "session_state", return_value=True):
     ok("a late training session is still tracked", w.alive(orphan) and orphan.sid == 12345)
 orphan.detached = True
 w.slots, w.runs = 1, {123: orphan}
@@ -203,35 +204,38 @@ with (patch.object(w, "tq", side_effect=[0, C.X["lost"]]) as call, patch.object(
 ok("handoff keeps separate generations while retaining the old detached flag",
    [(r["token"], r["zomb"]) for r in w.handoff()["tasks"]] == [("candidate", False), ("prior", True)])
 
-w.later, w.POLL = {}, 10
-with patch.object(w, "hooks", return_value=[("gpu_pad", lambda _: False)]), \
-        patch.object(w, "guard", return_value=(True, False)), patch.object(w, "tq") as release, \
-        patch.object(C.subprocess, "Popen") as launch:
-    w.start("defer\n[]\nworker-token", "one")
-    ok("a pad veto returns the claim and delays the next attempt without launching",
-       not launch.called and release.call_args.args == ("release", "defer") and release.call_args.kwargs["token"] == "worker-token" and "defer" in w.later)
 
-with patch.object(w, "tq", side_effect=[1, 0, 0]) as calls:
-    ok("missing-input settlement retries the same record after confirmed renewal",
-       w.record_exit("missing", "fixture/key", "--why", "input needed", token="fixture")
-       and [c.args[0] for c in calls.call_args_list] == ["missing", "beat", "missing"])
-with patch.object(w, "tq", side_effect=[1, 1, 0, 0]) as calls, patch.object(w, "exclude") as excl:
-    w.record_missing("fixture/temporarily-unavailable", "original")
-    ok("uncertain missing-input settlement keeps its original token without permanently excluding the key",
-       w.pending_missing == {"fixture/temporarily-unavailable": "original"} and not excl.called)
-    w.retry_missing()
-    ok("deferred missing-input settlement checks the lease and records the mark once restored",
-       not w.pending_missing and [c.args[0] for c in calls.call_args_list] == ["missing", "beat", "beat", "missing"]
+def claim(key, token):
+    spec = dict(key=key, cmd="true", out="out", done=["done"], res={}, inputs=[], vars={})
+    return "\n".join([key, shlex.join(["--spec", json.dumps(spec)]), token])
+
+
+w.later, w.POLL, w.termination_pending, w.get_end = {}, 10, False, None
+with patch.object(w, "make_room", return_value=False), patch.object(w, "tq", return_value=0) as release, patch.object(C.subprocess, "Popen") as launch:
+    w.start(claim("defer", "worker-token"), "one")
+    ok("a pad veto returns the claim and delays the next attempt without launching",
+       not launch.called and release.call_args.args[:2] == ("release", "defer")
+       and release.call_args.kwargs["token"] == "worker-token" and "defer" in w.later)
+
+with patch.object(w, "tq", side_effect=[C.X["refused"], 0]) as calls, patch.object(w, "exclude") as excl:
+    w.record_exit("missing", "fixture/temporarily-unavailable", token="original")
+    ok("uncertain missing-input settlement keeps the original claim without permanently excluding the key",
+       w.pending_exits["fixture/temporarily-unavailable"][0] == "original" and not excl.called)
+    w.retry_exits()
+    ok("missing-input settlement never renews an ended run and retries only its original lease",
+       not w.pending_exits and [c.args[0] for c in calls.call_args_list] == ["missing", "missing"]
        and all(c.kwargs["token"] == "original" for c in calls.call_args_list))
-w.pending_missing, w.missing_retry_at = {"fixture/replaced-lease": "old"}, 0
-with patch.object(w, "tq", return_value=C.X["lost"]) as calls:
-    w.retry_missing()
-    ok("a deferred mark from a lost lease is discarded without touching its replacement",
-       not w.pending_missing and [c.args[0] for c in calls.call_args_list] == ["beat"])
-with patch.object(w, "tq", side_effect=[1, C.X["lost"]]) as calls, patch.object(w, "exclude") as excl:
-    ok("an unconfirmed failure never becomes an ordinary release",
-       not w.record_exit("release", "fixture/key", "--failed", "fixture", token="fixture")
-       and [c.args[0] for c in calls.call_args_list] == ["release", "beat"] and excl.called)
+w.adopt_exits(dict(pending_missing={"fixture/replaced-lease": "old"}))
+with patch.object(w, "tq", return_value=1) as calls:
+    w.retry_exits(final=True)
+    ok("a deferred mark from an older bundle is discarded on lease loss",
+       not w.pending_exits and calls.call_args.kwargs["token"] == "old" and calls.call_count == 1)
+with patch.object(w, "tq", side_effect=[C.X["timeout"], 0]) as calls:
+    w.record_exit("release", "fixture/key", "--failed", "fixture", token="old")
+    w.retry_exits(final=True)
+    ok("a timed out failure retries the same outcome with its token even during shutdown",
+       not w.pending_exits and calls.call_count == 2 and all(c.args[:4] == ("release", "fixture/key", "--failed", "fixture")
+       and c.kwargs["token"] == "old" for c in calls.call_args_list))
 
 pending_session = C.Run(9913, "fixture/scan-unavailable", sid=9913, token="fixture")
 w.runs = {pending_session.pid: pending_session}
@@ -245,40 +249,40 @@ with (patch.object(C.C, "proc_scan", side_effect=OSError("fixture proc unavailab
         w.reap(1000)
         ok("a readable empty process result can settle the exiting wrapper", close.called)
 
-from types import SimpleNamespace  # noqa: E402
 del w.tq  # restore the normal subprocess command path
 w.FAIL_WINDOW = 3600
 w.runs, w.fail_at, w.task_cpus, w.MAX_OWN_FAIL = {}, [], 1, float("inf")
-with (patch.object(w, "hooks", return_value=[]), patch.object(C, "out_of", return_value=""),
-      patch.object(C.subprocess, "Popen", return_value=SimpleNamespace(pid=42423)),
-      patch.object(C.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as issued):
-    w.start("fixture/started\n[]\nstarted-token", "fixture")
+queue_child = Mock()
+queue_child.wait.return_value = 0
+with patch.object(w, "make_room", return_value=True), patch.object(C.subprocess, "Popen", return_value=Mock(pid=42423)) as issued:
+    w.start(claim("fixture/started", "started-token"), "fixture")
     live = w.runs[42423]
     os.close(live.sid_fd)
     live.sid_fd = None
+    issued.return_value = queue_child
     for rc, command, failed in ((C.X["run_done"], "release", False),
                                 (C.X["run_not_done"], "release", True),
-                                (C.X["run_missing"], "missing", False)):
+                                (C.X["run_missing"], "missing", False),
+                                (C.X["run_bad"], "release", True)):
         issued.reset_mock()
         live.rc = rc
+        write(w.task_log(live), "not started: token=fixture-secret")
         w.settle(live, live.started + w.EARLY_FAIL + 1)
         argv = issued.call_args.args[0]
-        ok(f"actual settlement {command} (failed={failed}) keeps the token parsed at launch",
+        ok(f"actual settlement {command} (failed={failed}) keeps the original token and no raw logs",
            issued.call_count == 1 and argv[2] == command and argv[-1] == live.key
            and argv.count("--token") == 1 and argv[argv.index("--token")+1] == "started-token"
-           and ("--failed" in argv) == failed)
+           and ("--failed" in argv) == failed and "fixture-secret" not in " ".join(argv))
     live.why = "lost"
     issued.reset_mock()
     w.settle(live, live.started + 1)
     ok("a superseded launch cannot issue any settlement", not issued.called)
-with (patch.object(w, "hooks", return_value=[]),
-      patch.object(C.subprocess, "Popen", side_effect=OSError("fixture launch failed")),
-      patch.object(C.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as issued):
+with patch.object(w, "make_room", return_value=True), patch.object(C.subprocess, "Popen", side_effect=[OSError("fixture launch failed"), queue_child]) as issued:
     prior = set(w.runs)
-    w.start("fixture/not-started\n[]\nfailed-launch-token", "fixture")
+    w.start(claim("fixture/not-started", "failed-launch-token"), "fixture")
     argv = issued.call_args.args[0]
     ok("failed launch settles only its original token and does not register an execution",
-       set(w.runs) == prior and issued.call_count == 1 and argv[2] == "release" and argv[-1] == "fixture/not-started"
+       set(w.runs) == prior and issued.call_count == 2 and argv[2] == "release" and argv[-1] == "fixture/not-started"
        and argv.count("--token") == 1 and argv[argv.index("--token")+1] == "failed-launch-token"
        and "--failed" in argv)
 
@@ -287,23 +291,21 @@ active = C.Run(422, "fixture/stop-in-shutdown", token="stop")
 old_lease = C.Run(423, "fixture/superseded", token="old")
 exited.rc, old_lease.rc, old_lease.why = C.X["run_not_done"], C.X["run_not_done"], "lost"
 w.runs = {r.pid: r for r in (exited, active, old_lease)}
-with patch.object(w, "alive", side_effect=lambda r: r is active), patch.object(w, "tq", return_value=0) as calls:
-    w.settle_finished_before_shutdown()
-    ok("shutdown first records a genuine preexisting failure once, does not touch an old lease and leaves live work to stop",
-       list(w.runs) == [active.pid] and calls.call_count == 1 and calls.call_args.args[:3] == ("release", exited.key, "--failed")
-       and calls.call_args.kwargs.get("token") == "failed")
-with patch.object(w, "alive", return_value=False), patch.object(w, "tq", return_value=0) as calls:
-    w.let_go()
-    ok("an execution stopped by shutdown releases normally after it is confirmed gone",
-       calls.call_count == 1 and calls.call_args.args[:3] == ("release", active.key, "--lock-wait")
-       and calls.call_args.kwargs.get("token") == "stop")
+with (patch.object(w, "alive", side_effect=lambda r: r is active),
+      patch.object(w, "terminate", return_value=[]) as term, patch.object(w, "tq", return_value=0) as calls):
+    order = Mock()
+    order.attach_mock(term, "terminate")
+    order.attach_mock(calls, "tq")
+    w.stop_all()
+    ok("shutdown signals live work before settlement and keeps the existing failure without touching the old lease",
+       order.mock_calls[0][0] == "terminate" and calls.call_count == 2
+       and {c.kwargs["token"]: "--failed" in c.args for c in calls.call_args_list} == {"failed": True, "stop": False})
 
-from types import SimpleNamespace  # noqa: E402
-older = SimpleNamespace(key="fake/one", token="stopped-lease", stalled=False, detached=False)
-neighbor = SimpleNamespace(key="fake/two", token="live-lease", stalled=False, detached=False)
+older = C.Run(321, "fake/one", token="stopped-lease")
+neighbor = C.Run(654, "fake/two", token="live-lease")
 w.qdir = os.path.join(T, "stopped-fixture")
 w.runs = {321: older, 654: neighbor}
-w.pending_stopped, w.stopped_retry_at, w.STOP_POLL, w.STOP_WAIT = {}, 0, 1, 1
+w.pending_exits, w.exit_retry_at, w.STOP_POLL, w.STOP_WAIT = {}, 0, 1, 1
 write(os.path.join(w.qdir, proto.QUEUE["stopped"], proto.safe(older.key)), "operator stopped this run")
 with patch.object(w, "terminate", return_value=[]), patch.object(w, "tq", side_effect=[1, 1, 0]) as calls, \
         patch.object(C.time, "monotonic") as clock:
@@ -311,21 +313,51 @@ with patch.object(w, "terminate", return_value=[]), patch.object(w, "tq", side_e
     ok("stopped work leaves active tracking without waiting on the queue lock", w.check_stops() and list(w.runs) == [654]
        and calls.call_args.args == ("release", older.key, "--lock-wait", "0"))
     clock.return_value = 101
-    w.retry_stopped()
+    w.retry_exits()
     ok("one delayed release does not renew the exited run's lease or disturb its live neighbor",
-       older.key in w.pending_stopped and list(w.runs) == [654] and all(x.args[0] == "release" for x in calls.call_args_list))
+       older.key in w.pending_exits and list(w.runs) == [654] and all(x.args[0] == "release" for x in calls.call_args_list))
     clock.return_value = 102
-    w.retry_stopped()
-    ok("a recovered scheduler releases only the original stopped lease", not w.pending_stopped
+    w.retry_exits()
+    ok("a recovered scheduler releases only the original stopped lease", not w.pending_exits
        and calls.call_args.kwargs["token"] == "stopped-lease" and calls.call_args.args[1] == older.key)
-    w.pending_stopped[older.key] = (older.token, 103)
+    w.adopt_exits(dict(pending_stopped={older.key: [older.token, 103]}))
     clock.return_value = 104
-    w.retry_stopped()
-    ok("retry remains bounded after the original stopped lease times out", not w.pending_stopped and calls.call_count == 3)
+    w.retry_exits()
+    ok("retry remains bounded after the original stopped lease times out", not w.pending_exits and calls.call_count == 3)
 
 huge = os.path.join(T, "long.log")
 with open(huge, "wb") as f:
     f.seek(1 << 28)
     f.write(b"\nlast line\n")
 ok("a sparse quarter-gigabyte log needs only a bounded tail", C.C.tail_lines(huge) == ["last line", ""])
+
+# Real queue edits: a transient claim read failure must preserve both the token and the original outcome.
+import taskq  # noqa: E402
+q = os.path.join(T, "settlement")
+store = taskq.qstore.FileStore(q)
+key = "fixture/settle"
+lease = dict(worker="77", token="original", beat=50)
+store.claim_new(key, lease)
+with (patch.dict(os.environ, TASKQ_DIR=q, TASKQ_DATA=T), patch.object(taskq, "TQ", q), patch.object(taskq, "_DB", None)):
+    worker = ["--worker", "77", "--token", "original"]
+    failure = ["release", *worker, "--failed", "exit code 2", key]
+    for unreadable in (None, {}):
+        with patch.object(taskq, "claim_info", return_value=unreadable):
+            blocked = [taskq.run(cmd)[0] for cmd in (failure, ["missing", *worker, key])]
+        ok(f"unreadable lease ({unreadable}) refuses both settlements without recording or renewing",
+           blocked == [taskq.REFUSED] * 2 and store.claim(key) == lease
+           and store.get("inputs", key) is None and taskq.fail_tail(key) is None)
+    header = proto.LOG_HEAD_FMT % ("77_1", "site", key, "1", "base", "build", "2026-01-01 01:02:03")
+    write(os.path.join(T, proto.task_log(key, "77")), f"{header}\nout of memory\n{header}\n2026-01-01 01:02:04 not started: token=fixture-secret\n")
+    rc = taskq.run(failure)[0]
+    tail = taskq.fail_tail(key)
+    ok("recovered failure ignores the previous attempt's OOM and does not copy raw secrets to the reason or tail",
+       rc == 0 and store.no_claim(key) and tail["why"] == "exit code 2" and tail["lines"] == [header, "[redacted]"]
+       and proto.fail_class(tail) != "oom" and "fixture-secret" not in json.dumps(tail))
+    fresh = dict(lease, token="replacement")
+    store.claim_new(key, fresh)
+    taskq.run(failure)
+    lost = taskq.run(["missing", *worker, key])[0]
+    ok("retrying with an old token never affects the replacement claim",
+       lost == 1 and store.claim(key) == fresh and taskq.fail_tail(key) == tail and store.get("inputs", key) is None)
 fixture.finish()

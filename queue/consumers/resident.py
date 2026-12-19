@@ -1,21 +1,18 @@
 """Resident worker (a job on its machine, not in Slurm): WORKER_ID is the name; its machine table worker (read at start) gives how many trainings run at once (slots) and at most how many cores it uses (cpus); a job name per start for the part log.
 No claims or errors do not exit at once; it exits 0 only after IDLE_EXIT seconds with nothing running. It keeps claiming after
 failures (the hub drains a machine whose tasks keep failing)."""
-import os
-
-
-def active(w):
-    return not os.environ.get("SLURM_JOB_ID")
+import common as C
 
 
 def setup(w):
+    w.tag_each = True
+    w.said_idle = None
+    w.idle_mark = None
     x = w.table_worker(lambda x: x["id"] == w.W)
     if x.get("cpus") and 0 < int(x["cpus"]) < w.ncpu:
         w.ncpu = int(x["cpus"])
     w.slots = int(x.get("slots") or 1)
-    w.tag_each = True
-    w.said_idle = None
-    w.idle_mark = None
+    w.mem_mb = C.memory_limit_mb()
 
 
 def idle(w, why, now, since, err_since):

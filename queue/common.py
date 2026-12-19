@@ -379,9 +379,62 @@ def proc_scan(*, strict=False):
                 yield int(n), st
 
 
+def session_state(sid):
+    """True for live training, False for a cleared session, None for an incomplete scan."""
+    if not sid:
+        return False
+    try:
+        return any(int(st[3]) == sid and st[0] != "Z" for _, st in proc_scan(strict=True))
+    except (OSError, ValueError):
+        return None
+
+
 def slot_cpus(cpus, slots):
     """CPUs per concurrent task, or None when the host's CPU count is not known yet."""
     return max(1, int(cpus) // slots) if str(cpus).isdigit() and int(cpus) > 0 else None
+
+
+def memory_groups(proc="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """List this process's memory cgroups (path, controller root, v2), or None on a read error."""
+    groups = []
+    try:
+        with open(proc) as f:
+            for line in f:
+                _, controllers, path = line.rstrip("\n").split(":", 2)
+                if not path.startswith("/"):
+                    return None
+                if controllers and "memory" not in controllers.split(","):
+                    continue
+                base = os.path.normpath(os.path.join(root, "memory") if controllers else root)
+                current = os.path.normpath(path).lstrip("/")
+                groups.append((os.path.join(base, current) if current else base, base, not controllers))
+    except (OSError, ValueError):
+        return None
+    return groups
+
+
+def memory_limit_mb(allocated=None):
+    """Resident physical RAM or Slurm allocation, capped by all ancestor cgroups. Zero means unknown."""
+    groups = memory_groups()
+    if groups is None:
+        return 0
+    try:
+        limit = allocated * 2**20 if allocated is not None else os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        for path, base, v2 in groups:
+            while True:
+                try:
+                    with open(os.path.join(path, "memory.max" if v2 else "memory.limit_in_bytes")) as f:
+                        value = f.read().strip()
+                    if value != "max":
+                        limit = min(limit, int(value))
+                except FileNotFoundError:  # No memory controller at this level.
+                    pass
+                if path == base:
+                    break
+                path = os.path.dirname(path)
+        return max(0, limit // 2**20)
+    except (OSError, ValueError):
+        return 0
 
 
 def gpu_ids(cvd):
@@ -389,25 +442,29 @@ def gpu_ids(cvd):
     return [g.strip() for g in cvd.split(",") if g.strip()]
 
 
-def gpu_memory(nvsel):
-    """Allocated GPUs → {index: (used, total) MiB}. Require an unambiguous reading for every device."""
+def gpu_memory(nvsel, *, timeout=2):
+    """Allocated GPUs → {UUID: (used, total) MiB}. Require an unambiguous reading for every device."""
     ids = gpu_ids(nvsel[1]) if nvsel else []
-    rows = gpu_query(*nvsel, "--query-gpu=index,uuid,memory.used,memory.total", "--format=csv,noheader,nounits")
+    rows = gpu_query(*nvsel, "--query-gpu=index,uuid,memory.used,memory.total", "--format=csv,noheader,nounits", timeout=timeout)
     if not rows or len(rows) != (len(ids) or 1):
         return {}
-    out = {}
+    out, indices = {}, set()
     for row in rows:
         if len(row) != 4:
             return {}
         idx, uuid, used, total = row
-        if not (idx.isdigit() and used.isdigit() and total.isdigit() and int(total)) or idx in out:
+        if not (idx.isdecimal() and used.isdecimal() and total.isdecimal()):
+            return {}
+        used, total = int(used), int(total)
+        if not total or used > total or idx in indices or not uuid.startswith("GPU-") or uuid in out:
             return {}
         if ids:
             match = [g for g in ids if g == idx or g.startswith("GPU-") and uuid.startswith(g)]
             if len(match) != 1:
                 return {}
             ids.remove(match[0])
-        out[idx] = int(used), int(total)
+        indices.add(idx)
+        out[uuid] = used, total
     return out
 
 
@@ -417,7 +474,7 @@ def gpu_query(*q, timeout=60):
     import subprocess
     try:
         r = subprocess.run(["nvidia-smi", *q], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     if r.returncode != 0:
         return None

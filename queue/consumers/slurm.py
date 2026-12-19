@@ -6,25 +6,27 @@ import re
 import subprocess
 import time
 
-
-
-def active(w):
-    return bool(os.environ.get("SLURM_JOB_ID"))
+import common as C
 
 
 def setup(w):
     e = os.environ
     w.W = e["SLURM_JOB_ID"]
-    w.mem_mb = int(e.get("SLURM_MEM_PER_NODE") or 0) or int(e.get("SLURM_MEM_PER_CPU") or 0) * w.ncpu
-    control = w.table_worker(lambda x: x["kind"] == w.device)
-    w.control_worker_id = control.get("id")
-    w.slots = int(control.get("slots") or 1)
     w.MAX_OWN_FAIL = 2
     w.term_rc, w.term_why = 143, "likely the time limit"
     w.end_text = "not known yet, checking later"
     w.get_end = end_time
     w.said = set()
     w.idle_mark = None
+    control = w.table_worker(lambda x: x["kind"] == w.device)
+    w.control_worker_id = control.get("id")
+    w.slots = int(control.get("slots") or 1)
+    # An allocation can be smaller than the batch shell's CPU affinity.
+    cpus = min(w.ncpu, int(e.get("SLURM_CPUS_PER_TASK") or w.ncpu), int(e.get("SLURM_CPUS_ON_NODE") or w.ncpu))
+    mb = int(e.get("SLURM_MEM_PER_NODE") or 0) or int(e.get("SLURM_MEM_PER_CPU") or 0) * cpus
+    if cpus <= 0 or mb < 0:
+        raise ValueError("invalid Slurm CPU or memory allocation")
+    w.ncpu, w.mem_mb = cpus, C.memory_limit_mb(mb)
 
 
 def end_time(w):
@@ -33,8 +35,11 @@ def end_time(w):
     ids = [w.W] + ([f"{e['SLURM_ARRAY_JOB_ID']}_{e.get('SLURM_ARRAY_TASK_ID', '')}"] if e.get("SLURM_ARRAY_JOB_ID") else [])
     for i in ids:
         try:
+            budget = min(5, getattr(w, "next_beat", float("inf")) - time.monotonic())
+            if budget <= 0:
+                return 0
             out = subprocess.run(["squeue", "-j", i, "-h", "-o", "%e"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 text=True, timeout=60).stdout
+                                 text=True, timeout=budget).stdout
         except (OSError, subprocess.SubprocessError):
             continue
         s = (out.split("\n") or [""])[0].strip()

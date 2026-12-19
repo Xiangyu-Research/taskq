@@ -1,5 +1,5 @@
 #!/bin/bash
-# Simulated tests for consume.py (the consumer) and its plugins: taking over running tasks on a bundle switch, waiting for a free GPU, Slurm, user plugins, failing hooks, the spec kept off command lines
+# Simulated worker tests for hot updates, GPU sharing, Slurm, supervision and spec privacy
 #   bash queue/test_consume.sh        WORKER_TEST_ONLY="h idle" runs only these cases
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -84,7 +84,7 @@ fi
 if want idle; then
 fresh_queue 't/i base'
 mkdir -p "$T/bini"
-printf '#!/bin/bash\n[[ -e %q ]] && exit 9\ncase "$*" in\n    *compute-apps*) [[ -e %q ]] && echo "99999999, 900" ;;\n    *query-gpu=index,memory.used*) echo "1, 0" ;;\nesac\nexit 0\n' \
+printf '#!/bin/bash\n[[ -e %q ]] && exit 9\ncase "$*" in\n    *compute-apps*) [[ -e %q ]] && echo "GPU-a, 99999999, 900" ;;\n    *query-gpu=index,uuid,memory.used,memory.total*) echo "1, GPU-a, 0, 4096" ;;\nesac\nexit 0\n' \
   "$T/smifail" "$T/busy" > "$T/bini/nvidia-smi"; chmod +x "$T/bini/nvidia-smi"
 touch "$T/busy"
 (WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 \
@@ -121,7 +121,8 @@ mkdir -p "$T/bins"; printf '#!/bin/bash\nexit 1\n' > "$T/bins/squeue"; chmod +x 
   exec bash "$HERE/worker_start.sh") > "$T/wslurm.out" 2>&1
 rc=$?
 n=$(python3 -c "import os; print(len(os.sched_getaffinity(0)))")
-check "Slurm: job id as the name, 1 slot when the jobs entry sets no slots (whatever the CPUs and memory), unknown time limit" '[[ $rc == 0 ]] && grep -q "job 900300 @ .*at most 1 at once, CPU $n, memory 65536M.*time limit not known yet, checking later" $T/wslurm.out && grep -q "done t/s" $T/wslurm.out'
+mb=$(PYTHONPATH="$HERE" python3 -c "import common; print(common.memory_limit_mb(65536))")
+check "Slurm: job id as the name, 1 slot when the jobs entry sets no slots (whatever the CPUs and memory), unknown time limit" '[[ $rc == 0 ]] && grep -q "job 900300 @ .*at most 1 at once, CPU $n, memory ${mb}M.*time limit not known yet, checking later" $T/wslurm.out && grep -q "done t/s" $T/wslurm.out || { cat $T/wslurm.out; false; }'
 # a job on a machine whose jobs entry says slots=2: the worker reads it from the machine table; a TASKQ_SLOTS in the
 # environment (a login shell's, carried by --export=ALL) changes nothing
 (TASKQ_SLOTS=1 TASKQ_CONFIG=$(slots_cfg 2) TASKQ_MACHINE=site-slurm SLURM_JOB_ID=900302 SLURM_MEM_PER_NODE=65536 TASKQ_GPU_PAD_BASE=$T/nopad \
@@ -129,176 +130,72 @@ check "Slurm: job id as the name, 1 slot when the jobs entry sets no slots (what
 check "Slurm: the job takes the slots of its machine table jobs entry (slots=2), not a TASKQ_SLOTS=1 in the environment" 'grep -q "job 900302 @ .*at most 2 at once" $T/wslurm2.out || { tail -5 $T/wslurm2.out; false; }'
 fi
 
-# hookerr. consumer plugin hooks that raise (a copy of the core with one more consumers/ plugin): logged with the plugin and hook name (the same error once), the worker goes on: a
-#   failing active keeps the plugin, a failing admit holds claims, a failing before_start starts anyway, a failing env hook leaves the
-#   env unchanged; an unexpected error in the main loop itself stops training, releases the claim, runs on_exit and exits 1
-if want hookerr; then
-reset
-PYTHONPATH="$HERE/testdata" python3 - "$TASKQ_DIR/tasks.jsonl" "$T" << 'EOT'
-import json, sys
-p, t = sys.argv[1:]
-cmd = f'echo "${{DEMO_HALF:-unset}}" > {t}/envseen; mkdir -p "$TASKQ_DATA/runs/t/k"; touch "$TASKQ_DATA/runs/t/k/DONE"'
-open(p, "w").write(json.dumps(__import__("sample").row(dict(key="t/k", cmd=cmd, env="base", out="runs/t/k", done=["DONE"], device="gpu"))) + "\n")
-EOT
-K=$T/corek; mkdir -p "$K"; cp -r "$CORE/." "$K/"
-sed -i 's/^\(    from consumers import .*\)$/\1, shaky/; s/, gpu_share)]$/, gpu_share, shaky)]/' "$K/queue/consume.py"
-cat > "$K/queue/consumers/shaky.py" << 'EOT'
-import os
-def broken(*a):
-    raise RuntimeError("broken on purpose")
-def admit(w):
-    if not os.path.exists(os.environ["DEMO_OPEN"]):
-        raise RuntimeError("admit broken")
-def env(w, e):
-    e["DEMO_HALF"] = "set"
-    raise RuntimeError("env broken")
-def tick(w):
-    if os.path.exists(os.environ["DEMO_SABOTAGE"]):
-        w.head_now = None  # the main loop's next call fails, outside any hook
-    raise RuntimeError("tick broken")
-def on_exit(w):
-    open(os.environ["DEMO_EXITED"], "a").write("on_exit\n")
-    raise RuntimeError("on_exit broken")
-active = setup = before_start = broken
-EOT
-rm -f "$T/open" "$T/sabotage" "$T/exited" "$T/envseen"
-(export DEMO_OPEN=$T/open DEMO_SABOTAGE=$T/sabotage DEMO_EXITED=$T/exited
- WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 exec bash "$K/queue/worker_start.sh") > "$T/wk.out" 2>&1 &
-wpid=$!
-waitfor 20 'grep -q "consumer plugin shaky: admit failed (RuntimeError: admit broken); not claiming now" $T/wk.out'
-sleep 2
-check "hooks raise: active and setup logged with plugin and hook, plugin kept; failing admit holds claims, no exit; each error logged once" \
-  'kill -0 $wpid && [[ $(nclaims) == 0 && ! -e $T/envseen ]] && grep -q "consumer plugin shaky: active failed (RuntimeError: broken on purpose); using the plugin anyway" $T/wk.out && grep -q "consumer plugin shaky: setup failed (RuntimeError: broken on purpose); keeping the plugin" $T/wk.out && [[ $(grep -c "shaky: tick failed" $T/wk.out) == 1 && $(grep -c "shaky: admit failed" $T/wk.out) == 1 ]]'
-touch "$T/open"
-waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "hooks raise: once admit works the task runs (before_start failing: started anyway; env failing half way: env unchanged), exit 0, on_exit ran" \
-  '[[ $rc == 0 && $(cat $T/envseen 2> /dev/null) == unset && -s $T/exited ]] && grep -q "done t/k" $T/wk.out && grep -q "consumer plugin shaky: admit works again" $T/wk.out && grep -q "shaky: before_start failed (RuntimeError: broken on purpose); starting anyway" $T/wk.out && grep -q "shaky: env failed (RuntimeError: env broken); env vars for run_task.sh unchanged" $T/wk.out && grep -q "shaky: on_exit failed" $T/wk.out'
+# Unexpected main-loop failures still stop and release existing training.
+if want error; then
 fresh_queue 't/x base'
-rm -f "$T/sabotage" "$T/exited"
-(export DEMO_OPEN=$T/open DEMO_SABOTAGE=$T/sabotage DEMO_EXITED=$T/exited
- WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 FAKE_SECS=60 exec bash "$K/queue/worker_start.sh") > "$T/wk2.out" 2>&1 &
+WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 FAKE_SECS=60 \
+  PYTHONPATH="$HERE" python3 - "$T/sabotage" <<'EOT' > "$T/wk.out" 2>&1 &
+import os, sys, consume
+w = consume.Worker()
+def check():
+    if os.path.exists(sys.argv[1]):
+        raise RuntimeError("unexpected main loop failure")
+w.own_fails = check
+sys.exit(w.run())
+EOT
 wpid=$!
 waitfor 30 'grep -q "^start .* t/x" $T/train.log'
 touch "$T/sabotage"
 waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "unexpected error in the main loop: training stopped, claim released (no failure), on_exit ran, exit 1" \
-  '[[ $rc == 1 && $(nclaims) == 0 && ! -e $TASKQ_DIR/failtail/t__x && -s $T/exited ]] && grep -q "^term t/x" $T/train.log && grep -q "worker error (TypeError: .*); stopping training and releasing tasks" $T/wk2.out'
+check "unexpected main loop error stops training, releases the claim without failure and exits 1" \
+  '[[ $rc == 1 && $(nclaims) == 0 && ! -e $TASKQ_DIR/failtail/t__x ]] && grep -q "^term t/x" $T/train.log && grep -q "worker error (RuntimeError: unexpected main loop failure)" $T/wk.out'
 fi
 
-# unit. plugin decisions (no worker started): when gpu_share claims a second, gpu_pad making room, resident's slots
+# Exercise policy failures and recovery without starting a process or waiting on the clock.
 if want unit; then
-TASKQ_CONFIG=$(slots_cfg 3 16) python3 - "$HERE" "$T" << 'EOT' > "$T/unit.out" 2>&1
-import importlib.util, os, sys, time, types
-here, t = sys.argv[1:]
-sys.path.insert(0, here)
-def load(n):
-    s = importlib.util.spec_from_file_location("c_" + n, f"{here}/consumers/{n}.py"); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
-share, pad, res = load("gpu_share"), load("gpu_pad"), load("resident")
-said = []
-w = types.SimpleNamespace(busy=lambda: 1, changed=time.time(), ADD_AFTER=900, UTIL_MAX=90, gpucsv="", nvsel=[], pad_now=lambda: 0, say=said.append)
-r = [share.admit(w)]
-w.changed = 0
-for g in ("50 3 20000 81920", "95 10 20000 81920", "50 10 60000 81920", "50 10 20000 81920"):
-    os.environ["WORKER_TEST_GPU"] = g; r.append(share.admit(w))
-w.pad_now = lambda: 30000; os.environ["WORKER_TEST_GPU"] = "50 10 60000 81920"; r.append(share.admit(w))
-w.busy = lambda: 0; r.append(share.admit(w))
-assert r == ["just started, waiting a bit", "not enough GPU records", "GPU utilization 95%", "not enough GPU memory (training uses 60000MiB / 81920MiB)", None, None, None], r
-assert said == ["GPU utilization 50%, training uses 20000MiB / 81920MiB; claiming another", "GPU utilization 50%, training uses 30000MiB / 81920MiB; claiming another"], said
-b = t + "/pad"
-open(b + ".mib", "w").write("0"); said.clear(); pad.make_room(b, said.append)
-assert os.path.exists(b + ".start") and not said
-open(b + ".mib", "w").write("5000"); orig = time.sleep; time.sleep = lambda s: None; pad.make_room(b, said.append); time.sleep = orig
-assert said and "did not respond within 30 seconds" in said[0], said
-import consume  # resident slots and cpus: read for real from the machine table (TASKQ_CONFIG=slots_cfg 3 16, machine site-res)
-said.clear()
-w = types.SimpleNamespace(ncpu=64, W="site-res-gpu1", say=said.append)
-w.table_worker = lambda pick: consume.Worker.table_worker(w, pick)
-os.environ["TASKQ_SLOTS"] = "1"; os.environ["TASKQ_CPUS"] = "8"; os.environ["CUDA_VISIBLE_DEVICES"] = "1"  # old env vars: not read
-res.setup(w)
-assert (w.ncpu, w.slots, w.tag_each) == (64, 3, True) and not said, (vars(w), said)  # gpu1 sets no cpus
-w.W = "site-res-cpu"; res.setup(w)
-assert (w.ncpu, w.slots) == (16, 1) and not said, (vars(w), said)
-w.W, w.ncpu = "site-res-gpu9", 64; res.setup(w)
-assert (w.ncpu, w.slots) == (64, 1) and said and said[0].startswith("!! no such worker of machine site-res"), (vars(w), said)
-os.environ.pop("TASKQ_SLOTS"); os.environ.pop("TASKQ_CPUS"); said.clear()
+WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 3 16) PYTHONPATH="$HERE" python3 - "$T" <<'EOT' > "$T/unit.out" 2>&1
+import os, sys, types
+from unittest.mock import patch
 import consume
-w = consume.Worker.__new__(consume.Worker)
-def boom(*a):
-    raise RuntimeError("no")
-w.plugins, w.hook_err, w.runs, w.slots = [("bad", types.SimpleNamespace(admit=boom, idle=boom))], {}, {}, 1
+from consumers import gpu_pad, gpu_share, resident
+
+os.environ.update(TASKQ_SLOTS="1", TASKQ_CPUS="8", CUDA_VISIBLE_DEVICES="1")
+w = consume.Worker()
+assert w.backend is resident and w.slots == 3 and not w.setup_error
+assert w.nvsel == ["-i", "1"] and "base" in w.envs.split(",")
+with patch.dict(os.environ, WORKER_ID="site-res-cpu", WORKER_DEVICE="cpu", TASKQ_ENVS="alt"):
+    with patch.object(consume.cfg, "mtab", side_effect=OSError):
+        cpu = consume.Worker()
+        assert cpu.setup_error and not cpu.can_add()[0]
+    cpu.configure()
+    assert cpu.can_add()[0] and not cpu.setup_error and cpu.envs == "alt"
+    assert cpu.slots == 1 and cpu.ncpu == min(16, len(os.sched_getaffinity(0)))
+with patch.dict(os.environ, WORKER_ID="site-res-gpu9"):
+    unknown = consume.Worker()
+    assert "no matching worker" in unknown.setup_error and not unknown.can_add()[0]
+with patch.object(gpu_share, "admit", side_effect=RuntimeError):
+    assert not w.can_add()[0]
+with patch.object(gpu_share, "admit", return_value=None):
+    assert w.can_add()[0]
 w.POLL, w.IDLE_MAX, w.idle_since = 7, 100, 1000
-assert w.can_add() == (False, "consumer plugin bad: admit failed"), w.can_add()
-assert w.idle_wait("nothing", 1050, 0) == 7 and w.idle_wait("nothing", 1200, 0) is None
-w.runs = {1: types.SimpleNamespace(detached=True)}
-assert w.idle_wait("nothing", 1200, 0) == 7
-# Device selection belongs to the worker for resident and Slurm alike.
-os.environ.pop("WORKER_TEST_GPU")
-os.environ["WORKER_ID"] = "site-res-gpu1"
-gpu = t + "/usage.csv"
-with open(gpu, "w") as f:
-    for i in range(10):
-        f.write("t, 0, 10 MiB, 81920 MiB, 100 %\nt, 1, 20 MiB, 16384 MiB, 5 %\n")
-orig_query = share.C.gpu_query
-try:
-    for cvd in ("GPU-b", "1", "0, 1"):
-        os.environ["CUDA_VISIBLE_DEVICES"] = cvd
-        worker = consume.Worker()
-        assert worker.nvsel == ["-i", cvd.replace(" ", "")]
-        cards = [["0", "GPU-aaa", "10", "81920"], ["1", "GPU-bbb", "20", "16384"]]
-        share.C.gpu_query = lambda *args: cards if "," in cvd else cards[1:]
-        assert share.gpu_stats(gpu, worker.nvsel) == (100 if "," in cvd else 5, 10, 20, 16384)
-    assert share.gpu_stats(gpu) == (0, 0, 0, 0)  # several cards, no selection
-    with open(gpu, "a") as f:
-        f.write("t, 1, 20 MiB, 16384 MiB, N/A\n" * 10)
-    assert share.gpu_stats(gpu, ["-i", "0,1"])[1] == 0
-    share.C.gpu_query = lambda *args: cards[:1]
-    assert share.gpu_stats(gpu, ["-i", "GPU-b"]) == (0, 0, 0, 0)
-    assert share.gpu_stats(gpu, ["-i", "0,1"]) == (0, 0, 0, 0)
-finally:
-    share.C.gpu_query = orig_query
-# gpu_idle: every GPU in CUDA_VISIBLE_DEVICES (index or UUID) must be free; nvidia-smi failing or saying nothing readable is not free
-idle = load("gpu_idle")
-Q, A = "--query-gpu=index,memory.used", "--query-compute-apps=pid,used_memory"
-smi = {("0", Q): "0, 100\n", ("0", A): "", ("1", Q): "1, 2000\n", ("1", A): "", ("GPU-abc", Q): "3, 0\n", ("GPU-abc", A): ""}
-idle._smi = lambda g, *q: None if smi.get((g, q[0])) is None else [[x.strip() for x in ln.split(",")] for ln in smi[(g, q[0])].splitlines() if ln.strip()]
-assert idle.probe("0") == ("free", ""), idle.probe("0")
-assert idle.probe("0,1") == ("busy", ""), idle.probe("0,1")  # someone else's memory on the second GPU
-assert idle.probe("GPU-abc") == ("free", "")                  # by UUID
-smi[("1", Q)], smi[("1", A)] = "1, 2300\n", f"{os.getpid()}, 2000\n"
-assert idle.probe("0, 1") == ("free", ""), idle.probe("0, 1")  # our own process does not count
-smi[("1", A)] = "99999999, 5\n"
-assert idle.probe("0,1")[0] == "busy"                                # a process that is not ours (or gone)
-for q, out, why in ((A, None, "nvidia-smi failed listing the processes on GPU 1"), (A, "x, 5\n", "nvidia-smi listed 'x, 5' on GPU 1"),
-                    (Q, None, "nvidia-smi failed for GPU 1"), (Q, "", "nvidia-smi gave '' for GPU 1"),
-                    (Q, "1, [N/A]\n", "nvidia-smi gave '1, [N/A]' for GPU 1")):
-    smi[("1", Q)], smi[("1", A)] = "1, 0\n", ""
-    smi[("1", q)] = out
-    assert idle.probe("0,1") == ("unknown", why), (q, out, idle.probe("0,1"))
-os.environ["CUDA_VISIBLE_DEVICES"] = "0,1"
-said.clear(); w = types.SimpleNamespace(say=said.append, gpu_wait=None)
-assert idle.admit(w) == "GPU cannot be checked (nvidia-smi gave '1, [N/A]' for GPU 1)", idle.admit(w)
-assert said == ["GPU 0,1 cannot be checked (nvidia-smi gave '1, [N/A]' for GPU 1); not claiming until it can (waited 0 minutes)"], said
-smi[("1", Q)] = "1, 0\n"
-assert idle.admit(w) is None and w.gpu_wait is None
-import subprocess
-real = load("gpu_idle")  # its own _smi: nonzero exit, timeout and a missing nvidia-smi are all "cannot tell"
-def failed(*a, **k):
-    return types.SimpleNamespace(returncode=9, stdout="0, 0\n")
-def late(*a, **k):
-    raise subprocess.TimeoutExpired("nvidia-smi", 60)
-real_run = subprocess.run
-for run in (failed, late):
-    subprocess.run = run
-    try:
-        assert real._smi("0", Q) is None, run
-    finally:
-        subprocess.run = real_run
-path = os.environ["PATH"]; os.environ["PATH"] = t + "/nowhere"
-assert real._smi("0", Q) is None
-os.environ["PATH"] = path
+with patch.object(resident, "idle", side_effect=RuntimeError):
+    assert w.idle_wait("nothing", 1050, 0) == 7 and w.idle_wait("nothing", 1200, 0) is None
+    w.runs = {1: types.SimpleNamespace(detached=True)}
+    assert w.idle_wait("nothing", 1200, 0) == 7
+w.runs = {}
+w.pad_base = sys.argv[1] + "/pad"
+with patch.object(gpu_pad, "make_room", side_effect=RuntimeError):
+    assert not w.make_room()
+with open(w.pad_base + ".mib", "w") as f:
+    f.write("0")
+assert w.make_room() and os.path.exists(w.pad_base + ".start")
+with open(w.pad_base + ".mib", "w") as f:
+    f.write("5000")
+with patch.object(gpu_pad.time, "monotonic", side_effect=[0, 31]):
+    assert not w.make_room()
 print("ok")
 EOT
-check "plugins: gpu_share decisions, gpu_pad making room, resident CPUs and slots" 'grep -qx ok $T/unit.out || { cat $T/unit.out; false; }'
+check "resident and GPU policies block unconfirmed starts, recover and keep following live sessions" 'grep -qx ok $T/unit.out || { cat $T/unit.out; false; }'
 fi
 
 # secret. a spec with a token in vars: the worker hands it to run_task.sh and spec.py on stdin (a 0600 file already unlinked), so
@@ -320,27 +217,23 @@ def popen(cmd, stdin=None, env=None, pass_fds=()):
     st = os.fstat(stdin.fileno())
     calls["popen"] = (cmd, stdin.read(), stat.S_IMODE(st.st_mode), st.st_nlink, env.get("TASK_KEY"))
     return Proc()
-def out_of(cmd, timeout=60, any_rc=False, **kw):
-    calls["shell"] = (cmd, kw.get("input"))
-    return "TASK_OUT=/d/out\nTASK_SAFE=t__x\n"
-consume.subprocess.Popen, consume.out_of = popen, out_of
+consume.subprocess.Popen = popen
 w = consume.Worker.__new__(consume.Worker)
-w.plugins, w.hook_err, w.task_cpus, w.runs, w.changed = [], {}, 1, {}, 0
+w.data, w.get_end, w.pad_base, w.task_cpus, w.runs = "/d", None, None, 1, {}
 w.W = "fixture-worker"
-args = ["--spec", json.dumps(dict(key="t/x", vars={"TOKEN": "s3cr3t"}))]
+args = ["--spec", json.dumps(dict(key="t/x", cmd="true", out="out", done=["done"], inputs=[], res={}, vars={"TOKEN": "s3cr3t"}))]
 w.start("t/x\n" + " ".join(shlex.quote(a) for a in args) + "\ntok1", "job-1")
 w.sid_of(w.runs[4242])
 assert w.runs[4242].sid == 9001 and w.runs[4242].sid_fd is None
 cmd, data, mode, nlink, key = calls["popen"]
 assert cmd == ["bash", consume.RUN_TASK, "--stdin"] and json.loads(data) == args and key == "t/x", calls["popen"]
 assert mode == 0o600 and nlink == 0, (oct(mode), nlink)  # readable only by this account, no name in any directory
-assert "s3cr3t" not in " ".join(calls["shell"][0]) and json.loads(calls["shell"][1]) == args, calls["shell"]
 assert said == ["started t/x (pid 4242)"], said
 assert (w.runs[4242].outdir, w.runs[4242].safe, w.runs[4242].token) == ("/d/out", "t__x", "tok1"), vars(w.runs[4242])
 print("ok")
 EOT
 secret_unit_status=$?
-check "start: run_task.sh --stdin gets the arguments from a 0600 unlinked file, spec.py shell on stdin, the log line names only the task" \
+check "start: run_task.sh --stdin gets the arguments from a 0600 unlinked file, the log line names only the task" \
   '[[ $secret_unit_status == 0 ]] && grep -qx ok $T/secret_unit.out || { cat $T/secret_unit.out; false; }'
 reset
 SECRET=sec-$RANDOM$RANDOM$RANDOM  # its own token: ps sees other tests' processes too

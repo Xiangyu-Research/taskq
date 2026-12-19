@@ -1,24 +1,13 @@
-"""Wait for free GPUs (resident worker, CUDA_VISIBLE_DEVICES: one or more GPUs, by index or UUID): claim only when every one of them
-has no one else's processes and others' memory on it is <= 500 MiB; otherwise do not claim and log a line while waiting (when the
-state changes, or every 30 minutes). When nvidia-smi cannot tell (missing, failing, timing out, unreadable output) the GPU does not
-count as free either."""
+"""Resident GPU admission: no other account's processes and at most 500 MiB unaccounted for on each selected card."""
 import os
 import time
 
 import common as C
 
 
-def active(w):
-    return w.device == "gpu" and not os.environ.get("SLURM_JOB_ID") and bool(os.environ.get("CUDA_VISIBLE_DEVICES"))
-
-
-def setup(w):
-    w.gpu_wait = None  # (state, waiting since, last logged)
-
-
-def admit(w):
-    cvd = os.environ["CUDA_VISIBLE_DEVICES"]
-    state, why = probe(cvd)
+def admit(w, memory, timeout):
+    cvd = w.nvsel[1]
+    state, why = probe(w.nvsel, memory, timeout)
     if state == "free":
         w.gpu_wait = None
         return None
@@ -35,39 +24,26 @@ def admit(w):
     return "GPU busy" if state == "busy" else f"GPU cannot be checked ({why})"
 
 
-def _smi(gpu, *q):
-    return C.gpu_query("-i", gpu, *q)
-
-
-def probe(cvd):
-    """Every GPU in cvd (CUDA_VISIBLE_DEVICES: indices or UUIDs, comma separated) → (state, why). state: "free" when on each GPU
-    there are no one else's processes and others' memory is <= 500 MiB (our own account's processes do not count); "busy";
-    "unknown" when nvidia-smi cannot tell (missing, failed, timed out, unreadable output), why says which."""
-    n = 0
-    for g in C.gpu_ids(cvd):
-        rows = _smi(g, "--query-gpu=index,memory.used", "--format=csv,noheader,nounits")
-        if rows is None:
-            return "unknown", f"nvidia-smi failed for GPU {g}"
-        a = rows[0] if rows else []
-        if len(a) != 2 or not (a[0].isdigit() and a[1].isdigit()):
-            return "unknown", f"nvidia-smi gave {'; '.join(', '.join(r) for r in rows)[:60]!r} for GPU {g}"
-        used = int(a[1])
-        apps = _smi(g, "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits")
-        if apps is None:
-            return "unknown", f"nvidia-smi failed listing the processes on GPU {g}"
-        mine = 0
-        for b in apps:
-            if not b[0]:
-                continue
-            if not b[0].isdigit():
-                return "unknown", f"nvidia-smi listed {', '.join(b)[:60]!r} on GPU {g}"
-            try:
-                if os.stat(f"/proc/{b[0]}").st_uid != os.getuid():
-                    return "busy", ""
-            except OSError:
+def probe(nvsel, memory, timeout=2):
+    """One bounded process query for all cards, matched by the UUIDs from this round's memory query."""
+    if not memory:
+        return "unknown", f"nvidia-smi failed for GPU {nvsel[1]}"
+    apps = C.gpu_query(*nvsel, "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits", timeout=timeout)
+    if apps is None:
+        return "unknown", "nvidia-smi failed listing GPU processes"
+    used = {uuid: m[0] for uuid, m in memory.items()}
+    seen = set()
+    for row in apps:
+        if len(row) != 3:
+            return "unknown", "incomplete GPU process record"
+        uuid, pid, size = row
+        if uuid not in used or not pid.isdecimal() or not size.isdecimal() or (uuid, pid) in seen:
+            return "unknown", "invalid GPU process record"
+        seen.add((uuid, pid))
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != os.getuid():
                 return "busy", ""
-            mine += int(b[1]) if len(b) > 1 and b[1].isdigit() else 0
-        if used - mine > 500:
+        except OSError:
             return "busy", ""
-        n += 1
-    return ("free", "") if n else ("unknown", "no GPU in CUDA_VISIBLE_DEVICES")
+        used[uuid] -= int(size)
+    return ("busy", "") if max(used.values()) > 500 else ("free", "")

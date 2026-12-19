@@ -122,7 +122,7 @@ b.training[0] = 500
 p.step()
 ok("training gone: do not release; memory stays at or above floor", b.live[0] == 45 * 1024 and b.used() >= 42000)
 b.training[0] = 0
-p._release(0, 0, reason="test")
+p._release(0, "test")
 p.step()
 ok("trained before, nothing now: pad back to floor at once (not target)", at_floor(b.used()))
 
@@ -218,7 +218,7 @@ with patch.object(G.time, "monotonic", lambda: now):
         tick(110)
         ok("7c new training after the old one ended: after settling, above 55GB and below high", 55000 <= b.used() <= 62000)
         b.training[0] = 50000
-        p._release(0, 0, reason="test")
+        p._release(0, "test")
         os.remove(base + ".ready")
         tick(200)
         tick(10, start=True)
@@ -233,7 +233,7 @@ with patch.object(G.time, "monotonic", lambda: now):
         os.symlink(victim, base + ".start")
         lv, seen = b.live[0], p.seen_start
         tick(10)
-        p._write_ready()
+        p._write_ready(p.seen_start)
         ok("links planted at the pad's temp names and at .start: not followed (the file they point at unchanged, the pad's files written "
            "afresh, a .start link is no signal)", open(victim).read() == "keep" and p.seen_start == seen and b.live[0] == lv
            and not os.path.lexists(f"{base}.mib.{os.getpid()}.tmp") and os.path.isfile(base + ".mib") and not os.path.islink(base + ".mib"))
@@ -283,8 +283,16 @@ ok("pads once allocation works again", filled(b.used()))
 b, p, _ = pad_of(FakeBackend(training=70000), step=True, target_mib=76000, high_mib=79000, min_free_mib=8000)
 ok("leaves min_free for training", b.used() <= 81920 - 8000 and b.live[0] > 0)
 
-b, p, logs = pad_of(step=True, dry_run=True)
-ok("dry-run allocates nothing", b.live[0] == 0 and any("dry-run" in x for x in logs))
+with tempfile.TemporaryDirectory() as d:
+    base = os.path.join(d, "pad")
+    b, p, logs = pad_of(base=base, dry_run=True, iterations=1)
+    for name in G.proto.GPU_PAD_FILES:
+        fixture.write(base + name, "live")
+        os.utime(base + name, (123, 123))
+    p.run()
+    ok("dry-run samples GPU memory without allocating", b.mem_calls == 1 and b.live[0] == 0 and any("dry-run" in x for x in logs))
+    ok("dry-run leaves a running pad's handshake files untouched even with a new request",
+       all(os.stat(base + name).st_mtime == 123 and open(base + name).read() == "live" for name in G.proto.GPU_PAD_FILES))
 
 b, p, logs = pad_of(parent_pid=fixture.dead_pid())
 p.run()
@@ -361,14 +369,30 @@ G.proto.GPU_PAD_DIR = os.path.join(fixture.tmpdir(), "padd_")
 pd = G.proto.GPU_PAD_DIR + str(os.getuid())
 os.symlink(fixture.tmpdir(), pd)
 buf = io.StringIO()
-with contextlib.redirect_stdout(buf):
+with contextlib.redirect_stdout(buf), patch.object(G, "TorchBackend", return_value=FakeBackend()), patch.object(G.signal, "signal"):
     rc = G.main(["--dry-run", "--iterations", "1", "--interval", "0"])
 os.unlink(pd)
 ok("private dir replaced by a link: the pad does not start (exit 1, says why)", rc == 1 and "not a private dir of this account" in buf.getvalue())
-with contextlib.redirect_stdout(io.StringIO()):
-    G.main(["--dry-run", "--iterations", "1", "--interval", "0"])  # makes the dir, then reads the GPU once if there is one
+with contextlib.redirect_stdout(io.StringIO()), patch.object(G, "TorchBackend", return_value=FakeBackend()), patch.object(G.signal, "signal"):
+    rc = G.main(["--dry-run", "--iterations", "1", "--interval", "0"])
+ok("dry-run with a fresh private directory creates no handshake files", rc == 0 and not os.listdir(pd))
 ok("private dir: made 0700 by the pad", os.path.isdir(pd) and not os.path.islink(pd) and os.stat(pd).st_mode & 0o777 == 0o700)
 G.proto.GPU_PAD_DIR = _dir
+
+with tempfile.TemporaryDirectory() as d:
+    b = FakeBackend(devices=2)
+    attempts = []
+
+    def broken_report(path, *args, **kw):
+        attempts.append((path, b.pad_mib(0), b.pad_mib(1)))
+        raise OSError("fixture: cannot publish pad memory")
+
+    with contextlib.redirect_stdout(io.StringIO()), patch.object(G, "TorchBackend", return_value=b), patch.object(G.signal, "signal"), \
+            patch.object(G.C, "atomic_write", side_effect=broken_report), patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0,1"):
+        base = os.path.join(d, "pad")
+        rc = G.main(["--base", base, "--iterations", "2", "--interval", "0"])
+    ok("a failed memory report releases both GPUs and exits for supervisor retry",
+       rc == 1 and len(attempts) == 2 and min(attempts[0][1:]) > 0 and attempts[-1] == (base + ".mib", 0, 0), attempts)
 os.environ["TASKQ_GPU_PAD_FLOOR_MIB"] = "43000"
 f_new = G.parse_args([]).floor_mib
 os.environ["TASKQ_GPU_PAD_FLOOR_MIB"] = "42000"
@@ -379,7 +403,7 @@ ok("floor > target is rejected", rejected(TASKQ_GPU_PAD_FLOOR_MIB="56000"))
 ok("a threshold that is not a number is rejected", rejected(TASKQ_GPU_PAD_HIGH_MIB="x"))
 
 b, p, _ = pad_of(step=True)
-p._release(0, 0, reason="test")
+p._release(0, "test")
 ok("after releasing to 0 only training remains (cache cleared too)", b.used() == 9000 and b.cache[0] == 0 and not p.chunks[0])
 b, p, _ = pad_of(step=True)
 b.training[0] = 34000

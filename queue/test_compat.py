@@ -74,6 +74,7 @@ import consume as C
 C.TASKQ, C.RUN_TASK = taskq_py, os.environ["COMPAT_RUN_TASK"]
 w = C.Worker.__new__(C.Worker)
 w.t0 = w.changed = int(C.time.time())
+w.data, w.get_end, w.pad_base = os.environ["TASKQ_DATA"], None, None
 w.W, w.device, w.envs = os.environ["COMPAT_WORKER"], "cpu", "base,alt"
 w.task_cpus, w.mem_mb, w.slots, w.gpu_gb, w.tag_each, w.PATIENCE = 2, 4096, 2, 8.0, True, 0
 w.tok, w.later, w.excl, w.fail_at, w.runs, w.zomb, w.plugins, w.bad = {}, {}, [], [], {}, {}, [], set()

@@ -29,17 +29,13 @@ def entry(w, now=None):
 
 
 def why(e):
-    return "drained" + (f" ({e['why']})" if e.get("why") else "")
-
-
-def active(w):
-    return True
+    return f"drained ({e['why']})" if isinstance(e.get("why"), str) and e["why"] else "drained"
 
 
 def admit(w):
     try:
         e = entry(w)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return f"cannot read executor controls: {exc}"
     return why(e) if e else None
 
@@ -47,7 +43,7 @@ def admit(w):
 def tick(w):
     try:
         e = entry(w)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return  # Keep current work running until the effective control is known.
     if not e:
         return

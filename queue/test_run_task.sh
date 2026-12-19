@@ -73,12 +73,25 @@ $R --stdin extra < "$T/st.json" > /dev/null 2>&1; rc=$?
 check "--stdin with more arguments: usage, exit 2" "(( rc == 2 ))"
 # unreadable disk (spec.py done exits 5): the copy's spec.py exits 5 from done while the FAKE_DONE5 file exists
 mkdir -p "$T/core"; cp -r "$HERE" "$T/core/queue"; cp -r "$HERE/../sites" "$T/core/sites"
-sed -i '1a import os, sys\nif __name__ == "__main__" and sys.argv[1] in ("done", "failed") and os.path.exists(os.environ.get("FAKE_DONE5", "/nonexistent")): sys.exit(5)' "$T/core/queue/spec.py"
+sed -i '1a import os, sys\nif __name__ == "__main__" and sys.argv[1] in ("done", "failed") and os.path.exists(os.environ.get("FAKE_DONE5", "/nonexistent")): sys.exit(int(os.environ.get("FAKE_DONE_RC", "5")))' "$T/core/queue/spec.py"
 R5="env FAKE_DONE5=$T/unreadable python3 $T/core/queue/testdata/sample.py"
 touch "$T/unreadable"
 $R5 run key=toy/u1 'cmd=touch $TASKQ_DATA/toy/u1/ran' env=base out=toy/u1 'done=["DONE"]' > /dev/null 2>&1; rc=$?
 check "unreadable before start: exit 5, command not run, reason in the log" "(( rc == 5 )) && [[ ! -e $T/toy/u1/ran ]] && grep -q 'not started: disk unreadable' $T/logs/tasks/toy__u1__test-1_part1.log"
+for status in 2 127 137; do
+    FAKE_DONE_RC=$status $R5 run key=toy/u1 'cmd=touch $TASKQ_DATA/unexpected' env=base out=toy/u1 'done=["DONE"]' > /dev/null 2>&1; rc=$?
+    check "abnormal completion check ($status) cannot authorize launch" "(( rc == (status == 2 ? 2 : 5) )) && [[ ! -e $T/unexpected ]]"
+done
 rm -f "$T/unreadable"
+# A filesystem fault (ELOOP) must not be treated as a missing input.
+mkdir -p "$T/toy/m"
+ln -s input "$T/toy/m/input"
+for expected in 5 4; do
+    python3 "$HERE/testdata/sample.py" run key=toy/m 'cmd=touch $TASKQ_DATA/unexpected' env=base out=toy/m 'done=["DONE"]' \
+        'mounted={"virtual":false,"mounts":[{"source":"/fixture","target":"input","mode":"ro"}]}' > /dev/null 2>&1; rc=$?
+    check "read-only mount unreadable (5) or missing (4), expected $expected" "(( rc == expected )) && [[ ! -e $T/unexpected ]]"
+    rm -f "$T/toy/m/input"
+done
 $R5 run key=toy/u2 "cmd=touch $T/unreadable; exit 1" env=base out=toy/u2 'done=["DONE"]' > /dev/null 2>&1; rc=$?
 check "unreadable after the command: exit 5 (not treated as not done)" "(( rc == 5 )) && grep -q 'disk unreadable, cannot tell whether training finished' $T/logs/tasks/toy__u2__test-1_part1.log && ! grep -q 'not done' $T/logs/tasks/toy__u2__test-1_part1.log"
 rm -f "$T/unreadable"
@@ -163,4 +176,27 @@ mkdir -p "$W"
 env -u DEMO_ACTIVE_VENV DEMO_JOB=job TASKQ_MACHINE=site-res $R --spec "$SPW2" > /dev/null; rc=$?
 check "workspace step inherits job variables, expands its own vars and activates nothing without an env" \
   "(( rc == 0 )) && [[ \$(cat $W/seen.txt) == 'job/none/x y/$T/w' ]]"
+SPW3=$(python3 -c 'import json, sys
+s = json.loads(sys.argv[1])
+s.update(cmd="echo \"$TASK_CMD:$ACT:$RUN_DIR\" > seen.txt; exit 7", vars={"TASK_CMD":"true", "ACT":"false", "RUN_DIR":"/"})
+print(json.dumps(s))' "$SPW2")
+rm "$W/.taskq/done/1"
+$R --spec "$SPW3" > /dev/null; rc=$?
+check "command variables cannot replace launcher parameters" \
+  "(( rc == 1 )) && [[ \$(cat $W/seen.txt) == true:false:/ && ! -e $W/.taskq/done/1 ]]"
+# A new process group in the same training session survives group kills. Simulate
+# a session-wide kill which did not actually stop it.
+printf '#!/bin/bash\nexit 0\n' > "$T/spy/pkill"; chmod +x "$T/spy/pkill"
+linger=$(python3 -c 'import json, sys
+s = json.loads(sys.argv[1])
+s["cmd"] = "set -m; sleep 15 & echo $! > held"
+print(json.dumps(s))' "$SPW2")
+RUN_TASK_STOP_WAIT=0 PATH=$T/spy:$PATH $R --spec "$linger" > /dev/null; rc=$?
+held=$(cat "$W/held")
+check "training still live after the force kill leaves completion pending" \
+  "(( rc == 5 )) && kill -0 $held && [[ ! -e $W/.taskq/done/1 && -f $W/.taskq/done/1.tmp ]]"
+kill -KILL "$held" 2> /dev/null
+echo 'def session_state(sid): return None' >> "$T/core/queue/common.py"
+bash "$T/core/queue/run_task.sh" --spec "$SPW2" > /dev/null; rc=$?
+check "unknown session state leaves completion pending" "(( rc == 5 )) && [[ ! -e $W/.taskq/done/1 && -f $W/.taskq/done/1.tmp ]]"
 (( ok )) && echo "all pass" || { echo "failed"; exit 1; }

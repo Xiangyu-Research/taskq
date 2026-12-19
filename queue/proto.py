@@ -179,7 +179,6 @@ PROGRESS_KEEP = 6 * 3600  # PROGRESS_CACHE keeps points this recent
 DONE_LINE = "DONE"             # done record prefix, followed by an exact timestamp (LOG_DONE)
 STALL_LINE = "STALLED"         # legacy part log line recording an automatic stall stop
 STALL_WHY = "stalled: no output for {quiet} min (limit {limit} min)"  # how a stall reads in that line and in the failure reason (class stall)
-STALL_WHY_RX = re.escape(STALL_WHY).replace(r"\{quiet\}", r"\d+").replace(r"\{limit\}", r"\d+")  # STALL_WHY as a regex
 
 # ---------------- GPU usage records (monitor/gpu_log.sh writes; the pass reads) ----------------
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
@@ -258,8 +257,6 @@ BEAT = 5 * 60          # worker heartbeat interval
 MIN_LEFT = 3600        # claim only with more than this many seconds remaining in the allocation
 STOP_POLL = 5          # a worker looks for stop requests (taskq stop) of its running tasks this often
 STOP_WAIT = 20         # then it gives the stopped training this long to exit before SIGKILL, and releases the task
-STALL_WINDOW = 7 * 86400  # legacy worker stall event lookback
-STALL_FAILS = 2  # that many stall lines in a task's part logs changed within STALL_WINDOW (this one included) record a failure; fewer: released to run again
 UNREADABLE_WAIT = 10 * 60  # a task whose data disk could not be read is released and not claimed by that worker again for this long
 # old bundle cleanup (relay.deploy cleans the root's code/, relay_bundle.prune cleans bundles built on the hub)
 CODE_KEEP = 3                # keep the most recent bundles besides the one in use
@@ -351,7 +348,7 @@ TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH
            "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "BACKUP_VERIFY_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
            "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "MIN_LEFT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
-           "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
+           "STOP_POLL", "STOP_WAIT", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
            "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW", "SUMMARY_RUNS", "SUMMARY_PACE")
 TIMINGS += ("META_TIMEOUT", "META_MAX", "STAGE_HOLD", "STAGE_POLL", "JOB_CANCELS", "JOB_CUTS", "JOB_END_WAIT")
 COUNTS = ("DRAIN_FAILS", "JOB_CANCELS", "JOB_CUTS")  # in TIMINGS but counts, not seconds
@@ -510,8 +507,7 @@ STATUS_DOC = (
         failures="1 while its failure record is there (failed, or on the hub: failed on its executor), else 0", skipped_by="executors that released it as unable to run it (taskq retry clears it)",
         progress="half-done somewhere (has epochs or a checkpoint)", fail_tail="the last failure's log tail, or null",
         retry_at="{executor: when (seconds) the hub runs it again there after its failure}; empty: not retried automatically, it needs you (taskq retry)",
-        stall=f"{{t, why}}: the last stall a worker here released it after to run again (t: when, seconds; why: the reason its stall line gives), "
-              f"while its last release is an ordinary one within {span(STALL_WINDOW)}; else null")),
+        stall="Reserved for older status readers. Always null.")),
     ("taskq status --all --json: every task with its copies (overview.py)", dict(
         version="format version", now="when it was built", hub="hub machine", data="data dir", queue="hub queue switch and readability",
         sources="where state was read and when", machines="each machine: reachable, GPUs, jobs", tasks="one entry per task, fields below",
@@ -713,7 +709,6 @@ ENV = dict(
     TASKQ_PROG=("run", "command name bin/taskq passes to bash scripts (such as taskq site setup), used in usage and errors; scripts unset it after reading"),
     TASKQ_PASS=("run", "1 = this process is a scheduling pass or runs under one (taskq hub run sets it): commands it runs do not wake the hub again"),
     TASKQ_MACHINE=("run", "which machine in the machine table this is (set by resident worker commands, Slurm job submission, relay_remote.prefix and clock entries); when unset the unique hostname match"),
-    TASKQ_HEAD_CMD=("test", "replaces the worker's look at code/current (a new bundle): its output stands for the bundle in use"),
     TASKQ_GPU_PAD_SCRIPT=("test", "replaces gpu_pad.py"),
     TASKQ_GPU_PAD_BASE=("test", "replaces the GPU pad handshake prefix (gpu_pad_base: <GPU_PAD_DIR><uid>/<job>)"),
     TASKQ_LAST=("test", "replaces the state dir's last"),
@@ -722,21 +717,24 @@ ENV = dict(
     TASKQ_STALE_BEAT=("test", "replaces STALE_BEAT"),
     TASKQ_FRESH_LOG=("test", "replaces FRESH_LOG"),
 )
-# consumer (consume.py) thresholds (test), defaults in consume.py's Worker.__init__
-for _k in ("ADD_AFTER", "UTIL_MAX", "MIN_LEFT", "PATIENCE", "ERR_MAX", "IDLE_MAX", "IDLE_POLL", "IDLE_EXIT", "EARLY_FAIL",
-           "FAIL_WINDOW", "STALL_MAX", "GIVEUP", "BEAT", "POLL", "STOP_POLL", "STOP_WAIT", "TERM_WAIT"):
-    ENV["TASKQ_" + _k] = ("test", "consume.py threshold, default in Worker.__init__")
+# Worker thresholds. PATIENCE depends on the device.
+WORK_LIMITS = dict(ADD_AFTER=900, UTIL_MAX=90, MIN_LEFT=MIN_LEFT, ERR_MAX=600,
+                   IDLE_MAX=2400, IDLE_POLL=60, IDLE_EXIT=1800, EARLY_FAIL=600, FAIL_WINDOW=3600,
+                   STALL_MAX=1800, GIVEUP=180, BEAT=BEAT, STOP_POLL=STOP_POLL,
+                   STOP_WAIT=STOP_WAIT, TERM_WAIT=15, POLL=30)
+for _k in (*WORK_LIMITS, "PATIENCE"):
+    ENV["TASKQ_" + _k] = ("test", "override a worker threshold")
 # consumer bundle switch: the old process writes its tasks as JSON into TASKQ_HANDOFF and execs the new bundle's worker_start.sh, which takes over
 HANDOFF = 1                # handoff format version; a new process accepts only the same version, otherwise the claim expires and someone else can take it
 HANDOFF_TOP = ("v", "t0", "changed", "excl", "later", "fail_at", "tasks", "idle_since", "lease_seen", "lease_unknown", "pending_missing", "pending_stopped")  # idle_since: when the worker went idle,
 # so IDLE_EXIT keeps counting across a bundle switch; missing → counted from the switch. pending_missing is optional in older handoffs.
-HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "stalled", "why", "sid", "zomb", "ended", "ooms", "quiet")  # ooms: the
-# job's OOM kill count when the run started (absent from an older worker: counted from the handoff); quiet: its stall limit in seconds
-# (absent: the worker's STALL_MAX)
+HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "stalled", "why", "sid", "zomb", "ended", "ooms", "quiet",
+                "session_start")  # optional /proc start time of the session leader to detect a reused SID after exec
 ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one on a bundle switch (JSON, fields in HANDOFF_TOP / HANDOFF_TASK)")
 ENV["TASKQ_WORKER_ORIGIN"] = ("run", "1 when the launcher has saved the pre-activation environment")
-for _base in ("PATH", "VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT", "PYTHONHOME", "_OLD_VIRTUAL_PATH",
-              "_OLD_VIRTUAL_PYTHONHOME", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_SHLVL"):
+WORKER_ORIGIN_KEYS = ("PATH", "VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT", "PYTHONHOME", "_OLD_VIRTUAL_PATH",
+                      "_OLD_VIRTUAL_PYTHONHOME", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_SHLVL")
+for _base in WORKER_ORIGIN_KEYS:
     ENV["TASKQ_WORKER_ORIGIN_" + _base] = ("run", "optional original worker-launch environment value, restored at handoff")
 ENV["TASKQ_PREFLIGHT_FD"] = ("run", "private descriptor for the candidate launcher to return its checked environment")
 ENV["TASKQ_CHECKED_WORKER_PY"] = ("run", "the interpreter selected by the Worker launcher preflight; consumed at exec")
@@ -799,10 +797,8 @@ RUN_ENV = dict(
     boss_poll=("RUN_TASK_BOSS_POLL", "test", "replaces how often run_task.sh's watcher checks that its worker is still there (seconds)"),
 )
 RUN_VARS = {k: v[0] for k, v in RUN_ENV.items()}
-# shell variables spec.py shell prints for run_task.sh to evaluate (role -> name); the worker reads out, safe and quiet (the spec's
-# quiet_min, empty when unset) from it too
 SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", env_pins="TASK_ENV_PINS", cmd="TASK_CMD", out="TASK_OUT", safe="TASK_SAFE",
-                  ro="TASK_RO", ws="TASK_WS", quiet="TASK_QUIET")
+                  ws="TASK_WS")
 
 
 # problems posted by hand (taskq problems post, monitor/problems.py): problem posted:<name>, kept until taskq problems clear;
@@ -1018,7 +1014,6 @@ EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of 
 EV_INTENT = "intent"  # event kind: an operation that takes more than one pass (queue/intents.py) was made or changed state
 EV_PUSH = "push"  # event kind (source notify): a push to the phone by the hub (msg: the problem names and the text's first line; data: problems, title, priority)
 EV_JOB_END = "job_end"  # event kind: a worker job of an executor ended (site: the executor; data: job, state, why, started, keys, cut)
-EV_STALL = "stall"  # event kind: a worker of an executor stopped a task as stalled and released it to run again (site: the executor; data: t, why)
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", "by")  # taskq intents --json rows
@@ -1193,7 +1188,7 @@ def hub_command(words, rest):
 # ---------------- for bash ----------------
 def sh_vars():
     out = {"TQ_SAFE": SAFE, "TQ_TASK_LOGS": TASK_LOGS,
-           "TQ_WORKER_LOGS": WORKER_LOGS, "TQ_STALL_LINE": STALL_LINE, "TQ_DONE_LINE": DONE_LINE, "TQ_JSON_MARK": JSON_MARK,
+           "TQ_WORKER_LOGS": WORKER_LOGS, "TQ_DONE_LINE": DONE_LINE, "TQ_JSON_MARK": JSON_MARK,
            "TQ_STALE_BEAT": STALE_BEAT, "TQ_FRESH_LOG": FRESH_LOG, "TQ_BEAT": BEAT,
            "TQ_GPU_LOG_FILE": GPU_LOG_FILE, "TQ_GPU_LOG_PID": GPU_LOG_PID, "TQ_PROGRESS_FILE": PROGRESS_FILE,
            "TQ_LOG_HEAD_FMT": LOG_HEAD_FMT, "TQ_LOG_ENDED_FMT": LOG_ENDED_FMT, "TQ_LOG_NOT_STARTED_FMT": LOG_NOT_STARTED_FMT,

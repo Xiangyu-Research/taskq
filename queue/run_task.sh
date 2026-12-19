@@ -49,7 +49,7 @@ early() {  # stop before training: write the reason to stderr and this task's pa
     local k=${TASK_KEY:-}
     [[ -n $k ]] || k=$(python3 -c 'import json, sys
 a = json.loads(sys.stdin.read())
-print(json.loads(a[1]).get("key") or "" if a[0] == "--spec" else next((x[4:] for x in a[1:] if x.startswith("key=")), ""))' <<< "$ARGS_JSON" 2> /dev/null)
+print((a if isinstance(a, dict) else json.loads(a[1])).get("key", ""))' <<< "$ARGS_JSON" 2> /dev/null)
     [[ -n $k ]] || return 0
     mkdir -p "$DATA/$TQ_TASK_LOGS" 2> /dev/null
     local log="$DATA/$TQ_TASK_LOGS/${TASK_SAFE:-${k//\//$TQ_SAFE}}$TQ_SAFE${JOBTAG}_$TQ_LOG_PART${PART}.log"
@@ -57,14 +57,23 @@ print(json.loads(a[1]).get("key") or "" if a[0] == "--spec" else next((x[4:] for
       printf "$TQ_LOG_HEAD_FMT\n" "${JOBTAG}_${PART}" "$(hostname -s)" "$k" "$PART" "${TASK_ENV:-unknown}" "$COMMIT" "$(ts)"
       printf "$(ts) $TQ_LOG_NOT_STARTED_FMT\n" "$1"; } 2> /dev/null >> "$log"
 }
-if ! SH=$(spec_py shell 2> /dev/null); then
-    early "bad task spec: $(spec_py shell 2>&1 > /dev/null | tail -n 1)"; exit "$TQ_EXIT_RUN_BAD"
-fi
+# Keep diagnostics out of eval, even if Python prints warnings on success.
+shell_errors() { local last; last=$(tail -n 1); [[ $last != spec.py:* ]] || early "bad task spec: $last"; }
+SH=$(spec_py shell 2> >(shell_errors)) || exit "$TQ_EXIT_RUN_BAD"
 eval "$SH"
-done_() { spec_py done; }
-done_; rc=$?
+marker() {  # Only a clean "not done" may allow a launch. A Python crash can also exit 1.
+    local msg rc
+    msg=$(spec_py "$1" 2>&1); rc=$?
+    if [[ -n $msg ]]; then
+        echo "$msg" >&2
+        (( rc == TQ_EXIT_DONE_NO )) && return "$TQ_EXIT_DONE_UNREADABLE"
+    fi
+    return "$rc"
+}
+marker done; rc=$?
 (( rc == TQ_EXIT_DONE_YES )) && { echo "$(ts) already done: $TASK_KEY"; exit "$TQ_EXIT_RUN_DONE"; }
-(( rc == TQ_EXIT_DONE_UNREADABLE )) && { early "disk unreadable, cannot tell whether training finished"; exit "$TQ_EXIT_RUN_UNREADABLE"; }
+(( rc == TQ_EXIT_DONE_BAD )) && { early "bad task spec during completion check"; exit "$TQ_EXIT_RUN_BAD"; }
+(( rc == TQ_EXIT_DONE_NO )) || { early "disk unreadable, cannot tell whether training finished"; exit "$TQ_EXIT_RUN_UNREADABLE"; }
 pinned_activation() { python3 "$CORE/sites/mtab.py" pinned-activate "$TASK_ENV" "$TASK_ENV_PINS"; }
 ACT=
 if [[ -n ${TASK_ENV_PINS:-} ]]; then
@@ -72,25 +81,31 @@ if [[ -n ${TASK_ENV_PINS:-} ]]; then
 elif [[ -n $TASK_ENV ]]; then
     ACT=$(python3 "$CORE/sites/mtab.py" activate "$TASK_ENV") || { early "this machine has no env $TASK_ENV (machine table machines.py)"; exit "$TQ_EXIT_RUN_BAD"; }
 fi
-mkdir -p "$DATA/$TQ_TASK_LOGS" "$TASK_OUT"
+mkdir -p "$DATA/$TQ_TASK_LOGS" || exit "$TQ_EXIT_RUN_UNREADABLE"
 RUN_DIR=$REPO
 [[ ${TASK_WS:-0} == 1 ]] && RUN_DIR=$TASK_OUT
 LOG=$DATA/$TQ_TASK_LOGS/${TASK_SAFE}$TQ_SAFE${JOBTAG}_$TQ_LOG_PART${PART}.log
 STOP_WAIT=${RUN_TASK_STOP_WAIT:-8} # tests only
 
 kill_tree() { local c s=${2:-TERM}; for c in $(pgrep -P "$1"); do kill_tree "$c" "$s"; done; kill -"$s" "$1" 2> /dev/null; }
-left() { ps -o stat= -s "$1" 2> /dev/null | grep -q '^[^Z]'; }  # a live process left in training session $1 (zombies do not count)
+session_gone() {  # Only a complete scan of this session can confirm all writers have exited.
+    python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import common
+sys.exit({False: 0, True: 3, None: 2}[common.session_state(int(sys.argv[2]))])' "$HERE" "$1"
+}
 stop_session() {  # $1 training pid (leader of its own session and group): SIGTERM the group and the session (with $2=tree also the
     # process tree, only while the leader is not reaped yet: its pid cannot be reused), SIGKILL after STOP_WAIT seconds (checkpoints
     # are written atomically); return once nothing is left
     local sid=$1 tree=${2:-} _
     [[ $sid =~ ^[0-9]+$ ]] && (( sid > 1 )) || return 0  # kill -- -1 would signal every process of the account
     kill -TERM -- -"$sid" 2> /dev/null; pkill -TERM -s "$sid" 2> /dev/null; [[ -n $tree ]] && kill_tree "$sid"
-    for _ in $(seq "$STOP_WAIT"); do left "$sid" || return 0; sleep 1; done
+    for _ in $(seq "$STOP_WAIT"); do session_gone "$sid" && return 0; sleep 1; done
     echo "$(ts) training did not stop within $STOP_WAIT seconds, forcing" | tee -a "$LOG"
     kill -KILL -- -"$sid" 2> /dev/null; pkill -KILL -s "$sid" 2> /dev/null; [[ -n $tree ]] && kill_tree "$sid" KILL
-    for _ in 1 2 3; do left "$sid" || return 0; sleep 1; done
-    echo "$(ts) training process still there after the force kill (likely stuck in I/O)" | tee -a "$LOG"
+    for _ in 1 2 3; do session_gone "$sid" && return 0; sleep 1; done
+    echo "$(ts) cannot confirm training session ended after the force kill" | tee -a "$LOG"
+    return 1
 }
 BOSS=$PPID  # the worker that started this script (same pid across a code switch: the switch and worker_start.sh exec in place)
 BOSS_POLL=${RUN_TASK_BOSS_POLL:-5} # tests only
@@ -126,12 +141,12 @@ command_ended() {
     printf '%s\n' "$note"
 }
 on_term() {  # stop the training (whole session, forced after STOP_WAIT seconds), exit once it is gone
+    trap '' TERM INT
     [[ -n $WPID ]] && kill "$WPID" 2> /dev/null
     if [[ $train_pid =~ ^[0-9]+$ ]] && (( train_pid > 1 )); then
         echo "$(ts) got stop signal, stopping training"
-        stop_session "$train_pid" ${train_up:+tree}
+        if stop_session "$train_pid" ${train_up:+tree} && [[ $TASK_WS == 1 ]]; then spec_py failed; fi
     fi
-    [[ $TASK_WS != 1 ]] || spec_py failed
     command_ended "$TQ_EXIT_RUN_TERM" "stopped by the worker"
     exit "$TQ_EXIT_RUN_TERM"
 }
@@ -140,12 +155,6 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 printf "$TQ_LOG_HEAD_FMT\n" "${JOBTAG}_${PART}" "$(hostname -s)" "$TASK_KEY" "$PART" "$TASK_ENV" "$COMMIT" "$(ts)" >> "$LOG"
 echo "$(ts) start: $TASK_KEY (env $TASK_ENV, log $LOG)"
-for target in "${TASK_RO[@]}"; do
-    if [[ ! -e $TASK_OUT/$target ]]; then
-        not_started "missing read-only mount: $target"
-        exit "$TQ_EXIT_RUN_MISSING"
-    fi
-done
 trap '[[ -n $WPID ]] && kill "$WPID" 2> /dev/null' EXIT
 if [[ -n $LAUNCH_CLAIM ]] && ! python3 "$HERE/taskq.py" launch-check -- "$TASK_KEY" <<< "$LAUNCH_CLAIM" >> "$LOG" 2>&1; then
     not_started "the queue did not confirm this task can still start"
@@ -156,13 +165,13 @@ if [[ -n ${TASK_ENV_PINS:-} ]] && ! ACT=$(pinned_activation); then
     not_started "the verified environment changed before launch; waiting for the pinned version"
     exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
-if [[ $TASK_WS == 1 ]] && ! spec_py begin; then
-    not_started "cannot reserve the completion marker"
-    exit "$TQ_EXIT_RUN_UNREADABLE"
-fi
-# own process group so a stop takes the whole group; the task's command gets its vars (task_env, only in this subshell), the core's library (TASKQ_LIB), commands (bin/ first on PATH), its progress file (TASKQ_PROGRESS) and its key (TASKQ_TASK)
-( task_env; eval "$ACT" && cd "$RUN_DIR" || exit 1
-  export TASKQ_LIB=$HERE TASKQ_PROGRESS="$TASK_OUT/$TQ_PROGRESS_FILE" TASKQ_TASK="$TASK_KEY" PATH="$CORE/bin:$PATH"
+msg=$(spec_py begin); rc=$?
+(( rc == TQ_EXIT_RUN_MISSING )) && { not_started "$msg"; exit "$rc"; }
+(( rc == 0 )) || { not_started "cannot verify inputs or reserve the completion marker"; exit "$TQ_EXIT_RUN_UNREADABLE"; }
+# Activate and publish the session before applying task variables. Keep launcher
+# parameters in positional arguments so a task's TASK_CMD or ACT cannot replace them.
+( eval "$ACT" && cd "$RUN_DIR" || exit 1
+  export -f task_env
   # Publish the actual session id before running user code. A dead wrapper can no
   # longer hide its already orphaned training between worker polls.
   exec setsid -w bash -c '
@@ -171,8 +180,11 @@ fi
         exec {TASKQ_SESSION_FD}>&-
         unset TASKQ_SESSION_FD
     fi
-    exec bash -c "$1"
-  ' bash "$TASK_CMD"
+    task_env || exit 1
+    unset -f task_env
+    export TASKQ_LIB=$2 TASKQ_PROGRESS=$3 TASKQ_TASK=$4 PATH="$5:$PATH"
+    exec "$6" -c "$1"
+  ' bash "$TASK_CMD" "$HERE" "$TASK_OUT/$TQ_PROGRESS_FILE" "$TASK_KEY" "$CORE/bin" "$BASH"
 ) >> "$LOG" 2>&1 < /dev/null &
 train_pid=$! train_up=1
 if [[ -n ${TASKQ_SESSION_FD:-} ]]; then
@@ -182,20 +194,21 @@ fi
 watch_boss "$train_pid" > /dev/null 2>&1 < /dev/null & WPID=$!
 wait "$train_pid"; rc=$?; train_up=
 kill "$WPID" 2> /dev/null; WPID=
-if left "$train_pid"; then  # background children would keep the GPU and keep writing into out
+session_gone "$train_pid"; state=$?
+if (( state == 3 )); then  # background children would keep the GPU and keep writing into out
     echo "$(ts) the command exited but left processes in its session, stopping them" | tee -a "$LOG"
-    stop_session "$train_pid"
+    stop_session "$train_pid"; state=$?
 fi
 train_pid=
-if [[ $TASK_WS == 1 ]]; then
-    if (( rc == 0 )); then spec_py complete; else spec_py failed; fi
-    drc=$?
-else
-    done_; drc=$?
+if (( state != 0 )); then
+    command_ended "$rc" "cannot confirm training session ended"
+    exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
+if (( rc == 0 )); then marker complete; else marker failed; fi
+drc=$?
 if (( drc == TQ_EXIT_DONE_YES )); then
     append_record "$TQ_DONE_LINE $(ts)"; echo "$(ts) done: $TASK_KEY"; exit "$TQ_EXIT_RUN_DONE"
-elif (( drc == TQ_EXIT_DONE_UNREADABLE )); then
+elif (( drc != TQ_EXIT_DONE_NO )); then
     command_ended "$rc" "$TQ_LOG_UNREADABLE, cannot tell whether training finished"; exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
 command_ended "$rc" "not done"

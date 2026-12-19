@@ -277,6 +277,20 @@ def test_workspace_place_rejects_retired_files():
     rc, result, err = fixture.site_op("place", root, request, cwd=REPO)
     assert rc == 0 and result["private_bytes"] >= 0 and result["missing"] == [], err
     ok("a workspace staging operation refuses unlisted old files and links without deleting them, and succeeds once clean")
+    request["marker"] = ".taskq/done/1"
+    pending = os.path.join(data, out, request["marker"] + ".tmp")
+    open(pending, "w").close()
+    for op in ("have", "place"):
+        rc, result, err = fixture.site_op(op, root, request, cwd=REPO)
+        assert rc == 0 and not result["missing"] and os.path.isfile(pending), err
+        assert fixture.site_op(op, root, dict(request, marker=".taskq/done/2"), cwd=REPO)[0] != 0
+    with open(pending, "w") as f:
+        f.write("unrelated")
+    assert fixture.site_op("place", root, request, cwd=REPO)[0] != 0
+    os.unlink(pending)
+    os.symlink("missing", pending)
+    assert fixture.site_op("have", root, request, cwd=REPO)[0] != 0
+    ok("only the exact step's empty completion reservation can survive a restage")
 
 if __name__ == "__main__":
     main()

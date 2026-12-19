@@ -308,10 +308,10 @@ def dir_age(d):
 
 def part_logs(root):
     """Names in the part log dir, sorted: facts lists it once and looks each task up by prefix (listing it for every task costs
-    tasks x logs). Absent or unreadable -> []."""
+    tasks x logs). Only absence proves that no part log exists."""
     try:
         return sorted(os.listdir(os.path.join(root, P.TASK_LOGS)))
-    except OSError:
+    except FileNotFoundError:
         return []
 
 
@@ -333,7 +333,7 @@ def part_mtimes(paths):
     for path in paths:
         try:
             yield os.path.getmtime(path)
-        except OSError:
+        except FileNotFoundError:
             pass
 
 
@@ -868,13 +868,10 @@ def shell_lines(s, data, repo=REPO):
     e = expand({k: s[k] for k in SHELL_FIELDS if k in s}, data, repo)
     e["cmd"] = s["cmd"] if _pipeline_step(s) else expand(s["cmd"], data, repo)
     V = P.SHELL_VARS
-    readonly = [m["target"] for m in (s.get("params", {}).get("mounted") or {}).get("mounts", []) if m["mode"] == "ro"]
-    lines = [f"{V['ro']}=(" + " ".join(map(shlex.quote, readonly)) + ")",
-             f"{V['key']}={shlex.quote(e['key'])}", f"{V['env']}={shlex.quote((envs_of(e) or [''])[0])}", f"{V['cmd']}={shlex.quote(e['cmd'])}",
+    lines = [f"{V['key']}={shlex.quote(e['key'])}", f"{V['env']}={shlex.quote((envs_of(e) or [''])[0])}", f"{V['cmd']}={shlex.quote(e['cmd'])}",
              f"{V['out']}={shlex.quote(os.path.join(data, e['out']))}", f"{V['safe']}={shlex.quote(safe(e['key']))}",
              f"{V['env_pins']}={shlex.quote(json.dumps(s.get('env_pins') or {})) if s.get('env_pins') else ''}",
-             f"{V['ws']}={int(bool(s.get('ws')))}",
-             f"{V['quiet']}={shlex.quote(str(s.get('quiet_min') or ''))}"]
+             f"{V['ws']}={int(bool(s.get('ws')))}"]
     return "\n".join(lines)
 
 
@@ -940,28 +937,52 @@ def _main(cmd, args):
         raise SpecError("cannot tell this machine's data dir (TASKQ_DATA or machines.py data)")
     if cmd == "shell":
         print(shell_lines(s, data) + "\n" + env_function(s, data))
-    elif cmd in MARKER_COMMANDS:
-        if cmd != "done" and _pipeline_step(s):
-            import ws_files
-            root, marker = out_dir(s, data), s["done"][0]
-            path = os.path.join(root, marker)
-            present = ws_files.complete(root, marker, include_pending=True)
-            if cmd == "begin":
-                # Ignore command-created markers while running, including after an abrupt kill.
-                _C.atomic_write(path + P.TMP, "")
-                return 0
-            if cmd == "failed":
-                if present:
-                    os.unlink(path)
-            else:
-                _C.atomic_write(path, "")
-            if os.path.lexists(path + P.TMP):
-                os.unlink(path + P.TMP)
-            _C.fsync_paths(ws_files.dirs_up(root, [marker]), missing_ok=True)
-        elif cmd == "begin":
-            return 0
+        return 0
+    return marker_command(cmd, s, data)
+
+
+def marker_command(cmd, s, data):
+    """Run one marker operation in this short-lived CLI process."""
+    root = os.path.join(data, expand(s["out"], data))
+    pipeline = _pipeline_step(s)
+    if pipeline:
+        # This CLI process only operates on an already staged copy. Anchor writes in
+        # that directory so atomic_write cannot recreate it after a concurrent move.
+        fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchdir(fd)
+        finally:
+            os.close(fd)
+        root = "."
+    elif cmd != "begin":
         return P.EXIT["done_yes"] if is_done(s, data) else P.EXIT["done_no"]
-    return 0
+    else:
+        os.makedirs(root, exist_ok=True)
+    if cmd == "begin":
+        for mount in (s.get("params", {}).get("mounted") or {}).get("mounts", []):
+            if mount["mode"] == "ro" and not _C.exists(os.path.join(root, mount["target"])):
+                print(f"missing read-only mount: {mount['target']}")
+                return P.EXIT["run_missing"]
+        if not pipeline:
+            return 0
+    import ws_files
+    marker = s["done"][0]
+    present = ws_files.complete(root, marker, include_pending=cmd != "done")
+    if cmd == "begin":
+        # Ignore command-created markers while running, including after an abrupt kill.
+        _C.atomic_write(marker + P.TMP, "")
+        return 0
+    if cmd != "done":
+        if not stat.S_ISREG(os.lstat(marker + P.TMP).st_mode):
+            raise OSError("missing or invalid completion reservation")
+        if cmd == "complete":
+            _C.atomic_write(marker, "")
+        elif present:
+            os.unlink(marker)
+        os.unlink(marker + P.TMP)
+        _C.fsync_paths(ws_files.dirs_up(root, [marker]), missing_ok=True)
+        present = ws_files.complete(root, marker)
+    return P.EXIT["done_yes"] if present else P.EXIT["done_no"]
 
 
 def local_data():

@@ -133,7 +133,7 @@ def stage(name, key, nice=None, add=True, say=print, token=None, env_pins=None):
     private = ST.safe_rel(real["out"])
     shared = [ST.safe_rel(r) for r in ex["shared"]]
     roots = [private, *shared]
-    request = dict(out=private, shared=shared, dirs=ex["dirs"], links=ex["links"],
+    request = dict(out=private, marker=real["done"][0], shared=shared, dirs=ex["dirs"], links=ex["links"],
                    files=[[r, n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]])
     src = {r: (p, ct) for r, _, _, p, _, ct in ex["files"]}
     checked = kept = False

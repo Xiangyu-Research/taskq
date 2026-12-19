@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Deterministic worker signal, process identity and stop deadline tests."""
+import signal
+from pathlib import Path
+from unittest.mock import patch
+
+from testdata import fixture
+
+fixture.use()
+import consume as C  # noqa: E402
+
+w = C.Worker.__new__(C.Worker)
+w.qdir = fixture.tmpdir()
+w.term_rc, w.term_why = 143, "end of allocation"
+w.runs = {}
+a, b, c = [C.Run(i, str(i), token=str(i)) for i in (101, 102, 103)]
+with patch.object(w, "shutdown") as stop:
+    with w.defer_shutdown():
+        w.on_signal()
+        w.on_signal()
+        fixture.ok("shutdown waits for the unregistered task", w.termination_pending and not stop.called)
+        w.runs[a.pid] = a
+    fixture.ok("shutdown runs once on leaving the launch section", stop.call_count == 1 and stop.call_args.args[1] == 143)
+
+w.termination_pending = False
+w.STOP_WAIT = 4
+w.runs = {r.pid: r for r in (a, b, c)}
+stops = Path(w.qdir, C.proto.QUEUE["stopped"])
+stops.mkdir()
+for r in (a, b):
+    (stops / r.key).touch()
+clock = [0]
+sent = []
+
+
+def send(r, sig):
+    sent.append((clock[0], r.key, sig))
+    if sig == signal.SIGKILL:
+        r.ended = True
+
+
+def sleep(secs):
+    clock[0] += secs
+
+
+with (patch.object(w, "stop_tree", send), patch.object(w, "alive", lambda r: not r.ended),
+      patch.object(w, "record_exit") as release, patch.object(C.time, "sleep", sleep),
+      patch.object(C.time, "monotonic", lambda: clock[0])):
+    w.check_stops()
+    fixture.ok("two unresponsive tasks consume only one stop deadline",
+               sent == [(t, r.key, sig) for t, sig in ((0, signal.SIGTERM), (4, signal.SIGKILL)) for r in (a, b)])
+    fixture.ok("only confirmed exits settle with their original tokens and the neighbor keeps running",
+               w.runs == {c.pid: c} and [x.kwargs["token"] for x in release.call_args_list] == [a.token, b.token])
+
+# A PID is not proof of identity after waitpid reports ECHILD. A session
+# leader can also be reused, but only after its old session is gone.
+with (patch.object(C.os, "waitpid", side_effect=ChildProcessError),
+      patch.object(C.os, "killpg") as group, patch.object(C, "kill") as kill,
+      patch.object(C.subprocess, "run") as pkill, patch.object(C.C, "proc_stat") as stat):
+    stat.return_value = ["S", "71", "103", "103"] + ["0"] * 15 + ["45"]
+    w.stop_tree(c)
+    fixture.ok("a reused wrapper PID is never signalled", c.ended and not kill.called)
+    c.sid = 103
+    w.sid_of(c)
+    stat.return_value[-1] = "81"
+    w.stop_tree(c)
+    fixture.ok("a reused session is never signalled", c.sid is None and not group.called and not pkill.called)
+    c.sid, stat.return_value = 104, None
+    with patch.object(C.os, "getsid", return_value=1):
+        w.stop_tree(c)
+    fixture.ok("an orphaned session is still stopped across process groups",
+               group.call_args.args == (104, signal.SIGTERM) and pkill.call_args.args[0][-2:] == ["-s", "104"])
+fixture.finish()

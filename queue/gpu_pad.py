@@ -122,6 +122,7 @@ class Pad:
     def __init__(self, backend, cfg, logger=log):
         self.b = backend
         self.c = cfg
+        self.base = None if cfg.dry_run else cfg.base
         self.log = logger
         self.chunks = {d: [] for d in backend.device_ids()}
         self.devices = list(self.chunks)
@@ -144,26 +145,23 @@ class Pad:
     def _start_mtime(self):
         """mtime of <base>.start when it is a regular file of this account (a link or another account's file counts as absent)."""
         try:
-            st = os.lstat(self.c.base + START_F) if self.c.base else None
+            st = os.lstat(self.base + START_F) if self.base else None
         except OSError:
             return 0.0
         return st.st_mtime if st and stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() else 0.0
 
-    def _put(self, name, text):
-        """Write <base><name> through a temp name of this process, never following a link (O_NOFOLLOW)."""
-        if not self.c.base:
-            return False
+    def _write_mib(self):
+        # A stale report tells workers this pad is gone. Propagate errors to
+        # run() so it releases the memory before the supervisor retries.
+        if self.base:
+            C.atomic_write(self.base + MIB_F, f"{sum(self.b.pad_mib(d) for d in self.devices)}\n", mode=0o600)
+
+    def _write_ready(self, request):
         try:
-            C.atomic_write(self.c.base + name, text, mode=0o600)
+            C.atomic_write(self.base + READY_F, f"{request}\n", mode=0o600)
             return True
         except OSError:
             return False
-
-    def _write_mib(self):
-        self._put(MIB_F, f"{sum(self.b.pad_mib(d) for d in self.devices)}\n")
-
-    def _write_ready(self, request=None):
-        return self._put(READY_F, f"{self.seen_start if request is None else request}\n")
 
     def stop_now(self, *_):
         self.stopped = True
@@ -220,8 +218,8 @@ class Pad:
             else:
                 waiting = True
         if used > self.c.high_mib:
-            used = self._release(dev, self.c.high_mib - self.c.release_hysteresis_mib,
-                                 reason=f"used={used}MiB > high={self.c.high_mib}MiB", used=used)
+            excess = used - self.c.high_mib + self.c.release_hysteresis_mib
+            used -= self._release(dev, f"used={used}MiB > high={self.c.high_mib}MiB", excess)
             return state, used
         if used < floor:
             used = self._allocate(dev, floor, used, total)
@@ -247,7 +245,7 @@ class Pad:
                 self.log(f"dev {dev}: adding {mib}MiB would leave less than min_free={self.c.min_free_mib}MiB; stopping")
                 return used
             try:
-                self.chunks[dev].append((self.b.alloc(dev, mib), mib))
+                self.chunks[dev].append(self.b.alloc(dev, mib))
             except Exception as e:
                 self.log(f"dev {dev}: failed to allocate {mib}MiB ({e}); retrying in 60 seconds")
                 self.next_try[dev] = time.monotonic() + 60
@@ -256,33 +254,20 @@ class Pad:
             self.log(f"dev {dev}: added {mib}MiB, pad={self.b.pad_mib(dev)}MiB")
         return used
 
-    def _release(self, dev, limit, reason="", used=None, keep_limit=False):
-        chunks = self.chunks[dev]
-        if not chunks:
-            if limit <= 0 and self.b.pad_mib(dev):
-                self.b.empty_cache(dev)
-            return used
-        if used is None and limit > 0:
-            try:
-                used = self.b.mem(dev)[0]
-            except Exception:
-                used = None
-        excess = None if used is None or limit <= 0 else used - limit
-        if excess is not None and excess <= 0:
-            return used
-        n, freed = 0, 0
-        if keep_limit and (excess is None or chunks[-1][1] > excess):
-            return used
-        while chunks and (excess is None or freed < excess):
-            if keep_limit and freed + chunks[-1][1] > excess:
-                break
-            _tensor, mib = chunks.pop()
-            del _tensor
-            freed += mib
-            n += 1
-        self.b.empty_cache(dev)
-        self.log(f"dev {dev}: {reason}; released {freed}MiB ({n} chunks), pad={self.b.pad_mib(dev)}MiB")
-        return None if used is None else used - freed
+    def _release(self, dev, reason, excess=None, *, keep_floor=False):
+        """Return the number of MiB released. Omit excess to drop all reservations on exit."""
+        chunks, size = self.chunks[dev], self.c.chunk_mib
+        n = len(chunks)
+        if excess is not None:
+            # Round down for the floor, up to get below the high watermark.
+            count = excess // size if keep_floor else (excess + size - 1) // size
+            n = min(n, max(0, count))
+        if n:
+            del chunks[-n:]
+        if n or (excess is None and self.b.pad_mib(dev)):
+            self.b.empty_cache(dev)
+            self.log(f"dev {dev}: {reason}; released {n * size}MiB ({n} chunks), pad={self.b.pad_mib(dev)}MiB")
+        return n * size
 
     def step(self):
         if self.parent_gone():
@@ -299,24 +284,21 @@ class Pad:
                 try:
                     used = self.b.mem(dev)[0]
                     floor = self.c.floor_mib
-                    self._release(dev, floor, reason="new training starting; dropping to floor", used=used, keep_limit=True)
+                    self._release(dev, "new training starting; dropping to floor", used - floor, keep_floor=True)
                     # A backend may have kept freed chunks in its allocator.
                     # Confirm the actual usage, including leftovers from a
                     # previous failed release, before acknowledging the start.
-                    if self.b.pad_mib(dev) > sum(mib for _, mib in self.chunks[dev]):
+                    if self.b.pad_mib(dev) > len(self.chunks[dev]) * self.c.chunk_mib:
                         self.b.empty_cache(dev)
                     after = self.b.mem(dev)[0]
                     pad = self.b.pad_mib(dev)
-                    if pad and (not self.chunks[dev] or after - floor >= self.chunks[dev][-1][1]):
+                    if pad and (not self.chunks[dev] or after - floor >= self.c.chunk_mib):
                         ready = False
                     baseline[dev] = max(0, after - pad)
                 except Exception as e:
                     self.log(f"dev {dev}: cannot confirm room for training ({e}); retrying")
                     ready = False
-            if not ready:
-                self._write_mib()
-                return True  # do not consume the request or refill while waiting
-            if not self._write_ready(st):
+            if not ready or not self._write_ready(st):
                 self._write_mib()
                 return True  # The worker has no receipt yet; retry this request without refilling.
             now = time.monotonic()
@@ -347,7 +329,7 @@ class Pad:
         finally:
             for dev in self.devices:
                 try:
-                    self._release(dev, 0, reason="exit")
+                    self._release(dev, "exit")
                 except Exception as e:
                     self.log(f"dev {dev}: pad exit cleanup could not confirm release ({e})")
             try:
@@ -375,6 +357,8 @@ def parse_args(argv=None):
     p.add_argument("--iterations", type=int, default=0)
     p.add_argument("--device", type=int, default=None)
     a = p.parse_args(argv)
+    if not a.base:
+        p.error("empty GPU pad handshake path")
     a.floor_mib, a.target_mib, a.high_mib = (env_int(k) for k in ("TASKQ_GPU_PAD_FLOOR_MIB", "TASKQ_GPU_PAD_TARGET_MIB", "TASKQ_GPU_PAD_HIGH_MIB"))
     if None in (a.floor_mib, a.target_mib, a.high_mib):
         p.error("set TASKQ_GPU_PAD_FLOOR_MIB, TARGET_MIB and HIGH_MIB (the machine table's gpu_pad)")
@@ -411,7 +395,11 @@ def main(argv=None):
     pad = Pad(backend, Config(**vars(a)))
     signal.signal(signal.SIGTERM, pad.stop_now)
     signal.signal(signal.SIGINT, pad.stop_now)
-    pad.run()
+    try:
+        pad.run()
+    except OSError as e:
+        log(f"GPU pad stopped after I/O error ({e})")
+        return 1
     return 0
 
 

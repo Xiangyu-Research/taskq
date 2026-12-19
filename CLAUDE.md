@@ -71,7 +71,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/check.py` | `test_check.py`, `test_example.py` |
 | `example/` | `test_example.py` |
 | `queue/taskq.py`, `queue/qstore.py` | `test_taskq.py`, `test_hubq.py`, `test_take.py`, `test_races.py`, `test_worker.sh`, `test_hubapi.py`, `test_ws.py` |
-| `queue/consume.py`, `queue/consumers/`, `queue/worker_start.sh` | `test_consume.sh`, `test_consume_oom.py`, `test_worker.sh`, `test_worker_code.sh`, `test_worker_stall.sh`, `test_worker_stop.sh` |
+| `queue/consume.py`, `queue/consumers/`, `queue/worker_start.sh` | `test_consume.sh`, `test_consume_oom.py`, `test_worker.sh`, `test_worker_code.sh`, `test_worker_gpu.py`, `test_worker_launch.py`, `test_worker_loop.py`, `test_worker_process.py`, `test_worker_resources.py`, `test_worker_stall.sh`, `test_worker_stop.sh` |
 | `queue/run_task.sh` | `test_run_task.sh`, `test_terminal_logs.sh`, `test_pipeline.py` |
 | `queue/gpu_pad.py`, `queue/gpu_pad_start.sh` | `test_gpu_pad.py`, `test_pad_room.py`, `test_gpu_pad_launcher.sh`; with a GPU also `test_gpu_pad_integration.sh` (`--gpu`) |
 | `queue/spec.py` | `test_spec.py` |
@@ -124,8 +124,8 @@ finds it), plus those in the table (run the full suite once at the end of a chan
   project-specific things go through config and plugins (labels and progress readers), and plugins import only `taskq_api`. When an expression is missing,
   add a general mechanism to the core (place, condition, plugin kind) with tests, not a special path per step or machine.
 - **Where new things go**: a new command goes into `bin/taskq`'s `TREE` and `SECTIONS` and gets a row in README.md's command table
-  (`test_readme.py` checks); a new executor difference is a consumer plugin in `queue/consumers/` (imported in
-  `consume.plugin_list`), not a per-machine path in `consume.py`; a new scheduling method is an executor type in `sites/`, listed in
+  (`test_readme.py` checks); put worker policies in `queue/consumers/` and call them explicitly from `consume.py`.
+  A new scheduling method is an executor type in `sites/`, listed in
   `executors.TYPES` and implementing the interface in `sites/executors.py`'s docstring: the core never branches on the `scheduler` value.
 - **Do not classify by model**: how many tasks share a GPU, when to refill the GPU pad, whether training can start all follow live state
   (GPU utilisation, memory, failure records); do not add "training code -> kind / threshold" tables.

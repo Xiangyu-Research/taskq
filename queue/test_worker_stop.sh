@@ -93,24 +93,20 @@ check "stop: training and child get the stop together, no done file, released, n
 kill -TERM $wpid; wait $wpid 2> /dev/null
 fi
 
-# 3e. worker killed with SIGKILL: no temp files left in TMPDIR; taskq.py next stderr is read into memory, not a file;
-#     files from earlier workers untouched for 7 days are deleted; no background processes outlive the worker
+# 3e. worker killed with SIGKILL: no temp files, stderr files or background processes left
 if want 3e; then
 reset
 : > "$TASKQ_DIR/tasks.jsonl"
 L=$TASKQ_DATA/logs/workers
-mkdir -p "$L"
-touch -d "10 days ago" "$L/worker_1_next.err"
-touch "$L/worker_2_next.err"
 gone=1
 SLURM_JOB_ID=900214 TASKQ_IDLE_MAX=600 bash "$HERE/worker_start.sh" > "$T/w3e.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "no claimable tasks" $T/w3e.out'
+check "SIGKILL: worker reached the idle loop" 'kill -0 "$wpid" && grep -q "no claimable tasks" "$T/w3e.out"'
 kids=$(pgrep -P $wpid | tr '\n' ' ')
 kill -KILL $wpid; wait $wpid 2> /dev/null
 [[ -n $kids ]] && { waitfor 15 '! kill -0 $kids 2> /dev/null' || gone=0; kill -KILL $kids 2> /dev/null; }
 check "SIGKILL: no temp files left in TMPDIR, no stderr files either" '[[ -z $(ls -A "$TMPDIR") && ! -e $L/worker_900214_next.err ]]'
-check "from other workers: untouched for 7 days deleted, newer kept" '[[ ! -e $L/worker_1_next.err && -e $L/worker_2_next.err ]]'
 check "SIGKILL: the worker's background processes exit too" '[[ $gone == 1 ]]'
 fi
 

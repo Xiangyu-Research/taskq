@@ -193,17 +193,34 @@ with raises(ws.WsError, "cycle"):
     pipeline.freeze_batch({"A": dict(after={"B": 0}), "C": dict(after={"A": 0})}, lambda p: dict(needs={"C": "old"}))
 fixture.ok("equal length does not imply the same prerequisite, cycles through saved plans are rejected", True)
 
+def run_step(command):
+    sp = spec.sendable(dict(step, cmd=command))
+    return subprocess.run(["bash", str(Path(__file__).with_name("run_task.sh")), "--stdin"], env=dict(os.environ, TASK_JOBTAG="fixture"),
+                          input=json.dumps(["--spec", json.dumps(sp)]), text=True, capture_output=True)
+
+
+copy = data / step["out"]
+done = copy / step["done"][0]
+assert run_step("true").returncode == 5 and not copy.exists()
+with raises(ValueError, "missing workspace copy"):
+    mounted.inventory(str(data), step["out"], ["first", "second"])
+copy.parent.mkdir(parents=True, exist_ok=True)
+copy.symlink_to(external)
+assert run_step("touch unexpected").returncode == 5 and not (external / "unexpected").exists()
+copy.unlink()
+assert (external / "item").read_text() == "preserved"
+fixture.ok("a missing or linked staged copy cannot become an empty successful publication", True)
+
 # Already staged copies may be picked up by a new worker after the bundle switches.
+copy.mkdir()
+assert run_step("mv .taskq old-reservation").returncode == 5 and not done.exists()
+fixture.ok("the worker cannot publish to a copy that lost its pending marker", True)
 legacy = 'bash -c "$(printf %s dHJ1ZQ== | base64 -d)" && mkdir -p .taskq/done && : > .taskq/done/1.part && mv -f .taskq/done/1.part .taskq/done/1'
 for command, rc in [("false", 1), ("mkdir -p .taskq/done && touch .taskq/done/1; exit 8", 1), ("echo '{data} {repo}' > literal", 0), (legacy, 0)]:
-    sp = spec.sendable(dict(step, cmd=command))
-    copy = data / sp["out"]
-    done = copy / sp["done"][0]
-    run = subprocess.run(["bash", str(Path(__file__).with_name("run_task.sh")), "--stdin"], env=dict(os.environ, TASK_JOBTAG="fixture"),
-                         input=json.dumps(["--spec", json.dumps(sp)]), text=True, capture_output=True)
+    run = run_step(command)
     assert run.returncode == rc and done.is_file() == (rc == 0), (run.returncode, run.stdout, run.stderr)
     if not rc:
-        assert not done.is_symlink() and spec.is_done(sp, str(data))
+        assert not done.is_symlink() and spec.is_done(step, str(data))
         done.unlink()
 assert (copy / "literal").read_text() == "{data} {repo}\n"
 fixture.ok("the worker runs literal commands and previously staged copies, only marking successful exits", True)

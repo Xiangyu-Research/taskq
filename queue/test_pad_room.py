@@ -9,11 +9,14 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 from testdata import fixture  # noqa: E402
+fixture.use()
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
+from consumers import gpu_pad  # noqa: E402
 
 MIB, READY, START = proto.GPU_PAD_FILES
 TQ = os.path.join(os.path.dirname(HERE), "bin", "taskq")
@@ -130,6 +133,19 @@ clean()
 put(MIB, "0")
 p = room(TASKQ_GPU_PAD_BASE=B)
 ok("pad already at 0: ready at once", p.returncode == 0 and os.path.exists(B + START), p.stderr)
+clean()
+
+put(MIB, "30000")
+messages = []
+stopped = threading.Event()
+with patch.object(gpu_pad.time, "sleep", side_effect=lambda _: stopped.set()):
+    result = gpu_pad.make_room(B, messages.append, cancelled=stopped.is_set)
+ok("a worker stop interrupts the handshake without reporting a pad failure", stopped.is_set() and not result and not messages)
+stopped.clear()
+with patch.object(gpu_pad.time, "sleep", side_effect=lambda _: stopped.set()), \
+        patch.object(gpu_pad.fcntl, "flock", side_effect=BlockingIOError):
+    result = gpu_pad.make_room(B, messages.append, cancelled=stopped.is_set)
+ok("a worker stop interrupts the wait for a request lock", stopped.is_set() and not result and not messages)
 clean()
 
 put(MIB, "30000")

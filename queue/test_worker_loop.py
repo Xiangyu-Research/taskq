@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Lease and stop deadlines across slow claims, blocked queue edits and pad vetoes."""
+import os
+from subprocess import TimeoutExpired
+from unittest.mock import Mock, patch
+
+from testdata import fixture
+
+fixture.use()
+root = fixture.tmpdir()
+os.environ.update(TASKQ_ROOT=root, TASKQ_DIR=root + "/queue", TASKQ_DATA=root + "/data",
+                  TASKQ_MACHINE="site-res", WORKER_DEVICE="cpu", WORKER_ID="site-res-cpu",
+                  SLURM_JOB_ID="", TASKQ_HANDOFF="")
+import consume as C  # noqa: E402
+
+w = C.Worker()
+w.slots, w.POLL, w.STOP_POLL, w.BEAT = 3, 30, 4, 10
+w.get_end = Mock(return_value=0)
+r = C.Run(321, "job/live", token="lease")
+w.runs[r.pid] = r
+w.bundle_cur = lambda: None
+clock = 100
+events = []
+
+
+def elapse(seconds):
+    global clock
+    clock += seconds
+
+
+def veto(*_):
+    events.append("veto")
+    elapse(30)
+    return False
+
+
+def reap(_):
+    events.append("reap")
+    if events.count("reap") == 2:
+        w.runs.clear()
+        w.MAX_OWN_FAIL = 0
+
+
+def renew(*args, **kwargs):
+    assert args[:2] == ("beat", r.key) and kwargs["token"] == r.token
+    events.append("beat")
+    return 0
+
+
+with (patch.object(C.signal, "signal"), patch.object(C.time, "monotonic", lambda: clock),
+      patch.object(C.time, "sleep", elapse), patch.object(w, "tq", renew),
+      patch.object(w, "watch_runs"), patch.object(w, "reap", reap),
+      patch.object(w, "check_stops", side_effect=lambda: events.append("stop-check")),
+      patch.object(w, "end_of", side_effect=lambda: events.append("allocation") or 0),
+      patch.object(w, "claim", return_value=(0, "candidate", "")) as claim,
+      patch.object(w, "start", veto), patch.object(w, "idle_wait", return_value=None)):
+    r.lease_seen = clock
+    assert w.loop() == 0
+    assert claim.call_count == 1 and events[:4] == ["beat", "reap", "stop-check", "allocation"], events
+    assert events[4:7] == ["veto", "stop-check", "beat"] and clock == 130, events
+    fixture.passed("a handoff renews before slow probes and a veto yields to stop checks and renewal before any new claim")
+    w.runs[r.pid] = r
+    w.nap()
+    assert clock == 140, clock
+    fixture.passed("a long poll wakes on the monotonic renewal deadline")
+
+slow = Mock()
+slow.wait.side_effect = TimeoutExpired("release", 3)
+slow.poll.return_value = None
+beat = Mock()
+beat.wait.return_value = 0
+with (patch.object(C.time, "monotonic", return_value=137),
+      patch.object(C.subprocess, "Popen", side_effect=[slow, beat])):
+    assert w.tq("release", "job/other", token="previous") == C.X["timeout"]
+    slow.wait.assert_called_once_with(timeout=3)
+    slow.kill.assert_called_once()
+    assert w.tq("beat", r.key, token=r.token, timeout=2) == 0
+    assert w.claim("job")[0] == C.X["paused"]
+    fixture.passed("an uninterruptible release has a bounded wait and cannot block heartbeat")
+slow.poll.return_value = 0
+child = Mock()
+child.communicate.side_effect = [TimeoutExpired("next", 3), ("job/new\n--spec {}\nnew-lease\n", "")]
+with (patch.object(C.time, "monotonic", side_effect=[139.5, 139.5, 140]), patch.object(w, "record_exit") as release,
+      patch.object(C.subprocess, "Popen", return_value=child)):
+    assert w.claim("job")[0] != 0
+    assert child.communicate.call_args_list[0].kwargs == {"timeout": .5}
+    child.terminate.assert_called_once()
+    release.assert_called_once_with("release", "job/new", token="new-lease")
+    fixture.passed("next gets TERM for cleanup and a simultaneous complete reply releases only the returned generation")
+
+
+def interrupt(timeout):
+    if not w.termination_pending:
+        assert timeout <= 1
+        w.termination_pending = True
+        raise TimeoutExpired("next", timeout)
+    return "job/new\n--spec {}\n", ""
+
+
+child = Mock()
+child.communicate.side_effect = interrupt
+with (patch.object(C.time, "monotonic", return_value=131), patch.object(w, "record_exit") as release,
+      patch.object(C.subprocess, "Popen", return_value=child)):
+    assert w.claim("job")[0] != 0
+    child.terminate.assert_called_once()
+    release.assert_not_called()
+    fixture.passed("a stop interrupts slow next without an unqualified release for a partial reply")

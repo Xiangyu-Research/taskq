@@ -377,18 +377,19 @@ def failed(key):
 
 
 def read_tail(path, limit=proto.FAIL_TAIL_LINES):
-    """Redacted lines for failure records and Hub snapshots."""
+    """Redacted lines from the latest attempt. A Slurm job may append several attempts to one log."""
     out, left = [], proto.FAIL_TAIL_BYTES
     for ln in reversed(tail_lines(path)):
         ln = ln.rstrip().rsplit("\r", 1)[-1]
         if not ln:
             continue
+        header = re.fullmatch(proto.LOG_HEAD, ln)
         ln = proto.log_line(ln)[:proto.FAIL_TAIL_WIDTH]
         left -= len(ln) + 1
         if left < 0:
             break
         out.append(ln)
-        if len(out) == limit:
+        if header or len(out) == limit:
             break
     return out[::-1]
 
@@ -558,59 +559,6 @@ def recent_failures(window=proto.DRAIN_WINDOW):
     return sum(t is not None and t >= cut for t in (fail_time(fail_tail(name)) for name in ST().names("failtail")))
 
 
-def recent_stalls(keys):
-    """{key: dict(t, why)} for the keys a worker here stopped as stalled and released to run again (consume.py release_stalled):
-    the last release is an ordinary one within proto.STALL_WINDOW and the part logs changed within it hold a stall line
-    (proto.STALL_LINE), fewer than proto.STALL_FAILS. t: the time the newest such line gives; why: its proto.STALL_WHY text, else
-    the rest of the line. Only those keys' logs are read, each only its last proto.FAIL_TAIL_READ bytes: the worker writes the
-    line just before it stops the run, and a job does not run that task again."""
-    cut = time.time() - proto.STALL_WINDOW
-    want = {}
-    for k in keys:
-        r = released_info(k)
-        if r and r[2] == proto.RELEASE_WHY["back"] and r[0] > cut:
-            want[k] = safe(k)
-    try:
-        data = cfg.data_dir() if want else ""
-    except Exception:  # noqa: BLE001
-        data = ""
-    if not data:
-        return {}
-    logs = {sk: [] for sk in want.values()}
-    try:
-        with os.scandir(os.path.join(data, proto.TASK_LOGS)) as it:
-            for entry in it:
-                key, _, _ = entry.name.rpartition(proto.SAFE)
-                if key in logs:
-                    logs[key].append(entry)
-    except OSError:
-        return {}
-    line = re.compile(proto.LOG_STALLED)
-    why = re.compile(proto.STALL_WHY_RX)
-    out = {}
-    for k, sk in want.items():
-        n, last = 0, None
-        for e in logs[sk]:
-            try:
-                if e.stat().st_mtime <= cut:
-                    continue
-                hits = [ln for ln in tail_lines(e.path) if ln.startswith(proto.STALL_LINE)]
-            except OSError:
-                continue
-            n += len(hits)
-            for m in filter(None, map(line.match, hits)):
-                t = stamp_time(m.group(1))
-                if t is None:
-                    continue
-                t = int(t)
-                if last is None or t >= last["t"]:
-                    w = why.search(m.group(2))
-                    last = dict(t=t, why=w.group(0) if w else m.group(2).strip())
-        if last and n < proto.STALL_FAILS:
-            out[k] = last
-    return out
-
-
 _OBSERVE_CLAIM = object()
 
 
@@ -679,7 +627,10 @@ def claim_state(key, age, ci=_OBSERVE_CLAIM):
             # Check the live part log after an expired heartbeat, including just
             # before a destructive decision. An older attempt's log does not count.
             checked = time.time()
-            part = S.seg_age(root, key, ci.get("log") or ci["worker"])
+            try:
+                part = S.seg_age(root, key, ci.get("log") or ci["worker"])
+            except OSError:
+                return "claimed", "cannot verify the current part log; retrying next pass"
             if part is not None and part < FRESH_LOG and checked - part >= since:
                 return "claimed", f"current part log of job {ci['worker']} is active"
     return "stale", f"claim by job {ci.get('worker')} expired"
@@ -759,10 +710,24 @@ def run_args(t):
     return ["--spec", json.dumps(t["spec"], ensure_ascii=False, separators=(",", ":"))]
 
 
+def _allocation_fits(deadline, required, min_left=0):
+    """No limit on resident workers. Unknown Slurm limits allow only untimed or resumable work."""
+    if deadline is None:
+        return True
+    if deadline == 0:
+        return required == 0
+    remaining = deadline - time.time()
+    return remaining > min_left and remaining >= required
+
+
 def cmd_next(a):
     deadline = os.environ.get("TASKQ_ALLOC_END")
     if deadline is not None:
         deadline = int(deadline) if deadline.isdigit() else 0
+    try:
+        min_left = max(0, float(os.environ.get("TASKQ_MIN_LEFT", proto.MIN_LEFT)))
+    except ValueError:
+        min_left = proto.MIN_LEFT
     envs = set(e for e in a.envs.split(",") if e)
     me = here()
     if cfg.on_executor() and not cfg.mtab().is_exec(me):
@@ -788,7 +753,7 @@ def cmd_next(a):
         names = S.envs_of(s)
         if not {e for e in names if not proto.is_ws_env(e)} <= envs:
             return None
-        if deadline is not None and S.uninterrupted_seconds(s) > max(0, deadline - time.time()):
+        if not _allocation_fits(deadline, S.uninterrupted_seconds(s), min_left):
             return None
         if not S.fits(s.get("res"), a.cpus, a.mem_mb, a.gpu_mem)[0]:
             return None
@@ -875,7 +840,7 @@ def _edit_leases(keys, effect, *, tries=None, timeout=None):
 def cmd_launch_check(a):
     """Return success only when this worker's exact lease is still eligible to start."""
     from types import SimpleNamespace
-    # Bundled executors keep the consumer plugins inside the worker archive.
+    # Bundled executors keep drain control inside the worker archive.
     archive = os.path.join(HERE, "worker.pyz")
     if os.path.isfile(archive) and archive not in sys.path:
         sys.path.insert(1, archive)
@@ -887,6 +852,10 @@ def cmd_launch_check(a):
         control = data.get("control_worker_id")
         if control is not None and not isinstance(control, str):
             return _err("invalid worker identifier", REFUSED)
+        deadline, required = data.get("alloc_end"), data.get("required")
+        if deadline is not None and (type(deadline) is not int or deadline < 0 or type(required) not in (int, float)
+                                     or not 0 <= required < math.inf):
+            return _err("invalid allocation in start permit", REFUSED)
         identity = SimpleNamespace(worker=data["worker"], token=data["token"])
         if S.bad_key(a.key):
             return _err("invalid task name", REFUSED)
@@ -900,6 +869,8 @@ def cmd_launch_check(a):
                 return _err("the task or executor was stopped or drained during preparation", REFUSED)
             if not proto.known_local_claim(lease) or not proto.claim_alive(lease, None, time.time(), stale=STALE_BEAT, fresh=FRESH_LOG):
                 return _err("the worker lease could not be confirmed for launch", REFUSED)
+            if not _allocation_fits(deadline, required):
+                return _err("insufficient allocation time after preparing the task", REFUSED)
     except (OSError, ValueError, sqlite3.Error) as e:
         return _err(f"cannot check the queue before launching: {e}", REFUSED)
     return 0
@@ -960,7 +931,15 @@ def _finish_lease(key, worker, why):
     ST().claim_drop(key)
 
 
+def _uncertain_lease(key, lease):
+    if lease is None:
+        return not ST().no_claim(key)
+    return not (lease.get("worker") or lease.get("assigned"))
+
+
 def _release(a, key, lease):
+    if getattr(a, "token", None) and _uncertain_lease(key, lease):
+        return _err(f"{key}: cannot confirm the original claim; retry release", REFUSED)
     owned = owns(lease, a)
     if not owned and (getattr(a, "token", None) or (lease or {}).get("assigned")):
         if lease is None and (a.failed or a.skip):
@@ -992,13 +971,18 @@ def _record_tail(key, ci, a):
     except Exception:  # noqa: BLE001  no data dir here: the failure is still recorded
         data = ""
     lines = read_tail(os.path.join(data, proto.TASK_LOGS, log)) if data else []
+    why = " ".join(proto.log_line(a.failed).split())
+    if why == f"exit code {X['run_bad']}" and lines and (m := re.fullmatch(proto.LOG_NOT_STARTED, lines[-1])):
+        why += ": " + proto.LOG_NOT_STARTED_FMT % m[2]
     now = time.time()
     return dict(time=time.strftime("%F %T", time.localtime(now)), occurred=now, job=str(a.worker), log=log,
-                lines=lines, why=" ".join(a.failed.split()))
+                lines=lines, why=why)
 
 
 def cmd_missing(a):
     def missing(key, lease):
+        if _uncertain_lease(key, lease):
+            return _err(f"{key}: cannot confirm the original claim; retry missing", REFUSED)
         if not owns(lease, a):
             return _err(f"{key} is not claimed by {a.worker}", 1)
         why = (a.why or "").replace("\t", " ").replace("\n", " ")
@@ -1609,7 +1593,6 @@ def _status(tasks, full, snapshot):
         import events
         history = events.retry_times({k: ft["machine"] for k, ft in failures.items() if ft and ft.get("machine")},
                                      added={t["key"]: t.get("added") for t in tasks if t["key"] in failures})
-    stalls = recent_stalls([k for k, f in F.items() if not f["done"] and (full is None or k in full)])
     for t in tasks:
         f = F.get(t["key"])
         ci = claim_info(t["key"])
@@ -1636,7 +1619,7 @@ def _status(tasks, full, snapshot):
                    task_log_age=(f["tag_age"].get(str(ci.get("log") or ci.get("worker") or ci.get("assigned"))) if f and ci else None),
                    out_age=f["out_age"] if f and st == "claimed" else None, failures=int(ft is not None),
                    skipped_by=sorted(skipped(t["key"])), progress=has_progress(t, f),
-                   fail_tail=ft, retry_at=retry_at(t["key"], ft, history), stall=stalls.get(t["key"]))
+                   fail_tail=ft, retry_at=retry_at(t["key"], ft, history), stall=None)
     cut = time.time() - 86400
     day = Counter(w for ts, w, _ in skips() if ts >= cut)
     return dict(enabled=ST().enabled(), tasks=out, recent_failures=recent_failures(), paused=bool(format_problem()),

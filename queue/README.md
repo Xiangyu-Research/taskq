@@ -273,7 +273,6 @@ table). This file and `../README.md` refer to them by name.
 | `GIT_WAIT` | 10 min | seconds a command waits for the hub's clone to have the caller's commit (TASKQ_AT) |
 | `STOP_POLL` | 5 s | a worker looks for stop requests (taskq stop) of its running tasks this often |
 | `STOP_WAIT` | 20 s | then it gives the stopped training this long to exit before SIGKILL, and releases the task |
-| `STALL_WINDOW` | 7 d | legacy worker stall event lookback |
 | `UNREADABLE_WAIT` | 10 min | a task whose data disk could not be read is released and not claimed by that worker again for this long |
 | `AGENT_STALE` | 2 min | a machine whose agent has not called for this long is unreachable: xssh exits 255 at once |
 | `AGENT_CATCHUP` | 10 min | clock entries missed while the agent was down still run, once each, when due this recently (sync/agent.py keeps a copy) |
@@ -381,7 +380,7 @@ after `jobs.STOP_WAIT` seconds (a job that ended leaving processes behind has th
 
 ### Workers (consume.py) and consumers
 
-A bundle packs the worker and its consumer plugins into one executable Python zipapp, `worker.pyz`.
+A bundle packs the worker and its execution policies into one executable Python zipapp, `worker.pyz`.
 It requires Python 3 and the other runtime files in the bundle. Inspect with `python3 -m zipfile -l worker.pyz`.
 The small `consume.py` launcher preserves the self-test and handoff used by installed workers.
 
@@ -429,38 +428,34 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 `RUN_TASK_STOP_WAIT`, `RUN_TASK_BOSS_POLL` and `WORKER_TEST_GPU` replace timings and GPU records in tests only. The shell
 variables `spec.py shell` prints for `run_task.sh` (`TASK_CMD`, `TASK_OUT`, ...) are in `proto.SHELL_VARS`.
 `run_task.sh` runs the command once: the worker checks the GPU before claiming and handles a failure. Use `device` to choose a CPU or GPU worker.
-Each GPU worker provides one GPU per task.
 
-#### Consumers
+#### Workers and agents
 
-Differences between executor kinds live in consumer plugins, the core's `queue/consumers/` (in `consume.plugin_list` order). Every hook
-is optional:
+The agent runs commands from the hub on the executor. On a Slurm login node it submits and inspects jobs.
+Each allocated job starts one worker on a compute node. A resident machine starts workers directly.
+Each worker claims from its local queue and can run several tasks, up to its slot limit.
+Each task gets one runner and a separate training session. A GPU pad is an optional helper process in a Slurm job.
 
-| hook | when |
+The worker renews adopted leases before probing resources. It checks for exits and stops, retries outstanding
+settlements and only then fills free slots. A launch veto ends that round of claiming. Queue operations have
+deadlines so other slots can keep renewing. Failed configuration and unreadable controls block new claims
+while the worker continues to supervise active sessions.
+
+The runner checks the staged workspace and read-only inputs, then rechecks the lease, stops, drain,
+time remaining and pinned environment before starting the command. A missing private workspace or an
+uncertain disk check defers the task. Only a confirmed missing input requests restaging.
+A successful command can publish completion only after the training session is confirmed empty.
+The worker settles each result against its original claim token. It retries uncertain writes for a limited
+time without renewing finished tasks. It defers a code switch until pending launches and settlements clear.
+
+| Policy | Responsibility |
 |---|---|
-| `active(w)` | start: whether this plugin applies (absent = yes) |
-| `setup(w)` | start: set the worker's name, concurrency, time limit etc. |
-| `admit(w)` | before claiming another task: returning a reason means do not claim yet |
-| `before_start(w)` | before training starts |
-| `env(w, env)` | before training starts: change env vars for `run_task.sh` |
-| `tick(w)` | every round |
-| `idle(w, why, now, since, err_since)` | nothing running: return seconds to sleep, `None` = exit |
-| `on_exit(w)` | before exiting |
-
-A hook that raises never stops the worker: it is logged with the plugin and hook names and the worker falls back (a failing `active`
-keeps the plugin, so its `admit` still decides; a failing `admit` means do not claim now; a failing `before_start` starts anyway; a
-failing `env` leaves the env vars unchanged; a failing `idle` checks again after `TASKQ_POLL` seconds and exits once idle for
-`TASKQ_IDLE_MAX`). Any other unexpected error in the worker goes through the normal shutdown: it stops training, releases the claims
-of what has stopped, runs `on_exit` and exits 1.
-
-| plugin | what it does |
-|---|---|
-| `slurm` | in a Slurm job: job id as the worker name, concurrency from the jobs entry's `slots` (read when the job starts, default 1), job time limit, node-local staging dir, exit after an idle period or after tasks fail shortly after start |
+| `slurm` | in a Slurm job: job id as the worker name, concurrency from the jobs entry's `slots` (read when the job starts, default 1), CPU and memory limited by the allocation, job time limit, exit after an idle period or after tasks fail shortly after start |
 | `resident` | resident worker (a job named by its worker id): worker id as the name, cores and concurrency from the machine table's worker, exit after an idle period (exit 0, a pass starts it again when there is work for it) |
-| `gpu_pad` | with a GPU pad: grow it to floor before training, subtract its memory when computing free GPU memory |
+| `gpu_pad` | with a GPU pad: request room before training and credit the pad once on single-GPU allocations |
 | `drain` | `taskq drain` (the hub writes `ROOT["overrides"]` over there): while this worker or its whole machine is drained, claim nothing; `on`: stop and release current tasks and exit 0; `soft`: exit once nothing runs, except under an automatic drain, where the worker's idle rule decides (a Slurm job waits up to `TASKQ_IDLE_MAX` for it to clear); an entry past its end time no longer counts |
 | `gpu_idle` | claim only when, on every GPU in `CUDA_VISIBLE_DEVICES` (by index or UUID), no one else's processes are there; a GPU nvidia-smi cannot tell about (missing, failing, timing out, unreadable output) is not free |
-| `gpu_share` | a second task on one GPU: after the first has trained for a while, claim another when average utilisation is low and half the memory is still free |
+| `gpu_share` | count all sessions still holding a slot. Allow sharing only with fresh samples from each GPU since the last start, low utilisation and at least half of memory free |
 
 How many tasks share a GPU and when to top up follow only this live state, never a model classification.
 
@@ -578,7 +573,7 @@ pattern its log lines or reason match; none: `error`):
 | class | what the hub does |
 | --- | --- |
 | `killed`, `oom` (`proto.RETRY_CLASSES`) | keeps the claim and, after each wait in `RETRY_WAITS` (measured from the failure or the last retry), runs `taskq.py forget` there (clears the failure record, so a worker there claims it again and resumes from its progress); once they are used up, a problem that needs you |
-| `stall`, `missing`, `error` | keeps the claim and pushes a problem at once (`taskq show`, then `taskq retry` or `taskq move <key> --to <executor>`); `stall`: the part log has the worker's `proto.STALL_LINE` (it stalled again within `STALL_WINDOW`) |
+| `stall`, `missing`, `error` | keeps the claim and pushes a problem at once (`taskq show`, then `taskq retry` or `taskq move <key> --to <executor>`). The `stall` class identifies historical failure records |
 
 `proto.EV_RETRY` events count the retries since the last `taskq retry` (`EV_RETRY_CLEAR`); retries further apart than `RETRY_KEEP`
 count from zero again. When `DRAIN_FAILS` different tasks fail on one executor within `DRAIN_WINDOW` (counting `EV_FAILED` events
@@ -879,7 +874,9 @@ Who gets in:
 
 Inside a Slurm job, when the machine table has `gpu_pad=(floor, target, high)` (MiB), `queue/gpu_pad_start.sh` starts `queue/gpu_pad.py` in
 the job: hold floor while nothing trains; grow to target once training memory is stable; yield when total usage exceeds high. The worker
-grows it to floor before training (the `gpu_pad` consumer, or `taskq pad room`), and its memory is subtracted when computing free GPU memory.
+requests room before training and waits for the pad to acknowledge that request or report zero usage.
+If the pad cannot publish its memory usage, it releases the allocation and exits so the supervisor can retry.
+`--dry-run` leaves the live handshake files untouched.
 The pad and the worker talk through files in this account's private dir on the node (`proto.gpu_pad_base`: `/tmp/taskq_gpu_pad_<uid>/<job>.mib`,
 `.ready`, `.start`; the pad does not run when that dir is a link or another account's), read and written only as regular files of this
 account, never through a link.
@@ -1018,7 +1015,7 @@ Core source:
 |---|---|
 | `bin/taskq` | command line entry (`TREE`) |
 | `queue/` | queue, worker, task specs, scheduling (advance, relay, refill), site_ops, protocol `proto.py`, field tables `schema.py`, checks `check.py` |
-| `queue/consumers/` | consumer plugins |
+| `queue/consumers/` | worker environments and admission policies |
 | `sites/` | machine table (`mtab.py`), executor types (`executors.py`; resident / Slurm: `resident.py`, `slurm.py`), ssh adapter helpers (`remote.py`), env builds (`envs.py`, `envlock.py`) |
 | `sync/` | tunnel transfer |
 | `monitor/` | `taskq hub run` and its loop, the scheduling pass, pushes, GPU usage records, state summaries |

@@ -91,6 +91,10 @@ def workspace_copy(a, *, place):
         if os.path.islink(os.path.join(data, proto.WS_COPIES)):
             raise Bad("invalid copy directory")
         metadata = {os.path.join(out, p) for p in (proto.WS_DIR, proto.WS_DONE)}
+        # A killed runner may leave its reservation. It still blocks completion
+        # and is replaced by begin only after this exact step is allowed to run.
+        marker = rel_ok(a["marker"]) if "marker" in a else ""
+        pending = os.path.join(out, marker + proto.TMP) if os.path.dirname(marker) == proto.WS_DONE else None
         def inspect(d):
             with os.scandir(os.path.join(data, d)) as entries:
                 for entry in entries:
@@ -99,6 +103,10 @@ def workspace_copy(a, *, place):
                         inspect(rel)
                     elif rel in links and entry.is_symlink():
                         continue
+                    elif rel == pending and entry.is_file(follow_symlinks=False):
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_size or st.st_nlink != 1 or st.st_uid != os.geteuid():
+                            raise Bad(f"invalid completion reservation: {rel}")
                     elif rel not in files or not entry.is_file(follow_symlinks=False):
                         raise Bad(f"workspace copy contains unexpected entries: {rel}; keeping the copy for inspection")
         for r in roots:

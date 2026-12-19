@@ -1,59 +1,48 @@
-"""A second training on one GPU: once ADD_AFTER seconds have passed since the last start, the last 10 records show average GPU utilization below UTIL_MAX and half the memory is free (the pad's share counts as free), claim another."""
+"""GPU admission uses live memory and the worker's last ten utilization samples per card."""
 import os
 import time
-from collections import deque
 
 import common as C
 import proto
+from consumers import gpu_idle, gpu_pad
 
 
-def active(w):
-    return w.device == "gpu"
-
-
-def admit(w):
-    n = w.busy()
-    if not n:
+def admit(w, *, resident):
+    # At most two nvidia-smi calls, bounded by the next renewal.
+    timeout = min(2, (w.next_beat - time.monotonic()) / 2) if w.runs else 2
+    if timeout <= 0:
+        return "heartbeat due"
+    memory = C.gpu_memory(w.nvsel, timeout=timeout)
+    w.gpu_gb = (min(total for _, total in memory.values()) + 512) // 1024 if memory else 0
+    if resident and w.nvsel:
+        if why := gpu_idle.admit(w, memory, timeout):
+            return why
+    if not w.runs:  # a detached training still owns its slot and GPU memory
         return None
-    if time.time() - w.changed < w.ADD_AFTER:
+    now = time.time()
+    if now - w.changed < w.ADD_AFTER:
         return "just started, waiting a bit"
-    util, cnt, used, total = gpu_stats(w.gpucsv, w.nvsel)
-    # The pad reports one aggregate across all devices. Only credit it on a single GPU.
-    pad = 0 if w.nvsel and "," in w.nvsel[1] else w.pad_now()
-    if not (cnt >= 5 and total > 0):
+    if t := os.environ.get(proto.RUN_VARS["test_gpu"]):
+        util, cnt, used, total = map(int, t.split())
+    else:
+        util, cnt = utilization(w.gpu_samples, memory, w.changed, now)
+        used, total = max(memory.values(), key=lambda m: m[0] / m[1], default=(0, 0))
+    if cnt < 5 or not total:
         return "not enough GPU records"
     if util >= w.UTIL_MAX:
         return f"GPU utilization {util}%"
+    # The pad reports one aggregate across all devices. Only credit it on a single GPU.
+    pad = 0 if w.nvsel and "," in w.nvsel[1] else gpu_pad.pad_now(w.pad_base)
     if total - used + pad < total // 2:
         return f"not enough GPU memory (training uses {used - pad}MiB / {total}MiB)"
     w.say(f"GPU utilization {util}%, training uses {used - pad}MiB / {total}MiB; claiming another")
     return None
 
 
-def gpu_stats(csv, nvsel=()):
-    """→ (average utilization of the last 10 records, count, memory used, total) in MiB."""
-    t = os.environ.get(proto.RUN_VARS["test_gpu"])
-    if t:
-        return tuple(int(x) for x in t.split()[:4])
-    memory = C.gpu_memory(nvsel)
-    if not memory:
-        return 0, 0, 0, 0
-    util = {idx: deque(maxlen=10) for idx in memory}
-    try:
-        with open(csv, "rb") as f:
-            # One row per GPU per minute. Bound reads even on a long-lived worker.
-            size = f.seek(0, os.SEEK_END)
-            if f.seek(max(0, size - 65536)):
-                f.readline()
-            for ln in f:
-                row = [s.strip() for s in ln.decode(errors="replace").split(",")]
-                if len(row) == 5 and row[1] in util:
-                    value = row[4].rstrip(" %")
-                    util[row[1]].append(int(value) if value.isdigit() else None)
-    except OSError:
-        pass
-    # Every allocated card must pass each gate.
-    samples = [[n for n in u if n is not None] for u in util.values()]
-    average = max(sum(u) // len(u) if u else 0 for u in samples)
-    used, total = max(memory.values(), key=lambda m: m[0] / m[1])
-    return average, min(map(len, samples)), used, total
+def utilization(samples, memory, changed, now):
+    """Require a fresh reading from every card. Discard samples from before this training started."""
+    if not memory or not samples or now - samples[-1][0] > 120 or not memory.keys() <= samples[-1][1].keys():
+        return 0, 0
+    recent = [values for t, values in samples if t > changed and 0 <= now - t <= 660]
+    cards = [[row[k] for row in recent if k in row] for k in memory]
+    return max(sum(v) // len(v) if v else 0 for v in cards), min(map(len, cards))

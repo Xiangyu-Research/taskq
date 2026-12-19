@@ -1006,6 +1006,10 @@ for key, info in (("l/a", ia), ("l/b", ib)):
 check("removal respects an active part log even after the heartbeat expires", tql("remove", "l/a")[0] != 0)
 blocked, _ = tql("next", "--worker", "fixture", "--envs", "stats", "--exclude", "l/b")
 check("a fresh current part log prevents a new claim", blocked == 10)
+for call in ("listdir", "path.getmtime"):
+    with patch("os." + call, side_effect=PermissionError("unreadable log")):
+        held = taskq.claim_state("l/a", None, dict(ia, beat=old_t))
+        check(f"cannot take over on a failed {call} of the current log", held[0] == "claimed")
 conf = qstore.FileStore(TQL)
 with patch.object(taskq, "TQ", TQL), patch.object(taskq, "_DB", None), patch.object(taskq, "write_fail_tail", return_value=False):
     rc, out, err = fixture.capture(taskq.main, ["release", "--worker", "site-res", "--token", ia["token"],
@@ -1244,48 +1248,6 @@ check("write_fail_tail (the hub's copy) records the machine; show prints it", wr
 rc, _ = tqx("remove", "x/t1", "x/t2")
 check("remove deletes failtail too", rc == 0 and not os.path.exists(xp("failtail", "x/t1")) and not os.path.exists(xp("failtail", "x/t2")))
 
-# a stall the worker released to run again (consume.py release_stalled): status --json gives it as the task's stall
-SK = ["x/s1", "x/s2", "x/s3", "x/s4", "x/s5", "x/s6"]
-tqx("add", "--nice", "0", "--frozen-stdin", stdin=json.dumps([cspec(k) for k in SK]))
-held = {}
-for _ in SK:
-    rc, out = tqx("next", "--worker", "w8", "--envs", "stats", "--log-tag", "w8-1", "--exclude", *held)
-    held[out.splitlines()[0]] = out.splitlines()[-1]
-t_st = time.time() - 3600
-
-
-def stall_log(k, tag, *lines, age=0):
-    p = os.path.join(DATA, proto.TASK_LOGS, f"{taskq.safe(k)}{proto.SAFE}{tag}_{proto.LOG_PART}1.log")
-    with open(p, "w") as f:
-        f.write(f"job {tag} @ n1, task={k}, part 1, env stats, code c1, 2026-01-01 00:00:00\nstep 1\n" + "".join(ln + "\n" for ln in lines))
-    if age:
-        os.utime(p, (time.time() - age, time.time() - age))
-
-
-def stalled_at(t, rest):
-    return f"{proto.STALL_LINE} {time.strftime('%F %T', time.localtime(t))}: {rest}"
-
-
-why1 = proto.STALL_WHY.format(quiet=95, limit=30)
-for k in ("x/s1", "x/s3", "x/s4", "x/s5"):
-    stall_log(k, "w8-1", stalled_at(t_st, f"{why1}, job w8-1 stopped it"), time.strftime("%F %T") + " " + proto.LOG_ENDED_FMT % (-15, "after 2 h"))
-stall_log("x/s2", "w8-1", "step 2")
-stall_log("x/s5", "w8-0", stalled_at(t_st - 86400, f"{why1}, job w8-0 stopped it"))
-stall_log("x/s6", "w8-1", stalled_at(t_st, "no output for a long time"))
-stall_log("x/s6", "w8-0", stalled_at(t_st - 86400 * 8, f"{why1}, job w8-0 stopped it"), age=proto.STALL_WINDOW + 3600)
-for k in SK:
-    tqx("release", "--worker", "w8", "--token", held[k], *(["--failed", why1] if k == "x/s3" else []), k)
-with open(xp("released", "x/s4"), "w") as f:
-    f.write(f"{time.time() - proto.STALL_WINDOW - 60} w8 {proto.RELEASE_WHY['back']}\n")
-st = status(ENVX, rows=True)
-check("status --json stall: a task released after one stall gives its time and reason; one released after a run with no stall, "
-      "after a failure, or longer ago than STALL_WINDOW gives null, and so does one with a second stall (it would have failed)",
-      st["x/s1"]["stall"] == dict(t=int(t_st), why=why1) and all("stall" in st[k] and st[k]["stall"] is None for k in ("x/s2", "x/s3", "x/s4", "x/s5"))
-      and st["x/a"]["stall"] is None)
-check("status --json stall: a line without the stall reason gives the rest of the line; a part log older than STALL_WINDOW is not read",
-      st["x/s6"]["stall"] == dict(t=int(t_st), why="no output for a long time"))
-tqx("remove", *SK)
-
 # hub queue edits inside a task's command (TASKQ_TASK) on an executor (TASKQ_ROOT): refused instead of going to the executor's own queue
 XR = os.path.join(T, "xroot")
 os.makedirs(os.path.join(XR, proto.ROOT["queue"]))
@@ -1341,27 +1303,12 @@ check("problems --all stays allowed there; note without TASKQ_ROOT (the project'
       rc5 == 0 and rc6 == 0 and out6 == "recorded")
 
 
-# a task's part log scans (recent_stalls) skip the logs of a task whose key extends it (y/a and y/a/b: y__a__ prefixes y__a__b__...)
-TQP, DP = os.path.join(T, "taskq_prefix"), os.path.join(T, "data_prefix")
-os.makedirs(TQP)
-os.makedirs(os.path.join(DP, proto.TASK_LOGS))
-open(os.path.join(TQP, "tasks.jsonl"), "w").close()
-
-
-tqp = runner(dict(ENV, TASKQ_DIR=TQP, TASKQ_DATA=DP))
-tqp("add", "--nice", "0", "--frozen-stdin", stdin=json.dumps([cspec("y/a"), cspec("y/a/b")]))
-held = {}
-for _ in range(2):
-    rc, out = tqp("next", "--worker", "w9", "--envs", "stats", "--log-tag", "w9-1", "--exclude", *held)
-    held[out.splitlines()[0]] = out.splitlines()[-1]
-t_p = time.time() - 600
-with open(os.path.join(DP, proto.TASK_LOGS, f"{taskq.safe('y/a/b')}{proto.SAFE}w9-1_{proto.LOG_PART}1.log"), "w") as f:
-    f.write(f"job w9-1 @ n1, task=y/a/b, part 1, env stats, code c1, 2026-01-01 00:00:00\n"
-            f"{proto.STALL_LINE} {time.strftime('%F %T', time.localtime(t_p))}: {why1}\n")
-for k in held:
-    tqp("release", "--worker", "w9", "--token", held[k], k)
-st = status(dict(ENV, TASKQ_DIR=TQP, TASKQ_DATA=DP), rows=True)
-check("status --json stall: y/a/b's stall is its own, not also y/a's (the part log scan allows no SAFE after the key's prefix)",
-      sorted(held) == ["y/a", "y/a/b"] and st["y/a/b"]["stall"] == dict(t=int(t_p), why=why1) and st["y/a"]["stall"] is None, st)
+# A historical stall line remains readable as failure evidence only.
+old_log = os.path.join(DATA, proto.task_log("x/a/b", "retired"))
+with open(old_log, "w") as f:
+    f.write(f"{proto.STALL_LINE} {time.strftime('%F %T')}: historical log\n")
+check("part log lookup requires the complete key and never revives historical stall events",
+      old_log in S.parts_of(DATA, "x/a/b") and old_log not in S.parts_of(DATA, "x/a")
+      and status(ENVX, rows=True)["x/a"]["stall"] is None)
 
 fixture.finish()

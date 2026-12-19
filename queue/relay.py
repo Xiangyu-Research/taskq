@@ -1280,7 +1280,7 @@ def prepare(s, name, dry, wanted=None):
 
 
 def pass_state():
-    return ST.load_state("keys", "bundle_since", "last_ok", "refused", "in_use", "jobfate", "stalls")
+    return ST.load_state("keys", "bundle_since", "last_ok", "refused", "in_use", "jobfate")
 
 
 def reconcile(s, name, c, st, dry):
@@ -1463,27 +1463,6 @@ def job_fate(s, name, rs, st, dry, now=None, run=None, *, view=None):
     return lines, fate_problems(name, rec)
 
 
-def stall_events(name, rs, st, dry):
-    """Tasks a worker of name stopped as stalled and released to run again (the stall field of its status, taskq.recent_stalls;
-    absent from an older bundle): one event each (proto.EV_STALL). The stall times logged are kept in relay's bookkeeping
-    (stalls) while the task is in that queue. dry: nothing logged or written."""
-    tasks = ((rs or {}).get("taskq") or {}).get("tasks")
-    if dry or tasks is None:
-        return
-    L = M.label(name)
-    old = (st.get("stalls") or {}).get(name) or {}
-    rec = {t["key"]: old[t["key"]] for t in tasks if t["key"] in old}
-    for t in tasks:
-        k, sl = t["key"], t.get("stall")
-        if not isinstance(sl, dict) or not isinstance(sl.get("t"), (int, float)) or sl["t"] <= rec.get(k, 0):
-            continue
-        events.add("relay", f"{k} stalled on {L}: {sl.get('why')}; released to run again (a second stall within "
-                   f"{proto.span(proto.STALL_WINDOW)} fails it)", kind=proto.EV_STALL, key=k, site=name, data=sl)
-        rec[k] = sl["t"]
-    if rec != old:
-        ST.update_state(lambda x: x.setdefault("stalls", {}).update({name: rec}) if rec else (x.get("stalls") or {}).pop(name, None), "stalls")
-
-
 def fate_problems(name, rec):
     """job_fate's problems from its record of name."""
     L, out, sk = M.label(name), {}, rec.get("streak") or {}
@@ -1555,7 +1534,6 @@ def finish(s, name, c, more, why, dry):
     s = index_queue(s)
     jl, jst = job_fate(s, name, rs, c.get("st") or {}, dry, view=c.get("view"))
     stuck.update(jst)
-    stall_events(name, rs, c.get("st") or {}, dry)
     notes = notes + sw + jl
     state = c.get("st") or {}
     keys = ST.keys_of(state, name)

@@ -2148,7 +2148,7 @@ def test_env_problem():
         task = mtask(K)
         action = dict(op="stage", key=K, nice=5)
         with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kwargs: ([], {}),
-                     stall_events=lambda *a: None, plan_worker_start=lambda *a, **kw: ([], "", {}),
+                     plan_worker_start=lambda *a, **kw: ([], "", {}),
                      log=lambda *a: None), patch.object(relay, "execute", return_value=[]) as run:
             with patch.object(EV, "resolve", side_effect=AssertionError("re-resolved a selected version")):
                 relay.finish(S0([task]), NAME, c, [action], "", False)
@@ -2606,7 +2606,7 @@ def test_worker_start_authorization():
     def run(rs, actions=(), refreshed=None, state=current, master=None):
         calls.clear()
         starts.clear()
-        with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kwargs: ([], {}), stall_events=lambda *a: None,
+        with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kwargs: ([], {}),
                      execute=lambda *a, **kwargs: [], remote_status=lambda n, wse: (calls.append(n), refreshed)[1],
                      topup=lambda n, body, **kwargs: ([["started"]] if body["taskq"]["tasks"][0]["state"] == "free" else [], "", {}),
                      submit=lambda n, workers: (starts.extend(workers) or [], {}), log=lambda *a: None), \
@@ -2631,49 +2631,6 @@ def test_worker_start_authorization():
     _, problems = run(status, [dict(op="forget", key=key)], refreshed=None)
     assert not starts and calls == [NAME] and problems
     ok("once-per-site queue refresh after a synchronous change prevents stale dispatch and starts a restored authorized task")
-
-
-def test_stall_events():
-    """A stall an executor's worker released to run again (its status's stall field): one event per stall, not repeated in
-    later passes; none from an older bundle without the field, none on a dry pass; keys that left that queue are forgotten."""
-    K, K2 = "exp/st", "exp/st2"
-    evs = []
-    why = proto.STALL_WHY.format(quiet=95, limit=30)
-
-    def task(k, t=None):
-        return dict(rtask(k, "free"), stall=None if t is None else dict(t=t, why=why))
-
-    def one(*ts, dry=False, name=NAME):
-        relay.stall_events(name, RS(*ts), ST.load_state(), dry)
-
-    def mem():
-        return (ST.load_state().get("stalls") or {}).get(NAME)
-    ST.update_state(lambda x: x.pop("stalls", None))
-    try:
-        with patched(relay.events, add=lambda *a, **kw: evs.append((a, kw))):
-            one(task(K, 1000), task(K2), dry=True)
-            one(rtask(K, "free"), rtask(K2, "claimed", "9"))
-            assert not evs and mem() is None, evs
-            ok("stall events: none on a dry pass, none from an executor whose status has no stall field (an older bundle)")
-            one(task(K, 1000), task(K2))
-            L = M.label(NAME)
-            assert [(a[1], kw["kind"], kw["key"], kw["site"], kw["data"]) for a, kw in evs] == [
-                (f"{K} stalled on {L}: {why}; released to run again (a second stall within 7 d fails it)", proto.EV_STALL, K, NAME,
-                 dict(t=1000, why=why))], evs
-            one(task(K, 1000), task(K2))
-            one(task(K, 1000), task(K2, 1500))
-            assert [kw["key"] for _, kw in evs] == [K, K2] and mem() == {K: 1000, K2: 1500}, (evs, mem())
-            ok("stall events: one event per stall (kind stall, the task and executor, its time and reason), not repeated in the next pass")
-            one(task(K2, 1500))
-            assert mem() == {K2: 1500} and len(evs) == 2
-            one(task(K, 1000), task(K2, 1500))
-            one(task(K2, 2000))
-            assert [kw["key"] for _, kw in evs] == [K, K2, K, K2] and mem() == {K2: 2000}, (evs, mem())
-            one()
-            assert mem() is None
-            ok("stall events: a key no longer in that queue is forgotten (back later, its stall is logged again); a newer stall is logged")
-    finally:
-        ST.update_state(lambda x: x.pop("stalls", None))
 
 
 # ---------------- 5. pushing bundles ----------------
@@ -2824,7 +2781,6 @@ if __name__ == "__main__":
         test_stage_limits(psp)
     test_job_fate()
     test_worker_start_authorization()
-    test_stall_events()
     test_bundle_since()
     test_deploy_cleanup()
     test_deploy_safety()

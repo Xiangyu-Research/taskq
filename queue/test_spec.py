@@ -93,10 +93,7 @@ ok("quiet_min, hours and resumable: strings from k=v params become numbers and t
    (_q["quiet_min"], _q["hours"], _q["resumable"]) == (120, 80.5, True)
    and step(dict(G, resumable=False))["resumable"] is False
    and [step(G)[k] for k in ("quiet_min", "hours", "resumable")] == [None, None, False])
-ok("shell: TASK_QUIET is the spec's quiet_min (empty when unset), also from a spec sent to an executor",
-   "TASK_QUIET=120" in S.shell_lines(S.from_sent(S.sendable(_q)), "/d").splitlines()
-   and "TASK_QUIET=''" in S.shell_lines(step(G), "/d").splitlines()
-   and "TASK_QUIET=''" in S.shell_lines({k: v for k, v in S.sendable(g).items() if k != "quiet_min"}, "/d").splitlines())
+ok("the worker receives quiet_min directly with its frozen task", S.from_sent(S.sendable(_q))["quiet_min"] == 120)
 ok("a received spec keeps the task name", S.from_sent(S.sendable(g))["key"] == "guest/x")
 ok("params named data or repo (expanded at run time) -> error", raises(lambda: step(dict(G, data=["x"])))
    and raises(lambda: step(dict(G, repo="r"))))
