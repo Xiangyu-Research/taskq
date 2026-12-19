@@ -200,6 +200,8 @@ def kind_of(s):
 def places(s, available):
     """Apply the Hub's placement restriction in machine order."""
     allowed = s.get("place")
+    if isinstance(allowed, str):
+        allowed = (allowed,)
     return [n for n in available if allowed is None or n in allowed]
 
 

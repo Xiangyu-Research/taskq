@@ -10,7 +10,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "queue", "testdata")]
 import fixture  # noqa: E402
 fixture.use()
-os.environ["HOME"] = fixture.tmpdir()
+os.environ.update(TASKQ_QSTORE="db", TASKQ_MACHINE="hub", HOME=fixture.tmpdir())
 import wait as W  # noqa: E402
 import taskq  # noqa: E402
 import jobs as JB  # noqa: E402
@@ -76,7 +76,7 @@ row = dict(key=key, state=W.P.S_DONE, assigned=site, since=10, claim_token="curr
 job = dict(id=1, step="relay_fetch", key=key, to=site, claim_token="current-fixture", started=11, ended=12, state="failed")
 with patch.object(taskq, "display_status", return_value={"tasks": [row]}), patch.object(ST, "load_state", return_value={}):
     with patch.object(JB, "jobs", return_value=[job]):
-        observation = W.words()
+        observation = W.snapshot()[0]
         fixture.ok("wait uses generation-bound unknown rather than returning success after a failed fetch",
                    observation[key] == "unobserved" and W.verdict("done", observation[key]) is None)
         why = show.gather(key, [row])
@@ -86,17 +86,17 @@ with patch.object(taskq, "display_status", return_value={"tasks": [row]}), patch
         projected = SU.task_rows(dict(queue={"tasks": [row]}, relay={}, hub_jobs=[job]), datetime.now())
         fixture.ok("the task list uses the Hub job snapshot and agrees with wait",
                    projected[key]["word"] == observation[key] and projected[key]["rank"] == 1)
-        fixture.ok("waiting for another key avoids unrelated job scans", W.words({"other"}) == {})
+        fixture.ok("waiting for another key avoids unrelated job scans", W.snapshot({"other"})[0] == {})
     with patch.object(JB, "jobs", return_value=[job, dict(job, id=2, started=13, state="done")]):
         fixture.ok("wait can succeed once the same generation really completed its fetch",
-                   W.verdict("done", W.words()[key]) == "reached")
+                   W.verdict("done", W.snapshot()[0][key]) == "reached")
     with patch.object(JB, "jobs", return_value=[dict(job, claim_token="previous-fixture")]):
         fixture.ok("stale failures from another claim do not mask a present result",
-                   W.verdict("done", W.words()[key]) == "reached")
+                   W.verdict("done", W.snapshot()[0][key]) == "reached")
     with patch.object(JB, "jobs", return_value=[]), patch.object(ST, "load_state", return_value={
             "keys": {site: {key: {"claim_token": "current-fixture", "fetch_status": "pending"}}}}):
         fixture.ok("a durable pending receipt is respected even when job history is absent",
-                   W.verdict("done", W.words()[key]) is None)
+                   W.verdict("done", W.snapshot()[0][key]) is None)
 
 fixture.ok("an active stop cannot settle wait", W.verdict("settled", "stopping") is None)
 fixture.finish()

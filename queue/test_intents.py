@@ -116,8 +116,9 @@ ok("move: only() sends it only to the target", I.only() == {k: dict(to="site-slu
 ok("move while one is under way: refused", cli("move", k, "--to", "site-slurm2") == taskq.REFUSED)
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
 import wait as W  # noqa: E402
-ok("wait: a task stopped by a move under way has not settled; another stopped task has", k in W.moving()
-   and W.verdict("running", "stopped", k in W.moving()) is None and W.verdict("running", "stopped") == "other")
+moving = W.snapshot({k})[1]
+ok("wait: a task stopped by a move under way has not settled; another stopped task has", k in moving
+   and W.verdict("running", "stopped", k in moving) is None and W.verdict("running", "stopped") == "other")
 I.run()
 ok("pass while still claimed: still stopped, waiting", taskq.stopped_info(k) and it_of(k, "move")["state"] == I.ACTIVE)
 tq("release", "--worker", "site-res", k)
@@ -143,7 +144,7 @@ kpin = "later/pin"
 sample.enqueue(kpin)
 assert not cli("move", kpin, "--to", "site-slurm")
 tq("stop", "--why", "manual", kpin)
-ok("wait: a manual stop with an active move pin still settles", kpin in I.only() and kpin not in W.moving())
+ok("wait: a manual stop with an active move pin still settles", kpin in I.only() and kpin not in W.snapshot({kpin})[1])
 tq("rm", kpin)
 sample.enqueue(kpin)
 ok("a re-created key never inherits its predecessor's pin", kpin not in I.only())

@@ -7,11 +7,12 @@
 
 The page: its word (as taskq status shows it), a workspace step's workspace, step and commands, where it is claimed and since
 when, stop and missing-input marks, failures that count toward the retry limit and when an executor may take it again, why the
-last pass sent it to no executor (each executor's reason, from the assignment that pass recorded), switches that touch it (hub
+last pass selected an executor or left it pending, switches that touch it (hub
 queue off, pause or drain of the executors it can go to), operations under way on it (taskq intents), its last 10
 events, the last failure's log tail, and one suggested next command. Exit code 4 when the key is absent from the hub queue.
 """
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import shlex
@@ -64,11 +65,17 @@ def gather(key, q=None, rows=None):
     import switches
     import taskq
     import taskstate as TS
-    if q is None:
-        q = queue_view(key)
-    x = next((t for t in q if t["key"] == key), None)
-    if x is None:
-        return None
+    store = taskq.ST()
+    has_db = store.db and store.exists()
+    with store.read_snapshot() if has_db else nullcontext():
+        if q is None:
+            q = queue_view(key)
+        x = next((t for t in q if t["key"] == key), None)
+        if x is None:
+            return None
+        stopped = taskq.stopped_info(key)
+        intents = [dict(id=r["id"], kind=r["kind"], key=key, note=r["note"], owns_stop=bool(r["args"].get("stop")))
+                   for r in I.rows(store.conn() if has_db else None, key=key) if I.current(r, {key: x})]
     if rows is None:
         rows = TS.observe([x], datetime.now())
     row = rows[key]
@@ -76,21 +83,17 @@ def gather(key, q=None, rows=None):
     out = dict(key=key, word=word, text=P.TASK_WORDS[word], where=row["where"], frac=row["frac"],
                eta=row["eta"].strftime("%m-%d %H:%M") if row["eta"] else None, queued=True)
     sp = x.get("spec")
-    try:
-        pool, limits = refill.destinations(sp) if sp else ([], {})
-        places = list(refill.static_options(sp)) if sp else []
-        if not places:
-            if not sp:
-                out["places_reason"] = "the task specification is unavailable"
-            elif pool:
-                out["places_reason"] = "no candidate meets the configured worker resources and environment requirements"
-            elif limits:
-                out["places_reason"] = "no candidate can run within its configured job time limit"
-            else:
-                out["places_reason"] = "no executor matches the task's configured placement and worker kind"
-    except Exception:  # noqa: BLE001
-        places = []
-        out["places_reason"] = "configured targets could not be resolved"
+    places = []
+    if not sp:
+        out["places_reason"] = "the task specification is unavailable"
+    else:
+        try:
+            workers, rejected = refill.static_options(sp)
+            places = list(workers)
+            if not places:
+                out["places_reason"] = "; ".join(f"{n}: {r}" for n, r in rejected.items()) or "no executors configured"
+        except Exception:  # noqa: BLE001
+            out["places_reason"] = "configured targets could not be resolved"
     ci = {k: x.get(k) for k in ("worker", "host", "assigned", "since", "beat")}
     import ws
     w = ws.of_task(x)
@@ -99,19 +102,18 @@ def gather(key, q=None, rows=None):
         out["ws"] = dict(mounts=mounted.summary(sp or x), path=w["ws"], title=ws.title(x), cmds=[sp["cmd"]] if sp and sp.get("cmd") else [])
     note = x.get("note") if row["state"] == x["state"] or x.get("control_error") else None
     out.update(nice=x.get("nice"), exp=x.get("exp"), state=row["state"], note=note, claim=ci if ci["worker"] or ci["assigned"] else None,
-               stopped=taskq.stopped_info(key) or None, input_since=x.get("input_since"), failures=x.get("failures") or 0,
+               stopped=stopped or None, intents=intents, input_since=x.get("input_since"), failures=x.get("failures") or 0,
                skipped_by=x.get("skipped_by") or [], retry_at={n: hm(t) for n, t in (x.get("retry_at") or {}).items()},
                fail_tail=x.get("fail_tail"), places=places)
-    pl = HS.placement()
-    if pl:
-        out["placement"] = dict(time=hm(pl.get("t")), kind=(pl.get("blocked") or {}).get(key), why=(pl.get("keys") or {}).get(key), wait=(pl.get("waits") or {}).get(key),
-                                by_site=(pl.get("by_site") or {}).get(key) or [],
-                                sites={n: r for n, r in (pl.get("sites") or {}).items() if n in pool and r})
+    if word == "pending" and x.get("added") is not None:
+        pl = HS.placement()
+        decision = pl.get("tasks", {}).get(key)
+        if decision and decision.get("added") == x["added"]:
+            out["placement"] = dict(decision, time=hm(pl.get("t")))
     out["in_use"] = {n: r[key].get("why") for n, r in (HS.relay("in_use").get("in_use") or {}).items() if key in r}
     machines = set(places) | {(out.get("claim") or {}).get("assigned")} - {None}
     out["switches"] = [dict(name=r["name"], target=r["target"], value=r.get("value"), why=switches.why(r)) for r in switches.rows()
                        if r["name"] == "queue" or (r["name"] in ("pause", "drain") and r["target"].split("/")[0] in machines)]
-    out["intents"] = [dict(id=r["id"], kind=r["kind"], key=r["key"], note=r["note"]) for r in I.rows(key=key)]
     if out.get("fail_tail"):
         out["failure_class"] = P.fail_class(out["fail_tail"])
     db = PR.open_db(write=False)
@@ -130,6 +132,8 @@ def gather(key, q=None, rows=None):
 def suggest(o):
     k, w = o["key"], o["word"]
     if w == "stopped":
+        if any(it["owns_stop"] for it in o.get("intents", ())):
+            return None
         return f"taskq resume {k}"
     if w == "failed" and o.get("retry_at"):
         return f"nothing: it runs again by itself (taskq retry {k} runs it now)"
@@ -145,11 +149,9 @@ def suggest(o):
         p = o.get("placement") or {}
         if p.get("kind") == "skipped":
             return f"every executor it can go to released it as unable to run it: inspect the per-executor reasons with taskq show {k} --spec, fix them, then taskq retry {k}"
-        if p.get("wait"):
-            return "check the wait above; it is sent automatically once that clears"
         if p.get("kind") == "full":
-            return f"taskq nice --nice <N> {k} with N below the tasks ahead sends it first once an executor has room"
-        return "free space or lower this step's out_gb" if p.get("kind") == "noroom" else None
+            return f"taskq nice --nice <N> {k} with a lower N raises its priority"
+        return "free disk space on an eligible executor" if p.get("kind") == "noroom" else None
     return None
 
 
@@ -175,7 +177,7 @@ def show(o):
         lines.append(f"  stop request: {o['stopped'].strip()}")
     if o.get("input_since"):
         lines.append(f"  waiting for inputs since {o['input_since']}")
-    lines.append(f"  can go to: {', '.join(o['places']) or o.get('places_reason', 'no configured targets to show')}")
+    lines.append(f"  configured matches: {', '.join(o['places']) or o['places_reason']}")
     ft = o.get("fail_tail")
     if ft:
         lines.append(f"  failed {ft.get('time') or ''}" + (f" on {ft['machine']}" if ft.get("machine") else "")
@@ -185,13 +187,15 @@ def show(o):
     for n, t in sorted((o.get("retry_at") or {}).items()):
         lines.append(f"  runs again on {n} from {t} (automatic retry; taskq retry {o['key']} for now)")
     p = o.get("placement")
-    if not p and o["word"] == "pending":
-        lines.append("  last assignment: not recorded yet (each pass records it)")
-    if p and o["word"] == "pending":
-        lines.append(f"  last assignment ({p['time']}): " + (p["why"] or "the pass recorded no decision for this task"))
-        lines += [f"    {n}: {r}" for n, r in p.get("by_site") or []]
-        lines += [f"    {n} got nothing that pass: {r}" for n, r in sorted((p.get("sites") or {}).items())
-                  if n not in {s for s, _ in p.get("by_site") or []}]
+    if o["word"] == "pending":
+        if p:
+            why = p["why"]
+            if why == "; ".join(f"{n}: {r}" for n, r in p["by_site"]):
+                why = ""
+            lines.append(f"  last assignment ({p['time']}): {why}".rstrip())
+            lines += [f"    {n}: {r}" for n, r in p["by_site"]]
+        else:
+            lines.append("  last assignment: not recorded for this task")
     for s in o["switches"]:
         lines.append(f"  switch {s['name']} {s['target'] or ''} {s.get('value') or ''} ({s['why']})".replace("  (", " ("))
     for it in o["intents"]:

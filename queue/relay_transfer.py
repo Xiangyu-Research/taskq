@@ -152,15 +152,21 @@ def stage(name, key, nice=None, add=True, say=print, token=None, env_pins=None):
             if any(private in ST.paths_of(k) or k.get("private") in shared for r, k in staged.items() if r != key):
                 raise RelayError(f"private copy for {key} overlaps another placement")
             ST.update_state(lambda st: ST.warm(st, name, roots), "cold")
-            miss = meta_op(name, "have", request, len(src))["missing"]
+            have = meta_op(name, "have", request, len(src))
+            miss = have["missing"]
             checked = True
             say(f"{key}: {len(src)} input files, {len(miss)} not over there yet")
             if miss:
                 changed = {"/".join(r.split("/")[:2]) for r in miss} & set(shared)
                 users = sorted(r for r, k in staged.items() if r != key and changed & ST.inputs_of(k))
-                if users:
+                # A missing shared cache may have put all its users into input.
+                # Only this lock holder can repair it and clear an input marker.
+                if users and (add or meta_op(name, "states", dict(idle_inputs=[key, *users]), len(users)) is not True):
                     hold(name, key, users, say)
                     return None
+                import budget
+                if issue := budget.transfer_issue(have, request["files"], real, M.machine(name)["budget"][1]):
+                    raise RelayError(f"{key}: {issue} on {M.label(name)} before transfer")
                 bad = RM.store_op("push", dict(to=name, files=[[r, src[r][0]] for r in miss], into="data", copy=True,
                                                versions={r: src[r][1] for r in miss if src[r][1] is not None}),
                                   timeout=proto.MOVE_TIMEOUT, say=say)
@@ -323,7 +329,25 @@ def refuse(name, key, err, say=print, *, bundle=None):
 def waiting(key, say=print):
     """Recheck explicit dependencies just before sending."""
     import ws as WS
-    why = WS.wait_reasons([key], taskq.read_tasks(), WS.relay_keys()).get(key)
+    store = taskq.ST()
+    if store.db:
+        # Read claims with the definitions. Only a copy already gone from relay
+        # needs an extra publication check, never a full Store status scan.
+        with store.status_reads() as tasks:
+            claims = [(t, c) for t in tasks if (c := taskq.claim_info(t["key"])) and c.get("assigned")]
+    else:
+        tasks, claims = taskq.read_tasks(), []
+    placed = ST.load_state("keys")
+    for t, c in claims:
+        if t["key"] in ST.keys_of(placed, c["assigned"]):
+            continue
+        try:
+            done = WS.complete(t["params"])
+        except (KeyError, OSError):
+            done = False  # Keep its workspace busy without blocking unrelated work.
+        t.update(assigned=c["assigned"], claim_token=c.get("token"), since=c.get("since"),
+                 state=proto.S_DONE if done else proto.S_CLAIMED)
+    why = WS.wait_reasons([key], tasks, WS.blocking_keys(tasks, None, placed)).get(key)
     if why:
         say(f"{key}: {why}; not sending it")
     return bool(why)
@@ -511,21 +535,36 @@ def abandon(name, key, token, staged):
         ST.update_state(retire, "keys", "in_use", "cold")
 
 
-def drop_remote(name, key, gone=False, *, expected=None):
+def drop_remote(name, key, gone=False, *, expected=None, idle=None):
     """Drop the remote task (taskq.py remove checks under the lock that nobody claimed it), then remove its outputs, cleanup
     paths and logs that no other task uses; its input paths no other task uses go cold (cleanup removes them when space runs
-    low; staging reuses them). Finally its record goes → error text or None."""
+    low; staging reuses them). For idle handbacks, the executor must recheck its own (added, state) and progress.
+    Finally its record goes → error text or None."""
     with target_lock(name, wait=False) as held:
         if not held:
             return "the executor's staging lock is busy"
-        return _drop_remote(name, key, gone, expected)
+        return _drop_remote(name, key, gone, expected, idle)
 
 
-def _drop_remote(name, key, gone, expected):
+def _drop_remote(name, key, gone, expected, idle):
     supported = ST.keys_of(ST.load_state("keys"), name).get(key) or {}
     token, staged = supported.get("claim_token"), supported.get("staged")
     if expected is not None and (not supported or (token, staged) != expected):
         return "the executor placement changed after planning"
+    retry = token and supported.get("drop_pending") == token
+    # A lost reply can never turn an idle handback into an unconditional removal.
+    retry_idle = retry and "drop_if_idle" in supported
+    command = "remove"
+    if retry_idle or idle is not None:
+        if retry_idle:
+            idle = supported["drop_if_idle"]
+        if not isinstance(idle, (list, tuple)) or len(idle) != 2:
+            return "invalid idle check"
+        added, state = idle
+        if (not token or not staged or type(added) not in (int, float) or not 0 < added < float("inf")
+                or state not in proto.UNCLAIMED):
+            return "cannot confirm the idle executor task"
+        command += f" --if-idle {added} {state}"
 
     def update(st, pending):
         row = ST.keys_of(st, name).get(key)
@@ -533,14 +572,19 @@ def _drop_remote(name, key, gone, expected):
             return
         if pending:
             row["drop_pending"] = token
+            if idle is not None:
+                row["drop_if_idle"] = idle
         else:
             row.pop("drop_pending", None)
+            row.pop("drop_if_idle", None)
 
-    if not gone or (token and supported.get("drop_pending") == token):
+    if not gone or retry or idle is not None:
         if token:
             ST.update_state(lambda st: update(st, True), "keys")
-        r = RM.rtq(name, f"remove -- {shlex.quote(key)}")
-        if not r or r[0] not in (0, proto.EXIT["gone"]):  # gone: the task no longer exists there
+        r = RM.rtq(name, f"{command} -- {shlex.quote(key)}")
+        # Only a guarded retry can confirm an earlier lost acknowledgement. Never infer it from a usage error.
+        absent = r and r[0] == proto.EXIT["gone"] and (idle is None or retry_idle and r[1] == f"idle check: absent {key}")
+        if not r or (r[0] != 0 and not absent):
             if r and token:  # definite refusal; a timeout retains the intent for the next pass
                 ST.update_state(lambda st: update(st, False), "keys")
             return f"task not removed, paths left: {RM.queue_error(r)}"

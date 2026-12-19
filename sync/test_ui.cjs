@@ -86,10 +86,17 @@ async function test(browser) {
     assert.equal(filename, "task");
     if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Hub queue unavailable"}}});
     const task = tasks.find(t => t.key === url.searchParams.get("key"));
+    if (url.searchParams.get("key")==="store")
+      return r.fulfill({json:{...base,task:{key:"store",word:"pending"},why:{queued:true,state:"free",places:["two"],
+        placement:{op:"wait",kind:"store",why:"cannot verify results on the store",by_site:[]}}}});
+    if (url.searchParams.get("key")==="waiting")
+      return r.fulfill({json:{...base,task:{key:"waiting",word:"pending"},why:{queued:true,state:"free",places:["one","two"],
+        placement:{op:"wait",kind:"mixed",why:"one: full; two: unavailable this pass (unreachable or off)",
+          by_site:[["one","full"],["two","unavailable this pass (unreachable or off)"]]}}}});
     if (url.searchParams.get("key")==="eval/small")
       return r.fulfill({json:{...base,task:null,pipeline,why:{word:"planned",queued:false}}});
     if (!task) return r.fulfill({status:404,json:{error:{kind:"not_found", text:"No such task"}}});
-    return r.fulfill({json:{...base,task,pipeline:task.key===flow.key ? pipeline : null,why:{next:"taskq status --all shows the last known state",queued:true,state:"claimed",claim:{assigned:"one",since:now-1000},places:["one","two"],
+    return r.fulfill({json:{...base,task,pipeline:task.key===flow.key ? pipeline : null,why:{next:`taskq show ${task.key} --log`,queued:true,state:"claimed",claim:{assigned:"one",since:now-1000},places:["one","two"],
       timeline:[{at:now-30,source:"relay",message:"<em>Event</em>"},{at:now,source:"health",message:"Last reading"}]},page:"<em>diagnostics</em>"},headers:{ETag:'W/"task"'}});
   });
 
@@ -165,8 +172,8 @@ async function test(browser) {
   await p.click(".running .identity >> nth=0");
   await p.waitForSelector(".task .detail");
   assert.equal(await text(".detail:first-of-type h2"), running[1].key);
-  assert.match(await text(".hint"),/运行 taskq status --all 查看上次记录的状态/);
-  assert.match(await text(".task"),/调度详情[\s\S]*可用机器[\s\S]*First, Second/);
+  assert.match(await text(".hint"),/taskq show .* --log/);
+  assert.match(await text(".task"),/调度详情[\s\S]*配置匹配的机器[\s\S]*First, Second/);
   assert.equal(await text(".timeline li:last-child p"),"<em>Event</em>");
   assert.equal(await p.locator(".task details,.timeline em").count(),0);
   await agePage("task",".task .detail", /开始运行时间[\s\S]*3 分钟[\s\S]*最近进展[\s\S]*2 分钟前/);
@@ -271,6 +278,11 @@ async function test(browser) {
   assert.match(await text("#view"),/第 2 步，共 2 步/);
   await p.click('.lane a[data-state="running"]');
   await p.waitForSelector(".lane .selected[data-state=running]");
+  await p.evaluate(() => { location.hash = "task?key=waiting"; });
+  await p.waitForSelector(".task .explanation");
+  assert.deepEqual(await p.locator(".task .explanation").allTextContents(), ["First · 槽位已满","Second · 本轮无法连接或已关闭"]);
+  await p.evaluate(() => { location.hash = "task?key=store"; });
+  await p.waitForSelector('.task .explanation:text("无法核实存储端的任务结果")');
   await fits(390);
   await p.click('[data-view="machines"]');
   await p.waitForSelector(".machines .machine");

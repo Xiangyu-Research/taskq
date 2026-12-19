@@ -3,7 +3,7 @@
   1. unknown key: exit 4; a task in the queue with no assignment recorded yet says so;
   2. the last pass's reasons per executor; all full: suggests a lower nice; --json carries the same;
   3. stopped: the stop and taskq resume; claimed: who holds it; an intent on it and a drain of a machine it can go to are listed;
-  4. not queued and matching a hold switch: held, and the command that clears it;
+  4. stop ownership for moves and removals, replaced tasks and unavailable metadata;
   5. --spec: the spec and state in the queue (--json: the resolved spec); --log: the task's history (--json); --data only with --log.
     python3 monitor/test_show.py
 """
@@ -27,9 +27,11 @@ D.connect(create=True)
 import hubstate as HS  # noqa: E402
 import intents as I  # noqa: E402
 import proto  # noqa: E402
+import refill  # noqa: E402
 import switches  # noqa: E402
 import taskq  # noqa: E402
 import show as W  # noqa: E402
+import wait  # noqa: E402
 
 ok = fixture.ok
 
@@ -49,22 +51,30 @@ rc, out = why("nope/x/0")
 ok("unknown key: exit 4", rc == taskq.GONE and "not in the hub queue" in out, out)
 rc, out = why(k0)
 ok("in the queue, no pass recorded yet: pending, where it can go, says nothing is recorded",
-   rc == 0 and "pending" in out and "can go to: " in out and "not recorded yet" in out, out)
+   rc == 0 and "pending" in out and "configured matches: " in out and "not recorded" in out, out)
 
 # ---- 2 ----
-HS.put_placement(dict(t=1.8e9, blocked={k0: "full"}, keys={k0: "site-res: full; site-slurm: full"}, by_site={k0: [["site-res", "full"], ["site-slurm", "full"]]},
-                      sites={"site-res": "full", "site-slurm": "full", "site-slurm2": "unreachable"}))
+added = taskq.read_tasks(keys={k0})[0]["added"]
+decision = dict(added=added, op="wait", kind="full", why="site-res: full; site-slurm: full", by_site=[["site-res", "full"], ["site-slurm", "full"]])
+HS.put_placement(dict(t=1.8e9, tasks={k0: decision}, sites={"site-slurm2": "unreachable"}))
 rc, out = why(k0)
-ok("the last pass's reasons, one line per executor, and executors that got nothing that pass",
-   "site-res: full" in out and "    site-slurm: full" in out and "site-slurm2 got nothing that pass: unreachable" in out, out)
+ok("show only this task's reasons, once per executor",
+   out.count("site-res: full") == 1 and "    site-slurm: full" in out and "unreachable" not in out, out)
 ok("every executor full: suggests a lower nice", f"next: taskq nice --nice <N> {k0}" in out, out)
 rc, out = why(k0, "--json")
 d = json.loads(out.split(proto.JSON_MARK, 1)[1])["why"]
 ok("--json: word, placement and next", d["word"] == "pending" and d["placement"]["by_site"][0] == ["site-res", "full"]
    and d["next"].startswith("taskq nice"), d)
 
-ok("current candidates include a site with the requested environment and keep its historical diagnostics",
-   "site-slurm2" in d["places"] and "site-slurm2" in d["placement"]["sites"], d)
+ok("configured matches are independent of the last assignment",
+   "site-slurm2" in d["places"] and "sites" not in d["placement"] and d["placement"]["op"] == "wait", d)
+for previous in (added - 1, None):
+    HS.put_placement(dict(t=1.8e9, tasks={k0: dict(decision, added=previous)}))
+    current = W.gather(k0)
+    ok("a recycled key never inherits placement or advice", "placement" not in current and not current["next"])
+HS.put_placement(dict(t=1.8e9, tasks={k0: dict(added=added, op="take", kind="take", site="site-res", why="planned for site-res", by_site=[])}))
+current = W.gather(k0)
+ok("a planned assignment does not imply a claim", "planned for site-res" in W.show(current) and not current["claim"] and not current["next"])
 
 # ---- 3 ----
 taskq.run(["stop", "--why", "testing", "--", k1])
@@ -81,9 +91,25 @@ ok("stopping while a move is in progress does not suggest resuming the task",
 ok("its events are listed", "recent events:" in out and "move" in out, out)
 
 # ---- 4 ----
-I.main(["intents", "--drop", str(I.rows(key=k2)[0]["id"])])
 taskq.run(["release", "--worker", "site-res", "--token", taskq.claim_info(k2)["token"], k2])
-taskq.run(["rm", k2])
+with patch.object(I, "_hub", side_effect=AssertionError("second queue read")):
+    current = W.gather(k2)
+    ok("after release only the move may resume its stop", current["word"] == "stopped" and not current["next"] and k2 in wait.snapshot({k2})[1])
+    replacement = dict(next(t for t in W.queue_view(k2) if t["key"] == k2), added=0)
+    ok("an intent from another instance is excluded", not W.gather(k2, [replacement])["intents"])
+taskq.run(["stop", "--why", "manual", "--", k2])
+current = W.gather(k2)
+ok("a new manual stop supersedes the move's ownership", current["next"] == f"taskq resume {k2}" and not current["intents"]
+   and k2 not in wait.snapshot({k2})[1], current)
+I.main(["intents", "--drop", str(I.rows(key=k2)[0]["id"])])
+taskq.run(["resume", k2])
+taskq.run(["take", "--worker", "site-res", k2])
+I.main(["rm", k2])
+taskq.run(["release", "--worker", "site-res", "--token", taskq.claim_info(k2)["token"], k2])
+current = W.gather(k2)
+ok("pending removal never invites a manual resume or promises automatic resumption",
+   current["word"] == "stopped" and not current["next"] and k2 not in wait.snapshot({k2})[1])
+I.run()
 rc, out = why(k2)
 ok("a removed key is absent from the queue", rc == taskq.GONE, out)
 
@@ -104,20 +130,18 @@ ok("a global pause concerns pending dispatch only; task diagnosis never suggests
    and all("--clear" not in v for v in _words.values()))
 ok("check skip reasons before retry clears their history",
    "--spec" in W.suggest(dict(key=k0, queued=True, word="pending", switches=[], placement=dict(kind="skipped"))))
-HS.put_placement(dict(t=1.8e9, sites={"site-res": "fixture placement unavailable"}))
+HS.put_placement(dict(t=1.8e9, tasks={}, sites={"site-res": "fixture placement unavailable"}))
 rc, out = why(k0)
 ok("missing per-task scheduling evidence is not treated as already sending",
-   rc == 0 and "no decision for this task" in out and "placement unavailable" in out and "sent now" not in out)
+   rc == 0 and "not recorded for this task" in out and "placement unavailable" not in out and "sent now" not in out)
 with patch("refill.static_options", side_effect=ValueError("invalid fixture")):
     ok("unable to resolve the spec's targets is not made up as a worker-kind mismatch",
        "configured targets could not be resolved" in why(k0)[1])
-with patch("refill.static_options", return_value={}):
-    ok("environment or resource filtering is reported as configured constraints, not an invented placement mismatch",
-       "resources and environment requirements" in why(k0)[1])
-with patch("refill.destinations", return_value=([], {"site-res": 1.0})):
-    ok("the explicitly known job-time rejection is described distinctly", "job time limit" in why(k0)[1])
-with patch("refill.destinations", return_value=([], {})):
-    ok("a genuinely unmatched placement is described as such", "placement and worker kind" in why(k0)[1])
+with patch("refill.static_options", return_value=({}, {"site-res": refill.Why("time", "job time limit"),
+                                                      "site-slurm": refill.Why("env", "env demo not configured")})) as options:
+    out = why(k0)[1]
+    ok("one static check reports the exact constraint per site",
+       options.call_count == 1 and "site-res: job time limit" in out and "site-slurm: env demo not configured" in out)
 
 long_key = "/".join(["research-data"] * 25)
 event = dict(t=1, source="relay", kind="failed", key=long_key, site="site-res",

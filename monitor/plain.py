@@ -70,10 +70,10 @@ def problem(pid, p):
             return f"{d['n']} tasks on {M.label(part[1])} have unreadable files (its storage is probably stuck); they are not sent out for now, the rest continue"
         if kind == "tqblocked":
             key = d.get("key") or pid[len("tqblocked:"):]
-            return f"{key_name(key)}: every executor it can go to was tried and could not run it (skipped), so it will not start on its own"
+            return f"{key_name(key)}: every eligible executor skipped it"
         if kind == "tqroom":
             key = d.get("key") or pid[len("tqroom:"):]
-            return f"{key_name(key)}: no executor it can go to has enough disk space, so it will not start until space is freed"
+            return f"{key_name(key)}: no eligible executor has enough disk space"
         if kind == "taskq":
             return f"Cannot read the task queue on {M.label(part[1])}, so its jobs are unknown"
         if kind == "collect":

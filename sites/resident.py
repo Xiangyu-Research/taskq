@@ -1,6 +1,6 @@
 """The resident executor type (scheduler="resident" in the table; interface in executors.py): one worker per workers entry,
 each run as a job named by its worker id in <root>/proto.ROOT["jobs"] (queue/jobs.py, from the bundle in use). The status
-script reads that jobs dir (read_status); resident_plan decides which workers to start and start_worker starts them."""
+script reads that jobs dir (read_status); plan decides which workers to start and start_worker starts them."""
 import os
 import shlex
 import sys
@@ -36,12 +36,9 @@ def workers(name, m):
         else:
             icpu += 1
             wn = "cpu" if ncpu == 1 else f"cpu{icpu}"
+            w["slots"] = 1
         out.append(dict(w, name=wn, id=f"{name}-{wn}", kind="gpu" if w["gpu"] is not None else "cpu"))
     return out
-
-
-def status_args(name):
-    return {}
 
 
 def read_status(A):
@@ -86,7 +83,7 @@ def resources():
     return result
 
 
-def resident_plan(name, rs):
+def plan(name, rs, run, *, drains=None):
     """Workers a resident executor should start -> (workers, why none, {problem id: alert}). Each worker's newest job (rs["jobs"],
     queue/jobs.py dicts named by worker id) decides: running, leave it; failed, start it again after each wait of
     proto.WORKER_WAITS (the sub carries retry: why), and once those restarts are used up it is an alert until taskq retry worker;
@@ -96,16 +93,19 @@ def resident_plan(name, rs):
         return [], "cannot read its workers' jobs", {}
     import events
     import refill
-    import switches
+    drained = refill.worker_drains(name, drains)
+    workers = M.workers(name)
+    if drained and len(drained) == len(workers):
+        return [], f"drained ({', '.join(dict.fromkeys(drained.values()))})", {}
     L, subs, why, failed, now = M.machine(name)["label"], [], [], {}, time.time()
     last = {j["name"]: j for j in rs["jobs"]}
-    for w in M.workers(name):
+    for w in workers:
         j, retry = last.get(w["id"]), None
         if j and j["state"] == "running":
             why.append(f"{w['id']} is running")
             continue
-        if drain := switches.drained(name, w["name"]):
-            why.append(f"{w['id']} is drained ({switches.why(drain)})")
+        if drain := drained.get(w["name"]):
+            why.append(f"{w['id']} is drained ({drain})")
             continue
         if j and j["state"] == "failed":
             last_run = f"its job {j['id']} exited {j['rc']}"
@@ -121,15 +121,11 @@ def resident_plan(name, rs):
                 why.append(f"{w['id']} failed ({last_run}); started again from {time.strftime('%H:%M', time.localtime(at))}")
                 continue
             retry = f"{last_run}; restart {len(done) + 1} of {tries}"
-        if not refill.unclaimed(rs["taskq"], w["kind"], w):
+        if next(refill.worker_tasks(name, rs, w), None) is None:
             why.append(f"no staged unclaimed {R.kname(w['kind'])}task over there for {w['id']}")
             continue
         subs.append(dict(w, retry=retry) if retry else w)
     return subs, "; ".join(why), failed
-
-
-def plan(name, rs, run):
-    return resident_plan(name, rs)
 
 
 def describe(w):

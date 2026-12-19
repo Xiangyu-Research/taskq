@@ -3,7 +3,7 @@
   1. plan: which backups are due from the hub's job records (none yet, running, done recently / long ago, failed or stopped
      → a problem, lost ones left out), paused or unreachable machines and machines without backup_paths skipped, no job
      list → nothing;
-  2. run_due: dry run, jobs started through refill.add (step, key, command), one already running, a start that fails;
+  2. run_due: dry run, jobs started through jobs.add (step, key, command), one already running, a start that fails;
   3. taskq internal backup (backup.py run): --help, usage and a machine that is not a backup target exit 2.
 The copy itself (tunnel.mirror, site_ops.py backup) is tested in sync/test_tunnel.py.
     python3 queue/test_backup.py"""
@@ -24,7 +24,6 @@ import proto as P  # noqa: E402
 import cfg  # noqa: E402
 import backup as B  # noqa: E402
 import jobs  # noqa: E402
-import refill  # noqa: E402
 M = cfg.mtab()
 
 ok = fixture.ok
@@ -81,7 +80,7 @@ with patch.dict(M.MACHINES[BK], backup_paths="site-res:/runs"):
 with patch.dict(M.MACHINES[BK], backup_paths="typo:/runs"):
     ok("an unknown backup source raises a problem", not plan()[0] and P.alert_id("backup", "start", BK) in plan()[1])
 
-real_plan, real_add = B.plan, refill.add
+real_plan, real_add = B.plan, jobs.add
 B.plan = lambda s, now=None: ([BK], {})
 started = []
 
@@ -91,7 +90,7 @@ def fake_add(step, key, cmd, to, label, **meta):
     return "42"
 
 
-refill.add = fake_add
+jobs.add = fake_add
 msgs, stuck = B.run_due(snap(), dry=True)
 ok("dry run: one line, nothing started", msgs == [f"would start the {B.what(M, BK)}"] and not started and not stuck, (msgs, started))
 msgs, stuck = B.run_due(snap())
@@ -104,7 +103,7 @@ def busy(*a, **k):
     raise jobs.Busy("running")
 
 
-refill.add = busy
+jobs.add = busy
 ok("already running → nothing, no problem", B.run_due(snap()) == ([], {}))
 
 
@@ -112,12 +111,12 @@ def broken(*a, **k):
     raise OSError("disk full")
 
 
-refill.add = broken
+jobs.add = broken
 msgs, stuck = B.run_due(snap())
 sid = P.alert_id("backup", "start", BK)
 ok("a start that fails → a problem", msgs == [] and list(stuck) == [sid] and "disk full" in str(stuck[sid]), (msgs, stuck))
 ok("native backup job starts unbuffered like a relay job", bool(started) and all("python3 -u" in row[2] for row in started))
-B.plan, refill.add = real_plan, real_add
+B.plan, jobs.add = real_plan, real_add
 
 for argv, what in (([], "no args"), (["run"], "no machine"), (["go", BK], "unknown word"), (["run", "hub"], "the store"),
                    (["run", "site-res"], "not a backup machine")):

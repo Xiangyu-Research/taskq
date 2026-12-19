@@ -134,7 +134,7 @@ SNAPSHOT_KEEP = 3        # self migrate keeps this many snapshots (the newest)
 
 
 TMP = ".tmp"            # suffix of half-written files (common.tmp_of: <name>.<pid>.tmp), renamed when done
-OUT_GB = 10             # GB reserved for a task's outputs when choosing an executor and the spec has no out_gb (refill.choose)
+OUT_GB = 10             # default output allowance in GB for placement and staging (budget.out_gb)
 
 
 # ---------------- queue dirs (the hub queue and executors use the same layout, taskq.py) ----------------
@@ -270,8 +270,8 @@ CODE_CLAIM_SLACK = 3600      # also keep bundles touched since this long before 
 # from the failure; any other class needs you at once (relay.plan)
 RETRY_CLASSES = ("killed", "oom")
 RETRY_WAITS = (30 * 60, 90 * 60, 270 * 60)  # a failure of a class in RETRY_CLASSES is run again on its executor after each wait
-WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a resident worker that failed is started again after each wait (resident.resident_plan)
-XFER_WAITS = (0, 0)          # a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again)
+WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a resident worker that failed is started again after each wait (resident.plan)
+XFER_WAITS = (0, 0)          # retry waits for a failed transfer of one claim since the last bundle change (relay_flow.History.status)
 META_TIMEOUT = 10 * 60       # a staging's file lists, checks and small writes (export, have, place; no bulk data) may take this long plus
                              # META_PER_FILE per input file, at most META_MAX; then they fail and the staging is retried (only the push of
                              # the data itself may take days; its tunnel, sync/tunnel.py, stops after an hour without progress)
@@ -282,13 +282,12 @@ STAGE_HOLD = 3600            # a staging (or cleanup) holding an executor's stag
 STAGE_POLL = 30              # a staging waiting for that lock asks this often whether the hub queue still wants its task (stopped or removed: it gives up)
 RETRY_KEEP = 3 * 86400       # automatic retries further apart than this count from zero again
 DRAIN_FAILS = 3              # this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last
-                             # changed; tasks of one workspace dir or one experiment count once, classes in DRAIN_SKIP not at all)
+                             # changed; steps of one pipeline count once, classes in DRAIN_SKIP not at all)
                              # drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear
 DRAIN_WINDOW = 3600          # the window of DRAIN_FAILS
 DRAIN_SKIP = ("stall", "oom")  # failure classes that lie in the task rather than the machine: not counted towards DRAIN_FAILS
-STRANDED_WAIT = 6 * 3600     # a task waiting on an executor where no worker can run it (each worker of its kind drained with no end
-                             # time, none of its kind, or the machine paused) this long: handed back to the hub queue when it has no
-                             # progress there, else a problem naming taskq move (relay.stranded)
+STRANDED_WAIT = 6 * 3600     # after this wait without a usable worker, relay.stranded returns an idle task with no progress
+                             # to the hub queue or reports a problem for a paused executor or a task with progress
 DRAIN_BY = "relay"           # the switch's by for an automatic drain
 WINDOW_BY = "window"         # the switch's by for a drain outside a worker's window (WORKER_FIELDS window)
 JOB_CANCELS = 3              # this many worker jobs of an executor in a row cancelled by someone else before they started raise
@@ -463,7 +462,7 @@ UNCLAIMED = (S_FREE, S_STALE)  # unclaimed and claimable
 EXIT = dict(
     # taskq.py
     next_ok=0, nothing=10, wait=11, paused=12, lost=13,  # next / beat --strict; 12 also: data dir unreadable, or on-disk format not this code's
-    refused=3, gone=4,                                   # remove; gone also: show, set, stop, nice, add --exp, dag found no such key, experiment or instance
+    refused=3, gone=4,                                   # removal refused or task key not found
     no_queue=2,                                          # not on the hub and no local queue
     spec_refused=2,                                      # add: a spec it cannot read (add --verify-only: lines VERIFY_REFUSED); submit: a workspace it cannot queue
     ws_done=6,                                           # submit: every step of the workspace is done (refused: one of its steps is in the hub queue)

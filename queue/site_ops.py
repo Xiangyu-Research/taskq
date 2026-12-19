@@ -109,7 +109,9 @@ def workspace_copy(a, *, place):
                 if r in dirs:
                     inspect(r)
         missing = absent(data, a["files"])
-        if not place or missing:
+        if not place:
+            return dict(missing=missing, free=shutil.disk_usage(data).free)
+        if missing:
             return dict(missing=missing)
         for d in sorted(dirs):
             os.makedirs(os.path.join(data, d), exist_ok=True)
@@ -215,7 +217,14 @@ def local_status():
 
 
 def op_states(A):
-    return {t["key"]: t["state"] for t in local_status()["tasks"]}
+    tasks = local_status()["tasks"]
+    if A and (keys := A.get("idle_inputs")):
+        import taskq
+        # These tasks cannot be claimed until the staging lock holder clears
+        # their input markers. A stale or unreadable claim is not permission.
+        idle = {t["key"] for t in tasks if t["state"] == proto.S_INPUT and not t.get("worker") and not t.get("control_error")}
+        return all(k in idle and taskq.ST().no_claim(k) for k in keys)
+    return {t["key"]: t["state"] for t in tasks}
 
 
 def env_states(R, A):
@@ -316,7 +325,7 @@ def live_logs(data, tasks, clipped=None):
 
 
 def op_status(A):
-    """A: sched (the executor type), its status_args, env_root, envs."""
+    """A: sched (the executor type), env_root, envs and optional resource flags."""
     R = root()
     st = local_status()
     sp = [{k: t["spec"].get(k) for k in proto.COLLECT_FIELDS} for t in st["tasks"] if t.get("spec")]
@@ -334,14 +343,13 @@ def op_status(A):
         except Exception:  # an optional probe must not invalidate the scheduler's reading
             pass
     envs_st = env_states(R, A)
-    free = shutil.disk_usage(R).free
-    out_used = outputs_used(data, sp)
+    free = shutil.disk_usage(data).free
     clipped = set()
     tails = live_logs(data, st["tasks"], clipped)
     return dict(taskq=st, tasks=col.get("tasks"), tails=tails, tail_clipped=sorted(clipped),
-                seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(R).st_dev,
+                seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(data).st_dev,
                 overrides_digest=C.observed_controls(os.path.join(R, proto.ROOT["overrides"])),
-                envs_st=envs_st, now=int(time.time()), out_used=sum(out_used.values()), out_by_task=out_used,
+                envs_st=envs_st, now=int(time.time()), out_by_task=outputs_used(data, sp),
                 bundle=os.path.basename(os.path.realpath(sub(R, "current"))))
 
 
@@ -352,9 +360,9 @@ def op_gc(A):
     R = root()
     D = sub(R, "data")
     soft = int(A["soft_gb"] * 1e9)
-    free0 = A["free"] if A.get("free") is not None else shutil.disk_usage(R).free
-    out = dict(freed=0, removed=[], free=free0)
     with lock(R):
+        free0 = A["free"] if A.get("free") is not None else shutil.disk_usage(D).free
+        out = dict(freed=0, removed=[], free=free0)
         for rel in A["cold"]:
             if free0 + out["freed"] >= soft:
                 break

@@ -195,28 +195,28 @@ def test_slurm_topup_ready():
     probe = lambda out: (lambda name, cmd: (0, out, ""))  # noqa: E731
     q = next(iter(M.machine(NAME)["jobs"]["gpu"]["qos"]))
     keep = M.machine(NAME)["jobs"]["gpu"]["qos"][q][1]
-    subs, _, _ = relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0|0\n"))
+    subs, _, _ = relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0\n"))
     assert [n for _, _, n, _ in subs] == [10 - keep] and subs[0][3] == "gpu", subs
-    subs, why, _ = relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|{10 - keep}|2\n"))
+    subs, why, _ = relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|{10 - keep}\n"))
     assert subs == [] and "full" in why
-    subs, why, _ = relay.topup(NAME, dict(taskq=dict(enabled=True, tasks=[])), run=probe(f"QOS|{q}|10|0|0\n"))
+    subs, why, _ = relay.topup(NAME, dict(taskq=dict(enabled=True, tasks=[])), run=probe(f"QOS|{q}|10|0\n"))
     assert subs == [] and "no GPU tasks in the queue" in why
     subs, why, alerts = relay.topup(NAME, dict(taskq=two), run=lambda n, c: (1, "", "ssh down"))
     assert not subs and why == "cannot read job counts" and f"topup:{NAME}:count-probe" in alerts
-    subs, why, alerts = relay.topup(NAME, dict(taskq=two), run=probe("QOS|other|10|0|0\n"))
+    subs, why, alerts = relay.topup(NAME, dict(taskq=two), run=probe("QOS|other|10|0\n"))
     assert not subs and "cannot read the job count" in why and f"topup:{NAME}:count-probe" in alerts
-    assert relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0|0\n"))[2] == {}
+    assert relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0\n"))[2] == {}
     assert relay.topup(NAME, dict(taskq=dict(tasks=[])), run=probe(""))[2] == {}
     ok("Slurm executor (site-slurm2): with tasks, fill the quota (to build queue time); submit nothing when full, without tasks, or when job counts cannot be read")
     limits = jobs_qos(NAME, gpu={q: ("3-00:00:00", 1)})
     with mpatch(NAME, jobs=limits):
         for spec, submits in [(dict(hours=72), False), (dict(hours=71), True), (dict(hours=72, resumable=True), True)]:
             tq = dict(tasks=[dict(key="e/x/0", state="free", spec=spec)])
-            subs, why, _ = relay.topup(NAME, dict(taskq=tq), run=probe(f"QOS|{q}|10|0|0\n"))
+            subs, why, _ = relay.topup(NAME, dict(taskq=tq), run=probe(f"QOS|{q}|10|0\n"))
             assert bool(subs) == submits, (spec, subs, why)
     ok("Slurm top-up includes startup time in the finite job limit but preserves resumable jobs")
     cpu = dict(enabled=True, tasks=[dict(key="e/x/0", state="free", spec=dict(device="cpu"))])
-    subs, why, _ = relay.topup(NAME, dict(taskq=cpu), run=probe(f"QOS|{q}|10|0|0\n"))
+    subs, why, _ = relay.topup(NAME, dict(taskq=cpu), run=probe(f"QOS|{q}|10|0\n"))
     assert subs == [] and "CPU" not in why, (subs, why)
     with mpatch(NAME, jobs=jobs_qos(NAME, gpu=None)):
         assert relay.topup(NAME, dict(taskq=two), run=probe("")) == ([], "no jobs kind has a qos in the machine table", {})
@@ -230,7 +230,7 @@ def mtask(key, state="claimed", assigned=NAME, nice=5, since=1000.0, order=1, in
 
 
 def rtask(key, state, worker=None):
-    return dict(key=key, state=state, worker=worker, nice=5, order=1, note="", failures=0, spec=dict(out=f"out/{key}"))
+    return dict(key=key, added=900.0, state=state, worker=worker, nice=5, order=1, note="", failures=0, spec=dict(out=f"out/{key}"))
 
 
 def record(k, **kw):
@@ -260,8 +260,34 @@ def ops(acts):
 
 def RS(*ts, **kw):
     """Remote state (remote_status result): ts are tasks in the remote queue."""
-    return dict(dict(taskq=dict(tasks=list(ts), paused=kw.pop("paused", False)), tasks=kw.pop("tasks", {}), free=500e9, out_used=0,
+    return dict(dict(taskq=dict(tasks=list(ts), paused=kw.pop("paused", False)), tasks=kw.pop("tasks", {}), free=500e9,
                      envs_st={}, bundle=None), **kw)
+
+
+def observed(s, name, dry):
+    return relay.reconcile(s, name, relay.prepare(s, name, dry), relay.pass_state(), dry)
+
+
+def context(name, c):
+    rs = c["rs"]
+    if rs is None:
+        return c
+    rt = relay.remote_rows(rs)
+    return dict(dict(drains={r["target"]: r for r in relay.switches.rows() if r["name"] == "drain"},
+                     acts=[], ws={}, envs=relay.EV.site_states(name, rs), rt=rt, view=relay.site_view(name, rs, c["st"], rt=rt),
+                     editing={a["key"] for a in c.get("acts", ())}), **c)
+
+
+def fixture_site(name, rs, st, mtq, states=None, drains=None):
+    s = relay.index_queue(S0(mtq.get("tasks", [])))
+    c = context(name, dict(rs=rs, st=st, envs=states or {}, drains=drains or {}))
+    return relay.site_for(name, c, s, time.time())
+
+
+def assign(s, ctxs, *args, **kwargs):
+    s = relay.index_queue(s)
+    s["st"] = ST.load_state("keys")
+    return relay.assign(s, {n: context(n, c) for n, c in ctxs.items()}, *args, **kwargs)
 
 
 def test_plan():
@@ -298,7 +324,7 @@ def test_plan():
     acts, _ = relay.plan(S0([mtask(K, nice=-101)]), NAME, RS(rtask(A, "done")), st)
     assert "rnice" not in [a["op"] for a in acts], acts
     calls = []
-    with patched(RM, rtq=lambda name, args: calls.append(args) or (0, "")):
+    with patched(relay, remote_edit_current=lambda *a: True), patched(RM, rtq=lambda name, args: calls.append(args) or (0, "")):
         msgs = relay.execute(NAME, [dict(op="rnice", key=K, nice=-101)], S0([mtask(K)]))
     assert calls == [f"set-nice --nice -101 -- {A}"] and "nice -101" in msgs[0], (calls, msgs)
     ok("nice changed in the hub queue → follow over there (set-nice); done ones are not changed")
@@ -574,12 +600,12 @@ def test_plan():
     for fs, r, what in (({"x/1": dict(cls="error")}, err, "fewer"), (e2, rf, "this one oom"),
                         ({"x/1": dict(cls="stall"), "x/2": dict(cls="error")}, err, "one stalled"),
                         ({"x/1": dict(cls="error", group="/ws/a"), "x/2": dict(cls="error", group="/ws/a")}, err, "one workspace"),
-                        ({"x/1": dict(cls="error", group="exp:e1"), "x/2": dict(cls="error", group="exp:e1")}, err, "one experiment")):
+                        ({"x/1": dict(cls="error", group="exp:e1"), "x/2": dict(cls="error", group="exp:e1")}, err, "same historical group")):
         with patched(relay.events, retries=lambda k, site, now=None, **kwargs: [], failures=lambda site, since: fs), patched(relay.switches, get=lambda *a, **kw: None):
             acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(r), st)
         assert "drain" not in [a["op"] for a in acts] and f"site:{NAME}:drained" not in stuck, (what, acts, stuck)
-    assert (relay.fail_group(dict(key="data/w/a@2", exp="e1")), relay.fail_group(dict(key="r/x", exp="e1")), relay.fail_group(dict(key="r/x"))) \
-        == ("/data/w/a", "exp:e1", "r/x")
+    assert relay.fail_group(dict(key="data/w/a@2")) == relay.fail_group(dict(key="data/w/a@1")) == "/data/w/a"
+    assert relay.fail_group(dict(key="r/x", exp="e1")) == "r/x"
     assert proto.fail_class(dict(lines=["epoch 3", f"{proto.STALL_LINE} 2026-12-01 01:11:50: log and output dir unchanged for 30 minutes", "Terminated"],
                                  why="stalled")) == "stall" and "stall" in proto.DRAIN_SKIP and "oom" in proto.DRAIN_SKIP
     t0, sx = time.time(), "site-failures"
@@ -618,7 +644,7 @@ def test_plan():
     assert f"taskq drain {NAME} --clear" in txt, txt
     ok("DRAIN_FAILS different tasks failing on one executor within DRAIN_WINDOW (this pass's included): a soft drain switch by the relay with"
        " the reason, pushed at once, and a pushed problem site:<name>:drained while that drain stands; fewer, or already drained: no new drain;"
-       " stall and oom failures (DRAIN_SKIP) do not count, and failures of one workspace dir or one experiment count once")
+       " stall and oom failures (DRAIN_SKIP) do not count, and failures of one pipeline count once")
 
     added = []
     msgs = relay.execute(NAME, [dict(op="restage", key=K)], S0([mtask(K)]), run_add=lambda *a: added.append(a) or 77)
@@ -768,27 +794,27 @@ def test_assign():
     cands = [mtask(K2, "free", None, nice=3, order=2), mtask(K3, "free", None, nice=4, order=3)]
     def run(mt, ctxs):
         stuck = {}
-        out, why = relay.assign(S0(mt), {n: dict(rs=rs, st=c) for n, (rs, c) in ctxs.items()}, stuck, {})
-        return {n: [(a["op"], a["key"]) for a in v] for n, v in out.items()}, why, stuck
+        out, why = assign(S0(mt), {n: dict(rs=rs, st=c) for n, (rs, c) in ctxs.items()}, stuck, {})
+        return {n: [(a["op"], a["key"], a["swap"]) if a.get("swap") else (a["op"], a["key"]) for a in v] for n, v in out.items()}, why, stuck
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
         out, why, _ = run([mtask(K)] + cands, {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: [("take", K2), ("take", K3)]}, (out, why)
         ctx = dict(rs=RS(), st={}, drains={NAME: dict(why="outside its window", until=None)})
         stopped, shown = {}, {}
-        out, why = relay.assign(S0(cands), {NAME: ctx}, placed=shown)
-        assert not out[NAME] and "outside its window" in why[NAME] and shown["blocked"][K2] == "drained", (out, why, shown)
+        out, why = assign(S0(cands), {NAME: ctx}, placed=shown)
+        assert not out[NAME] and "outside its window" in why[NAME] and shown["tasks"][K2]["kind"] == "mixed", (out, why, shown)
         ctx.update(drains={}, acts=[dict(op="drop", key=K2, gone=True)])
-        out, _ = relay.assign(S0(cands), {NAME: ctx}, placed=stopped)
-        assert ops(out[NAME]) == [("take", K3)] and K2 in stopped["waits"], (out, stopped)
+        out, _ = assign(S0(cands), {NAME: ctx}, placed=stopped)
+        assert ops(out[NAME]) == [("take", K3)] and stopped["tasks"][K2]["kind"] == "copy", (out, stopped)
         ok("a window drain rules out a site even before it is persisted; pending cleanup holds that key back")
         for state in ("claimed", "busy", "done", "stopped", "bad"):
             old_remote = dict(rtask(K2, state, "worker"), beat=time.time()) if state != "bad" else dict(rtask(K2, state), control_error=True)
             out, _, _ = run(cands, {NAME: (RS(old_remote), keymap(K2)), "site-slurm": (RS(), {})})
             assert [op for acts in out.values() for op in acts] == [("take", K3)], (state, out)
         other = {"site-slurm": dict(rs=RS(), st={}), NAME: dict(rs=RS(rtask(K2, "done")), st={})}
-        out, _ = relay.assign(S0(cands[:1], [hjob("relay_fetch", K2, "running")]), other)
+        out, _ = assign(S0(cands[:1], [hjob("relay_fetch", K2, "running")]), other)
         assert not any(out.values()), out
-        out, _ = relay.assign(S0(cands[:1]), other)
+        out, _ = assign(S0(cands[:1]), other)
         assert ops(out["site-slurm"]) == [("take", K2)], out
         ok("a running executor or active fetch prevents redispatch after release; an old unclaimed done marker alone does not")
         bad = dict(cands[0], spec=dict(cands[0]["spec"], out_gb="big"))
@@ -812,27 +838,35 @@ def test_assign():
             current = keymap(K)
             current["keys"][NAME][K]["private_bytes"] = initial * 1e9 if initial is not None else None
             status = RS(rtask(K, "claimed", "1"), out_by_task={K: actual * 1e9})
-            assert relay.site_for(NAME, status, current, mt, states={}, drains={}).reserved == remaining
+            assert fixture_site(NAME, status, current, mt, states={}, drains={}).reserved == remaining
         ok("only private copy growth offsets the output budget; unknown baselines are conservative")
         def pending_for(st_, rs_):
-            return relay.site_for(NAME, rs_, st_, mt, states={}, drains={}).staging_inputs
+            return fixture_site(NAME, rs_, st_, mt, states={}, drains={}).staging_inputs
 
         assert pending_for({}, RS())
         assert pending_for(dict(keys={NAME: {K: record(K, accepted=False)}}), RS(rtask(K, "free")))
         assert not pending_for(keymap(K), RS(rtask(K, "free")))
-        assert not relay.site_for(NAME, RS(), {}, {"tasks": [mtask(K, "free", None)]}, states={}, drains={}).staging_inputs
+        assert not fixture_site(NAME, RS(), {}, {"tasks": [mtask(K, "free", None)]}, states={}, drains={}).staging_inputs
         ok("reservations follow an unfinished Hub claim until executor acceptance or cancellation; a partial record is not ready")
         full = [mtask(K), mtask(K5), mtask(K0, "free", None, nice=-100, order=5)] + [dict(t, nice=t["nice"] + 3) for t in cands]
         out, _, _ = run(full, {NAME: (RS(rtask(K, "free"), rtask(K5, "free")), st2)})
-        assert out == {NAME: [("drop", K), ("release", K), ("take", K0)]}, out
+        assert out == {NAME: [("take", K0, K)]}, out
         out, _, _ = run([mtask(K), mtask(K0, "free", None, nice=-100, order=5)] + cands[:1], {NAME: (RS(rtask(K, "free")), st)})
-        assert out == {NAME: [("drop", K), ("release", K), ("take", K0), ("take", K2)]}, out
+        assert out == {NAME: [("take", K0), ("take", K2, K)]}, out
         ok("negative nice uses the same idle swap and ready capacity as every other task")
 
         late = [mtask(K2, "free", None, nice=6), mtask(K3, "free", None, nice=7)]
         out, why, _ = run([mtask(K), mtask(K5, nice=6)] + late, {NAME: (RS(rtask(K, "stopped"), rtask(K5, "free")), st2)})
         assert out == {NAME: []} and "full" in why[NAME], (out, why)
         ok("stopped over there and about to resume also counts as reserved")
+        with mpatch(NAME, ready=1):
+            retry = dict(rs=RS(rtask(K, "failed")), st=st, acts=[dict(op="forget", key=K)])
+            out, _ = assign(S0([mtask(K), cands[0]]), {NAME: retry})
+            assert not out[NAME], out
+            retry["acts"].clear()
+            out, _ = assign(S0([mtask(K), cands[0]]), {NAME: retry})
+            assert ops(out[NAME]) == [("take", K2)], out
+        ok("a planned retry reserves Ready capacity, an untouched failure does not")
         def swap(waiting, *remote, **space):
             occupied = [mtask(K), mtask(K5, nice=6)]
             out, _, _ = run(occupied + waiting, {NAME: (RS(*remote, **space), st2)})
@@ -840,12 +874,12 @@ def test_assign():
 
         one = [mtask(K2, "free", None, nice=3)]
         free = (rtask(K, "free"), rtask(K5, "free"))
-        swapped = {NAME: [("drop", K5), ("release", K5), ("take", K2)]}
+        swapped = {NAME: [("take", K2, K5)]}
         assert swap(one, *free) == swapped
         assert swap(one, rtask(K, "claimed", "1"), free[1]) == {NAME: [("take", K2)]}
         for f in (dict(runs=[dict(epochs_done=300)]), dict(resumable=True, runs=[])):  # half-done: hit the time limit and the worker released it
             out = swap(one, *free, tasks={K5: f})
-            assert out == {NAME: [("drop", K), ("release", K), ("take", K2)]}, (f, out)  # swap in the one without progress
+            assert out == {NAME: [("take", K2, K)]}, (f, out)  # swap in the one without progress
         assert swap(cands, *free) == swapped  # only one swap per kind per pass
         assert swap(late[:1], *free) == {NAME: []}
         assert swap(one, rtask(K, "free", "9"), rtask(K5, "free", "9")) == {NAME: []}
@@ -889,6 +923,12 @@ def test_assign():
            "the next machine takes it; one drained worker among several does not stop the machine")
 
         with mpatch(NAME, ssh="fake-shared"), mpatch("site-slurm", ssh="fake-shared"):
+            blocked = dict(rs=RS(rtask(K, "claimed", "1"), free=55e9, dev=7), st=st,
+                           acts=[dict(op="drain", key=NAME, why="failures")])
+            peer = dict(rs=RS(free=55e9, dev=7), st={})
+            out, why = assign(S0([mtask(K), cands[0]]), {NAME: blocked, "site-slurm": peer})
+            assert not any(out.values()) and "no room" in why["site-slurm"], (out, why)
+            ok("a newly drained site still reserves outputs against its shared disk")
             small = RS(free=(30 + 10 + 10 + 5) * 1e9, dev=7)  # one task (inputs 10 + outputs 10) fits, two do not
             out, why, _ = run(cands[:2], {NAME: (small, {}), "site-slurm": (dict(small), {})})
             assert out == {NAME: [], "site-slurm": [("take", K2)]} and K3 not in str(out), (out, why)
@@ -998,11 +1038,19 @@ def test_drop_refused():
             assert set(ST.cold_of(ST.load_state(), NAME)) == set(record(K)["shared"]), ST.load_state().get("cold")
         finally:
             ST.update_state(lambda st: (st.get("keys", {}).get(NAME, {}).pop(K, None), (st.get("cold") or {}).pop(NAME, None)))
-    with patched(RT, drop_remote=lambda *a, **kw: "still running"), patched(relay.taskq, run=lambda args: central.append(args)):
+    original = mtask(K, claim_token="lease")
+    take = dict(op="take", key="replacement", nice=1, swap=K, expected={}, placement=("lease", 2), idle=(1, "free"))
+    for refusal, release, count in (("still running", 0, 0), (None, 3, 1), (None, 0, 2)):
         central.clear()
-        relay.execute(NAME, acts + [dict(op="take", key="replacement", nice=1, after_drop=K)], S0([]))
-        assert not central, central
-    ok("a refused drop prevents the matching replacement from being assigned")
+        with patched(RT, check_claim=lambda *a: None, drop_remote=lambda *a, **kw: refusal), \
+                patched(relay.taskq, take=lambda *a, commit=True, **kw: (central.append("take") if commit else None) or (0, ""),
+                        run=lambda args: central.append(args) or (release, "", "")):
+            relay.execute(NAME, [take], S0([original]), run_add=lambda *a, **kw: 1)
+        assert [x.split()[0] for x in central] == ["release", "take"][:count], central
+    with patch.object(RT, "drop_remote") as drop, patched(relay.taskq, take=lambda *a, **kw: (1, "moved")):
+        relay.execute(NAME, [take], S0([original]))
+        drop.assert_not_called()
+    ok("a swap requires a current replacement, confirmed conditional withdrawal and successful release")
     ok("remote refuses to drop (exit 3), or another failure/unreachable → remove no results and do not release; task already dropped (exit 4) → clean results as usual; "
        "task dropped but paths left → release as usual, record dropped, remove paths next pass")
 
@@ -1081,11 +1129,11 @@ def test_hub_jobs():
         while J.get(d, jid)["state"] == "running" and time.time() - t0 < 20:
             time.sleep(0.05)
         return J.get(d, jid)
-    j1 = ended(relay.refill.add("relay_fetch", K, "echo pulled; exit 1", NAME, f"fetch of {K}"))
+    j1 = ended(relay.jobs.add("relay_fetch", K, "echo pulled; exit 1", NAME, f"fetch of {K}"))
     assert j1["state"] == "failed" and j1["rc"] == 1 and (j1["step"], j1["key"], j1["to"]) == ("relay_fetch", K, NAME), j1
     acts, stuck = relay.plan(s(), NAME, rs, st)
     assert ops(acts) == [("fetch", K)] and not stuck, (acts, stuck)
-    j2 = relay.refill.add("relay_fetch", K, "sleep 30", NAME, f"fetch of {K}")
+    j2 = relay.jobs.add("relay_fetch", K, "sleep 30", NAME, f"fetch of {K}")
     try:
         acts, stuck = relay.plan(s(), NAME, rs, st)
         assert ops(acts) == [] and not stuck, (acts, stuck)
@@ -1104,7 +1152,7 @@ def test_hub_jobs():
     assert J.get(d, j2)["state"] == "lost", J.get(d, j2)
     acts, stuck = relay.plan(s(), NAME, rs, st)
     assert ops(acts) == [("fetch", K)] and not stuck, (acts, stuck)
-    j3 = relay.refill.add("relay_fetch", K, "sleep 30", NAME, f"fetch of {K}")
+    j3 = relay.jobs.add("relay_fetch", K, "sleep 30", NAME, f"fetch of {K}")
     assert J.stop(d, j3)
     assert ended(j3)["state"] == "stopped", J.get(d, j3)
     acts, stuck = relay.plan(s(), NAME, rs, st)
@@ -1121,7 +1169,7 @@ def test_hub_jobs():
 
     def start_fixture(step, key, cmd, site, label, **meta):
         prefix = shlex.split(cmd)[:2]
-        live.append(relay.refill.add(step, key, shlex.join([*prefix, "-c", script]), site, label, **meta))
+        live.append(relay.jobs.add(step, key, shlex.join([*prefix, "-c", script]), site, label, **meta))
         return live[-1]
 
     relay.execute(NAME, [dict(op="fetch", key=progress_key)], S0([mtask(progress_key)]), run_add=start_fixture)
@@ -1176,10 +1224,10 @@ def test_refused():
     assert ops(acts) == [("stage", K)], acts
     ok("plan: refused by the bundle it runs now → drop what was staged and release with no failure; it runs another bundle now → stage again")
 
-    site = relay.site_for(NAME, RS(bundle="b1"), st, dict(tasks=[]))
-    assert "refused this spec" in site.block(K, {}) and site.block(K2, {}) is None
-    site = relay.site_for(NAME, RS(bundle="b2"), st, dict(tasks=[]))
-    assert site.block(K, {}) is None
+    site = fixture_site(NAME, RS(bundle="b1"), st, dict(tasks=[]))
+    assert "refused this spec" in site.refused.get(K) and site.refused.get(K2) is None
+    site = fixture_site(NAME, RS(bundle="b2"), st, dict(tasks=[]))
+    assert site.refused.get(K) is None
     ok("assign: an executor does not take a task its queue refused while it runs the same bundle")
 
     st2 = dict(refused={NAME: {K: dict(bundle="b1"), K2: dict(bundle="b2")}, "other": {K: dict(bundle="b1")}})
@@ -1303,10 +1351,10 @@ def test_fresh_site():
             calls.append(("deploy", n, b))
         with patched(relay.RM, current_bundle=lambda n: calls.append(("cur",)) or cur), \
                 patched(relay, remote_status=lambda n, ws=(), errors=None: seq.pop(0) if seq else None,
-                     wanted_bundle=wanted, deploy=dep, write_status=lambda n, rs, st: calls.append(("status", rs.get("bundle"))),
-                     plan=lambda s, n, rs, st: calls.append(("plan", rs and rs.get("bundle"))) or ([], {})), \
+                     wanted_bundle=wanted, deploy=dep, write_status=lambda n, rs, st, **kwargs: calls.append(("status", rs.get("bundle"))),
+                     plan=lambda s, n, rs, st, **kwargs: calls.append(("plan", rs and rs.get("bundle"))) or ([], {})), \
                 patched(ST, update_state=lambda fn, *fields: None, load_state=lambda *fields: {}):
-            c = relay.prepare(s, W, False)
+            c = observed(s, W, False)
         assert (("cur",) in calls) == (not old), calls
         calls = [x for x in calls if x != ("cur",)]
         if fail:
@@ -1321,10 +1369,10 @@ def test_remote_edit_unconfirmed():
     first, second = "fixture/first", "fixture/second"
     acts = [dict(op="rstop", key=first), dict(op="rnice", key=second, nice=2), dict(op="take", key="new", nice=2)]
     seen, unavailable = [], set()
-    with patched(relay.RM, rtq=lambda name, cmd: seen.append(cmd)), patched(relay.taskq, run=lambda *_: [0, "", ""]):
+    with patched(relay, remote_edit_current=lambda *a: True), patched(relay.RM, rtq=lambda name, cmd: seen.append(cmd)), patched(relay.taskq, run=lambda *_: [0, "", ""]):
         msgs = relay.execute(NAME, acts, S0([]), unavailable=unavailable)
     assert len(seen) == 1 and first in seen[0] and unavailable == {NAME} and "keeping leases" in " ".join(msgs), seen
-    with patched(relay.RM, rtq=lambda name, cmd: seen.append(cmd) or (1, "only this task was refused")):
+    with patched(relay, remote_edit_current=lambda *a: True), patched(relay.RM, rtq=lambda name, cmd: seen.append(cmd) or (1, "only this task was refused")):
         relay.execute(NAME, acts[:2], S0([]), unavailable=set())
     assert len(seen) == 3 and second in seen[-1], seen
     ok("an unconfirmed remote edit defers the rest of this site; ordinary refusal does not")
@@ -1339,9 +1387,9 @@ def test_status_after_cleanup():
         seq, published = [prior, after], []
         with (patched(relay, remote_status=lambda n, ws=(), errors=None: seq.pop(0),
                       bundle=lambda *args: None, cleanup=lambda *_: (["cleaned"], True),
-                      write_status=lambda n, rs, st: published.append(rs)),
+                      write_status=lambda n, rs, st, **kwargs: published.append(rs)),
               patched(ST, update_state=lambda fn, *fields: None, load_state=lambda *fields: {})):
-            context = relay.prepare(snapshot, NAME, False)
+            context = observed(snapshot, NAME, False)
         if after is None:
             assert context["rs"] is None and not published and ops(context["acts"]) == [], context
         else:
@@ -1359,7 +1407,7 @@ def test_observe_after_probe_error():
 
         def transport(name, op, args, **opts):
             seen.append(name)
-            return {}
+            return RS()
 
         original = relay.M.machine
         with (patched(relay.M, executors=lambda: [first, second],
@@ -1367,7 +1415,7 @@ def test_observe_after_probe_error():
                      whoami=lambda: "hub"),
               patch.object(RM.subprocess, "run", side_effect=failure),
               patched(RM, op=transport),
-              patched(relay, parse_sched=lambda n, row: row, write_status=lambda n, rs, st: published.append(n)),
+              patched(relay, parse_sched=lambda n, row: row, write_status=lambda n, rs, st, **kwargs: published.append(n)),
               patched(ST, load_state=lambda *fields: {})):
             labels = relay.observe(snapshot)
         assert seen == [second] and published == [second] and len(labels) == 1, (seen, published, labels)
@@ -1413,7 +1461,7 @@ def test_log_site():
     ok("bounded task and GPU pad log snapshots follow the active claim, ignore other keys and skip unsafe files")
     seen, asked = [], []
     with patched(events, lines=lambda src, msgs, **kw: seen.append((src, msgs, kw))), \
-            patched(relay, topup=lambda n, rs: ([], "", {}), execute=lambda *a, **k: [], submit=lambda n, subs: (["submitted"], {})):
+            patched(relay, topup=lambda n, rs, **kwargs: ([], "", {}), execute=lambda *a, **k: [], submit=lambda n, subs: (["submitted"], {})):
         relay.finish({}, NAME, dict(rs={}, acts=[], stuck={}, notes=["a note"]), [], "", False)
     assert seen == [("relay", ["a note", "submitted"], {"site": NAME})], seen
     ok("a machine's relay lines go to the event log with its key in the site field")
@@ -1437,7 +1485,7 @@ def test_paused():
     s = {"ok": {M.hub(): True}, "taskq": {Q: {"enabled": True, "tasks": []}}}
     ctx = lambda n: dict(rs=None if n == "site-res" else {}, st={}, acts=[], stuck={}, notes=[])  # noqa: E731
     with paused_as(NAME), \
-            patched(relay, prepare=lambda s, n, dry, wanted: (seen.append(n), ctx(n))[1],
+            patched(relay, reconcile=lambda s, n, c, *a: c, prepare=lambda s, n, dry, wanted: (seen.append(n), ctx(n))[1],
                     assign=lambda s, ctxs, stuck, placed=None: (seen.append(("assign", sorted(ctxs))), ({}, {}))[1],
                     finish=lambda s, n, c, more, why, dry: (seen.append(("finish", n)), ([], {}))[1]):
         relay.run_all(s, dry=True)
@@ -1462,7 +1510,7 @@ def test_windows():
     wl = M.MACHINES[R2]["workers"]
     wl[1]["window"] = (hm(now + 7200), hm(now + 10800))
     try:
-        with mpatch(R2, root=os.path.join(T, "window-executor")), patched(relay, prepare=lambda s, n, dry, wanted: (seen.append((n, SW.drained(R2, "gpu0"))), ctx)[1],
+        with mpatch(R2, root=os.path.join(T, "window-executor")), patched(relay, reconcile=lambda s, n, c, *a: c, prepare=lambda s, n, dry, wanted: (seen.append((n, SW.drained(R2, "gpu0"))), ctx)[1],
                      assign=lambda s, ctxs, stuck, placed=None: ({}, {}), finish=lambda s, n, c, more, why, dry: ([], {})):
             ev, stuck = relay.run_all(s, dry=True)
             assert any(e.startswith(f"would drain {R2}/gpu0") for e in ev) and SW.drained(R2, "gpu0") is None and not stuck, (ev, stuck)
@@ -1496,7 +1544,7 @@ def test_stranded():
         s = S0(mt)
         s["src"].update(src or {})
         ctxs = {name: dict(rs=RS(rtask(K, "free")) if rs is None else rs, st=keymap(K, name=name) if st is None else st, acts=list(acts))}
-        back, stuck = relay.stranded(s, ctxs, now)
+        back, stuck = relay.stranded(relay.index_queue(s), {name: context(name, ctxs[name])}, now)
         return {n: [(a["op"], a["key"], a.get("why", "")) for a in v] for n, v in back.items()}, stuck
 
     def drain(target, ago, until=None):
@@ -1508,8 +1556,14 @@ def test_stranded():
         assert back == {} and stuck == {}, (back, stuck)
         drain(NAME, W + H)
         back, stuck = run([old])
-        assert [x[:2] for x in back[NAME]] == [("drop", K), ("release", K)] and stuck == {}, (back, stuck)
-        assert "every gpu worker on" in back[NAME][1][2] and "card broken" in back[NAME][1][2] and "handed back to the hub queue" in back[NAME][1][2], back
+        assert [x[:2] for x in back[NAME]] == [("withdraw", K)] and stuck == {}, (back, stuck)
+        assert "every gpu worker on" in back[NAME][0][2] and "card broken" in back[NAME][0][2] and "handed back to the hub queue" in back[NAME][0][2], back
+        unseen = dict(old, claim_token="unpublished")
+        back, _ = run([unseen], RS(), {})
+        assert [a[0] for a in back[NAME]] == ["withdraw"], back
+        snapshot = relay.index_queue(S0([unseen], [hjob("relay_stage", K, "running")]))
+        assert relay.stranded(snapshot, {NAME: context(NAME, dict(rs=RS(), st={}))}, now) == ({}, {})
+        ok("a permanent drain can return an unpublished assignment only after staging is inactive")
         for t, rs, st, acts in [(mtask(K, since=now - H), None, None, ()), (old, RS(rtask(K, "claimed", "1")), None, ()),
                                 (old, RS(dict(rtask(K, "free", "1"), beat=now)), None, ()), (old, None, {}, ()),
                                 (old, None, None, [dict(op="fetch", key=K)]), (dict(old, state="done"), None, None, ())]:
@@ -1536,8 +1590,8 @@ def test_stranded():
         long_task = dict(old, spec=dict(old["spec"], hours=10))
         with mpatch(NAME, jobs=jobs_qos(NAME, gpu={q: ("8:00:00", 0)})):
             back, stuck = run([long_task])
-            assert [x[:2] for x in back[NAME]] == [("drop", K), ("release", K)] and not stuck
-            assert "worker startup time" in back[NAME][1][2]
+            assert [x[:2] for x in back[NAME]] == [("withdraw", K)] and not stuck
+            assert "worker startup time" in back[NAME][0][2]
             assert run([dict(long_task, since=now - H)]) == ({}, {})
             assert run([long_task], RS(rtask(K, "claimed", "1"))) == ({}, {})
             assert run([dict(long_task, spec=dict(long_task["spec"], resumable=True))]) == ({}, {})
@@ -1546,15 +1600,15 @@ def test_stranded():
         ok("stranded: a reduced job limit hands back only old, inactive tasks with no progress")
         cpu = dict(old, spec=dict(old["spec"], device="cpu"))
         back, stuck = run([cpu])
-        assert [x[:2] for x in back[NAME]] == [("drop", K), ("release", K)] and "has no cpu worker" in back[NAME][1][2], back
+        assert [x[:2] for x in back[NAME]] == [("withdraw", K)] and "no cpu worker" in back[NAME][0][2], back
         assert run([dict(cpu, since=now - H)]) == ({}, {})
         _, stuck = run([cpu], RS(rtask(K, "free"), tasks={K: dict(resumable=True)}))
-        assert stuck[sid]["msg"].startswith(f"{K} is half-done on") and "has no cpu worker. Start it over elsewhere (taskq move" in stuck[sid]["msg"] \
+        assert stuck[sid]["msg"].startswith(f"{K} is half-done on") and "no cpu worker. Start it over elsewhere (taskq move" in stuck[sid]["msg"] \
             and "drain" not in stuck[sid]["msg"], stuck
         R2 = "site-res"
         large = dict(cpu, assigned=R2, spec=dict(cpu["spec"], res=dict(cpus=10)))
         back, _ = run([large], name=R2)
-        assert "cpus needs 10 CPUs, only 8" in back[R2][1][2], back
+        assert "cpus needs 10 CPUs, only 8" in back[R2][0][2], back
         assert not relay.topup(R2, dict(jobs=[], taskq=dict(tasks=[dict(large, state="free")])))[0]
         ok("stranded: a staged task too large for every worker is handed back without restarting idle workers")
         res = mtask(K, assigned=R2, since=now - W - 2 * H)
@@ -1562,27 +1616,27 @@ def test_stranded():
         assert run([res], name=R2) == ({}, {})
         drain(f"{R2}/gpu0", W + H)
         back, _ = run([res], name=R2)
-        assert [x[:2] for x in back[R2]] == [("drop", K), ("release", K)], back
+        assert [x[:2] for x in back[R2]] == [("withdraw", K)], back
         SW.drop("drain", f"{R2}/gpu0")
         SW.drop("drain", f"{R2}/gpu1")
         ok("stranded: also when the executor has no worker of the task's kind, or every worker of that kind is drained one by one; one"
            " drained worker among several is not enough")
         SW.put("pause", NAME, "on", why_="maintenance", now=now - W - H)
         s = S0([old])
-        back, stuck = relay.stranded(s, {}, now)
+        back, stuck = relay.stranded(relay.index_queue(s), {}, now)
         assert back == {} and list(stuck) == [sid] and stuck[sid]["data"]["paused"] and f"taskq pause {NAME} --clear" in stuck[sid]["msg"], stuck
         SW.put("pause", NAME, "on", until=now + H, why_="maintenance", now=now - W - H)
-        assert relay.stranded(s, {}, now) == ({}, {})
+        assert relay.stranded(relay.index_queue(s), {}, now) == ({}, {})
         SW.drop("pause", NAME)
         ok("stranded: on an executor paused with no end time for STRANDED_WAIT only a problem (the hub cannot read it, and its workers may"
            " still run the task); a pause with an end time waits for it")
         drain(NAME, W + H)
         with patched(relay.RM, store_op=lambda what, data, **kw: {}):
-            out, _ = relay.assign(S0([old]), {NAME: dict(rs=RS(rtask(K, "free")), st=keymap(K))}, {}, {})
-            assert [(a["op"], a["key"]) for a in out[NAME]] == [("drop", K), ("release", K)], out
+            out, _ = assign(S0([old]), {NAME: dict(rs=RS(rtask(K, "free")), st=keymap(K))}, {}, {})
+            assert [(a["op"], a["key"]) for a in out[NAME]] == [("withdraw", K)], out
             st0 = S0([old])
             st0["taskq"][Q]["enabled"] = False
-            assert relay.assign(st0, {NAME: dict(rs=RS(rtask(K, "free")), st=keymap(K))}, {}, {})[0] == {}
+            assert assign(st0, {NAME: dict(rs=RS(rtask(K, "free")), st=keymap(K))}, {}, {})[0] == {}
         SW.drop("drain", NAME)
         ok("stranded: assign adds the hand-back to that executor's actions (drop, then release: the usual release machinery); nothing"
            " while the hub queue is off")
@@ -1609,10 +1663,10 @@ def test_held_by():
     with sites_as({other: {"tasks": {"h/x": {"resumable": True}, "h/y": {}}}, NAME: {"tasks": {"h/old": {"ran": True}}},
                    "gone-site": {"tasks": {"h/z": {"ran": True}}}}):
         with patched(relay, site_view=lambda n, rs, st: {"h/me": {"ran": True}}):
-            h = relay.held_all({NAME: dict(rs={}, st={})})
+            h = relay.held_all({NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})})
             assert h == {"h/x": [other], "h/me": [NAME]}, h
             with paused_as(other):
-                assert relay.held_all({NAME: dict(rs={}, st={})}) == {"h/me": [NAME]}
+                assert relay.held_all({NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})}) == {"h/me": [NAME]}
             assert relay.held_all({NAME: dict(rs=None, st={})}) == {"h/x": [other], "h/old": [NAME]}
     ok("half-done tasks return to their original machine: use this pass's read (or the last one when unreadable); open them up when the machine is paused or gone from the table")
 
@@ -1971,8 +2025,8 @@ def test_ws_waits():
     already claimed but not yet over there is handed back with the reason."""
     import ws as WS
     a, b = os.path.join(T, "wait_ws", "a"), os.path.join(T, "wait_ws", "b")
-    write_bytes(os.path.join(b, proto.WS_FILE), b'[[step]]\ncommand = "x"\nenv = "e"\n')
-    write_bytes(os.path.join(a, proto.WS_FILE), b'after = ["../b"]\n[[step]]\ncommand = "x"\nenv = "e"\n')
+    write_bytes(os.path.join(b, proto.WS_FILE), b'[[step]]\ncommand = "x"\nenv = "base"\n[step.resources]\ngpu = true\n')
+    write_bytes(os.path.join(a, proto.WS_FILE), b'after = ["../b"]\n[[step]]\ncommand = "x"\nenv = "base"\n[step.resources]\ngpu = true\n')
     import pipeline
     ka = WS.key_of(os.path.realpath(a), 1)
     for path, plan in pipeline.freeze_batch({p: pipeline.load(p, STORE) for p in (a, b)}, WS.saved).items():
@@ -1982,8 +2036,8 @@ def test_ws_waits():
     frozen = WS.saved(a)["steps"][0]
     placed = {}
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
-        out, _ = relay.assign(S0([mtask(ka, "free", None, recipe=proto.WS_RECIPE, spec=frozen)]), {NAME: dict(rs=RS(), st={})}, {}, placed)
-    assert out == {NAME: []} and placed["waits"] == {ka: why} and placed["keys"][ka] == why, (out, placed)
+        out, _ = assign(S0([mtask(ka, "free", None, recipe=proto.WS_RECIPE, spec=frozen)]), {NAME: dict(rs=RS(), st={})}, {}, placed)
+    assert out == {NAME: []} and placed["tasks"][ka]["kind"] == "workspace" and placed["tasks"][ka]["why"] == why, (out, placed)
     acts, _ = relay.plan(S0([mtask(ka, recipe=proto.WS_RECIPE, spec=frozen)]), NAME, RS(), {})
     assert [(x["op"], x["key"], x.get("why")) for x in acts] == [("release", ka, why)], acts
     write_bytes(os.path.join(b, proto.WS_DONE, "1"), b"")
@@ -1994,7 +2048,7 @@ def test_ws_waits():
 
 
 def test_outputs_used():
-    """Status out_used: only the queued tasks' out dirs (hard links once, symlinks not counted); other results in the data dir,
+    """Status out_by_task: only the queued tasks' out dirs (hard links once, symlinks not counted); other results in the data dir,
     missing and bad paths are ignored."""
     D = tempfile.mkdtemp(dir=T)
 
@@ -2017,7 +2071,7 @@ def test_outputs_used():
         assert status["out_by_task"] == {"0": a, "1": b, "2": 0, "3": 0} and "version" not in status["taskq"]
     assert SO.outputs_used(D, []) == {}
     shutil.rmtree(D)
-    ok("status out_used: walks only the queued tasks' out dirs (hard links once, symlinks not counted); other results, missing and bad paths ignored")
+    ok("status out_by_task: walks only the queued tasks' out dirs (hard links once, symlinks not counted); other results, missing and bad paths ignored")
 
 
 def test_env_remote():
@@ -2060,15 +2114,15 @@ def test_env_problem():
     EV = relay.EV
     hub = M.hub()
     now = 2_000_000_000
-    with patched(relay.refill, add=lambda *a: (_ for _ in ()).throw(AssertionError(f"a pass started a hub job {a}"))), \
+    with patched(relay.jobs, add=lambda *a: (_ for _ in ()).throw(AssertionError(f"a pass started a hub job {a}"))), \
             mpatch(NAME, envs={"base": ("spec", "cu128"), "alt": "spec"}):
         hb = EV.spec_hash("base", "cu128")
         ts = {"ok": {hub: True}, "taskq": {Q: {"tasks": []}}, "jobs": {hub: []}}
 
         def pass_(envs_st, dry=False):
             with patched(relay, remote_status=lambda n, ws=(), errors=None: dict(envs_st=envs_st, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
-                         write_status=lambda *a: None, plan=lambda *a: ([], {})):
-                return relay.prepare(ts, NAME, dry)
+                         write_status=lambda *a, **kwargs: None, plan=lambda *a, **kwargs: ([], {})):
+                return observed(ts, NAME, dry)
         pid = proto.alert_id("site", NAME, "env")
         assert set(pass_({})["envs"].values()) == {proto.ENV_STATE["unobserved"]}
         empty = {"base": {}, "alt": {}}
@@ -2093,7 +2147,7 @@ def test_env_problem():
         K = "exp/pinned"
         task = mtask(K)
         action = dict(op="stage", key=K, nice=5)
-        with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a: ([], {}),
+        with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kwargs: ([], {}),
                      stall_events=lambda *a: None, plan_worker_start=lambda *a, **kw: ([], "", {}),
                      log=lambda *a: None), patch.object(relay, "execute", return_value=[]) as run:
             with patch.object(EV, "resolve", side_effect=AssertionError("re-resolved a selected version")):
@@ -2112,21 +2166,21 @@ def test_env_problem():
         for row, ready in ((dict(ok=hb, built=hb, active=True), True), (dict(ok=hb, built=hb, active=False), False),
                            (dict(ok=hb, built=hb, active=True, building=f"{hb} {now - 60}"), False), (dict(ok=hb), False)):
             c = pass_({"base": row})
-            site = relay.site_for(NAME, RS(), {}, {}, states=c["envs"])
+            site = fixture_site(NAME, RS(), {}, {}, states=c["envs"])
             assert ("base" in site.envs) == ready == ("base" not in c["stuck"][pid]["data"]["envs"]), c
-        assert "base" not in relay.site_for(NAME, RS(), {}, {}).envs
+        assert "base" not in fixture_site(NAME, RS(), {}, {}).envs
         ok("placement and alerts agree on ready, building, missing activation and incomplete status")
         M.MACHINES[NAME]["envs"] = {"base": ("spec", "cu128")}
         with patch.object(RM, "op", return_value=dict(freed=2e9, removed=["zz/old/b", "zz/new/a"], free=2e9)) as gc, \
                 patched(relay, remote_status=lambda n, ws=(), errors=None: dict(envs_st={}, now=now, bundle="bX", free=0), wanted_bundle=lambda: ("bX", "/nonexistent"),
-                        write_status=lambda *a: None, plan=lambda *a: ([], {})):
+                        write_status=lambda *a, **kwargs: None, plan=lambda *a, **kwargs: ([], {})):
             with mpatch(NAME, budget=None):
                 assert relay.cleanup(NAME, dict(free=0)) == ([], False)
             with mpatch(NAME, budget=(100, 10)):
                 ST.update_state(lambda st: st.setdefault("cold", {}).update({NAME: {"zz/new/a": 2.0, "zz/old/b": 1.0}}))
                 with patch.object(ST, "load_state", side_effect=AssertionError("cold paths read unnecessarily")):
                     assert relay.cleanup(NAME, dict(free=100e9)) == ([], False)
-                c = relay.prepare(ts, NAME, False)
+                c = observed(ts, NAME, False)
                 assert relay.cleanup(NAME, dict(free=0)) == ([], False)
             gc.assert_called_once_with(NAME, "gc", dict(soft_gb=100, free=0, cold=["zz/old/b", "zz/new/a"]))
         assert not ST.cold_of(ST.load_state(), NAME)
@@ -2134,7 +2188,7 @@ def test_env_problem():
         ok("each pass runs the cleanup: cold inputs oldest first with the machine's free space; removed ones leave cold")
         open(os.path.join(T, "master_down"), "w").close()
         try:
-            c = relay.prepare(ts, NAME, False)
+            c = observed(ts, NAME, False)
             assert c["rs"] is None and pid not in c["stuck"]
             assert EV.read_rows(NAME, ["base"]) is None
         finally:
@@ -2552,9 +2606,9 @@ def test_worker_start_authorization():
     def run(rs, actions=(), refreshed=None, state=current, master=None):
         calls.clear()
         starts.clear()
-        with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a: ([], {}), stall_events=lambda *a: None,
-                     execute=lambda *a, **kwargs: [], remote_status=lambda n: (calls.append(n), refreshed)[1],
-                     topup=lambda n, body: ([["started"]] if body["taskq"]["tasks"][0]["state"] == "free" else [], "", {}),
+        with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kwargs: ([], {}), stall_events=lambda *a: None,
+                     execute=lambda *a, **kwargs: [], remote_status=lambda n, wse: (calls.append(n), refreshed)[1],
+                     topup=lambda n, body, **kwargs: ([["started"]] if body["taskq"]["tasks"][0]["state"] == "free" else [], "", {}),
                      submit=lambda n, workers: (starts.extend(workers) or [], {}), log=lambda *a: None), \
                 patched(ST, load_state=lambda *a: state), \
                 patched(relay.taskq, stopped_info=lambda k: None,
@@ -2753,9 +2807,11 @@ if __name__ == "__main__":
     test_adapters_in_relay()
     test_run_lines()
     test_err_tail()
-    psp = test_e2e()
-    test_mounted()
-    test_ws_links()
+    # The transfer fixtures share the runner's temporary disk, with small local inputs and outputs.
+    with mpatch(NAME, budget=(0, 0)), patch.object(proto, "OUT_GB", .01):
+        psp = test_e2e()
+        test_mounted()
+        test_ws_links()
     test_ws_waits()
     test_outputs_used()
     test_env_remote()
@@ -2763,8 +2819,9 @@ if __name__ == "__main__":
     test_copy_isolation()
     test_place_lock()
     test_logs_exact()
-    test_parallel_same_target(psp)
-    test_stage_limits(psp)
+    with mpatch(NAME, budget=(0, 0)), patch.object(proto, "OUT_GB", .01):
+        test_parallel_same_target(psp)
+        test_stage_limits(psp)
     test_job_fate()
     test_worker_start_authorization()
     test_stall_events()

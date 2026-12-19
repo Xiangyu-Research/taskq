@@ -808,7 +808,7 @@ P.update({k: H.from_step(v) for k, v in _rl.items()})
 _f, _l1 = PL.key_name(MEN0), H.M.machine(PH)["label"]
 _lh = H.M.machine("hub")["label"]
 want = {"unread:hub": f"2 tasks on {_lh} have unreadable files (its storage is probably stuck); they are not sent out for now, the rest continue",
-        f"tqblocked:{_ki}": f"{PL.key_name(_ki)}: every executor it can go to was tried and could not run it (skipped), so it will not start on its own",
+        f"tqblocked:{_ki}": f"{PL.key_name(_ki)}: every eligible executor skipped it",
         f"disk:{PH}": f"{_l1} /mnt/disk1 has only 10 GB left; if the disk fills, jobs and backups fail",
         f"site:{PH}:fail:{MEN0}": f"{_f} failed on {_l1} (CUDA out of memory) after 3 automatic retries; fix the cause, then retry or move it",
         f"site:{PH}:drained": f"{_l1} was drained automatically after several different tasks failed there; check it, then taskq drain {PH} --clear",
@@ -836,8 +836,10 @@ ok("plain: analysis titles come from plugin PLAN_TITLES: <id> or <id>_... only",
    and PL.label("sens:X1b") == ("Other", "sens:X1b", None) and PL.label("sens:X3_a") == ("Other", "sens:X3_a", None))
 _ke = "eval/" + _k
 ok("plain: all possible executors skipped (tqblocked) is worded by key; without data the key comes from the id",
-   PL.problem(f"tqblocked:{_ke}", dict(msg="m", data=dict(key=_ke))) == f"{PL.key_name(_ke)}: every executor it can go to was tried and could not run it (skipped), so it will not start on its own"
-   and PL.problem(f"tqblocked:{_k}", dict(msg="m")).startswith(f"{PL.key_name(_k)}: every executor"))
+   PL.problem(f"tqblocked:{_ke}", dict(msg="m", data=dict(key=_ke))) == f"{PL.key_name(_ke)}: every eligible executor skipped it"
+   and PL.problem(f"tqblocked:{_k}", dict(msg="m")).startswith(f"{PL.key_name(_k)}: every eligible executor"))
+ok("plain: report disk availability without predicting future dispatch",
+   PL.problem(f"tqroom:{_ke}", dict(msg="m")) == f"{PL.key_name(_ke)}: no eligible executor has enough disk space")
 _np = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import plain as PL; "
                       "print(PL.plan_items(), PL.label('sens:X1'))", HERE],
                      capture_output=True, text=True, env=dict(os.environ, TASKQ_PLUGINS=""), timeout=60)

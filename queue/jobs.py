@@ -8,7 +8,7 @@ before it starts), N.pid (the wrapper's and the command's pid with their start t
 prints), N.stop (a stop was asked: when and which signal), N.rc (exit code and end time, renamed in last). Ids come from a counter
 under the dir's lock. A job is in one of proto.JOB_STATES: running, done (exit 0), failed, stopped (ended after a stop was asked) or
 lost (no exit code and neither process is there: the machine rebooted, or both were killed). A job started with wake (a dir:
-the hub's wake dir, refill.add) leaves an empty file job.<id>.<nonce> there once N.rc is written, which makes taskq hub run start
+the hub's wake dir for jobs.add) leaves an empty file job.<id>.<nonce> there once N.rc is written, which makes taskq hub run start
 a pass.
 
 At most one job of a name is running: start refuses another (Busy), so a worker is never started twice. The wrapper
@@ -153,6 +153,13 @@ def jobs(d, now=None):
 
 def running(d, name):
     return [j for j in jobs(d) if j["name"] == name and j["state"] == "running"]
+
+
+def add(step, key, cmd, to, label, **meta):
+    """Return the new hub job ID or raise Busy for a running step/key pair. Completion wakes the hub."""
+    import cfg
+    return start(cfg.state(P.JOBS), f"{step}:{key}", cmd, cwd=cfg.REPO, step=step, key=key, to=to, label=label,
+                 wake=cfg.state(P.WAKE), **meta)
 
 
 def start(d, name, cmd, cwd=None, env=None, **meta):

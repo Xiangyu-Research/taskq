@@ -52,6 +52,10 @@ def done_rel(step):
     return f"{P.WS_DONE}/{step}"
 
 
+def complete(params):
+    return W.complete(params["ws"], done_rel(params["step"]))
+
+
 class WsError(ValueError):
     """A workspace that cannot be queued: the one-line reason."""
 
@@ -122,7 +126,7 @@ def left(d, n, tasks, relay, failed):
     if k < n:
         return f"waiting for {d} ({k}/{n} steps done{'' if tasks else '; none of its steps is in the hub queue'})"
     if any((parse_key(r) or ("",))[0] == d for r in relay):
-        return f"waiting for {d} ({k}/{n} steps done; its last copy is not removed from the executor yet)"
+        return f"waiting for {d} ({k}/{n} steps done; pending publication or removal of the last executor copy)"
     return None
 
 
@@ -225,7 +229,7 @@ def busy(tasks, root):
     """Recheck under the hub queue lock, so concurrent submissions cannot write the same workspace."""
     for t in tasks:
         p = t.get("params") or {}
-        if t.get("recipe") == P.WS_RECIPE and p.get("ws") == root and not W.complete(root, done_rel(p.get("step"))):
+        if t.get("recipe") == P.WS_RECIPE and p.get("ws") == root and not complete(p):
             return t["key"]
     return None
 
@@ -268,6 +272,14 @@ def relay_keys(placements=None):
     return {key for site in (placements.get("keys") or {}).values() for key in site}
 
 
+def blocking_keys(tasks, jobs, placements):
+    """A workspace is not reusable until its copy is gone and publication is confirmed."""
+    import relay_store as ST
+    placed = relay_keys(placements)
+    missing = (t for t in tasks if t["key"] not in placed)
+    return placed | ST.pending_publications(missing, jobs, placements=placements)
+
+
 def staged_dirs(keys):
     return {directory(x[0]): key for key in keys if (x := parse_key(key))}
 
@@ -277,7 +289,7 @@ def next_spec(t):
     path, i = parse_key(t["key"])
     root = t["params"]["ws"]
     marker = done_rel(t["params"]["step"])
-    if not W.complete(root, marker):
+    if not complete(t["params"]):
         raise WsError(f"{marker} is not in the workspace")
     plan = saved(path)
     if not plan or i >= len(plan["steps"]):

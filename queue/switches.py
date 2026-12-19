@@ -117,7 +117,9 @@ def assignment_block(db, machine, spec):
         import refill
         if not isinstance(spec, dict):
             return "cannot determine eligible workers"
-        workers, _ = refill.eligible(machine, spec)
+        workers, reason = refill.eligible(machine, spec)
+        if reason:
+            return f"{machine}: {reason}"
         if blocked := drain_rows(machine, workers, active=active):
             return f"{machine} is drained ({why(blocked[0])})"
     return None

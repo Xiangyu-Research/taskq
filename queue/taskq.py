@@ -1120,48 +1120,80 @@ def assignment_block(name, spec):
         return "current placement controls could not be read"
 
 
+def take_plan(t, move=None):
+    """Selection facts carried from scheduling to the final Hub transaction."""
+    return dict(key=t["key"], added=t.get("added"), nice=t["nice"], plan_id=(t.get("spec") or {}).get("plan_id"), move=move)
+
+
+def _selected(t):
+    move = None
+    if _DB:
+        import intents
+        key = t["key"]
+        move = intents.only(_DB.conn(), hub={key: t}).get(key)
+    return take_plan(t, move)
+
+
 def cmd_take(a):
-    """Assign one key to executor a.worker (called by relay.py): no expiry; only free / stale tasks; assigning one that is already its own succeeds again (since unchanged).
-    The task's files are read before the lock (they may be on the store); its claim and records are checked again under it."""
-    t = find_task(a.key)
+    rc, msg = take(a.worker, a.key, getattr(a, "token", None))
+    print(msg, file=sys.stderr if rc == PAUSED else sys.stdout)
+    return rc
+
+
+def take(site, key, token, *, expected=None, commit=True):
+    """Check the same conditions for swap preflight and actual assignment under the Hub lock."""
+    scheduled = expected is not None
+    if scheduled and (expected.get("added") is None or expected.get("key") != key):
+        return NOTHING, "missing planned submission"
+    t = find_task(key)
     if t is None:
-        print(f"no {a.key} in the queue")
-        return NOTHING
+        return NOTHING, f"no {key} in the queue"
     try:
-        f = facts([t]).get(a.key)
+        if not scheduled:
+            expected = _selected(t)
+        f = facts([t]).get(key)
+        with Lock():
+            if find_task(key) != t:
+                return NOTHING, f"{key}: queue entry changed while checking files"
+            ci = claim_info(key)
+            mine = bool(token and ci and ci.get("assigned") == site and ci.get("token") == token)
+            if ci and ci.get("assigned") and not mine:
+                return NOTHING, f"{key}: already assigned to {ci['assigned']}"
+            st, note = state(t, f, ci)
+            if note == CONTROL_ERROR:
+                return PAUSED, f"{key}: {note}"
+            if st in ("done", "stopped", "bad") or (not mine and st not in ("free", "stale")):
+                return NOTHING, f"{key}: {st} {note}"
+            if _selected(t) != expected:
+                return NOTHING, f"{key}: submission, priority or move changed after planning"
+            if mine:
+                return 0, key
+            if expected["move"] and expected["move"]["to"] != site:
+                return NOTHING, f"{key}: move requires {expected['move']['to']}"
+            if site in skipped(key):
+                return NOTHING, f"{key}: skipped by {site}"
+            if why := assignment_block(site, t["spec"]):
+                return PAUSED, f"{key}: not assigning: {why}"
+            if scheduled or _DB and site in cfg.mtab().MACHINES:
+                import refill
+                if not cfg.mtab().is_exec(site):
+                    return NOTHING, f"{site} is not an executor"
+                _, why = refill.eligible(site, t["spec"])
+                if why:
+                    return NOTHING, f"{key}: {site}: {why}"
+            if not commit:
+                return 0, key
+            with _commit(key, ci):
+                if ci or st == "stale":
+                    ST().claim_clear(key)
+                info = dict(assigned=site, since=time.time(), token=token or os.urandom(12).hex())
+                if not ST().claim_new(key, info):
+                    return NOTHING, f"{key}: just claimed by someone else"
+            return 0, key
     except DiskError as e:
-        print(e)
-        return NOTHING
-    with Lock():
-        if find_task(a.key) != t:
-            print(f"{a.key}: queue entry changed while checking files")
-            return NOTHING
-        ci = claim_info(a.key)
-        mine = bool(ci and ci.get("assigned")) and owns(ci, a)
-        if not mine and (why := assignment_block(a.worker, t.get("spec"))):
-            return _err(f"{a.key}: not assigning: {why}", PAUSED)
-        if ci and ci.get("assigned") and not mine:
-            print(f"{a.key}: already assigned to {ci['assigned']}")
-            return NOTHING
-        st, note = state(t, f, ci)
-        if note == CONTROL_ERROR:
-            return _err(f"{a.key}: {note}", PAUSED)
-        if st in ("done", "stopped", "bad") or (not mine and st not in ("free", "stale")):
-            print(f"{a.key}: {st} {note}")
-            return NOTHING
-        if mine:
-            print(t["key"])
-            return 0
-        with _commit(a.key, ci):
-            if ci or st == "stale":
-                ST().claim_clear(a.key)
-            info = dict(assigned=a.worker, since=time.time(),
-                        token=getattr(a, "token", None) or os.urandom(12).hex())
-            if not ST().claim_new(a.key, info):
-                print(f"{a.key}: just claimed by someone else")
-                return NOTHING
-            print(t["key"])
-            return 0
+        return NOTHING, str(e)
+    except (OSError, sqlite3.Error, ValueError) as e:
+        return PAUSED, f"{key}: could not confirm assignment controls: {e}"
 
 
 # ---------------- add, edit ----------------
@@ -1174,9 +1206,11 @@ NICE_RANGE = "nice must be a signed 64-bit integer"
 
 
 def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=False):
-    """Queue frozen steps. A duplicate delivery confirms the exact original definition."""
+    """Queue frozen steps. A duplicate delivery confirms the exact original definition.
+    For advancement, a None error marks a stale selection skipped without raising an alert.
+    """
     import ws
-    messages, errors, pending = [], {}, {}
+    messages, errors, pending, previous = [], {}, {}, {}
     for item in new:
         raw = item.get("spec")
         try:
@@ -1194,6 +1228,8 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
             errors[key] = f"{proto.VERIFY_REFUSED}{key}: {e}" if verify_only else str(e)
             continue
         key = s["key"]
+        if partial:
+            previous[key] = item["predecessor_added"]
         row = dict(key=key, nice=item["nice"], spec=s, params=s["params"], recipe=proto.WS_RECIPE, exp=None)
         if not frozen.identical(pending.setdefault(key, row), row):
             errors[key] = f"{proto.VERIFY_REFUSED if verify_only else 'cannot add: '}{key}: conflicting definitions in this request"
@@ -1231,17 +1267,20 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
             if key in bad:
                 continue
             s = row["spec"]
-            if key in have:
-                errors[key] = f"{key} already queued"
-                if partial:
+            if partial:
+                path, step = ws.parse_key(key)
+                prev = have.get(ws.step_key(path, step - 1))
+                if (key in have or not prev or previous[key] is None or prev.get("added") != previous[key]
+                        or (prev.get("spec") or {}).get("plan_id") != s.get("plan_id")):
+                    errors[key] = None
                     continue
-                return REFUSED, messages, errors
-            if partial:  # advancement may have raced a new submission
-                path, _ = ws.parse_key(key)
                 plan = ws.saved(path)
                 if not plan or ws.version(plan) != s.get("plan_id"):
                     errors[key] = f"{key}: submitted plan changed before advancement"
                     continue
+            if key in have:
+                errors[key] = f"{key} already queued"
+                return REFUSED, messages, errors
             if not receive and (active := ws.busy(tasks, s["ws"])):
                 errors[key] = f"{s['ws']} already has a queued step: {active}"
                 if partial:
@@ -1328,17 +1367,51 @@ RECORDS = ("stopped", "inputs", "released", "failtail", "skips")
 
 
 def cmd_remove(a):
-    return remove_keys(a.keys)
+    if a.if_idle is None:
+        return remove_keys(a.keys)
+    added, expected = a.if_idle
+    try:
+        added = float(added)
+    except ValueError:
+        added = 0
+    if (_DB or not cfg.on_executor() or len(a.keys) != 1 or expected not in proto.UNCLAIMED
+            or not 0 < added < math.inf):
+        return _err("invalid executor idle check", REFUSED)
+    try:
+        rc = remove_keys(a.keys, idle=(added, expected))
+    except (OSError, ValueError) as e:
+        return _err(f"cannot confirm idle task: {e}", REFUSED)
+    if rc == GONE:
+        print(f"idle check: absent {a.keys[0]}")
+    return rc
 
 
-def remove_keys(requested, *, selected=None, guard=None, on_removed=None):
+def _idle_lease(key):
+    # A worker can claim and release between the two queue reads, even if neither sees its claim.
+    released = ST().get("released", key, strict=True)
+    if released is not None and released_info(key) is None:
+        raise ValueError(f"{key}: invalid release record")
+    return claim_info(key), released
+
+
+def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None):
     """Check files outside the lock and revalidate the whole selection and ownership before deleting."""
     by = ({k: selected[k] for k in requested} if selected is not None
           else {t["key"]: t for t in read_tasks(keys=requested)})
+    if idle is not None and by:
+        key, = by
+        if by[key].get("added") != idle[0]:
+            return _err(f"not removed: {key} changed since planning", REFUSED)
+        lease = _idle_lease(key)
     try:
         F = facts([dict(t) for t in by.values()])
     except DiskError as e:
         return _err(f"not removed: {e}", REFUSED)
+    if idle is not None and by:
+        # Match the executor progress reported to relay, including completed epochs without a checkpoint.
+        run = S.one_task(by[key]["spec"], cfg.data_dir()) if key in F else None
+        if run and (run["final"] or run["resumable"] or S.progress_of(run)["epochs"]):
+            return _err(f"not removed: {key} has progress", REFUSED)
     with Lock():
         tasks = read_tasks(keys=requested if _DB else None)
         current = {t["key"]: t for t in tasks}
@@ -1346,7 +1419,7 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None):
             return _err("not removed: queue changed while checking files", REFUSED)
         if guard is not None and not guard(by):
             return GONE
-        if guard is None:
+        if guard is None and idle is None:
             for k in requested:
                 if k not in by:
                     print(f"not in queue: {k}", file=sys.stderr)
@@ -1358,6 +1431,9 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None):
                 bad.append(f"{k}: assigned to {ci['assigned']}, stop it first, remove after it is released")
             elif cs and cs[0] == "claimed":
                 bad.append(f"{k}: claimed ({cs[1]}), someone holds it")
+            elif idle is not None:
+                if (_idle_lease(k) != lease or state(t, f, ci)[0] != idle[1] or has_progress(t, f)):
+                    bad.append(f"{k}: no longer idle")
             elif f and state(t, f, ci)[0] == "busy":
                 bad.append(f"{k}: busy, someone is working on it")
         if bad:
@@ -1728,6 +1804,7 @@ def _parser(alias):
     p.add_argument("-n", "--dry-run", action="store_true", help="only print what would change")
     p.add_argument("keys", nargs="+")
     p = route("remove", cmd_remove, short="rm", hub=True)
+    p.add_argument("--if-idle", nargs=2, help=argparse.SUPPRESS)
     p.add_argument("keys", nargs="+")
     p = route("show", cmd_show, hub=True)
     p.add_argument("--json", action="store_true")

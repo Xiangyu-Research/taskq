@@ -38,15 +38,26 @@ def rows(db=None, everything=False, key=None, kind=None):
     return out
 
 
-def only(db=None, *, resuming=False):
+def current(it, hub, *, resuming=False):
+    """One active operation still applies to this submission and owns any stop it made."""
+    if not _same_task(it, hub):
+        return False
+    if resuming or it["kind"] == "rm" or it["args"].get("stop"):
+        return _owns_stop(it)
+    return True
+
+
+def only(db=None, *, resuming=False, hub=None):
     """Active move intents -> {key: dict(to=executor, restart=bool)} (refill.choose sends those keys only there; restart: ignore
     progress elsewhere)."""
     if not taskq.ST().db:
         return {}
-    moves = rows(db, kind="move")
-    hub = _hub({it["key"] for it in moves}) if moves else {}
+    key = next(iter(hub)) if hub and len(hub) == 1 else None
+    moves = rows(db, key=key, kind="move")
+    if hub is None:
+        hub = _hub({it["key"] for it in moves}) if moves else {}
     return {it["key"]: dict(to=it["args"]["to"], restart=bool(it["args"].get("restart"))) for it in moves
-            if _same_task(it, hub) and ((not resuming and not it["args"].get("stop")) or _owns_stop(it))}
+            if current(it, hub, resuming=resuming)}
 
 
 def _log(db, it, level=None):
@@ -138,14 +149,9 @@ def _target(t, to, restart):
     if sp is None:
         return f"{t['key']}: its spec cannot be read ({t.get('bad')})"
     try:
-        opts, limits = refill.destinations(sp)
+        _, why = refill.eligible(to, sp)
     except Exception as e:  # noqa: BLE001
         return f"{t['key']}: {e}"
-    if to in limits:
-        return f"{t['key']} cannot go to {to}: it {refill.long_why(sp, {to: limits[to]})}"
-    if to not in opts:
-        return f"{t['key']} cannot go to {to} (its place and {refill.kind_of(sp)} workers allow: {', '.join(opts) or 'none'})"
-    _, why = refill.eligible(to, sp)
     if why:
         return f"{t['key']} cannot go to {to}: {why}"
     held = [n for n in refill.holders().get(t["key"], ()) if n != to]

@@ -217,7 +217,7 @@ os.environ["TASKQ_SLOTS"] = "1"; os.environ["TASKQ_CPUS"] = "8"; os.environ["CUD
 res.setup(w)
 assert (w.ncpu, w.slots, w.tag_each) == (64, 3, True) and not said, (vars(w), said)  # gpu1 sets no cpus
 w.W = "site-res-cpu"; res.setup(w)
-assert (w.ncpu, w.slots) == (16, 3) and not said, (vars(w), said)
+assert (w.ncpu, w.slots) == (16, 1) and not said, (vars(w), said)
 w.W, w.ncpu = "site-res-gpu9", 64; res.setup(w)
 assert (w.ncpu, w.slots) == (64, 1) and said and said[0].startswith("!! no such worker of machine site-res"), (vars(w), said)
 os.environ.pop("TASKQ_SLOTS"); os.environ.pop("TASKQ_CPUS"); said.clear()

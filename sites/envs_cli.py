@@ -19,15 +19,16 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import envs as E  # noqa: E402
+import cfg  # noqa: E402
+import jobs  # noqa: E402
 import machine_name  # noqa: E402
-from proto import ENV_STATE as ES  # noqa: E402
+import proto  # noqa: E402
+
+ES = proto.ENV_STATE
 
 
 def submit(name, envs, variant=None, *, add=None, previous=()):
     """One build job per machine. Automatic retries wait a pass after an unsuccessful batch."""
-    import cfg
-    import proto
-    import refill
     last = next((j for j in reversed(previous or ()) if j.get("name") == f"{proto.ENV_BUILD}:{name}"), None)
     if last and last["state"] in ("failed", "stopped", "lost") and set(envs).intersection(last.get("envs") or ()):
         if time.time() - (last.get("ended") or last.get("started") or 0) < proto.PASS_EVERY:
@@ -35,12 +36,10 @@ def submit(name, envs, variant=None, *, add=None, previous=()):
     cmd = shlex.join(["python3", cfg.local("sites", "envs_cli.py"), "env", f"key:{name}", *envs,
                       *(["--variant", variant] if variant else []), "--wait"])
     what = f"{', '.join(envs) if envs else 'the envs not ready'} on {E.M.machine(name)['label']}"
-    return (add or refill.add)(proto.ENV_BUILD, name, cmd, name, f"build of {what}", envs=list(envs))
+    return (add or jobs.add)(proto.ENV_BUILD, name, cmd, name, f"build of {what}", envs=list(envs))
 
 
 def start(name, envs, variant, say):
-    import jobs
-    import proto
     try:
         jid = submit(name, envs, variant)
     except jobs.Busy as e:

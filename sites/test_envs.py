@@ -166,8 +166,8 @@ TASKS = [dict(key=k, nice=0, order=i, spec=dict(env=e, device="gpu"))
 
 def got(oks):
     site = refill.Site("tsite", {"gpu": 9}, envs=ready(oks), root=(1, 1000.0))
-    refill.choose(TASKS, {"tsite": site})
-    return sorted(t["key"] for t in site.take)
+    decisions = refill.choose(TASKS, {"tsite": site})
+    return sorted(k for k, d in decisions.items() if d["op"] == "take")
 
 
 ok("no .ok: only tasks for the venv env are sent", got(None) == ["b"])
@@ -234,16 +234,16 @@ import jobs  # noqa: E402
 
 
 def cli(*argv, states=None, build=None, add=None):
-    """envs_cli.main with states / build / refill.add replaced → (exit code, stdout + stderr)."""
-    save = E.states, E.build, refill.add
+    """envs_cli.main with states / build / jobs.add replaced → (exit code, stdout + stderr)."""
+    save = E.states, E.build, jobs.add
     E.states = lambda name, run=None: dict(states) if states is not None else None
     E.build = build or (lambda *a, **k: (_ for _ in ()).throw(AssertionError("built")))
-    refill.add = add or (lambda *a: (_ for _ in ()).throw(AssertionError("started a job")))
+    jobs.add = add or (lambda *a: (_ for _ in ()).throw(AssertionError("started a job")))
     try:
         rc, out, _ = fixture.capture(envs_cli.main, list(argv), combined=True, exit_code=True)
         return rc, out
     finally:
-        E.states, E.build, refill.add = save
+        E.states, E.build, jobs.add = save
 
 
 adds = []

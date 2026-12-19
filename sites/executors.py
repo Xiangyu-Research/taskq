@@ -7,12 +7,12 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
                                only such types may write workers
   check(name, m)               -> [problem]: what this type needs in the entry as written (taskq check)
   workers(name, m)             -> [dict(name, id, kind, gpu, cpus, slots)] (mtab.workers; m with defaults)
-  status_args(name)            -> {arg: value} the hub adds to site_ops status's args
   read_status(A)               -> raw scheduler state (JSON-able) or None; runs on the executor inside site_ops status (A: its args)
   parse_status(name, raw)      -> {field: value} merged into the remote status (relay.parse_sched; raw is never None); a
                                resident type gives jobs: its workers' runs as queue/jobs.py dicts, named by worker id
-  plan(name, rs, run)          -> (subs, why none, {problem id: alert}): workers to start this pass, the only place that decides
-                               how many (relay.topup); the alerts are for earlier workers that failed
+  plan(name, rs, run, *, drains=None)
+                               -> (subs, why none, {problem id: alert}): workers to start this pass (relay.topup).
+                               drains maps site and worker targets to active controls, including planned drains for a dry run.
   describe(sub)                -> one sub in words (taskq plan)
   start(name, subs, run)       -> (messages, {problem id: alert}): start subs (relay.submit); run returns exit code, stdout and stderr separately
   job_ends(name, rs, known, run, now)
@@ -24,7 +24,7 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
   worker_cmd(name, w)          -> the command that starts worker w, or None (taskq machines show)
 A resident type also provides stop_worker(name, run, w) -> (ok, output): stop worker w for a drain (relay.push_switches), and
 jobs_cmd(name, sub, *args) -> the shell form of queue/jobs.py <sub> on its jobs dir there (relay, monitor/health.py).
-A type may provide job_hours(name) -> hours one worker job may run at most, None = no limit (refill.destinations: a task with hours
+A type may provide job_hours(name) -> hours one worker job may run at most, None = no limit (refill.eligible: a task with hours
 above it goes elsewhere unless resumable), and owns_jobtag(name, tag) -> whether a job tag in the task logs (proto.ENV jobtag)
 came from one of machine name's workers (mtab.machine_of_jobtag, for display).
 """

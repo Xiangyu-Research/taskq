@@ -124,8 +124,8 @@ def put_site(name, rec):
 
 
 def put_placement(rec):
-    """What the last pass's assignment decided (relay.run_all, not a dry run): dict(t, keys={key: why it was not sent}, by_site={key:
-    [[executor, reason]]}, sites={executor: why it got nothing}); read by taskq show."""
+    """Save the last scheduling plan. Each tasks[key] decision belongs to one submission (added).
+    The sites map describes executors as a whole. Only a task's by_site entries explain its placement."""
     with _db(write=True) as db:
         D.set_meta(db, "placement", rec)
 

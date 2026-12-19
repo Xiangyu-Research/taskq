@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -319,7 +320,6 @@ def machine_names():
         import contextlib
         import io
         import relay
-        from unittest.mock import patch
         with patch.object(relay, "status_cmd", return_value=0) as observed, contextlib.redirect_stderr(io.StringIO()):
             try:
                 relay.main(["status", "SITE-SLURM2"])
@@ -537,84 +537,65 @@ def slurm_job_ends():
 
 
 def slurm_topup():
-    """topup_plan / slurm_plan on fake queue state: fill each QOS quota while GPU tasks are there."""
-    def tq(key, state="free", worker=None, **kw):
-        return dict(key=key, state=state, worker=worker, **kw)
-
-    def q(tasks=None):
-        return dict(enabled=True, tasks=[tq("a/0"), tq("b/1"), tq("c/0"), tq("c/1"), tq("c/2")] if tasks is None else tasks, recent_skips={})
-
+    """Exercise plan through the same queue, machine table and probe as relay."""
     name = "site-slurm"
     job = M.MACHINES[name]["jobs"]["gpu"]
-    old = job["qos"]
-    try:
-        limits = {"short": "00:30:00", "edge": ("01:00:00", 0)}
-        job["qos"] = limits
+    qos = {"long": "1-12:00:00", "normal": "08:00:00"}
+    ready = dict(state="free", spec={})
+
+    def plan(counts="", *, tasks=None, limits=qos, paused=False, rc=0):
+        run = Fake([("sacctmgr", (rc, counts))])
+        rs = dict(taskq=dict(tasks=[ready] if tasks is None else tasks, paused=paused))
+        with patch.dict(job, qos=limits):
+            subs, why, alerts = SL.plan(name, rs, run, drains={})
+        assert bool(run.calls) == bool(counts or rc), run.calls
+        return subs, why, alerts
+
+    limits = {"short": "00:30:00", "edge": ("01:00:00", 0)}
+    with patch.dict(job, qos=limits):
         assert proto.MIN_LEFT == 3600 and SL.job_hours(name) == 0 and not M.workers(name)
-        assert not SL.topup_plan(q(), {}, limits)[0] and not SL.plan(name, {}, Fake([]))[0]
+        assert not plan(limits=limits)[0]
         limits["ok"] = "01:30:00"
         errors = SL.check(name, M.machine(name))
         assert len(errors) == 2 and all(any(k in e for e in errors) for k in ("short", "edge")), errors
         assert SL.job_hours(name) == 1.5 and M.workers(name)
-        assert SL.topup_plan(q(), {"ok": (1, 0, 0)}, limits)[0] == [("ok", "01:30:00", 1, "gpu")]
+        assert plan("QOS|ok|1|0", limits=limits)[0] == [("ok", "01:30:00", 1, "gpu")]
         assert not SL.usable_limits({"bad": "100:00:00:00", "bad2": "0-"})
         assert SL.usable_limits({"a": "1-00", "b": "0-01:30", "c": "90"}) == {"a": 86400, "b": 5400, "c": 5400}
-    finally:
-        job["qos"] = old
-    ok("QOS at or below the worker claim threshold: flagged at check and excluded from placement and submissions")
-    qos = {"long": "1-12:00:00", "normal": "08:00:00"}
-    work = q([tq("a", spec=dict(hours=30))])
-    capacity = {"long": (1, 0, 0), "normal": (1, 0, 0)}
-    assert [x[0] for x in SL.topup_plan(work, capacity, qos)[0]] == ["long"]
-    work["tasks"][0]["spec"]["resumable"] = True
-    assert {x[0] for x in SL.topup_plan(work, capacity, qos)[0]} == {"long", "normal"}
-    ok("only usable allocations are submitted; resumable work still accepts a short allocation")
-    p, why = SL.topup_plan(q(), {"long": (10, 216, 0), "normal": (10, 138, 0)}, qos)
-    assert p == [] and "full" in why, (p, why)
-    ok("topup_plan: old jobs far over the cap, add none")
-    p, _ = SL.topup_plan(q(), {"long": (10, 9, 0), "normal": (10, 3, 0)}, qos)
-    assert p == [("long", "1-12:00:00", 1, "gpu"), ("normal", "08:00:00", 7, "gpu")], p
-    ok("topup_plan: long has 1 free, normal 7: fill the quotas with long 1, normal 7")
-    p, _ = SL.topup_plan(q(), {"long": (None, 4, 0), "normal": (10, 10, 0)}, qos)
-    assert p == [("long", "1-12:00:00", SL.SUBMIT_CAP - 4, "gpu")], p
-    ok("topup_plan: QOS has no queue cap: use SUBMIT_CAP")
-    p, _ = SL.topup_plan(q(), {"long": (10, 6, 0)}, {"long": ("3-00:00:00", 2)})
-    assert p == [("long", "3-00:00:00", 2, "gpu")], p
-    ok("topup_plan: reserve 2 slots: cap 10, 6 present, add 2")
-    p, why = SL.topup_plan(q(), {"long": (10, 8, 0)}, {"long": ("3-00:00:00", 2)})
-    assert p == [] and "full" in why, (p, why)
-    ok("topup_plan: reserve 2 slots: 8 present, add none")
-    p, _ = SL.topup_plan(q([tq("a/0", "done"), tq("b/1", "claimed", "486191")]), {"long": (10, 2, 0), "normal": (10, 0, 0)}, qos)
-    assert p == [("long", "1-12:00:00", 8, "gpu"), ("normal", "08:00:00", 10, "gpu")], p
-    ok("topup_plan: nothing unclaimed but some running: still fill (accumulate queue time)")
-    assert SL.topup_plan(q([tq("a/0", "done")]), {"long": (10, 0, 0), "normal": (10, 0, 0)}, qos)[0] == []
-    ok("topup_plan: no unclaimed and none running: add none")
-    assert SL.topup_plan(q([tq("a/0", "stale")]), {"long": (10, 0, 0), "normal": (10, 10, 0)}, qos)[0] != []
-    ok("topup_plan: stale claims count as unclaimed")
-    assert SL.topup_plan(q() | {"paused": True}, {"long": (10, 0, 0), "normal": (10, 0, 0)}, qos)[0] == []
-    ok("topup_plan: queue paused: add none")
-    assert SL.topup_plan(q(), {"long": (10, 0, 0)}, qos)[0] == []
-    ok("topup_plan: cannot read one QOS's job count: add none")
-    two = [tq("a/0"), tq("b/1"), tq("c/0", "claimed", "486191")]
-    p, _ = SL.topup_plan(q(two), {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 0)})
-    assert p == [("long", "3-00:00:00", 10, "gpu")], p
-    ok("topup_plan: 2 prepared, 10 free slots: add 10")
-    p, _ = SL.topup_plan(q(two), {"long": (10, 4, 2)}, {"long": ("3-00:00:00", 1)})
-    assert p == [("long", "3-00:00:00", 5, "gpu")], p
-    ok("topup_plan: reserve 1, 4 present (2 queued): add 5")
-    p, why = SL.topup_plan(q([tq("a/0", "done")]), {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 0)})
-    assert p == [] and "no GPU tasks" in why, (p, why)
-    ok("topup_plan: no GPU tasks: add none")
-    assert SL.parse("QOS|long|10|3|1\nQOS|normal|10|2\n")["counts"] == {"long": (10, 3, 1)}
-    ok("slurm.parse: needs 5 fields, one short counts as unreadable")
-    ev = dict(env="base", place=["site-slurm"], device="cpu")
-    cq = q([tq("a/0", "done"), tq("ev/0", spec=dict(ev, key="ev/0")), tq("ev/1", spec=dict(ev, key="ev/1"))])
-    p, why = SL.topup_plan(cq, {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 2)})
-    assert p == [] and "GPU tasks" in why, (p, why)
-    ok("topup_plan: only unclaimed CPU-only tasks: no GPU worker top-up")
-    conf, st = dict(gpu={"long": ("3-00:00:00", 2)}), dict(counts={"long": (10, 0, 0)})
-    assert all(SL.slurm_plan(x, st, conf) == SL.topup_plan(x, st["counts"], conf["gpu"]) for x in (cq, q()))
-    ok("slurm_plan = topup_plan of the gpu qos")
+    ok("QOS at or below the worker claim threshold are excluded from placement and submission")
+
+    work = [dict(ready, spec=dict(hours=30))]
+    assert [x[0] for x in plan("QOS|long|1|0", tasks=work)[0]] == ["long"]
+    env = "ws-" + "a" * proto.WS_ENV_HASH
+    blocked = dict(ready, spec=dict(env=env, env_pins={env: "b" * 64}, hours=1))
+    assert [x[0] for x in plan("QOS|long|1|0", tasks=[blocked, *work])[0]] == ["long"]
+    work[0]["spec"]["resumable"] = True
+    assert [x[0] for x in plan("QOS|long|1|0\nQOS|normal|1|0", tasks=work)[0]] == ["long", "normal"]
+    ok("only usable allocations are submitted and resumable work accepts a short allocation")
+
+    assert "full" in plan("QOS|long|10|216\nQOS|normal|10|138")[1]
+    assert plan("QOS|long|10|9\nQOS|normal|10|3")[0] == [
+        ("long", qos["long"], 1, "gpu"), ("normal", qos["normal"], 7, "gpu")]
+    assert not plan("QOS|long|0|0\nQOS|normal|10|10")[0]
+    assert plan("QOS|long||4\nQOS|normal|10|10")[0] == [("long", qos["long"], SL.SUBMIT_CAP - 4, "gpu")]
+    reserved = {"long": ("3-00:00:00", 2)}
+    assert plan("QOS|long|10|6", limits=reserved)[0] == [("long", "3-00:00:00", 2, "gpu")]
+    assert "full" in plan("QOS|long|10|8", limits=reserved)[1]
+    ok("fill each QOS independently, retaining reserved slots and the fallback cap")
+
+    for tasks in ([], [dict(ready, state="done")], [dict(ready, spec=dict(device="cpu"))],
+                  [dict(ready, spec=dict(hours=48))], [dict(ready, state="claimed", claim_confirmed=False)]):
+        assert not plan(tasks=tasks)[0]
+    assert not plan(paused=True)[0]
+    ok("no job-count probe without work, while paused, or when every QOS is too short")
+    for state in ("stale", "claimed"):
+        work = [dict(ready, state=state, worker="486191")]
+        assert plan("QOS|long|10|0", tasks=work, limits=reserved)[0] == [("long", "3-00:00:00", 8, "gpu")]
+    ok("stale claims can run again and ongoing training keeps accumulating queue time")
+    for counts, rc in (("QOS|long|10|0", 0), ("QOS|long|10|0\nQOS|normal|10|", 0), ("", 255)):
+        subs, why, alerts = plan(counts, rc=rc)
+        assert not subs and "cannot read" in why and alerts
+    ok("a failed or incomplete count probe stops submission for this pass")
 
 
 def main():
@@ -633,7 +614,6 @@ def main():
     assert M.kinds("site-res") == ("gpu", "cpu") and M.kinds("site-slurm") == ("gpu",) and M.kinds("site-slurm2") == ("gpu",) \
         and M.kinds("hub") == () and M.workers("site-res", "cpu") == [cw]
     assert M.executors() == ["site-res", "site-slurm", "site-slurm2"] and not M.is_exec("hub")
-    from unittest.mock import patch
     for broken in (dict(root=None), dict(scheduler="unknown")):
         with patch.dict(M.MACHINES["site-res"], broken):
             assert not M.is_exec("site-res") and not M.resident("site-res") and not M.workers("site-res")
@@ -663,23 +643,16 @@ def main():
     old = M.MACHINES["site-slurm2"]["jobs"]
     try:
         M.MACHINES["site-slurm2"]["jobs"] = dict(old, gpu=dict(old["gpu"], qos={"long": ("3-00:00:00", 0), "normal": "1-00:00:00"}))
-        pr = SL.probe("site-slurm2")
-        assert "for q in long normal;" in pr and "%o" not in pr
-        st = SL.status("site-slurm2", Fake([("sacctmgr", (0, "QOS|long|10|8|1\nQOS|normal||1|0\n"))]))
-        assert st == dict(counts={"long": (10, 8, 1), "normal": (None, 1, 0)}), st
-        assert SL.status("site-slurm2", Fake([("sacctmgr", (255, "ssh"))])) is None
-        assert SL.parse("QOS|long|10||0\n") == dict(counts={})
-        ok("slurm.status / parse: each QOS's limit, job count and queued count (no squeue command column); unreadable → None")
+        pr = SL.probe(SL.qos_of("site-slurm2"))
+        assert "for q in long normal;" in pr and "%o" not in pr and pr.count("squeue") == 1 and "-r" in pr and "PD" not in pr
+        assert SL.parse("QOS|long|10|8\nQOS|normal||1\n") == {"long": (10, 8), "normal": (None, 1)}
+        assert SL.parse("QOS|long|10|\nQOS|normal|10\n") == {}
+        ok("one squeue count per QOS includes queued and running jobs and expands job arrays")
         assert SL.squeue("101|w|RUNNING|1:00|long|n1\n\n") == [["101", "w", "RUNNING", "1:00", "long", "n1"]]
         ok("slurm.squeue: split each line on |, skip blank lines")
         assert SL.parse_status("site-slurm2", "incomplete\n103|w||1:00|long|n2\n101|w|RUNNING|1:00|long|n1\n")["squeue"] == [
             ["101", "w", "RUNNING", "1:00", "long", "n1"]]
         ok("slurm scheduler status ignores incomplete rows without losing valid jobs")
-
-        qos = SL.qos_of("site-slurm2")["gpu"]
-        assert SL.distribute(qos, st["counts"], 5, "gpu") == [("long", "3-00:00:00", 2, "gpu"), ("normal", "1-00:00:00", 3, "gpu")]
-        assert SL.distribute(qos, st["counts"], 1, "gpu") == [("long", "3-00:00:00", 1, "gpu")]
-        ok("slurm.distribute: in QOS order, each up to its own limit (SUBMIT_CAP when unreadable), never more than asked")
 
         fake = Fake([("sbatch", (0, "4711\n"))])
         res = SL.start_workers("site-slurm2", [("long", "3-00:00:00", 2, "gpu")], fake)
@@ -760,12 +733,10 @@ def main():
         ok("slurm.start_workers: receipts come only from stdout; missing or ambiguous success keeps prior IDs and next QOS")
         assert not any(hasattr(SL, f) for f in ("ensure_workers", "jobs", "sbatch_cmd"))
         import refill
-        assert "slurm_plan(" in inspect.getsource(SL.plan) and "resident_plan(" in inspect.getsource(RS.plan)
-        assert not any(hasattr(refill, f) for f in ("slurm_plan", "topup_plan", "resident_plan", "training", "topup_probe", "parse_qos"))
         tree = list(ast.walk(ast.parse(inspect.getsource(refill))))
         imported = {a.name for n in tree if isinstance(n, ast.Import) for a in n.names} | {n.module for n in tree if isinstance(n, ast.ImportFrom)}
         assert not imported & set(EX.TYPES), imported
-        ok("how many to start is computed only in each type's plan (resident_plan, slurm_plan); refill holds no type's plan and imports no type")
+        ok("refill imports no executor types")
         slurm_topup()
         slurm_job_ends()
     finally:

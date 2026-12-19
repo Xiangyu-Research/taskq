@@ -61,7 +61,6 @@ def run_due(s, dry=False):
     """Start the backups that are due (plan) as hub jobs → (lines for the pass, problems)."""
     import events
     import jobs
-    import refill
     M = cfg.mtab()
     due, stuck = plan(s)
     msgs = []
@@ -72,7 +71,7 @@ def run_due(s, dry=False):
             continue
         cmd = f"python3 -u {shlex.quote(cfg.local('queue', 'backup.py'))} run {shlex.quote(n)}"
         try:
-            jid = refill.add(P.BACKUP, n, cmd, n, doing)
+            jid = jobs.add(P.BACKUP, n, cmd, n, doing)
         except jobs.Busy:
             continue
         except Exception as e:  # noqa: BLE001

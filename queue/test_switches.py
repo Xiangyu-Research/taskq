@@ -3,7 +3,7 @@
   1. no hub database: no switches; set / clear / expiry each write one event; bad names, values, machines
      and workers are refused; prune removes what has ended;
   2. readers: pause (mtab.paused), queue off (qstore.DbStore.enabled, expiry honoured);
-  3. drain: site_doc per worker id, relay.topup starts nothing on a drained machine, resident.resident_plan skips a drained worker,
+  3. drain: site_doc per worker id, relay.topup starts nothing on a drained machine, resident.plan skips a drained worker,
      relay.push_switches writes the executor's copy once, stops running hard-drained resident workers; consumers/drain.py reads
      that copy (admit, tick, expiry);
   4. the command line: drain / pause / queue, each with --clear (no executor contacted: the next pass pushes), and switches.
@@ -150,8 +150,8 @@ SW.drop("drain", "site-res")
 SW.drop("drain", "site-res/gpu1")
 import resident  # noqa: E402
 rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dict(device="gpu"))]))
-subs, why, _ = resident.resident_plan("site-res", rs)
-ok("resident_plan: only the undrained GPU worker is started", [w["id"] for w in subs] == [ws["gpu1"]["id"]] and "drained" in why, (subs, why))
+subs, why, _ = resident.plan("site-res", rs, None)
+ok("resident.plan: only the undrained GPU worker is started", [w["id"] for w in subs] == [ws["gpu1"]["id"]] and "drained" in why, (subs, why))
 import relay  # noqa: E402
 RM = relay.RM
 with patch.object(RM.M, "store", return_value="site-res"), patch.object(RM.M, "data", return_value="/fixture/data"), patch.object(RM, "op", return_value={}) as store_calls:

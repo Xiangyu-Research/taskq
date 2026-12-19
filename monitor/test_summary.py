@@ -186,6 +186,11 @@ rows = [dict(key=k, spec=dict(device="gpu", place=["site-res"])) for k in sim]
 delay, known, work = SU.forecast(sim, rows, {}, [("a","site-res",TS.BACK,60,None)], {"a":100,"b":100})
 ok("forecast: concurrent slots, serialized returns", (delay, known, work) == (220, 2, 200), (delay, known, work))
 child = {"end": task("b", TS.PENDING)}
+active = {"end": dict(child["end"], word=TS.RUNNING, where="site-res")}
+removed = [dict(key="end", spec=dict(env="removed", place=["site-res"]))]
+ok("forecast: a running job still occupies its slot after its environment was removed",
+   SU.forecast(active, removed, {}, [], {"end":40}) == (40, 1, 40)
+   and SU.forecast(child, removed, {}, [], {"end":40}) == (0, 0, 0))
 limited = dict(device="gpu", place=["site-slurm2"], hours=96)
 for resume, expected in [(False, (0, 0, 0)), (True, (40, 1, 40))]:
     row = dict(key="end", spec=dict(limited, resumable=resume))

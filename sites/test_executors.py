@@ -27,7 +27,7 @@ def registry():
     assert EX.TYPES == {"resident": RS, "slurm": SL}
     assert EX.get("resident") is RS and EX.get("slurm") is SL and EX.get(None) is None and EX.get("nope") is None
     assert EX.of("site-res") is RS and EX.of("site-slurm") is SL and EX.of("site-slurm2") is SL and EX.of("hub") is None
-    names = ("RESIDENT", "check", "workers", "status_args", "read_status", "parse_status", "plan", "describe", "start", "job_ends", "env_launch", "worker_cmd")
+    names = ("RESIDENT", "check", "workers", "read_status", "parse_status", "plan", "describe", "start", "job_ends", "env_launch", "worker_cmd")
     assert [k for k in names for m in (RS, SL) if not hasattr(m, k)] == [] and RS.RESIDENT and not SL.RESIDENT
     assert all(hasattr(RS, k) and not hasattr(SL, k) for k in ("stop_worker", "jobs_cmd"))
     assert all(hasattr(m, "owns_jobtag") for m in (RS, SL))
@@ -50,7 +50,7 @@ def types():
     assert f"{{ srun -p cpu-part --qos=normal -c 4 --mem=4G -t {EV.BUILD_MIN} bash " in EV.runner("site-slurm2")
     ok("env build launch: resident uses the local form (nice, no GPUs, BUILD_MIN); Slurm runs env_job in srun, "
        "adding a time limit only when the options have none")
-    assert RS.status_args("site-res") == {} and SL.status_args("site-slurm") == {}
+    assert [w["slots"] for w in RS.workers("host", dict(workers=[dict(cpus=8, slots=4), dict(gpu="0", slots=4)]))] == [1, 4]
     js = [dict(id=3, name="site-res-gpu1", state="running")]
     assert RS.parse_status("site-res", js) == dict(jobs=js) and RS.parse_status("site-res", "garbage") == dict(jobs=None)
     assert SL.parse_status("site-slurm", "101|w|RUNNING|1:00|long|n1\n") == dict(squeue=[["101", "w", "RUNNING", "1:00", "long", "n1"]])
@@ -82,6 +82,52 @@ def types():
         f"job_names 'zz' is not in slurm.STYLES ({sorted(SL.STYLES)})"]
     assert SL.check("x", dict(jobs=dict(gpu={}), job_names="star")) == []
     ok("table checks: resident needs workers; Slurm needs jobs, writes no workers, job_names in STYLES")
+
+
+def worker_demand():
+    from unittest.mock import patch
+    import switches
+
+    env, digest = "ws-" + "a" * proto.WS_ENV_HASH, "b" * 64
+    sp = dict(env=env, env_pins={env: digest})
+    task = dict(state="free", key="test", spec=sp)
+    ready = dict(ok=digest, built=digest, active=True)
+    rs = dict(now=1000, taskq=dict(tasks=[task]), jobs=[], envs_st={env: ready})
+
+    def plan(name, *, drains=None):
+        calls = []
+
+        def run(cmd):
+            calls.append(cmd)
+            return 0, "QOS|long|10|0"
+
+        subs, _, alerts = EX.of(name).plan(name, rs, run, drains=drains or {})
+        assert not alerts
+        if name == "site-slurm2":
+            assert len(calls) == int(bool(subs))
+        return subs
+
+    with patch.object(switches, "rows", side_effect=AssertionError("use the supplied controls")):
+        for name in ("site-res", "site-slurm2"):
+            assert plan(name)
+            drain = dict(name="drain", why="maintenance", until=None)
+            assert not plan(name, drains={name: drain})
+            for row in (None, {}, dict(ready, building="new 999"), dict(ready, ok="c" * 64),
+                        dict(ready, built="c" * 64), dict(ready, active=False)):
+                with patch.dict(rs, envs_st={env: row}):
+                    assert not plan(name), (name, row)
+            for spec in (dict(sp, place=["hub"]), dict(sp, env=[env, "ws-" + "c" * proto.WS_ENV_HASH]), dict(env="undeclared")):
+                with patch.dict(task, spec=spec):
+                    assert not plan(name)
+            with patch.dict(rs["taskq"], paused=True):
+                assert not plan(name)
+        assert [w["name"] for w in plan("site-res", drains={"site-res/gpu1": drain})] == ["gpu0"]
+        assert not plan("site-slurm2", drains={"site-slurm2/gpu": drain})
+        with patch.dict(rs, envs_st={}), patch.dict(task, state="claimed", worker="1234"):
+            assert plan("site-slurm2") and not plan("site-res")
+        with patch.dict(sp, res=dict(cpus=31)):
+            assert not plan("site-slurm2")
+    ok("worker demand uses the staged versions and drain snapshot, retaining Slurm successors for running work")
 
 
 def resources():
@@ -181,6 +227,7 @@ def via():
 def main():
     registry()
     types()
+    worker_demand()
     resources()
     jobtags()
     read_status()

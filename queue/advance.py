@@ -48,8 +48,7 @@ def plan(s):
         return [], {}
     try:
         placed = ST.load_state("keys")
-        pending = ST.pending_publications(tasks, jobs, placements=placed)
-        busy.update(ws.staged_dirs(ws.relay_keys(placed) | pending))
+        busy.update(ws.staged_dirs(ws.blocking_keys(tasks, jobs, placed)))
     except (RuntimeError, OSError, sqlite3.DatabaseError, ValueError) as e:
         return [], {alert_id("advance", "store"): f"cannot verify published results ({e})"}
     todo, stuck = [], {}
@@ -62,7 +61,7 @@ def plan(s):
             stuck[alert_id("ws", "pipeline", prev["key"])] = f"{root}: {key} not queued: {e}"
             continue
         busy.add(root)
-        todo.append(dict(nice=prev["nice"], spec=step))
+        todo.append(dict(nice=prev["nice"], spec=step, predecessor_added=prev.get("added")))
     return todo, stuck
 
 
@@ -74,6 +73,8 @@ def run(s, dry=False, say=None):
     errors = taskq.add_tasks(pending, partial=True, dry_run=not live)[2] if pending else {}
     for t in pending:
         k = t["spec"]["key"]
+        if k in errors and errors[k] is None:
+            continue  # The selection changed after planning. Reconsider next pass.
         what = ws.describe(t["nice"], t["spec"])
         if k in errors:
             out = errors[k][-200:]

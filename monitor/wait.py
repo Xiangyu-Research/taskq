@@ -34,35 +34,23 @@ class WaitUsage(ValueError):
 TIMER_CHUNK = 24 * 3600
 
 
-def words(keys=None):
-    """The same Hub status words as the task list, restricted to requested keys."""
-    import taskq
-    import taskstate as TS
-    status = taskq.display_status(full=set())
-    if not TS.queue_readable(status):
-        raise OSError("cannot read hub queue")
-    q = status["tasks"]
-    if keys is not None:
-        q = [row for row in q if row["key"] in keys]
-    rows = TS.observe(q, datetime.now())
-    return {k: t["word"] for k, t in rows.items()}
-
-
-def moving(db=None):
-    """-> keys an active `taskq move` will resume once released."""
-    import intents as I
-    return set(I.only(db, resuming=True))
-
-
 def snapshot(keys=None):
     """Read queue, stop ownership and move generation in the same SQLite snapshot."""
+    import intents as I
     import taskq
+    import taskstate as TS
     if taskq.off_hub("wait"):
         raise WaitUsage()
     store = taskq.ST()
     has_db = store.db and store.exists()
     with store.read_snapshot() if has_db else nullcontext():
-        return words(keys), list(moving(store.conn() if has_db else None))
+        status = taskq.display_status(full=set())
+        if not TS.queue_readable(status):
+            raise OSError("cannot read hub queue")
+        q = [row for row in status["tasks"] if keys is None or row["key"] in keys]
+        rows = TS.observe(q, datetime.now())
+        moves = I.only(store.conn(), resuming=True, hub={row["key"]: row for row in q}) if has_db else {}
+        return {k: t["word"] for k, t in rows.items()}, list(moves)
 
 
 def poll(end, keys):

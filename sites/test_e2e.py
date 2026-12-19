@@ -324,7 +324,7 @@ START = J.start
 
 
 def hub_start(d, name, cmd, cwd=None, env=None, **meta):
-    """jobs.start: a job in the hub's jobs dir (refill.add) runs its step here and now, leaving no record; any other dir starts
+    """jobs.start: a job in the hub's jobs dir (jobs.add) runs its step here and now, leaving no record; any other dir starts
     for real."""
     if os.path.realpath(d) != os.path.realpath(cfg.state(proto.JOBS)):
         return START(d, name, cmd, cwd=cwd, env=env, **meta)
@@ -518,7 +518,8 @@ def add_sheets(path):
             sp = plan["steps"][0]
             sp.update(progress="progress_json", resume=["out/ckpt_*.json"], log="out/train.log", out_gb=.01, place=x["place"])
             db.set_meta(taskq.ST().conn(), ws.plan_key(root), plan)
-            tasks.append(dict(key=sp["key"], order=len(tasks)+1, nice=50, recipe=proto.WS_RECIPE, exp=None, params=sp["params"], spec=sp))
+            tasks.append(dict(key=sp["key"], order=len(tasks) + 1, added=time.time(), nice=50,
+                              recipe=proto.WS_RECIPE, exp=None, params=sp["params"], spec=sp))
         taskq.ST().put_tasks(tasks[first:])
     return [r["key"] for r in tasks]
 
@@ -1120,7 +1121,7 @@ def sjobs():
 
 def sprobe():
     """The hub's probe over the fake ssh → sites/slurm.parse's result."""
-    rc, out, err = RM.rsh(NAME, SL.probe(NAME))
+    rc, out, err = RM.rsh(NAME, SL.probe(SL.qos_of(NAME)))
     return SL.parse(out + err) if rc == 0 else None
 
 
@@ -1302,8 +1303,8 @@ def step_slurm_submit(bid):
     step("sbatch argv: the job script and the start script, both under code/current",
          a[-2].endswith("/queue/worker.sbatch") and a[-1].endswith("/queue/worker_start.sh") and all("/code/current/" in x for x in a[-2:]), a)
     st = sprobe()
-    step("the job is PENDING and the probe counts two queued of two allowed", j["state"] == "PENDING"
-         and st is not None and st["counts"].get("gpu") == (SL_LIMIT, SL_LIMIT, SL_LIMIT), (j["state"], st))
+    step("the job is PENDING and the probe counts two jobs against the limit", j["state"] == "PENDING"
+         and st is not None and st.get("gpu") == (SL_LIMIT, SL_LIMIT), (j["state"], st))
     check()
     step("another check does not submit past the QOS limit",
          len([x for x in sjobs() if x["state"] in ("PENDING", "RUNNING")]) == SL_LIMIT, [(x["id"], x["state"]) for x in sjobs()])
@@ -1379,9 +1380,9 @@ def step_slurm_interrupt(number, cause):
         clear_jobs()
     check()
     if cause == "cancel":
-        before = sprobe()["counts"]["gpu"][1]
+        before = sprobe()["gpu"][1]
         slurm_cancel(pending_jobs()[0]["id"])
-        after = sprobe()["counts"]["gpu"][1]
+        after = sprobe()["gpu"][1]
         step("scancel a pending job: the hub's next probe count drops", after == before - 1, (before, after))
     pending = pending_jobs()
     jid = pending[0]["id"]

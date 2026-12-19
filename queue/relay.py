@@ -74,9 +74,9 @@ def remote_status(name, ws=(), *, errors=None):
     display = bool(M.machine(M.hub()).get("ui_proxy"))
     restricted = display and c["scheduler"] == "slurm" and HS.nodes_restricted(name)
     try:
-        rs = RM.op(name, "status", dict(sched=c["scheduler"], **EX.of(name).status_args(name), env_root=M.env_root(name),
-                                             resources=display and not restricted, account_only=restricted,
-                                             envs=sorted(set(EV.wanted(name)) | set(ws))), timeout=proto.SITE_STATUS_TIMEOUT)
+        rs = RM.op(name, "status", dict(sched=c["scheduler"], env_root=M.env_root(name),
+                                        resources=display and not restricted, account_only=restricted,
+                                        envs=sorted(set(EV.wanted(name)) | set(ws))), timeout=proto.SITE_STATUS_TIMEOUT)
     except RM.OperationError as e:
         errors[name] = e.reason
         return None
@@ -85,6 +85,10 @@ def remote_status(name, ws=(), *, errors=None):
         return None
     except RuntimeError:
         errors[name] = "status request failed"
+        return None
+    queue = rs.get("taskq") if isinstance(rs, dict) else None
+    if not isinstance(queue, dict) or not isinstance(queue.get("tasks"), list) or queue.get("unreadable_rows"):
+        errors[name] = "executor queue is incomplete"
         return None
     if restricted:
         # Keep the denial even when squeue fails or the old bundle doesn't know account_only yet.
@@ -248,19 +252,41 @@ def transfer_failure(op, job, name, label, key, kept):
                  f" taskq retry {key} runs it again next pass", machine=name, step=op.op, job=job["id"], rc=job["rc"])
 
 
-def plan(s, name, rs, st, now=None):
+def index_queue(s):
+    """Index this pass's Hub rows without retaining indexes on the caller's next snapshot."""
+    if "by_key" in s:
+        return s
+    queue = (s.get("taskq") or {}).get(taskq.queue_host()) or {}
+    by_key, assigned, jobs_by_site = {}, {}, {}
+    for task in queue.get("tasks") or ():
+        by_key[task["key"]] = task
+        if name := task.get("assigned"):
+            assigned.setdefault(name, {})[task["key"]] = task
+    for job in (s.get("jobs") or {}).get(M.hub()) or ():
+        if name := job.get("to"):
+            jobs_by_site.setdefault(name, []).append(job)
+    return dict(s, by_key=by_key, assigned=assigned, jobs_by_site=jobs_by_site)
+
+
+def remote_rows(rs):
+    return {t["key"]: t for t in (rs.get("taskq") or {}).get("tasks") or ()}
+
+
+def plan(s, name, rs, st, now=None, *, view=None, rt=None):
     """→ (actions, stuck {problem id: text}). rs: remote state (None = unreachable); st: load_state().
     An action is dict(op=release|stage|restage|fetch|drop|rstop|rresume|rnice|forget|failtail|drain, key, ...);
     failtail copies a failure record over there into the hub queue (taskq show) and logs it; drain (key: the machine) drains it
     automatically (auto_drain)."""
     now = now or time.time()
     mtq = s.get("taskq", {}).get(taskq.queue_host())
-    L, keys = M.label(name), ST.keys_of(st, name)
-    mine = {t["key"]: t for t in (mtq or {}).get("tasks", []) if t.get("assigned") == name}
-    acts, stuck = [], {}
     if not mtq or not mtq.get("enabled") or mtq.get("unreadable_rows"):
         return [], {}
-    if rs is None or (rs.get("taskq") or {}).get("unreadable_rows"):
+    s = index_queue(s)
+    mt, mine = s["by_key"], s["assigned"].get(name, {})
+    L, keys = M.label(name), ST.keys_of(st, name)
+    acts, stuck = [], {}
+    remote = (rs or {}).get("taskq") or {}
+    if remote.get("tasks") is None or remote.get("unreadable_rows"):
         pending = sum(t["state"] != "done" for t in mine.values())
         last = (st.get("last_ok") or {}).get(name, 0)
         if pending and now - last > proto.SITE_FRESH:
@@ -270,11 +296,12 @@ def plan(s, name, rs, st, now=None):
                 f" Progress is unknown for {pending} claimed tasks", reason=reason,
                 hours=round((now - last) / 3600, 1) if last else None, tasks=pending)
         return acts, stuck
-    rt = {t["key"]: t for t in rs["taskq"]["tasks"]}
-    view = site_view(name, rs, st)  # half-done is judged on these entries (they carry ran), never on raw rs["tasks"]
+    if rt is None:
+        rt = remote_rows(rs)
+    if view is None:
+        view = site_view(name, rs, st, rt=rt)
     refused = RT.refused(st, name)
-    mt = {t["key"]: t for t in mtq["tasks"]}
-    history = History((s.get("jobs") or {}).get(M.hub()) or (), mt, name, st.get("bundle_since") or 0)
+    history = History(s["jobs_by_site"].get(name, ()), mt, name, st.get("bundle_since") or 0)
 
     def complaint(op, job, key, kept="claim kept"):
         stuck[alert_id(op.alert, key)] = transfer_failure(op, job, name, L, key, kept)
@@ -372,8 +399,13 @@ def plan(s, name, rs, st, now=None):
             if rf and rf.get("bundle") == rs.get("bundle"):
                 why = f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles"
             elif transfer(STAGE, key, since)[0] in (Phase.START, Phase.DONE):
-                why = ws_waits([t], mtq, st, [k for k, x in rt.items() if x["state"] in (proto.S_FAILED, proto.S_BAD)]).get(key)
-                if not why and not in_use_by(st, name, key, keys, rt):
+                if k is None and t.get("spec"):
+                    workers, _ = refill.eligible(name, t["spec"])
+                    if not workers or switches.drain_rows(name, workers, now, active=s.get("drain_controls")):
+                        return steps
+                why = ws_waits([t], mtq, st, [k for k, x in rt.items() if x["state"] in (proto.S_FAILED, proto.S_BAD)],
+                               jobs=(s.get("jobs") or {}).get(M.hub()) or ()).get(key)
+                if not why and not in_use_by(st, name, key, keys):
                     return steps + [act(STAGE.op, key, nice=t["nice"])]
             if why:
                 return ([act("drop", key, gone=True)] if k else []) + [act("release", key, why=why)]
@@ -389,8 +421,11 @@ def plan(s, name, rs, st, now=None):
                 late(key, job)
         elif ast == "stopped":
             steps.append(act("rresume", key))
-        elif ast == "input" and transfer(RESTAGE, key, a.get("input_since") or since)[0] in (Phase.START, Phase.DONE):
-            steps.append(act(RESTAGE.op, key))
+        elif ast == proto.S_INPUT and transfer(RESTAGE, key, a.get("input_since") or since)[0] in (Phase.START, Phase.DONE):
+            users = in_use_by(st, name, key, keys)
+            if not a.get("worker") and all(b in rt and rt[b]["state"] == proto.S_INPUT and not rt[b].get("worker")
+                                           and not rt[b].get("control_error") for b in users):
+                steps.append(act(RESTAGE.op, key))
         elif ast == proto.S_BAD:
             steps.append(act("drop", key))
             return steps + [act("release", key, why=f"the {L} queue cannot read its spec ({a.get('note')}); handed back to be sent again")]
@@ -492,18 +527,19 @@ def plan(s, name, rs, st, now=None):
     return acts, stuck
 
 
-def ws_waits(tasks, mtq, st, failed=()):
+def ws_waits(tasks, mtq, st, failed=(), jobs=None):
     """Workspace steps among tasks that wait for another workspace (frozen pipeline after: ws.wait_reasons) → {key: why}."""
     keys = [t["key"] for t in tasks if t.get("recipe") == proto.WS_RECIPE]
     if not keys:
         return {}
-    return ws.wait_reasons(keys, (mtq or {}).get("tasks") or [], {k for recs in (st.get("keys") or {}).values() for k in recs}, failed)
+    queue = (mtq or {}).get("tasks") or []
+    return ws.wait_reasons(keys, queue, ws.blocking_keys(queue, jobs, st), failed)
 
 
-def in_use_by(st, name, key, keys, rt):
-    """Unfinished tasks on name whose inputs key's staging would replace (relay_transfer.hold) → their keys; [] when nothing holds it."""
+def in_use_by(st, name, key, keys):
+    """Keep a hold until its users disappear or restage the missing inputs themselves."""
     h = RT.holds(st, name).get(key) or {}
-    return [b for b in h.get("by") or [] if b in keys and (rt.get(b) or {}).get("state") not in (None, "done")]
+    return [b for b in h.get("by") or [] if b in keys and (keys[b].get("staged") or 0) <= h.get("since", float("inf"))]
 
 
 def auto_drain(name, now, new=None):
@@ -524,170 +560,184 @@ def auto_drain(name, now, new=None):
 
 
 def fail_group(t):
-    """A hub queue task -> what its failures count as for auto_drain: its workspace dir, else its experiment, else its key."""
+    """Count failed steps of one pipeline once for auto_drain. Other keys count individually."""
     w = ws.parse_key(t["key"])
-    return w[0] if w else f"exp:{t['exp']}" if t.get("exp") else t["key"]
+    return w[0] if w else t["key"]
 
 
-def site_for(name, rs, st, mtq, ws=None, states=None, drains=None):
-    """This machine's room this pass → refill.Site (ws: envs.ws_view there).
-    Reserved tasks (claimed but not started: staging, queued over there, or stopped and about to resume) count against the machine's ready per worker
-    kind; reserve out_gb for the outputs of every remote task (queued, running, done but not fetched, plus claimed but not yet
-    staged) less what each has already written. A kind drained there (the machine, or every worker of that
-    kind) takes no task."""
-    c, kinds, keys = M.machine(name), M.kinds(name), ST.keys_of(st, name)
-    rt = {t["key"]: t for t in rs["taskq"]["tasks"]}
-    spec = {t["key"]: t.get("spec") or {} for t in rs["taskq"]["tasks"]}
-    spec.update({t["key"]: t.get("spec") or {} for t in mtq.get("tasks", [])})
+def retractable(t, c, name, now):
+    """Confirmed, unclaimed copy with no other edit pending. Rechecked on the executor."""
+    key = t["key"]
+    a = c["rt"].get(key)
+    rec = ST.keys_of(c["st"], name).get(key)
+    return (a and rec and a.get("added") is not None and rec.get("accepted") is not False and (not rec.get("drop_pending") or rec.get("drop_if_idle"))
+            and rec.get("claim_token") == t.get("claim_token") and not t.get("control_error")
+            and not a.get("control_error") and a["state"] in proto.UNCLAIMED
+            and not proto.worker_holds(a, now) and key not in c["editing"])
 
-    def remote(t):
-        return rt.get(t["key"]) if t["key"] in keys else None
 
-    def waiting(t):
-        a = remote(t)
-        return a is None or a["state"] in (proto.S_FREE, proto.S_STALE, proto.S_STOPPED, proto.S_INPUT)
-
-    view = site_view(name, rs, st)
-
-    def idle(t):  # staged over there, unclaimed and no progress: may yield to a higher-priority task (never one with progress)
-        a = remote(t)
-        placement = keys.get(t["key"], {})
-        return (a is not None and not t.get("control_error") and placement.get("claim_token") == t.get("claim_token")
-                and placement.get("accepted") is not False and a["state"] == proto.S_FREE
-                and not a.get("worker") and not refill.site_progress(view.get(t["key"])))
-    have, mine = {k: 0 for k in kinds}, []
-    for t in mtq.get("tasks", []):
-        if t.get("assigned") == name and t["state"] in (proto.S_CLAIMED, proto.S_BUSY) and waiting(t):
-            k = refill.kind_of(spec[t["key"]])
-            have[k] = have.get(k, 0) + 1
-            mine.append(t)
-    on = set(rt) | {t["key"] for t in mine if remote(t) is None}
+def site_for(name, c, s, now):
+    """Project this pass's observed and planned Ready occupancy and disk reservations."""
+    conf, keys, rt = M.machine(name), ST.keys_of(c["st"], name), c["rt"]
+    rs = c["rs"]
+    room = dict.fromkeys(M.kinds(name), conf["ready"])
+    idle = {kind: [] for kind in room}
     used = rs.get("out_by_task") or {}
+
     def remaining(key):
         initial = keys.get(key, {}).get("private_bytes")
         growth = max(0, used.get(key, 0) - initial) if initial is not None else 0
-        return max(0, refill.out_gb(spec.get(key) or {}) - growth / 1e9)
-    reserved = {k: remaining(k) for k in on}
-    root_gb = rs.get("free", 0) / 1e9
-    rootk = (c["ssh"], rs.get("dev"))  # machines on the same disk share one deduction
-    idle_by = {k: [dict(key=t["key"], nice=t["nice"], out=reserved[t["key"]])
-                   for t in sorted((t for t in mine if refill.kind_of(spec[t["key"]]) == k and idle(t)), key=lambda t: (-t["nice"], -t["order"]))]
-               for k in kinds}
-    refused = RT.refused(st, name)
+        row = s["by_key"].get(key) or rt[key]
+        return max(0, refill.out_gb(row.get("spec") or {}) - growth / 1e9)
 
-    def block(key, sp):
-        rf = refused.get(key)
-        if rf and rf.get("bundle") == rs.get("bundle"):
-            return f"its queue refused this spec with the bundle {rf['bundle']} ({rf.get('err')}); waits for its next bundle"
-        return None
-    if drains is None:
-        drains = {r["target"]: r for r in switches.rows() if r["name"] == "drain"}
-    drained = {w["name"]: switches.why(d) for w in M.workers(name) if (d := drains.get(f"{name}/{w['name']}") or drains.get(name))}
-    if states is None:
-        states = EV.site_states(name, rs)
-    envs = M.ready_envs(name, states) | {k for k, d in (ws or {}).items() if d == proto.ENV_STATE["ok"]}
-    ready_inputs = {p for k in keys.values() if k.get("accepted") is not False for p in ST.inputs_of(k)}
-    staging = any(remote(t) is None or keys.get(t["key"], {}).get("accepted") is False for t in mine)
-    site = refill.Site(name, {k: c["ready"] - have[k] for k in kinds}, ready_inputs,
-                       envs, (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on), reserved=sum(reserved.values()),
-                       drained=drained, ws=ws, staging=staging)
-    return site
+    reserved = {k: remaining(k) for k in rt}
+    retrying = {a["key"] for a in c["acts"] if a["op"] == "forget"}
+    staging = False
+    for key, t in s["assigned"].get(name, {}).items():
+        if t["state"] != proto.S_CLAIMED:
+            continue
+        a = rt.get(key) if key in keys else None
+        if not a or keys[key].get("accepted") is False:
+            staging = True
+            reserved[key] = remaining(key)
+        elif key not in retrying and a["state"] not in (*proto.UNCLAIMED, proto.S_STOPPED, proto.S_INPUT):
+            continue
+        kind = refill.kind_of(t.get("spec") or {})
+        if kind not in room:
+            continue
+        room[kind] -= 1
+        if (retractable(t, c, name, now) and a["state"] == proto.S_FREE and not a.get("worker")
+                and not refill.site_progress(c["view"].get(key)) and not refill.progress(s, key)):
+            idle[kind].append(dict(key=key, nice=t["nice"], out=reserved[key]))
+    for pool in idle.values():
+        pool.sort(key=lambda x: (x["nice"], s["by_key"][x["key"]]["order"]), reverse=True)
+    refused = {key: f"its queue refused this spec with the bundle {r['bundle']} ({r.get('err')}); waits for its next bundle"
+               for key, r in RT.refused(c["st"], name).items() if r.get("bundle") == rs.get("bundle")}
+    drained = refill.worker_drains(name, c["drains"])
+    for a in c["acts"]:
+        if a["op"] == "drain":
+            drained = {w["name"]: a["why"] for w in M.workers(name)}
+    envs = M.ready_envs(name, c["envs"]) | {k for k, d in c["ws"].items() if d == proto.ENV_STATE["ok"]}
+    ready, missing = set(), set()
+    for key, rec in keys.items():
+        if rec.get("accepted") is not False:
+            (missing if rt.get(key, {}).get("state") == proto.S_INPUT else ready).update(ST.inputs_of(rec))
+    ready -= missing
+    disk = (conf["ssh"], rs.get("dev"))
+    return refill.Site(name, room, ready, envs, (disk, rs.get("free", 0) / 1e9), conf["budget"][1],
+                       refused=refused, idle=idle, busy=bool(reserved), reserved=sum(reserved.values()),
+                       drained=drained, ws=c["ws"], staging=staging)
 
 
 def held_all(ctxs):
-    """Half-done tasks on each executor → {key: [executors]} (refill.holders), with what was read this pass."""
-    return refill.holders({n: site_view(n, c["rs"], c["st"]) for n, c in ctxs.items() if c.get("rs") is not None})
+    return refill.holders({n: c["view"] for n, c in ctxs.items() if c.get("rs") is not None})
+
+
+def candidates(s, ctxs, held, now, decisions):
+    """Preserve priority when acquiring workspace and mount ownership, then place in that order."""
+    st, hub_jobs = s["st"], (s.get("jobs") or {}).get(M.hub()) or ()
+    waiting = {k for recs in (st.get("keys") or {}).values() for k, rec in recs.items() if rec.get("dropped")}
+    failed_keys = set()
+    for c in ctxs.values():
+        waiting.update(a["key"] for a in c.get("acts", ()) if a["op"] in ("drop", "fetch"))
+        for a in c.get("rt", {}).values():
+            if a.get("control_error") or a["state"] in (proto.S_CLAIMED, proto.S_BUSY) or proto.worker_holds(a, now):
+                waiting.add(a["key"])
+            if a["state"] in (proto.S_FAILED, proto.S_BAD):
+                failed_keys.add(a["key"])
+    waiting.update(j["key"] for j in hub_jobs if j.get("step") == "relay_fetch" and running(j))
+    tasks = []
+    for key, t in s["by_key"].items():
+        if t["state"] != proto.S_FREE or t.get("bad") or not t.get("spec"):
+            continue
+        try:
+            if key in waiting:
+                decisions[key] = dict(op="wait", kind="copy", why="waiting for the previous copy to be fetched or removed")
+            elif reason := refill.progress(s, key):
+                decisions[key] = dict(op="wait", kind="store", why=reason)
+            else:
+                tasks.append(t)
+        except Exception as e:  # noqa: BLE001  isolate a bad task
+            decisions[key] = dict(op="error", why=f"{type(e).__name__}: {e}"[:300])
+    tasks.sort(key=lambda t: refill.priority(t, held))
+    waits = ws_waits(tasks, s["taskq"][taskq.queue_host()], st, failed_keys, jobs=hub_jobs)
+    for key, why in waits.items():
+        decisions[key] = dict(op="wait", kind="workspace", why=why)
+    return [t for t in tasks if t["key"] not in waits]
 
 
 def assign(s, ctxs, stuck=None, placed=None):
-    """Assign every unclaimed task in the hub queue to executors in one pass (refill.choose). ctxs {executor: dict(rs=remote
-    state or None, st=load_state())}. → ({executor: [actions]} (take, drop + release when yielding to make room),
-    {executor: why it got nothing}). Tasks skipped by every possible executor alert tqblocked; placed (a dict) gets
-    refill.choose's why and by_site."""
+    """Build a single decision per task instance, then group executable actions by site."""
+    import intents
     stuck = {} if stuck is None else stuck
     mtq = s.get("taskq", {}).get(taskq.queue_host())
     if not mtq or not mtq.get("enabled") or mtq.get("paused"):
         off = switches.queue_off()
         return {}, {n: f"hub queue is off ({switches.why(off)})" if off else "hub queue is off or refusing claims (on-disk format)" for n in ctxs}
-    tasks, bad = [], {}  # bad {key: error}: one task's bad spec or plugin error stays with that task, the others are assigned
-    for t in mtq.get("tasks", []):
-        if t["state"] != proto.S_FREE or t.get("bad") or not t.get("spec"):
-            continue
-        try:
-            if not refill.progress(s, t["key"]):
-                tasks.append(t)
-        except Exception as e:  # noqa: BLE001
-            bad[t["key"]] = f"{type(e).__name__}: {e}"[:300]
-    held = held_all(ctxs)
-    st = ST.load_state("keys")
-    waiting = {k for recs in (st.get("keys") or {}).values() for k, rec in recs.items() if rec.get("dropped")}
-    remote = [a for c in ctxs.values() if c.get("rs") for a in c["rs"]["taskq"]["tasks"]]
     now = time.time()
-    waiting.update(a["key"] for a in remote if a.get("control_error") or a["state"] in (proto.S_CLAIMED, proto.S_BUSY)
-                   or proto.worker_holds(a, now))
-    waiting.update(a["key"] for c in ctxs.values() for a in c.get("acts", ()) if a["op"] in ("drop", "fetch"))
-    waiting.update(j["key"] for j in (s.get("jobs") or {}).get(M.hub()) or () if j.get("step") == "relay_fetch" and running(j))
-    waits = {t["key"]: "waiting for the previous copy to be fetched or removed" for t in tasks if t["key"] in waiting}
-    ws_tasks = [t for t in tasks if t["key"] not in waiting and t.get("recipe") == proto.WS_RECIPE]
-    ws_tasks.sort(key=lambda t: refill.priority(t, held))
-    waits.update(ws_waits(ws_tasks, mtq, st, {a["key"] for a in remote if a["state"] in (proto.S_FAILED, proto.S_BAD)}))
-    tasks = [t for t in tasks if t["key"] not in waits]
-    sites, why = {}, {}
+    moves = intents.only(hub=s["by_key"])
+    held = {k: v for k, v in held_all(ctxs).items() if not moves.get(k, {}).get("restart")}
+    decisions, sites, why = {}, {}, {}
+    tasks = candidates(s, ctxs, held, now, decisions)
     for n, c in ctxs.items():
         if c.get("rs") is None:
             why[n] = s.get("status_errors", {}).get(n, "status unavailable")
             continue
-        drain = next((a for a in c.get("acts", ()) if a["op"] == "drain"), None)
-        if drain:
-            why[n] = drain["why"]
-            continue
-        sites[n] = site_for(n, c["rs"], c["st"], mtq, c.get("ws"), c.get("envs"), c.get("drains"))
-    import intents
-    res = refill.choose(tasks, sites, held, only=intents.only())
+        c["editing"] = {a["key"] for a in c["acts"]}
+        sites[n] = site_for(n, c, s, now)
+    decisions.update(refill.choose(tasks, sites, held, only=moves))
     if placed is not None:
-        placed.update(keys=res["why"] | waits, by_site=res["by_site"], waits=waits, blocked=res["blocked"])
-    bad.update(res["errors"])
-    for k, e in bad.items():
-        stuck[alert_id("relaytask", k)] = alert(f"{k} cannot be sent to an executor ({e}); the other tasks are assigned as usual", key=k, error=e)
-    for k, reason in res["blocked"].items():
-        places = [m for m, _ in res["by_site"][k]]
-        if reason == "skipped":
-            stuck[alert_id("tqblocked", k)] = alert(f"{k}: {res['why'][k]}, so it will not start; check why each released it (taskq show {k}), then taskq retry {k}", key=k, places=places)
-        elif reason == "noroom":
-            stuck[alert_id("tqroom", k)] = alert(f"{k}: no executor it can go to has room ({res['why'][k]}); free space or lower this step's out_gb", after=60, key=k, places=places)
-    out = {}
-    back, st_ = stranded(s, ctxs)
-    stuck.update(st_)
+        placed["tasks"] = decisions
+    out, builds, reasons = {n: [] for n in sites}, {}, {}
+    for k, d in decisions.items():
+        t = s["by_key"][k]
+        d["added"] = t.get("added")
+        kind = d.setdefault("kind", d["op"])
+        for n, reason in d.setdefault("by_site", []):
+            reasons.setdefault(n, set()).add(reason)
+        if d["op"] == "take":
+            n = d["site"]
+            d["why"] = f"planned for {n}"
+            action = dict(op="take", key=k, nice=t["nice"], expected=taskq.take_plan(t, moves.get(k)))
+            if old := d.get("swap"):
+                ctxs[n]["editing"].add(old)
+                action["swap"] = old
+            out[n].append(action)
+        elif d["op"] == "envbuild" and d["envs"]:
+            builds.setdefault(d["site"], set()).update(d["envs"])
+        elif d["op"] == "error":
+            stuck[alert_id("relaytask", k)] = alert(f"{k} cannot be sent to an executor ({d['why']}); the other tasks are assigned as usual", key=k, error=d["why"])
+        elif kind in ("skipped", "noroom"):
+            places = [n for n, _ in d["by_site"]]
+            if kind == "skipped":
+                stuck[alert_id("tqblocked", k)] = alert(f"{k}: {d['why']}; check taskq show {k}, then taskq retry {k}", key=k, places=places)
+            else:
+                stuck[alert_id("tqroom", k)] = alert(f"{k}: no executor it can go to has room ({d['why']}); free space", after=60, key=k, places=places)
+    back, problems = stranded(s, ctxs, now)
+    stuck.update(problems)
     for n, site in sites.items():
-        ops = back.get(n, [])
-        for w, t in site.swaps:
-            ops += [dict(op="drop", key=w["key"]),
-                    dict(op="release", key=w["key"], why=f"yielded to higher-priority {t['key']} (nice {t['nice']} < {w['nice']})")]
-        swaps = {t["key"]: w["key"] for w, t in site.swaps}
-        ops += [dict(op="take", key=t["key"], nice=t["nice"], after_drop=swaps.get(t["key"])) for t in site.take]
-        if site.builds:
-            ops.append(dict(op="envbuild", key=" ".join(sorted(site.builds)), envs=sorted(site.builds)))
-        out[n] = ops
+        out[n].extend(back.get(n, ()))
+        if n in builds:
+            envs = sorted(builds[n])
+            out[n].append(dict(op="envbuild", key=" ".join(envs), envs=envs))
         if not out[n]:
-            mine = sorted({r for pairs in res["by_site"].values() for m, r in pairs if m == n})
-            why[n] = (", ".join(mine[:3]) or ", ".join(f"{w} drained ({why_})" for w, why_ in site.drained.items())
+            why[n] = (", ".join(sorted(reasons.get(n, ()))[:3]) or ", ".join(f"{w} drained ({msg})" for w, msg in site.drained.items())
                       or "no task in the queue can go to it")
     return out, why
 
 
 def stranded(s, ctxs, now=None):
-    """Tasks claimed for an executor where no worker can run them (every worker of their kind drained with no end time, none of
-    their kind, or the executor paused with no end time) for proto.STRANDED_WAIT -> ({executor: [drop, release]} for those that
-    wait there unclaimed with no progress, {problem id: alert} for half-done ones and for those on a paused executor (its state
-    cannot be read and its workers may still run them)). Not yet staged, or with other actions this pass: left for a later pass."""
+    """Hand back only idle, unstarted assignments with a lasting eligibility problem."""
     now = now or time.time()
-    mtq = s.get("taskq", {}).get(taskq.queue_host()) or {}
-    back, stuck = {}, {}
+    back, stuck, routes = {}, {}, {}
+    active = {(r["name"], r["target"]): r for r in switches.rows(now)}
+    transferring = {j["key"] for j in (s.get("jobs") or {}).get(M.hub()) or ()
+                    if j.get("step") in (STAGE.step, RESTAGE.step, FETCH.step) and running(j)}
     for n in M.executors():
-        mine = [t for t in mtq.get("tasks", []) if t.get("assigned") == n and t["state"] in (proto.S_CLAIMED, proto.S_BUSY) and t.get("spec")]
+        mine = [t for t in s["assigned"].get(n, {}).values() if t["state"] == proto.S_CLAIMED and t.get("spec")]
         if not mine:
             continue
-        L, p = M.label(n), switches.get("pause", n, now)
+        L, p = M.label(n), active.get(("pause", n))
         if p:
             for t in mine if not p.get("until") else []:
                 h = (now - max(t.get("since") or 0, p["t"])) / 3600
@@ -700,26 +750,27 @@ def stranded(s, ctxs, now=None):
         c = ctxs.get(n) or {}
         if c.get("rs") is None:
             continue
-        rt = {a["key"]: a for a in c["rs"]["taskq"]["tasks"]}
-        keys, view = ST.keys_of(c["st"], n), site_view(n, c["rs"], c["st"])
-        busy = {a["key"] for a in c.get("acts") or []}
+        keys, view = ST.keys_of(c["st"], n), c["view"]
+        controls = s.get("drain_controls", active)
         for t in mine:
             key = t["key"]
-            a = rt.get(key) if key in keys else None
-            if (a is None or key in busy or t.get("control_error") or a["state"] not in proto.UNCLAIMED or proto.worker_holds(a, now)
-                    or keys[key].get("claim_token") != t.get("claim_token") or keys[key].get("accepted") is False):
+            if key in c["editing"] or key in transferring or t.get("control_error"):
+                continue
+            unstaged = key not in keys and key not in c["rt"]
+            if unstaged:
+                if not t.get("claim_token") or c["rs"]["taskq"].get("unreadable_rows"):
+                    continue
+            elif not retractable(t, c, n, now):
                 continue
             k = refill.kind_of(t["spec"])
-            ws_, short = refill.eligible(n, t["spec"])
-            _, limits = refill.destinations(t["spec"])
-            limit_why = refill.long_why(t["spec"], {n: limits[n]}) if n in limits else ""
-            rows = switches.drain_rows(n, ws_, now) if ws_ and not limit_why else []
-            if ws_ and not limit_why and (not rows or any(r.get("until") for r in rows)):
+            workers, rejected = refill.static_options(t["spec"], routes)
+            rows = switches.drain_rows(n, workers[n], active=controls) if n in workers else []
+            if n in workers and (not rows or any(r.get("until") for r in rows)):
                 continue
             h = (now - max([t.get("since") or 0] + [r["t"] for r in rows])) / 3600
             if h * 3600 < proto.STRANDED_WAIT:
                 continue
-            why = limit_why or (f"{L}: {short}" if short else f"{L} has no {k} worker")
+            why = f"{L}: {rejected[n]}" if n in rejected else ""
             if rows:
                 why = f"every {k} worker on {L} drained for {h:.0f} h ({switches.why(rows[0])})"
             try:
@@ -727,13 +778,9 @@ def stranded(s, ctxs, now=None):
             except Exception:  # noqa: BLE001
                 half = True
             if not half:
-                back.setdefault(n, []).extend([dict(op="drop", key=key), dict(op="release", key=key, why=f"{why}; handed back to the hub queue")])
+                back.setdefault(n, []).append(dict(op="withdraw", key=key, unstaged=unstaged, why=f"{why}; handed back to the hub queue"))
                 continue
-            try:
-                opts, _ = refill.destinations(t["spec"])
-                to = [x for x in opts if x != n and refill.eligible(x, t["spec"])[0]]
-            except Exception:  # noqa: BLE001
-                to = []
+            to = [x for x in workers if x != n]
             stuck[alert_id("site", n, "stranded", key)] = alert(
                 f"{key} is half-done on {L} and cannot go on there: {why}. " + (f"Clear the drain (taskq drain {rows[0]['target']} --clear) or start" if rows else "Start")
                 + f" it over elsewhere (taskq move {key} --to {to[0] if to else '<executor>'} --restart"
@@ -742,14 +789,12 @@ def stranded(s, ctxs, now=None):
     return back, stuck
 
 
-def topup(name, rs, run=None):
-    """→ (workers to start, why none, {problem id: alert} for previous workers that failed), decided by the machine's executor
-    type's plan, the one place that decides how many (sites/executors.py; resident.resident_plan: each worker in the table,
-    slurm.slurm_plan: the QOS quotas); none on a drained machine (taskq drain). run: fn(name, command) → (exit code, output,
-    error), replaced in tests."""
-    if blocked := switches.drain_rows(name, [w["name"] for w in M.workers(name)]):
-        return [], f"drained ({switches.why(blocked[0])})", {}
-    return EX.of(name).plan(name, rs, lambda c: (lambda r: (r[0], r[1] + r[2]))((run or RM.rsh)(name, c)))
+def topup(name, rs, run=None, *, drains=None):
+    """Ask this executor's adapter which workers to start."""
+    def probe(cmd):
+        rc, out, err = (run or RM.rsh)(name, cmd)
+        return rc, out + err
+    return EX.of(name).plan(name, rs, probe, drains=drains)
 
 
 def newer_tail(remote, hub):
@@ -768,15 +813,39 @@ class _SiteUnconfirmed(RuntimeError):
     """A remote queue edit has an unknown result; do not issue further edits this pass."""
 
 
+def remote_edit_current(name, action, planned):
+    """Recheck the actual assignment and desired edit together, never across a remote call."""
+    if not planned or planned.get("added") is None:
+        return False
+    key, op = action["key"], action["op"]
+    store = taskq.ST()
+    with store.read_snapshot() if store.db else taskq.Lock():
+        task = taskq.find_task(key)
+        if not task or task.get("added") != planned["added"]:
+            return False
+        stopped = taskq.stopped_info(key, strict=True) is not None
+        if not planned.get("assigned"):
+            # A spare executor copy must not start while the Hub has no assignment for it.
+            return op == "rstop" and store.no_claim(key)
+        ci = taskq.claim_info(key) or {}
+        token = planned.get("claim_token")
+        if not token or ci.get("token") != token or ci.get("assigned") != name or planned["assigned"] != name:
+            return False
+        if op == "rnice":
+            return task["nice"] == action["nice"]
+        return stopped == (op == "rstop")
+
+
 def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
     """Run actions → [messages]. A failing step is reported in the messages and later ones still run. Failing to start a hub job
     (stage, fetch) goes to stuck; the next pass retries and the alert disappears once it succeeds."""
     L, msgs = M.label(name), []
     stuck = {} if stuck is None else stuck
-    raw_add = run_add or refill.add
+    raw_add = run_add or jobs.add
 
-    rows = {t["key"]: t for t in (s.get("taskq", {}).get(taskq.queue_host()) or {}).get("tasks", [])}
-    tokens = {k: t["claim_token"] for k, t in rows.items() if t.get("assigned") == name and t.get("claim_token")}
+    s = index_queue(s)
+    rows = s["by_key"]
+    tokens = {k: t["claim_token"] for k, t in s["assigned"].get(name, {}).items() if t.get("claim_token")}
 
     def add(op, k, args, lab, placement=None, partial=None):
         step = op.step
@@ -811,21 +880,53 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             raise _SiteUnconfirmed("executor did not confirm the queue edit")
         return r
 
+    def release(key, why):
+        token = tokens.get(key)
+        if not token:
+            raise RelayError(f"{key}: missing assignment token")
+        r = master(shlex.join(["release", "--worker", name, "--token", token, "--", key]))
+        if not r or r[0]:
+            msgs.append(f"{L} failed to release {key}: {RM.queue_error(r)}")
+            return False
+        msgs.append(f"{L} released {key}: {why}")
+        return True
+
+    def withdraw(a, key, why):
+        # A swap is one dependent action. A refusal or lost reply cannot authorize a replacement.
+        token = tokens.get(key)
+        if not token:
+            return False
+        RT.check_claim(name, key, token)
+        if a.get("unstaged"):
+            with RT.target_lock(name, wait=False) as held:
+                if not held or key in ST.keys_of(ST.load_state("keys"), name):
+                    return False
+                return release(key, why)
+        if a["placement"][0] != token:
+            return False
+        try:
+            err = RT.drop_remote(name, key, expected=a["placement"], idle=a["idle"])
+        except RT.PathsLeft as e:
+            msgs.append(f"dropped the task for {key} on {L} but not its results ({e}); will retry next pass")
+            release(key, why)
+            return False
+        if err:
+            msgs.append(f"kept {key} on {L}: {err}")
+            return False
+        return release(key, why)
+
     kept = set()  # failed remote removals: releasing could run the same task in two places
     for a in acts:
         k, op = a["key"], a["op"]
-        if a.get("after_drop") in kept:
-            continue
         try:
             token = tokens.get(k)
             RT.check_claim(name, k, token)
             if op == "release" and k in kept:
                 msgs.append(f"{k} was not removed from {L}; not releasing yet")
             elif op == "release":
-                if not token:
-                    raise RelayError(f"{k}: missing assignment token")
-                r = master(f"release --worker {name} --token {shlex.quote(token)} -- {shlex.quote(k)}")
-                msgs.append(f"{L} released {k}: {a['why']}" if r and r[0] == 0 else f"{L} failed to release {k}: {RM.queue_error(r)}")
+                release(k, a["why"])
+            elif op == "withdraw":
+                withdraw(a, k, a["why"])
             elif op == "failtail":
                 if not taskq.write_fail_tail(k, a["tail"]):
                     msgs.append(f"could not record {k}'s failure on {L} in the hub queue")
@@ -849,15 +950,24 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 msgs += sw
                 stuck.update(sst)
             elif op == "take":
+                if old := a.get("swap"):
+                    rc, reason = taskq.take(name, k, None, expected=a["expected"], commit=False)
+                    if rc:
+                        msgs.append(f"{L} will not displace {old} for {k}: {reason}")
+                        continue
+                    if not withdraw(a, old, f"yielded to higher-priority {k}"):
+                        continue
                 token = os.urandom(12).hex()
-                r = master(f"take --worker {name} --token {token} -- {shlex.quote(k)}")
-                if r is None or r[0]:
+                r = taskq.take(name, k, token, expected=a["expected"])
+                if r[0]:
                     msgs.append(f"{L} did not claim {k}: {RM.queue_error(r)}")
                     continue
                 msgs.append(events.KeyedLine(f"{L} claimed {k} (nice {a['nice']})", k))
                 tokens[k] = token
+                # A fast stage may already be visible in the post-edit reread.
+                # Reflect only our successful take. Live worker authorization still checks the token.
                 if k in rows:
-                    rows[k].update(assigned=name, state="claimed", claim_token=token)
+                    rows[k] = dict(rows[k], assigned=name, state=proto.S_CLAIMED, claim_token=token)
                 op = STAGE.op
             if transfer := TRANSFERS.get(op):
                 doing = transfer.doing.format(key=k, label=L)
@@ -903,6 +1013,9 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 else:
                     msgs.append(f"could not clear the failure record of {k} on {L}: {RM.queue_error(r)}")
             elif op in ("rstop", "rresume", "rnice"):
+                if not remote_edit_current(name, a, rows.get(k)):
+                    msgs.append(f"{L}: skipped outdated {op} for {k}")
+                    continue
                 if op == "rnice":
                     cmd, ok, bad = f"set-nice --nice {int(a['nice'])}", f"{k} on {L} set to nice {a['nice']}", f"could not change nice for {k} on {L}"
                 else:
@@ -927,9 +1040,10 @@ def submit(name, subs):
     return EX.of(name).start(name, subs, lambda c: RM.rsh(name, c))
 
 
-def site_view(name, rs, st):
+def site_view(name, rs, st, *, rt=None):
     """Remote status → {real key: dict(state, worker, runs, final, resumable, debug, since)} (tasks of hubstate.sites; since: when a worker there claimed it)."""
-    rt = {t["key"]: t for t in (rs.get("taskq") or {}).get("tasks") or []}
+    if rt is None:
+        rt = remote_rows(rs)
     out = {}
     now = time.time()
     for real, rec in ST.keys_of(st, name).items():
@@ -951,8 +1065,8 @@ def site_view(name, rs, st):
     return out
 
 
-def write_status(name, rs, st):
-    out = site_view(name, rs, st)
+def write_status(name, rs, st, *, view=None, observed=None):
+    out = site_view(name, rs, st) if view is None else view
     mine = {proto.safe(k) for k in out}
     segs = [x for x in rs.get("seglogs") or [] if S.part_key(x.get("name", ""), mine)]
     tails = {k: v for k, v in (rs.get("tails") or {}).items() if k in out}
@@ -960,7 +1074,7 @@ def write_status(name, rs, st):
     workers = None if rs.get("jobs") is None else [
         {k: j.get(k) for k in ("id", "name", "state", "started", "ended", "rc")}
         for j in rs["jobs"] if isinstance(j, dict)]
-    HS.put_site(name, dict(time=time.time(), tasks=out, seglogs=segs, tails=tails,
+    HS.put_site(name, dict(time=observed if observed is not None else time.time(), tasks=out, seglogs=segs, tails=tails,
                            tail_clipped=sorted(k for k in (rs.get("tail_clipped") or ()) if k in out), squeue=rs.get("squeue"),
                            resources=rs.get("resources"), free=rs.get("free"), worker_jobs=workers,
                            environments=rs.get("environments"),
@@ -1006,37 +1120,60 @@ def nobody(ctq):
                                                  worker=w, n=len(ks), keys=ks) for w, ks in by.items()}
 
 
+def prepare_pass(s, dry, drains, stuck, lap):
+    """Read all executor reports before joining them to one snapshot of the Hub's records."""
+    s = index_queue(s)
+    s["wse"] = EV.ws_of(s["by_key"].values())
+    s["drain_controls"] = {("drain", target): r for target, r in drains.items()}
+    wanted = cache(wanted_bundle)
+    observed, ctxs = {}, {}
+    for name in s["unread"]:
+        try:
+            observed[name] = prepare(s, name, dry, wanted)
+        except Exception as e:  # noqa: BLE001
+            stuck[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
+        lap(f"prepare:{name}")
+    # Deployment and cleanup can change the Hub's records. Snapshot only after both.
+    s["st"] = pass_state()
+    for name, c in observed.items():
+        try:
+            c["drains"] = drains
+            ctxs[name] = reconcile(s, name, c, s["st"], dry)
+        except Exception as e:  # noqa: BLE001
+            stuck[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
+    lap("reconcile")
+    return s, ctxs
+
+
 def run_all(s, dry=False, times=None):
-    """Called by health.py → (messages, stuck {problem id: text}). Drain workers outside their window (switches.window_drains),
-    read and prepare each executor (prepare), assign unclaimed hub tasks to them in one go (assign), then act per machine (finish).
-    times: a dict that gets each part's seconds (prepare:<machine>, assign, finish:<machine>). Executors get their bundle in prepare;
-    the store and other code_only machines got theirs at the start of the pass (update_code). s["unread"]: the executors whose status
-    this pass could not read."""
-    events, stuck, ctxs = [], nobody((s.get("taskq") or {}).get(M.hub())), {}
+    """Apply window drains, collect reports, reconcile, assign once, then act per machine.
+    Return messages and problems. Report unread executors in s["unread"] and stage timings in times."""
+    hub_queue = (s.get("taskq") or {}).get(taskq.queue_host()) or {}
+    events, stuck, ctxs = [], nobody(hub_queue), {}
     times = {} if times is None else times
-    t0 = [time.time()]
+    t0 = time.time()
 
     def lap(part):
+        nonlocal t0
         t = time.time()
-        times[part] = round(t - t0[0], 1)
-        t0[0] = t
+        times[part] = round(t - t0, 1)
+        t0 = t
+
     s["unread"] = [n for n in M.executors() if not M.paused(n)]
-    hub_queue = (s.get("taskq") or {}).get(taskq.queue_host()) or {}
+    s.setdefault("status_errors", {})
     drains = {}
     try:
         events += switches.window_drains(dry, planned=drains)
     except Exception as e:  # noqa: BLE001
         stuck[alert_id("relay", "window")] = f"worker windows not applied: {type(e).__name__}: {e}"[:300]
     ready = s["ok"].get(M.hub()) and hub_queue and not hub_queue.get("unreadable_rows")
-    wanted = cache(wanted_bundle)  # resolve one revision per pass, only if an executor is reachable
-    for name in s["unread"] if ready else ():
+    if ready:
         try:
-            ctxs[name] = prepare(s, name, dry, wanted)
-            ctxs[name]["drains"] = drains
+            s, ctxs = prepare_pass(s, dry, drains, stuck, lap)
         except Exception as e:  # noqa: BLE001
-            stuck[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
-        lap(f"prepare:{name}")
-    s["unread"] = [n for n in s["unread"] if (ctxs.get(n) or {}).get("rs") is None]
+            ready = False
+            stuck[alert_id("relay", "snapshot")] = f"cannot read Hub scheduling state: {type(e).__name__}: {e}"[:300]
+    s["unread"][:] = [n for n in s["unread"] if (ctxs.get(n) or {}).get("rs") is None]
     # A failed queue read must not suppress an active stop. This path never
     # assigns work or clears controls based on an unknown executor state.
     for name in s["unread"]:
@@ -1050,20 +1187,21 @@ def run_all(s, dry=False, times=None):
             stuck[alert_id("site", name, "switches")] = f"Cannot apply drains on {name} ({type(e).__name__})"
     if not ready:
         return events, stuck
-    placed = {}
+    placed = {"tasks": {}}
     try:
         more, why = assign(s, ctxs, stuck, placed)
     except Exception as e:  # noqa: BLE001
         more, why = {}, {n: "assignment failed" for n in ctxs}
+        placed = {"tasks": {}}
         stuck[alert_id("relay", "assign")] = f"queue/relay.py assignment failed: {type(e).__name__}: {e}"[:300]
-    if not dry:
+    if dry:
+        events += [f"{key}: {d['why']}; not sent" for key, d in sorted(placed["tasks"].items()) if d["op"] != "take"]
+    else:
         try:
             HS.put_placement(dict(t=time.time(), sites=why, **placed))
         except Exception as e:  # noqa: BLE001
             events.append(f"placement reasons not recorded: {type(e).__name__}: {e}")
     lap("assign")
-    if dry:
-        events += [f"{k}: {w}; not sent" for k, w in sorted((placed.get("waits") or {}).items())]
     for name, c in ctxs.items():
         try:
             ev, st_ = finish(s, name, c, more.get(name, []), why.get(name, ""), dry)
@@ -1080,8 +1218,11 @@ def observe(s):
     and ETA rows read it) -> the labels of the executors read."""
     mtq = s.get("taskq", {}).get(taskq.queue_host()) or {}
     busy = {t.get("assigned") for t in mtq.get("tasks", []) if t.get("state") == proto.S_CLAIMED}
+    if not busy:
+        return []
     read = []
     wse = EV.ws_of(mtq.get("tasks"))
+    st = ST.load_state("keys", "refused")
     for name in M.executors():
         if name not in busy or M.paused(name):
             continue
@@ -1089,7 +1230,7 @@ def observe(s):
         if rs is None:
             continue
         observe_envs(name, rs, wse, s)
-        write_status(name, rs, ST.load_state("keys", "refused"))
+        write_status(name, rs, st)
         read.append(M.label(name))
     return read
 
@@ -1105,12 +1246,14 @@ def observe_envs(name, rs, wse, s):
 
 
 def prepare(s, name, dry, wanted=None):
-    """Read remote state (deploy first when unreadable or the bundle differs, then read again), clean up and plan this
-    machine's actions → dict(rs, st, acts, stuck, notes)."""
+    """Collect the executor report, refreshing it after any deployment or cleanup."""
     L = M.label(name)
-    wse = EV.ws_of((s.get("taskq", {}).get(taskq.queue_host()) or {}).get("tasks"))
+    wse = s["wse"] if "wse" in s else EV.ws_of(index_queue(s)["by_key"].values())
     errors = s.setdefault("status_errors", {})
-    rs = remote_status(name, wse, errors=errors)
+    def read():
+        return time.time(), remote_status(name, wse, errors=errors)
+
+    observed, rs = read()
     notes = []
     if not dry:
         # A fresh root or an incompatible old bundle may be reachable even if status failed.
@@ -1119,7 +1262,7 @@ def prepare(s, name, dry, wanted=None):
             switched = bundle(name, current, claim_times(rs), wanted) if rs is not None or current is not None else None
             if switched:
                 notes.append(switched)
-                rs = remote_status(name, wse, errors=errors)
+                observed, rs = read()
         except Exception as e:  # noqa: BLE001
             notes.append(f"building or pushing the bundle to {L} failed: {e}")
             errors[name] = "bundle build or deployment failed"
@@ -1130,17 +1273,34 @@ def prepare(s, name, dry, wanted=None):
         msg, freed = cleanup(name, rs)
         notes += msg
         if freed:
-            rs = remote_status(name, wse, errors=errors)
+            observed, rs = read()
             if rs is None:
                 notes.append(f"{L}: status unavailable after cleanup; keeping claims and skipping new assignments")
-    st = ST.load_state("keys", "bundle_since", "last_ok", "refused", "in_use", "jobfate", "stalls")
-    states, ws_, verified = observe_envs(name, rs, wse, s) if rs is not None else ({}, {}, {})
+    return dict(rs=rs, notes=notes, wse=wse, observed=observed)
+
+
+def pass_state():
+    return ST.load_state("keys", "bundle_since", "last_ok", "refused", "in_use", "jobfate", "stalls")
+
+
+def reconcile(s, name, c, st, dry):
+    """Join the final executor report to the same placement records used for scheduling."""
+    rs = c["rs"]
+    # A concurrent stage can replace the placement while another executor is read.
+    # Never attribute an earlier report to the new placement or infer its absence.
+    if rs is not None and any((k.get("staged") or 0) > c["observed"] for k in ST.keys_of(st, name).values()):
+        rs = c["rs"] = None
+        s.setdefault("status_errors", {})[name] = "placement changed during observation"
+    rt = remote_rows(rs) if rs is not None else {}
+    view = site_view(name, rs, st, rt=rt) if rs is not None else {}
+    states, ws_, verified = observe_envs(name, rs, c["wse"], s) if rs is not None else ({}, {}, {})
     if rs is not None and not dry:
-        write_status(name, rs, st)
-    acts, stuck = plan(s, name, rs, st)
+        write_status(name, rs, st, view=view, observed=c["observed"])
+    acts, stuck = plan(s, name, rs, st, view=view, rt=rt)
     stuck.update(env_problem(name, states, ws_))
     stuck.update(RT.lock_problem(name))
-    return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes, ws=ws_, envs=states, verified=verified)
+    c.update(st=st, rt=rt, view=view, acts=acts, stuck=stuck, ws=ws_, envs=states, verified=verified)
+    return c
 
 
 def cleanup(name, rs):
@@ -1223,7 +1383,7 @@ def push_switches(name, rs, dry, now=False, run=None):
     return msgs, stuck
 
 
-def job_fate(s, name, rs, st, dry, now=None, run=None):
+def job_fate(s, name, rs, st, dry, now=None, run=None, *, view=None):
     """Worker jobs of name that ended since the last pass (its executor type's job_ends; Slurm reads sacct): one event each
     (proto.EV_JOB_END). A task whose run was cut by its job's end (cancelled by someone else; time limit or preemption while it
     has no checkpoint) counts it; at proto.JOB_CUTS, or at once for a time limit on a run that had the job (not late, proto.JOB_LIMIT_FULL),
@@ -1235,7 +1395,7 @@ def job_fate(s, name, rs, st, dry, now=None, run=None):
     old = (st.get("jobfate") or {}).get(name) or {}
     rec = json.loads(json.dumps(old))
     if not dry and rs is not None:
-        hub = {t["key"]: t for t in ((s.get("taskq") or {}).get(taskq.queue_host()) or {}).get("tasks", [])}
+        hub = index_queue(s)["by_key"]
         def rsh(c):
             r = RM.rsh(name, c, timeout=120)
             return r[0], r[1] + r[2]
@@ -1243,7 +1403,9 @@ def job_fate(s, name, rs, st, dry, now=None, run=None):
             r = EX.of(name).job_ends(name, rs, rec.get("known") or {}, run or rsh, now)
         except Exception as e:  # noqa: BLE001
             return [f"{L}: reading how its worker jobs ended failed: {type(e).__name__}: {e}"[:300]], fate_problems(name, rec)
-        streak, cuts, view = rec.get("streak") or {}, rec.get("cuts") or {}, site_view(name, rs, st)
+        streak, cuts = rec.get("streak") or {}, rec.get("cuts") or {}
+        if view is None:
+            view = site_view(name, rs, st)
         running_jobs = {str(row[0]) for row in rs.get("squeue") or () if len(row) > 2 and row[2] == "RUNNING"}
         def generation(task):
             task = task or {}
@@ -1354,7 +1516,7 @@ def cut_words(c, L):
 
 def unsafe_worker_targets(s, name, rs, st, *, live=False):
     """If the executor can still claim an unauthorized queue row, do not add workers there."""
-    hub = {t["key"]: t for t in ((s.get("taskq") or {}).get(taskq.queue_host()) or {}).get("tasks") or ()}
+    hub = index_queue(s)["by_key"]
     placements = ST.keys_of(st, name)
     out = []
     for remote in (rs.get("taskq") or {}).get("tasks") or ():
@@ -1372,7 +1534,7 @@ def unsafe_worker_targets(s, name, rs, st, *, live=False):
     return out
 
 
-def plan_worker_start(s, name, rs, state, *, live=False):
+def plan_worker_start(s, name, rs, state, *, live=False, drains=None):
     if rs is None:
         return [], s.get("status_errors", {}).get(name, "status unavailable"), {}
     if (rs.get("taskq") or {}).get("unreadable_rows"):
@@ -1382,7 +1544,7 @@ def plan_worker_start(s, name, rs, state, *, live=False):
         why = f"could still claim {', '.join(unsafe[:5])} without matching Hub authorization"
         label = M.label(name)
         return [], why, {alert_id("site", name, "worker-authorization"): alert(f"{label}: no new workers; {why}", after=60)}
-    return topup(name, rs)
+    return topup(name, rs, drains=drains)
 
 
 def finish(s, name, c, more, why, dry):
@@ -1390,15 +1552,14 @@ def finish(s, name, c, more, why, dry):
     L, rs, acts, stuck, notes = M.label(name), c["rs"], c["acts"], c["stuck"], c["notes"]
     sw, sst = push_switches(name, rs, dry) if rs is not None else ([], {})
     stuck.update(sst)
-    jl, jst = job_fate(s, name, rs, c.get("st") or {}, dry)
+    s = index_queue(s)
+    jl, jst = job_fate(s, name, rs, c.get("st") or {}, dry, view=c.get("view"))
     stuck.update(jst)
     stall_events(name, rs, c.get("st") or {}, dry)
     notes = notes + sw + jl
     state = c.get("st") or {}
     keys = ST.keys_of(state, name)
     verified = c.get("verified", {})
-    queue = (s.get("taskq") or {}).get(taskq.queue_host()) or {}
-    specs = {t["key"]: t.get("spec") for t in queue.get("tasks", [])}
     wanted = []
     for a in acts + more:
         key = a["key"]
@@ -1406,27 +1567,38 @@ def finish(s, name, c, more, why, dry):
             a = dict(a, placement=(k.get("claim_token"), k.get("staged")))
         elif a["op"] in ("take", "stage") and key not in keys:
             # Includes retries of a claim whose stage job never published a placement.
-            required = M.managed_envs(name, S.envs_of(specs.get(key)))
+            required = M.managed_envs(name, S.envs_of(s["by_key"][key].get("spec")))
             if not required <= verified.keys():
                 notes.append(f"{L}: waiting for verified environments for {key}")
                 continue
             a = dict(a, env_pins={env: verified[env] for env in sorted(required)})
+        old = a.get("swap") or (key if a["op"] == "withdraw" and not a.get("unstaged") else None)
+        if old:
+            rec, remote = keys[old], c["rt"][old]
+            a = dict(a, placement=(rec.get("claim_token"), rec.get("staged")), idle=(remote.get("added"), remote["state"]))
         wanted.append(a)
     if dry:
-        desc = ", ".join(f"{a['op']} {a['key']}" for a in wanted)
-        subs, swhy, failed = plan_worker_start(s, name, rs, state)
+        desc = ", ".join(f"{a['op']} {a['key']}" + (f" replacing {a['swap']}" if a.get("swap") else "") for a in wanted)
+        drains = c.get("drains")
+        if any(a["op"] == "drain" for a in wanted):
+            drains = dict(drains or {}) | {name: dict(why="automatic drain", until=None)}
+        subs, swhy, failed = plan_worker_start(s, name, rs, state, drains=drains)
         stuck.update(failed)
         sdesc = ", ".join(EX.of(name).describe(x) for x in subs)
         return [f"{L}: would {desc}" if desc else f"{L}: nothing to do ({why})",
                 f"{L}: would {sdesc}" if sdesc else f"{L}: submitting no jobs ({swhy})"] + notes, stuck
     unavailable = set()
     msgs = notes + execute(name, wanted, s, stuck=stuck, unavailable=unavailable)
-    changed = {"rstop", "rresume", "forget", "drop"}
-    reread = rs is not None and name not in unavailable and any(a["op"] in changed for a in wanted)
+    changed = {"rstop", "rresume", "forget", "drop", "withdraw"}
+    reread = rs is not None and name not in unavailable and any(a["op"] in changed or a.get("swap") for a in wanted)
     if reread:
-        rs = remote_status(name)
+        wse = c.get("wse", ())
+        rs = remote_status(name, wse)
         state = ST.load_state("keys", "refused")
-        if rs is None:
+        if rs is not None:
+            observe_envs(name, rs, wse, s)
+            write_status(name, rs, state)
+        else:
             stuck[alert_id("site", name, "worker-authorization")] = alert(
                 f"{L}: no new workers; could not confirm the executor queue after edits", after=60)
     if name not in unavailable and rs is not None:

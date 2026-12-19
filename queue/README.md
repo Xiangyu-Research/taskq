@@ -69,7 +69,8 @@ resident, slurm; see "Executor types"):
 
 - `scheduler="resident"`: write `workers=[dict(...), ...]`, one resident worker per entry (fields in WORKER_FIELDS). The resident type names workers
   in order: with a GPU it is `gpu<number>`, without it `cpu` (`cpu<number>` when several); the id is `<machine>-<name>`, also the
-  name of the job the worker runs as (see "Jobs").
+  name of the job the worker runs as (see "Jobs"). Each CPU worker runs one task at a time. GPU workers divide
+  their configured CPU and memory among their `slots`.
 - `scheduler="slurm"`: write `jobs=dict(gpu=...)` (sbatch options, plus `qos` and `slots`; Slurm executors run only GPU worker jobs).
   `qos` says how many jobs and how long: `{QOS: (time limit per job, jobs left for others)}` fills each QOS up to its limit minus
   the reserve. Finite job limits must exceed `MIN_LEFT` so a worker can claim a task. The hub skips shorter limits and
@@ -191,8 +192,8 @@ Wake files, in `<state>/wake/` (each a reason, logged and given to the pass as `
 - **commands**: a command that may change the queue (a `change` of `proto.HUB_COMMANDS`, not a dry run, not run by a pass:
   `TASKQ_PASS`), run on the hub, writes one when it ends (`cmd.<command>.<nonce>`, `hubstate.poke`); so does `taskq hub poke`
   (`poke.<nonce>`).
-- **hub jobs**: a hub job started by a pass (a transfer, fetch or backup: `refill.add`) writes one when it
-  ends (`job.<id>.<nonce>`, `jobs.py`).
+- **Hub jobs** started through `jobs.add` (transfers, fetches, backups and environment builds)
+  write `job.<id>.<nonce>` when they end.
 - A wake of kind `git` (`git.<nonce>`: a command waiting for the hub's clone, "Commands on the hub") makes no pass: it makes the git
   step due now.
 
@@ -251,12 +252,12 @@ table). This file and `../README.md` refer to them by name.
 | `BACKUP_VERIFY_EVERY` | 7 d | recheck backup destinations even for unchanged source files |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
 | `RETRY_WAITS` | 30 min, 90 min, 270 min | a failure of a class in RETRY_CLASSES is run again on its executor after each wait |
-| `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (resident.resident_plan) |
-| `XFER_WAITS` | 0 s, 0 s | a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again) |
+| `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (resident.plan) |
+| `XFER_WAITS` | 0 s, 0 s | retry waits for a failed transfer of one claim since the last bundle change (relay_flow.History.status) |
 | `RETRY_KEEP` | 3 d | automatic retries further apart than this count from zero again |
-| `DRAIN_FAILS` | 3 | this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last changed; tasks of one workspace dir or one experiment count once, classes in DRAIN_SKIP not at all) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear |
+| `DRAIN_FAILS` | 3 | this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last changed; steps of one pipeline count once, classes in DRAIN_SKIP not at all) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear |
 | `DRAIN_WINDOW` | 1 h | the window of DRAIN_FAILS |
-| `STRANDED_WAIT` | 6 h | a task waiting on an executor where no worker can run it (each worker of its kind drained with no end time, none of its kind, or the machine paused) this long: handed back to the hub queue when it has no progress there, else a problem naming taskq move (relay.stranded) |
+| `STRANDED_WAIT` | 6 h | after this wait without a usable worker, relay.stranded returns an idle task with no progress to the hub queue or reports a problem for a paused executor or a task with progress |
 | `BEAT` | 5 min | worker heartbeat interval |
 | `MIN_LEFT` | 1 h | claim only with more than this many seconds remaining in the allocation |
 | `STALE_BEAT` | 20 min | a claim whose heartbeat has not been renewed for this long is stale |
@@ -361,8 +362,8 @@ File queues support local removal, stop and resume. Moves and intent changes req
   own stop record together. Older intents without those identifiers are dropped and leave the stop for manual review.
   Unclaimed tasks are removed at once. Use `-n` for a preview.
 - `taskq move <key> --to <executor> [--restart]`: stops it where it is, resumes it once released, and `refill.choose` sends it only to
-  that executor (`intents.only`) until it is assigned there. A task half-done elsewhere is refused without `--restart`; the executor
-  must be one the step's `place`, the spec's `place` and its worker kind allow; that executor's skip record for it is cleared.
+  that executor (`intents.only`) until it is assigned there. A task half-done elsewhere needs `--restart`. The target must pass
+  the same configuration checks as a new assignment (`refill.eligible`). Moving clears its skip record for that target.
   Replacing the task under the same key does not transfer a move or its stop to the replacement.
 
 ### Jobs
@@ -474,16 +475,18 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 | `RESIDENT` | `taskq check`, `taskq status` | workers are resident, one per `workers` entry (slots); only such types may write `workers` |
 | `check(name, m)` | `taskq check` | problems with the fields this type needs |
 | `workers(name, m)` | `mtab.workers` | worker list |
-| `status_args(name)`, `read_status(A)`, `parse_status(name, raw)` | `relay.remote_status`, `site_ops status` | extra status args; the raw read on the executor (inside the bundle); the hub's parse into the remote status (`jobs`, `squeue`) |
-| `plan(name, rs, run)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | which workers to start this pass (built-ins: `resident.resident_plan`, `slurm.slurm_plan`) and their problems; start them |
+| `read_status(A)`, `parse_status(name, raw)` | `site_ops status`, `relay.remote_status` | read scheduler state inside the executor bundle and parse it on the hub (`jobs`, `squeue`) |
+| `plan(name, rs, run, *, drains=None)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | choose workers given the queue and drain controls, describe the plan and start workers |
+| `job_ends(name, rs, known, run, now)` | `relay.job_fate` | report worker jobs that ended and the tasks they held |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
 | `worker_cmd(name, w)` | `taskq machines show` | the command that starts a worker, or None |
 
 #### Workers in Slurm jobs
 
-The hub tops up Slurm executors in each pass through `slurm.slurm_plan` (`sites/slurm.py`, which also submits the jobs): when the machine
-has tasks needing a GPU (ready and unclaimed, or training), fill every QOS quota in the machine's `jobs` gpu `qos` so queued jobs
-keep accumulating queue time. Slurm executors run only GPU worker jobs; pure CPU tasks go to resident CPU workers.
+Each pass, `slurm.plan` checks GPU tasks the configured worker can claim or has already claimed. It fills each QOS long enough
+for at least one such task, so queued jobs accumulate queue time while training runs. The account's current jobs and configured
+reserve count against that quota. If a count is unavailable, the hub reports the problem and retries on a later pass.
+Slurm executors run only GPU worker jobs. CPU tasks go to resident CPU workers.
 Each job is `sbatch R/code/current/.../queue/worker.sbatch R/code/current/.../worker_start.sh`, every option on the command line (a script
 file, not `--wrap`: one cluster cancels every job without a script after an hour in the queue); `current` is resolved
 when the job starts, so it uses the bundle of that moment; a worker switches to a new `current` only when claiming a new task.
@@ -509,10 +512,10 @@ jobs followed, the run of cancels and the count per task.
 
 There is one entry point for sending tasks: each pass calls `run_all` in `queue/relay.py`. Each pass:
 
-1. **Read** (`prepare`): one ssh per unpaused executor reads its queue, each task's progress, jobs, free space, envs and bundle
-   (`site_ops status`, one `@@JSON` line); when its bundle differs from the hub's, push the new one first and read again. When space is
-   below the first `budget` item, remove cold inputs (see "Data").
-2. **Per-machine actions** (`plan`): for each task assigned to this machine in the hub queue --
+1. **Read** (`prepare`). Each unpaused executor reports its queue, task progress, jobs, free space, environments and
+   bundle through `site_ops status`. Refresh that report after pushing a bundle or freeing space by removing cold inputs
+   below the first `budget` threshold. If the refresh fails, keep existing claims and skip new assignments there.
+2. **Per-machine actions** (`reconcile`, `plan`). Match each report to the same hub placement records used for scheduling.
    - not yet in its queue -> `stage` (start `taskq internal stage` as a hub job: the store sends the input files not there yet, then
      the hub checks they are all there and adds the task to that queue);
    - queued or training there -> keep the Hub assignment until release. Workers renew their own local claims.
@@ -547,20 +550,25 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      `META_MAX`; running out fails the stage, which is retried as above. Only the push of the data may take days (its tunnel stops
      after an hour without progress). The holder of that lock writes its task, pid and start into the lock file; held longer than
      `STAGE_HOLD`, it is the problem `site:<machine>:stagelock` naming the task (or the cleanup), until it lets go.
-3. **Assign** (`assign`, `refill.choose`): unclaimed tasks in the hub queue are assigned to machines in one pass. Order: nice -> half-done
-   first -> arrival order. Each task's possible executors = its step's `place` (saved at submission) intersected
-   with the spec's `place`, limited to machines with that worker kind (gpu / cpu), and to one executor for a task under `taskq move`; drop
-   machines that skipped it (`skipped_by`; all skipped -> report `tqblocked`); a half-done task only goes
-   to the machine with its progress; tasks whose inputs are already there come first. For `Site.fit`, the machine needs
-   an eligible worker that is not drained, an active environment, a free slot (ready unclaimed below the
-   machine's `ready`; when full it may swap out one without progress; all priorities need capacity), one job there may run as long as the spec's `hours` (its executor type's `job_hours`: on Slurm the longest qos time limit; skipped when the spec is `resumable` or has `resume`; with none left the reason says so, and `taskq move` there is refused), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains on the root's disk), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
-   (`site_ops probe`). Executors on one disk share the reserve. Each task reserves its remaining estimated output, floored at zero.
-   Inputs still staging remain reserved until the executor accepts the task or its claim is cancelled. Partial transfers still
-   count at their full estimated size, and an unmeasurable pending input delays new disk-consuming placements on that disk.
-   Extra bytes written by one task never raise the free space available to others.
-4. **Do** (`finish`): carry it out, then top up workers: on a resident executor start a worker whose job is not running and
-   not waiting out a failure, when a ready unclaimed task of its kind is there; on a Slurm machine submit jobs by the rules above.
-   How many to start is computed only here; adapters in `sites/` only read state and follow instructions.
+3. **Assign** (`assign`, `refill.choose`). The hub considers free tasks by lower nice, then existing progress, then arrival
+   order. It checks previous copies, store results and workspace ownership first. Each task gets one decision for this pass
+   (`take`, `envbuild`, `wait` or `error`). A bad spec affects only its own task.
+   - `refill.eligible` checks the frozen spec against each machine's placement, per-slot resources, job time limit and
+     configured environments. A task needing one uninterrupted allocation must fit with a minute for worker startup.
+     A move pins the target. Existing progress pins the task to its holders unless the move requests `--restart`.
+     If every remaining executor skipped the task, the hub reports `tqblocked`.
+   - Prefer a ready environment, then a free slot, then machine order. `Site.fit` needs an undrained matching worker,
+     a queue that accepts the spec and room under `ready` for this worker kind. A missing workspace environment can
+     trigger a build. A higher-priority task can displace an idle task without progress. The executor rechecks the
+     original task's identity, idle state and progress before removing it.
+   - `queue/budget.py` reserves inputs and remaining output on each physical disk, keeping at least the second `budget`
+     value free. Executors sharing the disk count shared inputs once per executor. Pending staging delays new placements
+     on that disk. Only the direct replacement can use a displaced task's output allowance. Before sending data,
+     staging checks free space again against the actual missing files.
+4. **Do** (`finish`). Recheck the task instance and requested change before assigning it or editing the executor queue.
+   Before starting workers, check that claimable executor tasks still have matching hub assignments. Each executor type
+   plans its own starts. Resident workers need a staged task they can claim, no active job of their own and no
+   outstanding restart wait. Slurm can also queue successors during training.
 
 #### Failures
 
@@ -574,8 +582,8 @@ pattern its log lines or reason match; none: `error`):
 
 `proto.EV_RETRY` events count the retries since the last `taskq retry` (`EV_RETRY_CLEAR`); retries further apart than `RETRY_KEEP`
 count from zero again. When `DRAIN_FAILS` different tasks fail on one executor within `DRAIN_WINDOW` (counting `EV_FAILED` events
-since its drain last changed; classes in `proto.DRAIN_SKIP`, `stall` and `oom`, lie in the task and do not count, and the tasks of
-one workspace dir count once), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
+since its drain last changed, excluding `stall` and `oom` in `proto.DRAIN_SKIP` and counting steps of one pipeline once),
+the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
 nothing new goes there, idle workers there claim nothing but exit only by their idle rule (a Slurm job that starts meanwhile keeps its
 place for up to `TASKQ_IDLE_MAX`, so clearing the drain by then loses no queued job), and a pushed problem stands until
 `taskq drain <machine> --clear`. A live task retains its claim even without log or output changes. After `quiet_min`
@@ -587,12 +595,12 @@ so one bad node stops without draining the whole cluster; a resident worker keep
 started (`memory.events`, or `memory.oom_control` on cgroup v1), the failure reason says so, and the failure
 is classed `oom`: a data loader killed for memory often leaves training waiting instead of failing.
 
-A task claimed for an executor where no worker can run it for `STRANDED_WAIT` (every worker of its kind drained with no end time,
-no worker of its kind there, or the executor paused with no end time; counted from the claim or the latest of those switches) is
-handled by `relay.stranded` in `assign`: staged there, unclaimed and with no progress there or on the store, it is dropped there and
-released into the hub queue like a swap (the release is a relay event with the reason); half-done, it stays and a problem
-`site:<executor>:stranded:<key>` names the drain to clear and `taskq move <key> --to <executor> --restart`; on a paused executor
-(not read, its workers may still run it) only that problem, asking to clear the pause. A drain or pause with an end time waits for it.
+If an executor no longer matches the spec or all matching workers are drained indefinitely, `relay.stranded` waits
+`STRANDED_WAIT` from the claim or latest applicable switch. It returns an idle assignment to the hub queue only if
+there is no progress on the executor or store and no transfer or other edit is pending. An existing executor copy
+must pass the same idle check as a swap. A task with progress stays there and `site:<executor>:stranded:<key>`
+suggests how to clear the drain or use `taskq move <key> --to <executor> --restart`. For an indefinite pause the hub
+can only report the problem, since workers might still be running. A timed pause or drain waits for its end.
 
 Alert when a machine is unreachable for more than `SITE_FRESH`. Tasks assigned to a
 name that is not an executor are reported by `relay.py`.
@@ -619,6 +627,8 @@ TOML path or a submitted workspace key printed by submit. A key waits for the en
 Submit prerequisites first or in the same batch. Each dependency binds the submitted plan version.
 A changed or missing prerequisite blocks dispatch. Both manual continuation after a completed
 step and automatic advancement use the frozen steps, even if the source file changed.
+The hub waits for confirmed publication and removal of the previous executor copy. It verifies the predecessor's
+queue entry and plan version again when adding the next step. Staging rechecks `after` before sending files.
 Relative paths start at the pipeline directory. Submit a directory with no pipeline at the top
 to discover mounted pipelines beneath it. Discovery skips hidden and linked directories and stops
 at each pipeline. The hub checks the batch before inserting all first steps in one transaction.
@@ -675,6 +685,8 @@ operations is at the top of site_ops.py.
 - Each placement owns a private executor copy. Ordinary files are scratch. Only rw mounts and task logs return.
   A ro mount points to a shared version of the source. Its cache key includes directories, file names, sizes,
   modification times and change times. Staging checks private file contents and verifies links after creating the whole tree.
+  To repair missing shared inputs under the staging lock, the executor must confirm every affected task is
+  waiting for inputs with no worker or claim. A running task or an uncertain state postpones repair.
   Unknown entries, including old completion markers, stop staging without deleting anything.
 - Unordered pipelines cannot share overlapping sources when either writes. Submit with an explicit after dependency.
   Dispatch checks occupied sources again, including ancestor paths.

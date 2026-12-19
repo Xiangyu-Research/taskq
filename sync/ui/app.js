@@ -329,7 +329,8 @@
       .replace(/^Cannot read the status of (.+) \((.+)\)\. Job status is unknown$/, "无法读取 $1 的状态（$2），作业状态未知")
       .replace(/^(.+) has only (.+) left; if the disk fills, jobs and backups fail$/, "$1 仅剩 $2，磁盘占满后作业和备份将失败")
       .replace(/^GPU usage logging on (.+) stopped \(does not affect jobs\)$/, "$1 已停止记录 GPU 使用情况，不影响作业")
-      .replace(/^(.+): no executor it can go to has enough disk space, so it will not start until space is freed$/, "$1 的所有候选机器都缺少磁盘空间，释放空间后才能启动");
+      .replace(/^(.+): every eligible executor skipped it$/, "$1 已被所有候选机器跳过")
+      .replace(/^(.+): no eligible executor has enough disk space$/, "$1 的所有候选机器都缺少磁盘空间");
   }
 
   function attention(d, n) {
@@ -687,13 +688,15 @@
   // The shared API also serves the CLI. Only localize known scheduler messages.
   const reasons = {
     "the task specification is unavailable":"无法读取任务配置",
-    "no candidate meets the configured worker resources and environment requirements":"没有机器满足资源和环境要求",
-    "no candidate can run within its configured job time limit":"所有候选机器的作业时限都不足",
-    "no executor matches the task's configured placement and worker kind":"没有机器符合任务的执行位置和工作进程类型要求",
+    "no executors configured":"未配置执行机器",
+    "excluded by place":"不在指定的执行位置中",
+    "unavailable this pass (unreachable or off)":"本轮无法连接或已关闭",
     "configured targets could not be resolved":"无法解析配置中的目标机器",
     "waiting for the previous copy to be fetched or removed":"等待上一份副本回传或移除",
+    "cannot verify results on the store":"无法核实存储端的任务结果",
+    "previous progress on the store":"存储端已有任务进度",
     "waiting for pending input transfers on this disk before reserving more space":"等待此磁盘上的输入传输完成后再预留空间",
-    "status unavailable":"无法获取状态", full:"槽位已满",
+    skipped:"已跳过", full:"槽位已满",
   };
   function placementReason(text) {
     if (!text) return text;
@@ -705,38 +708,41 @@
         .replace(/\)$/, "）");
     }
     return text.split("; ").map(part => {
-      const [,prefix,reason] = /^(\S+: )?(.*)$/.exec(part) || [];
+      const [,prefix,reason] = /^((?:\S+: )*)(.*)$/.exec(part) || [];
       if (!reason) return part;
       return (prefix || "") + (reasons[reason] || reason
         .replace(/^cpus needs (.+) CPUs, only (.+)$/, "需要 $1 个 CPU，仅有 $2 个")
         .replace(/^mem needs (.+) MB memory, only (.+)$/, "需要 $1 MB 内存，仅有 $2 MB")
         .replace(/^gpu_mem needs (.+) GB GPU memory, only (.+)$/, "需要 $1 GB 显存，仅有 $2 GB")
         .replace(/^no (\S+) worker$/, "没有可用的 $1 工作进程")
+        .replace(/^needs about (.+) h plus worker startup time, longer than one job may run on (.+) \((.+) h\)$/, "预计运行 $1 小时，计入启动时间后超过 $2 的作业时限（$3 小时）")
         .replace(/^matching (.+) workers drained \((.+)\)$/, "匹配的 $1 工作进程已停止接收任务（$2）")
         .replace(/^env (.+) failed to build here: (.+)$/, "环境 $1 构建失败（$2）")
-        .replace(/^env (.+) builds on (.+), which is not among its envs$/, "环境 $1 依赖未配置的基础环境 $2")
+        .replace(/^env (.+) needs a managed base (.+)$/, "环境 $1 依赖托管基础环境 $2")
+        .replace(/^env (.+) needs base (.+) ready here$/, "环境 $1 依赖的基础环境 $2 尚未就绪")
+        .replace(/^env (.+) not configured$/, "未配置环境 $1")
         .replace(/^env (.+) not ready$/, "环境 $1 未就绪")
         .replace(/^env (.+): (invalid spec or lock|unknown)$/, (_,env,state) => `环境 ${env}（${said(state)}）`)
         .replace(/^env (.+) (?:not built here yet, building it|being built here) \(taskq jobs\)$/, "正在构建环境 $1（taskq jobs）")
-        .replace(/^input not on the store: (.+)$/, "存储端缺少输入文件 $1")
+        .replace(/^cannot inventory workspace: (.+)$/, "无法读取工作区文件清单（$1）")
+        .replace(/^waiting for (.+) to release the workspace (.+)$/, "等待 $1 释放工作区 $2")
+        .replace(/^waiting for (.+) to release mount (.+)$/, "等待 $1 释放挂载目录 $2")
         .replace(/^no room \(after (.+) input and (.+) output, (.+) left, need to keep (.+)\)$/, "空间不足，输入占 $1，输出占 $2，剩余 $3，需保留 $4")
         .replace(/^no executor can take it \(its place and (.+) workers do not intersect\)$/, "指定位置没有 $1 工作进程")
         .replace(/^every executor it can go to \((.+)\) released and skipped it$/, "所有候选机器（$1）均已释放并跳过此任务")
-        .replace(/^candidates (.+) are all unavailable this pass \(unreachable or off\)$/, "本轮候选机器 $1 均无法连接或已关闭"));
+        .replace(/^progress on (.+) conflicts with allowed destinations$/, "$1 上已有进度，但不在允许的执行位置中")
+        .replace(/^planned for (.+)$/, (_,site) => "计划分配至 " + label(site)));
     }).join("；");
   }
   function guidance(text,key) {
-    if (text.startsWith("taskq status --all shows")) return "运行 taskq status --all 查看上次记录的状态。";
-    if (text.startsWith("retry when the hub queue")) return "暂时无法确认任务是否已入队，请在调度中心队列恢复后重试。";
     if (text.startsWith("nothing: it runs again")) return `任务会自动重试。要立即重试，请运行 taskq retry ${key}`;
     if (text.startsWith("fix the cause shown above")) return `修复上述问题后运行 taskq retry ${key}` +
       (text.includes("(or taskq move ") ? `，或运行 taskq move ${key} --to <executor>` : "");
     if (text.startsWith("its inputs are not there yet")) return `输入文件就绪后将自动启动。运行 taskq show ${key} --spec 查看所需文件。`;
     if (text.startsWith("the hub is not dispatching")) return "调度中心已暂停分发任务。运行 taskq queue 查看维护开关。";
     if (text.startsWith("every executor it can go to")) return `所有候选机器都无法执行此任务。运行 taskq show ${key} --spec 查看原因，修复后运行 taskq retry ${key}`;
-    if (text.startsWith("check the wait above")) return "请查看上方的等待原因。条件满足后将自动分发。";
-    if (text.startsWith("taskq nice --nice <N>")) return `运行 taskq nice --nice <N> ${key}，将 N 设得比前面的任务更小，有空闲槽位时即可优先分发。`;
-    if (text.startsWith("free space or lower")) return "请释放磁盘空间或调低此阶段的 out_gb。";
+    if (text.startsWith("taskq nice --nice <N>")) return `运行 taskq nice --nice <N> ${key}，调低 N 可提高任务优先级。`;
+    if (text.startsWith("free disk space")) return "请在候选机器上释放磁盘空间。";
     return text;
   }
 
@@ -744,7 +750,7 @@
     const claim = why.claim || {}, p = why.placement, failure = why.fail_tail;
     const rows = [["调度中心队列",why.queued ? why.state==="claimed" ? "已分配" : why.state==="free" ? "待分配" : said(why.word || why.state) : "未入队"]];
     const machines = list => list.map(label).join(", ");
-    if (why.queued) rows.push(["可用机器",machines(why.places || []) || placementReason(why.places_reason) || "没有匹配的工作进程"]);
+    if (why.queued) rows.push(["配置匹配的机器",machines(why.places || []) || placementReason(why.places_reason)]);
     if (claim.assigned || claim.host) rows.push(["领取机器",label(claim.assigned || claim.host)]);
     if (claim.worker && claim.worker !== claim.assigned) rows.push(["工作进程",claim.worker]);
     if (claim.since) rows.push(["领取时间",full(claim.since)]);
@@ -762,10 +768,11 @@
     if (why.ws) parts.push(section(stepTitle(why.ws.title) || "工作区",[facts([["工作区",why.ws.path]]),
       ...why.ws.cmds.map(cmd => h("pre",null,cmd))]));
     if (t?.word === "pending") {
-      const reasons = new Map(p?.by_site || []);
-      for (const [n,reason] of Object.entries(p?.sites || {})) if (!reasons.has(n)) reasons.set(n,reason);
-      parts.push(section("上次分配",[h("p",{class:"explanation"},placementReason(p?.why || p?.wait) || (p ? "未记录阻碍分配的原因" : "等待首次分配")),
-        ...[...reasons].map(([n,reason]) => h("p",{class:"explanation"},h("strong",null,label(n)), " · ",placementReason(reason)))],h("small",null,p?.time)));
+      const reasons = p?.by_site || [];
+      const summary = p ? p.why : "本次提交尚无分配记录";
+      parts.push(section("上次分配",[summary === reasons.map(([n,r]) => n + ": " + r).join("; ") ? null :
+        h("p",{class:"explanation"},placementReason(summary)),
+        ...reasons.map(([n,reason]) => h("p",{class:"explanation"},h("strong",null,label(n)), " · ",placementReason(reason)))],h("small",null,p?.time)));
     }
     if (failure) parts.push(section("上次失败",[facts([["时间",failure.time],["机器",label(failure.machine)],["原因",failure.why || said(why.failure_class)]]),
       failure.lines?.length ? h("pre",null,failure.lines.slice(-8).join("\n")) : null]));

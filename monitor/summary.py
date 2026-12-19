@@ -121,7 +121,7 @@ def forecast(tasks, queue, speeds, moves, durations):
             timing[tasks[k]["step"], site, action].append(seconds)
     typical = {key: statistics.median(v) for key, v in timing.items()}
     workers = {n: M.workers(n) for n in M.executors() if not M.paused(n)}
-    slots = {(n, w["name"]): [0] * (1 if w["kind"] == "cpu" else w["slots"]) for n, ws in workers.items() for w in ws}
+    slots = {(n, w["name"]): [0] * w["slots"] for n, ws in workers.items() for w in ws}
     links = defaultdict(TransferCalendar)
 
     # local_status already orders the queue by (nice, order, key).
@@ -139,8 +139,12 @@ def forecast(tasks, queue, speeds, moves, durations):
             continue
         choices = []
         live = w in (RUNNING, OVERDUE)
-        candidates = ({where: refill.eligible(where, sp)[0]} if live and where in workers
-                      else refill.static_options(sp, options))
+        if live and where in workers:
+            # A running job still occupies its slot even if new assignments are now ineligible.
+            candidates = {where: [w["name"] for w in workers[where] if w["kind"] == refill.kind_of(sp)
+                                  and refill.worker_fit(w, sp)[0]]}
+        else:
+            candidates = refill.static_options(sp, options)[0]
         for n, fits in candidates.items():
             if n not in workers or (where and where != n):
                 continue
@@ -253,7 +257,7 @@ def build(d, now):
                 last = f", last progress {t['last']:%m-%d %H:%M}" if t["last"] else ""
                 attention.append(dict(id=f"overdue:{k}", since=None,
                                       text=f"{k} on {M.label(n)}: past its estimated finish ({t['eta']:%m-%d %H:%M}){last}"))
-        slots = sum(w.get("slots") or 1 for w in M.workers(n)) if M.resident(n) else None
+        slots = sum(w["slots"] for w in M.workers(n)) if M.resident(n) else None
         squeue = r.get("squeue")
         jobs = [j[2] for j in squeue or []]
         machines.append(dict(name=n, label=M.label(n), paused=M.paused(n), read=r.get("time"), age=age if r else None,
