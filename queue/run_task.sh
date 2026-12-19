@@ -207,7 +207,11 @@ if left "$train_pid"; then  # background children would keep the GPU and keep wr
     stop_session "$train_pid"
 fi
 train_pid=
-done_; drc=$?
+if (( rc == 0 )) && [[ $TASK_WS == 1 ]]; then
+    spec_py complete; drc=$?
+else
+    done_; drc=$?
+fi
 if (( drc == TQ_EXIT_DONE_YES )); then
     append_record "$TQ_DONE_LINE $(ts)"; echo "$(ts) done: $TASK_KEY"; exit "$TQ_EXIT_RUN_DONE"
 elif (( drc == TQ_EXIT_DONE_UNREADABLE )); then

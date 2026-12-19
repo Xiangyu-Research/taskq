@@ -75,48 +75,78 @@ def join(top, rel):
     return os.path.join(top, rel) if rel else top
 
 
-def export(spec, data, base):
-    """Overlay declared inputs on the ordinary files/links. Never use shared cache for rw."""
-    mounts, out, root = config(spec)["mounts"], spec["out"], spec["ws"]
+def workspace(root, data, mounted):
+    """Remove all local sources before applying any mount. Targets never mask other entries."""
+    mounts = mounted["mounts"]
     validate(mounts, root, data)
-    files, links, views, dirs = dict(base["files"]), list(base["links"]), list(base["views"]), {out}
-    writable = {}
+    excluded = {m["source"] for m in mounts if C.under(m["source"], root)}
+    links = {}
+    files = {} if mounted["virtual"] else W.scan(root, links, exclude=excluded)
+    entries = files.keys() | links.keys()
     for m in mounts:
-        src, target = m["source"], join(out, m["target"])
-        if C.under(src, root):
-            local = join(out, os.path.relpath(src, root))
-            files = {r: p for r, p in files.items() if not C.under(r, local)}
-            links = [link for link in links if not C.under(link[0], local)]
-        if any(C.under(r, target) or C.under(target, r) for r in [*files, *(link[0] for link in links)]):
+        target = m["target"]
+        if any(C.under(r, target) or C.under(target, r) for r in entries):
             raise ValueError(f"mount shadows another workspace entry: {target}")
-        if m["mode"] == "rw":
-            fs, ds, ls = tree(src)
-            writable[m["target"]] = [fs, ds, ls]
-            if not fs and not ds:
-                ds = [""]  # a not-yet-created writable source is a directory
-            dirs.update(join(target, d) for d in ds)
-            files.update((join(target, f), join(src, f)) for f in fs)
-            for rel, dest in ls.items():
-                path = join(target, rel)
-                links.append([path, os.path.normpath(os.path.join(os.path.dirname(path), dest)), join(src, rel)])
+    return files, links
+
+
+def readonly(src):
+    """One immutable cache key per source inventory, including removals."""
+    digest = hashlib.sha256(os.fsencode(src))
+    members = []
+    for path, st in C.source_files(src):
+        rel = "" if path == src else os.path.relpath(path, src)
+        digest.update(json.dumps([rel, st.st_size, st.st_mtime_ns]).encode())
+        members.append((rel, os.path.realpath(path), st.st_size))
+    return f"{P.WS_COPIES}/input-{digest.hexdigest()}", members
+
+
+def export(spec, data, *, inputs=readonly):
+    """Build the complete copy from disjoint inputs. Never remove anything from a composed view."""
+    import ws
+    mounted, out, root = config(spec), spec["out"], spec["ws"]
+    if out != ws.mounted_copy(spec["key"]):
+        raise ValueError("invalid pipeline copy path")
+    ordinary, internal = workspace(root, data, mounted)
+    private, shared = sum(n for n, _ in ordinary.values()), {}
+    files = {join(out, r): join(root, r) for r in sorted(ordinary)}
+    links = [[join(out, r), join(out, os.path.relpath(t, root)), t] for r, t in sorted(internal.items())]
+    views, dirs, writable = set(), {out}, {}
+    for m in mounted["mounts"]:
+        src, target = m["source"], join(out, m["target"])
+        if m["mode"] == "ro":
+            cache, members = inputs(src)
+            shared[cache] = sum(n for _, _, n in members)
+            if os.path.isdir(src):
+                views.add(cache)
+                dirs.add(cache)
+            files.update((join(cache, rel), p) for rel, p, _ in members)
+            links.append([target, cache, src])
             continue
-        if not os.path.isdir(src) and not os.path.isfile(src):
-            raise ValueError(f"missing ro source: {src}")
-        directory = os.path.isdir(src)
-        members = W.tree(src) if directory else [("", src)]
-        # Immutable views keep different dataset versions independent. A removed
-        # member must never survive in a new view of the same directory.
-        digest = hashlib.sha256(os.fsencode(src))
-        for rel, path in members:
-            st = os.stat(path)
-            digest.update(json.dumps([rel, st.st_size, st.st_mtime_ns]).encode())
-        cache = f"{P.WS_COPIES}/input-{digest.hexdigest()}"
-        if directory:
-            views.append(cache)
-            dirs.add(cache)
-        files.update((join(cache, rel), p) for rel, p in members)
-        links.append([target, cache, src])
-    return dict(base, files=list(files.items()), links=links, views=sorted(set(views)), mounted_dirs=sorted(dirs), writable=writable)
+        fs, ds, ls = tree(src)
+        private += sum(n for n, _ in fs.values())
+        writable[m["target"]] = [fs, ds, ls]
+        dirs.update(join(target, d) for d in (ds if fs or ds else [""]))
+        files.update((join(target, f), join(src, f)) for f in fs)
+        for rel, dest in ls.items():
+            path = join(target, rel)
+            links.append([path, os.path.normpath(os.path.join(os.path.dirname(path), dest)), join(src, rel)])
+    return dict(private_bytes=private, shared_bytes=shared, params=spec["params"], files=list(files.items()), links=links, views=sorted(views),
+                mounted_dirs=sorted(dirs), writable=writable, texts={}, outs=[out], cleanup=[out])
+
+
+def check_copy(out, writable, files, links, dirs):
+    """Verify the actual transfer list against the snapshot used to propagate deletions."""
+    sent = {r: [size, mt] for r, size, mt, *_ in files}
+    targets = {r: dest for r, dest, *_ in links}
+    directories = set(dirs)
+    for name, (fs, ds, ls) in writable.items():
+        base = join(out, name)
+        if (any(sent.get(join(base, r)) != value for r, value in fs.items())
+                or any(join(base, d) not in directories for d in (ds if ds or fs else [""]))
+                or any(targets.get(join(base, r)) != os.path.normpath(join(os.path.dirname(join(base, r)), dest))
+                       for r, dest in ls.items())):
+            raise ValueError(f"incomplete writable mount: {name}")
 
 
 def inventory(data, out, targets):
@@ -138,7 +168,7 @@ def inventory(data, out, targets):
 
 def remember(a):
     """The generation and pre-transfer inventory fence publication and partial retries."""
-    fields = ("step", "to", "files", "links", "writable", "token")
+    fields = ("step", "to", "writable", "token")
     record = {k: a.get(k) for k in fields}
     C.atomic_write(join(a["ws"], P.WS_SENT), json.dumps(record))
 

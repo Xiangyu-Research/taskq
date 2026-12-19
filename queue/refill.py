@@ -3,6 +3,7 @@
 type's plan (sites/executors.py), which may use the type-neutral counts here (unclaimed). The rules are described in queue/README.md.
 Step preferences are frozen at submission. Available workers and job limits come from the current machine table.
 """
+from functools import cache, lru_cache
 import os
 import sys
 
@@ -175,11 +176,11 @@ class Site:
     executor may take: one not ready is built there (builds) before a task needing it is sent, unless its build failed."""
 
     def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, block=None, idle=None, busy=False, drained=None,
-                 ws=None, reserved=0, pending_inputs=()):
+                 ws=None, reserved=0, pending_inputs=(), staging=False):
         self.name, self.room, self.ready, self.envs = name, dict(room), set(ready), set(envs)
         self.ws, self.builds = dict(ws or {}), set()
         self.root, self.keep, self.busy, self.reserved = root, keep, busy, reserved
-        self.pending_inputs, self.staging_inputs, self.pending_disk = set(pending_inputs), False, False
+        self.pending_inputs, self.staging_inputs, self.pending_disk = set(pending_inputs), staging, False
         self.block, self.idle = block, {k: list(v) for k, v in (idle or {}).items()}
         self.drained = dict(drained or {})
         self.take, self.swaps = [], []
@@ -196,7 +197,7 @@ class Site:
         self.builds |= todo
         return Why("envbuild", f"env {', '.join(st)} " + ("not built here yet, building it" if todo else "being built here") + " (taskq jobs)")
 
-    def fit(self, t, sp, sizes, planned):
+    def fit(self, t, sp, sizes, planned, inventory):
         """Can t go to this executor -> None (yes, and record it) or Why (why not). sizes {input: GB or None}; planned {disk:
         GB already planned this pass}; only the direct replacement can borrow an existing reservation."""
         k = kind_of(sp)
@@ -222,6 +223,13 @@ class Site:
         gb, out = sum(sizes[p] for p in send), out_gb(sp)
         if self.staging_inputs and gb + out > 0:
             return Why("disk", "waiting for pending input transfers on this disk before reserving more space")
+        if sp.get("plan_id"):
+            try:
+                private, shared = inventory()
+            except (OSError, ValueError) as e:
+                return Why("input", f"cannot inventory workspace: {e}")
+            send.extend(p for p in shared if p not in self.ready)
+            gb += (private + sum(n for p, n in shared.items() if p not in self.ready)) / 1e9
         left = self.root[1] - planned.get(self.root[0], 0.0) - out - gb
         swap = next((x for x in swaps if left + x["out"] >= self.keep), None)
         back = swap["out"] if swap else 0.0
@@ -278,10 +286,14 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
         # input size (even if the free-space snapshot already reflects a partial write).
         reserve = [sizes.get(p) for s in group for p in s.pending_inputs]
         planned[disk] = sum(s.reserved for s in group) + sum(x for x in reserve if x is not None)
-        staging_inputs = any(x is None for x in reserve)
+        staging_inputs = any(s.staging_inputs for s in group) or any(x is None for x in reserve)
         for site in group:
             site.root, site.keep, site.staging_inputs, site.pending_disk = (disk, free), keep, staging_inputs, bool(reserve)
 
+    import mounted
+    import ws
+    # Share readonly scans within this pass only. Never retain a task's writable inventory.
+    inputs = lru_cache(maxsize=32)(mounted.readonly)
     routes, unavailable = {}, {}
 
     def one(t):
@@ -324,9 +336,14 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
             why[key], reasons, blocked[key] = unavailable[request]
             by_site[key] = reasons.copy()
             return
+        @cache
+        def inventory():
+            ex = mounted.export(sp, ws.store_data(), inputs=inputs)
+            return ex["private_bytes"], ex["shared_bytes"]
+
         fails = []
         for n in live:
-            r = sites[n].fit(t, sp, sizes, planned)
+            r = sites[n].fit(t, sp, sizes, planned, inventory)
             if r is None:
                 return
             fails.append((n, r))

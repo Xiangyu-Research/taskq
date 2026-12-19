@@ -154,7 +154,7 @@ got, res = pick([ctq("g/5", inputs=["in/c"])], [site("site-res", dict(gpu=1), ro
                 sizes={"in/c": 20.0})
 ok("space: an executor holding tasks of its own gets the space back when they finish, so too little space is a wait, not noroom",
    got == {} and "no room" in res["why"]["g/5"] and "noroom" not in res["blocked"].values())
-w = site("site-res", dict(gpu=1), root=(("a", 1), 20.0), keep=15).fit(ctq("z/1"), dict(device="gpu", env="base"), {}, {})
+w = site("site-res", dict(gpu=1), root=(("a", 1), 20.0), keep=15).fit(ctq("z/1"), dict(device="gpu", env="base"), {}, {}, None)
 ok("space: fit returns a structured reason (kind noroom, the text unchanged for display)", w is not None and w.kind == "noroom"
    and str(w).startswith("no room (after "))
 idle = {"gpu": [dict(key="old/1", nice=100, out=10.0), dict(key="old/2", nice=100, out=10.0)]}
@@ -266,5 +266,41 @@ ok("no free slot: no build asked", got == {} and sr.builds == set() and "full" i
 sr = site("site-res", dict(gpu=1), ws={})
 got, res = pick([ctq("p/1", env="nosuch")], [sr])
 ok("a plain env name not ready: not sent, nothing built (as before)", got == {} and sr.builds == set() and "env nosuch not ready" in res["why"]["p/1"], res)
+
+import ws  # noqa: E402
+import mounted  # noqa: E402
+
+source = os.path.join(D, "big")
+with open(source, "wb") as f:
+    f.truncate(12 * 10**9)
+
+
+def copy_task(key, mode):
+    mounts = [dict(source=source, target="data", mode=mode)]
+    return ctq(key, plan_id="x", ws=os.path.join(D, key), out=ws.mounted_copy(key),
+               params=dict(mounted=dict(virtual=True, mounts=mounts)))
+
+
+def disk(gb):
+    return site("site-res", dict(gpu=2), root=("disk", gb))
+
+
+jobs = [copy_task(k, "rw") for k in ("a", "b")]
+got, res = pick(jobs, [disk(21)])
+ok("a 12 GB private copy and a 10 GB output do not fit on 21 GB", not got and res["blocked"].get("a") == "noroom", res)
+got, res = pick(jobs, [disk(32)])
+ok("writable copies are charged per task", len(got) == 1, res)
+jobs = [copy_task(k, "ro") for k in ("a", "b")]
+got, res = pick(jobs, [disk(32)])
+ok("the same immutable input is charged once on a site", len(got) == 2, res)
+cached = disk(20)
+cached.ready.add(mounted.readonly(source)[0])
+ok("accepted cached copies cost only the outputs", len(pick(jobs, [cached])[0]) == 2)
+os.remove(source)
+got, res = pick(jobs, [disk(100)])
+ok("a missing input blocks dispatch until a fresh inventory succeeds", not got and res["blocked"].get("a") == "input", res)
+with patch.object(mounted, "export", side_effect=AssertionError) as read:
+    pick(jobs, [site("site-res", dict(gpu=0))])
+    ok("no inventory until dispatch has capacity", not read.called)
 
 fixture.finish()

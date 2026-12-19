@@ -46,12 +46,16 @@ def read_spec(env):
     p = M.spec_path(env)
     if not os.path.isfile(p):
         raise EnvError(f"no env spec {p if proto.is_ws_env(env) else os.path.relpath(p, REPO)}")
+    with open(p, "rb") as f:
+        yml = f.read()
+    return parse_spec(env, yml), yml
+
+
+def parse_spec(env, yml):
     try:
         import yaml  # the only package outside the standard library, needed only for env specs
     except ImportError:
         raise EnvError(f"cannot read {env}.yml: install PyYAML on the hub to build envs from {os.path.relpath(M.SPECS, REPO)}/*.yml") from None
-    with open(p, "rb") as f:
-        yml = f.read()
     try:
         sp = yaml.safe_load(yml) or {}
     except yaml.YAMLError as e:
@@ -80,7 +84,7 @@ def read_spec(env):
             not isinstance(name, str) or (row is not None and (not isinstance(row, dict)
             or row.get("index_url") is not None and not isinstance(row["index_url"], str))) for name, row in torch.items())):
         raise EnvError(f"{env}.yml: torch and its variants must be mappings with optional string index_url")
-    return sp, yml
+    return sp
 
 
 def load(env):
@@ -514,20 +518,23 @@ def ws_variants(env):
     return sorted((v for v in vs if v == "default" or os.path.isfile(M.lock_path(b, v))), key=lambda v: (v != "default", v))
 
 
-def ws_env(ws, rel, lock=True, say=None):
-    """A workspace step's env file (rel, relative to the workspace dir ws) → the env made from it, named by its content
-    (proto.WS_ENV_PREFIX and the start of its sha256): the spec is kept in the hub state's proto.WS_ENVS and each of its
-    ws_variants is locked there (envlock.py) unless a current lock is there already. lock=False: the name only. Not a file
-    inside the workspace, a bad spec or a failed lock → EnvError."""
-    import common as C
+def workspace_spec(ws, rel):
+    """Validate a workspace environment without writing. Its exact bytes are pinned after batch admission."""
     p = os.path.realpath(os.path.join(ws, rel))
     if os.path.isabs(rel) or not p.startswith(ws.rstrip("/") + "/") or not os.path.isfile(p):
         raise EnvError(f"env {rel}: no such file inside the workspace")
     with open(p, "rb") as f:
         b = f.read()
     env = proto.WS_ENV_PREFIX + hashlib.sha256(b).hexdigest()[:proto.WS_ENV_HASH]
-    if not lock:
-        return env
+    try:
+        parse_spec(env, b)
+    except EnvError as e:
+        raise EnvError(f"env {rel}: {e}") from None
+    return env, b
+
+
+def pin_workspace(env, rel, b, say=None):
+    import common as C
     sp = M.spec_path(env)
     if not os.path.isfile(sp):
         with C.flock(sp + ".init"):
@@ -536,10 +543,6 @@ def ws_env(ws, rel, lock=True, say=None):
     with open(sp, "rb") as f:
         if f.read() != b:
             raise EnvError(f"env {rel}: saved spec for {env} does not match this workspace file")
-    try:
-        load(env)
-    except EnvError as e:
-        raise EnvError(f"env {rel}: {e}") from None
     import envlock
     lk = None
     for v in ws_variants(env):

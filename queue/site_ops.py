@@ -51,9 +51,12 @@ def rel_ok(r, depth=1):
     return n
 
 
-def done_missing(D, out, done):
+def done_missing(D, out, done, *, workspace=False):
     """proto.done_missing for files under data dir D / out (done: proto.done_items form)."""
-    return proto.done_missing(done, lambda a: C.exists(os.path.join(D, out, a)))
+    root = os.path.join(D, out)
+    if workspace:
+        return proto.done_missing(done, lambda a: W.complete(root, a))
+    return proto.done_missing(done, lambda a: C.exists(os.path.join(root, a)))
 
 
 def lock(R):
@@ -202,10 +205,11 @@ def op_list(A):
         except ValueError as e:
             raise Bad(str(e)) from None
         marker = os.path.join(D, outs[0], rel_ok(A["done"][0][0]))
-        miss = done_missing(D, outs[0], A["done"])
+        try:
+            miss = done_missing(D, outs[0], A["done"], workspace=True)
+        except OSError as e:
+            raise Bad(str(e)) from None
         if not miss:
-            if not stat.S_ISREG(os.lstat(marker).st_mode):
-                raise Bad("invalid completion marker")
             add(marker)
         for p in proto.part_files(D, proto.safe(A["key"])):
             add(p)
@@ -530,7 +534,7 @@ def op_done(A):
     """items {name: dict(out, done[, ws])} → {name: missing done items} ([] = done). A workspace step (ws) is judged in its workspace
     dir, not at out (where its copy sits on executors)."""
     D = store_dir(A)
-    return {k: done_missing(D, v["ws"] if v.get("ws") else rel_ok(v["out"]), v["done"]) for k, v in A["items"].items()}
+    return {k: done_missing(D, v.get("ws") or rel_ok(v["out"]), v["done"], workspace=bool(v.get("ws"))) for k, v in A["items"].items()}
 
 
 def matches(D, pat):
@@ -910,7 +914,7 @@ def fetch(T, frm, src, inbox, want):
 
 
 def op_sent(A):
-    """ws, step, to, files [[rel to ws, size, mtime ns]], links [[rel to ws, target rel to the data dir over there]]: record in the workspace dir what its copy was sent with (proto.WS_SENT)."""
+    """Fence result publication with the assignment and initial writable inventory."""
     if A.get("virtual"):
         os.makedirs(A["ws"], exist_ok=True)
     if not os.path.isdir(A["ws"]):

@@ -489,9 +489,10 @@ with D.tx(c):
         ("recent", 10, "claimed", "site-res"), ("recent", 15, "done", "hub"), ("recent", 20, "done", "hub"),
         ("unknown", 40, "done", "hub"), ("repeat", 1, "claimed", "site-res"), ("repeat", 3, "done", "hub"),
         ("repeat", 10, "free", "hub"), ("repeat", 21, "done", "hub")])
+    D.set_meta(c, "ws:/work/parent", dict(steps=[dict(key=f"work/parent@{i}", params={}, plan_id="abc") for i in range(1, 4)], needs={}))
     D.set_meta(c, "ws:/work/demo", dict(steps=[dict(key="work/demo@1", params={"name":"Run"}),
                                                dict(key="work/demo@2", params={"name":"Report"})],
-                                        needs={"/work/parent": 3}))
+                                        needs={"/work/parent": "abc"}))
 done_at, sites = HA.task_times(["recent","unknown","repeat"])
 ok("completion time ignores repeated done, first observation and superseded results",
    done_at == {"recent":15,"repeat":21} and sites["recent"] == (10,"site-res"), done_at)

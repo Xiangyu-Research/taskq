@@ -404,7 +404,7 @@ OLD = os.path.join(T, "old", "taskq.db")
 os.makedirs(os.path.dirname(OLD))
 c = sqlite3.connect(OLD, isolation_level=None)
 c.executescript(D.SCHEMA)
-c.execute(f"PRAGMA user_version={D.VERSION - 1}")
+c.execute("PRAGMA user_version=10")  # deliberately malformed schema 10, missing its line table
 c.close()
 os.environ["TASKQ_DB"] = OLD
 old_v = lambda: sqlite3.connect(OLD).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
@@ -418,7 +418,7 @@ for dry in ("", "1"):
     except RuntimeError as e:
         said = str(e)
     ok(f"... create=True{' under TASKQ_DRY' if dry else ''}: refused with what to do, left as it is ({said})",
-       "taskq self migrate" in said and old_v() == D.VERSION - 1)
+       "taskq self migrate" in said and old_v() == 10)
 os.environ.pop("TASKQ_DRY")
 D._DRY.clear()
 os.environ["TASKQ_DB"] = live_db
@@ -482,4 +482,31 @@ ok("clear skips selectively without losing another task or another mark",
 store.conn().close()
 old.close()
 
+# Schema 11 commands contained the shell launcher. A partial conversion must never commit.
+import ws  # noqa: E402
+c = sqlite3.connect(":memory:", isolation_level=None)
+c.executescript(D.SCHEMA)
+c.execute("PRAGMA user_version=11")
+cmd = 'bash -c "$(printf %s ZWNobyB7ZGF0YX0= | base64 -d)" && mkdir -p .taskq/done && : > .taskq/done/1.part && mv -f .taskq/done/1.part .taskq/done/1'
+sp = dict(key="a@1", cmd=cmd, params=dict(step=1, cmd=cmd, ws="/a", n=1), plan_id="v1", place=["cpu"])
+D.set_meta(c, ws.plan_key("/a"), dict(steps=[sp], needs={}))
+D.set_meta(c, ws.plan_key("/b"), dict(steps=[dict(sp, key="b@1", cmd="?", plan_id="v2")], needs={"/a": 1}))
+c.execute("INSERT INTO task(key,ord,nice,params,spec) VALUES('a@1',2,3,?,?)", (json.dumps(sp["params"]), json.dumps(sp)))
+c.execute("INSERT INTO claim VALUES('a','token',1)")
+c.execute("INSERT INTO placed VALUES('site','a@1','immutable')")
+try:
+    migrate.upgrade_db(c, print)
+except migrate.Stop:
+    pass
+ok("an unknown launcher rolls back the whole conversion", D.user_version(c) == 11 and D.get_meta(c, ws.plan_key("/a"))["steps"] == [sp])
+D.set_meta(c, ws.plan_key("/b"), dict(steps=[dict(sp, key="b@1", plan_id="v2")], needs={"/a": 1}))
+migrate.upgrade_db(c, print)
+migrate.upgrade_db(c, print)
+ok("bind the precise upstream plan, recover literal commands and retain submitted restrictions",
+   D.get_meta(c, ws.plan_key("/b"))["needs"] == {"/a": "v1"}
+   and D.get_meta(c, ws.plan_key("/a"))["steps"][0]["cmd"] == "echo {data}"
+   and json.loads(c.execute("SELECT spec FROM task").fetchone()[0])["place"] == ["cpu"]
+   and c.execute("SELECT * FROM claim").fetchone() == ("a", "token", 1)
+   and c.execute("SELECT * FROM placed").fetchone() == ("site", "a@1", "immutable"))
+c.close()
 fixture.finish()

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 
 from testdata import fixture
 fixture.use()
@@ -22,7 +23,7 @@ m.MACHINES[m.hub()]["data"] = str(data)
 
 
 def submit(*args, success=True):
-    rc, out, err = fixture.capture(ws.submit, list(map(str, args)))
+    rc, out, err = fixture.capture(pipeline.main, list(map(str, args)))
     assert (rc == 0) == success, (args, rc, out, err)
     return out + err
 
@@ -81,15 +82,12 @@ fixture.ok("preview and submit refuse the same duplicate without replacing a que
 
 # A long command still fits the worker wire because there is only one copy.
 long_cmd = "echo " + "z" * (P.SPEC_MAX // 2)
-large = dict(step, cmd=ws.step_cmd(long_cmd, 1))
-assert ws.commands_of(spec.from_sent(json.dumps(spec.sendable(large)))["cmd"]) == [long_cmd]
+large = dict(step, cmd=long_cmd)
+assert spec.from_sent(json.dumps(spec.sendable(large)))["cmd"] == long_cmd
 old = dict(step, env=["base"], place=["local"], params=dict(step["params"], cmd=step["cmd"], env=["base"],
            key=step["key"], out=step["out"], done=step["done"], device="gpu", out_gb=P.OUT_GB, place=["local"]))
 assert spec.from_sent(old) == old and "place" not in spec.sendable(old)
 assert spec.from_sent(spec.sendable(old)) == spec.sendable(old)
-queued = ws.with_size(old, 10**9)
-assert queued["params"]["out_gb"] == queued["out_gb"] > old["params"]["out_gb"] == P.OUT_GB
-assert spec.from_sent(queued) == queued
 fixture.ok("sparse steps and existing pinned placements round-trip without rewriting the frozen plan", True)
 no_mounts = {k: v for k, v in step["params"].items() if k != "mounted"}
 for incorrect in (no_mounts, dict(step["params"], cmd="false"), dict(step["params"], device="cpu"),
@@ -119,7 +117,7 @@ assert not Path(cfg.state(P.WS_COMMANDS)).exists()
 submit("--cmd", "cat a", "--mount", f"{one}:a:ro", "--after", key)
 row = taskq.read_tasks()[-1]
 assert row["params"]["mounted"]["virtual"] and not Path(row["params"]["ws"]).exists()
-assert ws.saved(row["params"]["ws"])["needs"] == {str(two): 1}
+assert ws.saved(row["params"]["ws"])["needs"] == {str(two): ws.version(ws.saved(str(two)))}
 assert pipeline.pin_options(["--mount", "file:input:ro"], ["--mount"])[1] == os.path.abspath("file") + ":input:ro"
 fixture.ok("directory-free command queues only metadata, accepts submitted IDs and pins relative mount paths", True)
 submit("--cmd", "true", "--env", "base,other", success=False)
@@ -130,3 +128,80 @@ for bad in (script.replace('env = "base"', 'env = "base,other"'), script.replace
             script.replace("vram_gb = 8", "hours = 42"), script.replace('env = "base"', 'env = ["a", "b"]')):
     submit(create(data / "bad" / "one", bad), success=False)
 fixture.ok("bad mounted configurations refused", True)
+
+from unittest import TestCase  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+import envs  # noqa: E402
+import mounted  # noqa: E402
+import ws_files  # noqa: E402
+
+raises = TestCase().assertRaisesRegex
+external = data / "external"
+external.mkdir()
+(external / "item").write_text("preserved")
+(external / "link").symlink_to("item")
+(external / "empty").mkdir()
+local = create(data / "trial" / "local", '[[step]]\ncommand="echo {data} {repo}"')
+(local / "first").mkdir()
+mounts = [dict(source=str(external), target="first", mode="rw"), dict(source="first", target="second", mode="rw")]
+for order in [mounts, mounts[::-1]]:
+    doc = dict(mounts=order, step=[dict(command="echo {data} {repo}")])
+    step = pipeline.freeze(str(local), pipeline.load(str(local), str(data), doc), {})["steps"][0]
+    assert "echo {data} {repo}" in spec.shell_lines(spec.sendable(step), str(data))
+    ex = mounted.export(step, str(data))
+    files = [(r, os.stat(f).st_size, os.stat(f).st_mtime_ns) for r, f in ex["files"]]
+    item = step["out"] + "/first/item"
+    assert dict(ex["files"])[item] == str(external / "item")
+    mounted.check_copy(step["out"], ex["writable"], files, ex["links"], ex["mounted_dirs"])
+    with raises(ValueError, "incomplete writable"):
+        mounted.check_copy(step["out"], ex["writable"], [x for x in files if x[0] != item], ex["links"], ex["mounted_dirs"])
+assert (external / "item").read_text() == "preserved"
+fixture.ok("mount order cannot erase a private copy, staging rejects omissions and braces remain literal", True)
+
+shadow = create(data / "trial" / "shadow", script)
+(shadow / "out").write_text("mine")
+invalid = create(data / "trial" / "invalid", script.replace('env = "base"', 'env = "broken.yml"'))
+(invalid / "broken.yml").write_text("broken: [")
+with patch.object(envs, "pin_workspace") as pin:
+    for flags in [(), ("-n",)]:
+        assert "shadow" in submit(shadow, *flags, success=False)
+        assert "broken.yml" in submit(invalid, *flags, success=False)
+    pin.assert_not_called()
+assert pipeline.pin_options(["--env=x.yml"], []) == ["--env=" + os.path.abspath("x.yml")]
+fixture.ok("preview and commit reject collisions and bad environment files before locking", True)
+
+marker = local / ws.done_rel(1)
+marker.parent.mkdir(parents=True)
+marker.symlink_to(external / "item")
+for bad_marker in ["link", "dir"]:
+    if bad_marker == "dir":
+        marker.unlink()
+        marker.mkdir()
+    with raises(OSError, ".*"):
+        ws_files.complete(str(local), ws.done_rel(1))
+    with raises(OSError, ".*"):
+        ws.done_steps(str(local), 1)
+fixture.ok("a symlink or directory cannot stand in for a published completion marker", True)
+
+changed = dict(plan, steps=[dict(s, plan_id="different") for s in plan["steps"]])
+child = ws.saved(str(two))
+with patch.object(ws, "saved", side_effect=lambda p: changed if p == str(one) else child):
+    assert "changed prerequisite" in ws.wait_reasons([key], tasks, set())[key]
+with raises(ws.WsError, "cycle"):
+    pipeline.freeze_batch({"A": dict(after={"B": 0}), "C": dict(after={"A": 0})}, lambda p: dict(needs={"C": "old"}))
+fixture.ok("equal length does not imply the same prerequisite, cycles through saved plans are rejected", True)
+
+# Already staged copies may be picked up by a new worker after the bundle switches.
+legacy = 'bash -c "$(printf %s dHJ1ZQ== | base64 -d)" && mkdir -p .taskq/done && : > .taskq/done/1.part && mv -f .taskq/done/1.part .taskq/done/1'
+for command, rc in [("false", 1), ("echo '{data} {repo}' > literal", 0), (legacy, 0)]:
+    sp = spec.sendable(dict(step, cmd=command))
+    copy = data / sp["out"]
+    done = copy / sp["done"][0]
+    run = subprocess.run(["bash", str(Path(__file__).with_name("run_task.sh")), "--stdin"], env=dict(os.environ, TASK_JOBTAG="fixture"),
+                         input=json.dumps(["--spec", json.dumps(sp)]), text=True, capture_output=True)
+    assert run.returncode == rc and done.is_file() == (rc == 0), (run.returncode, run.stdout, run.stderr)
+    if not rc:
+        assert not done.is_symlink() and spec.is_done(sp, str(data))
+        done.unlink()
+assert (copy / "literal").read_text() == "{data} {repo}\n"
+fixture.ok("the worker runs literal commands and previously staged copies, only marking successful exits", True)

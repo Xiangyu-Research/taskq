@@ -76,7 +76,51 @@ def db_11(db, say, dry):
         D.set_meta(db, k, D.get_meta(db, k))
 
 
+def db_12(db, say, dry):
+    """Convert only Hub definitions. Executor copies, claims and signed placements are immutable."""
+    import base64
+    import db as D
+    import frozen
+    import shlex
+    import ws
+
+    def convert(s):
+        if not s or not s.get("plan_id"):
+            return
+        marker = shlex.quote(ws.done_rel(s["params"]["step"]))
+        end = f" && mkdir -p {proto.WS_DONE} && : > {marker}.part && mv -f {marker}.part {marker}"
+        match = re.fullmatch(r'bash -c "\$\(printf %s ([A-Za-z0-9+/=]+) \| base64 -d\)"' + re.escape(end), s["cmd"])
+        if not match:
+            raise Stop(f"unknown step launcher for {s['key']}; refusing to guess")
+        s["cmd"] = base64.b64decode(match[1], validate=True).decode()
+        s["params"] = {k: s["params"][k] for k in ("ws", "n", "step", "mounted", "name", "label") if k in s["params"]}
+
+    plans = {k[len(frozen.WS_PREFIX):]: D.get_meta(db, k) for k, in db.execute("SELECT k FROM meta") if frozen.is_plan(k)}
+    for path, plan in plans.items():
+        for dep, n in plan["needs"].items():
+            if dep not in plans or len(plans[dep]["steps"]) != n:
+                raise Stop(f"missing or changed prerequisite {dep} for {path}")
+            plan["needs"][dep] = ws.version(plans[dep])
+        for s in plan["steps"]:
+            convert(s)
+        if not dry:
+            D.set_meta(db, ws.plan_key(path), plan)
+    count = 0
+    for key, recipe, exp, params, raw in db.execute("SELECT key,recipe,exp,params,spec FROM task WHERE spec IS NOT NULL").fetchall():
+        t = dict(key=key, recipe=recipe, exp=exp, params=json.loads(params))
+        s = frozen.unpack_task(t, json.loads(raw))
+        if s and s.get("plan_id"):
+            convert(s)
+            s["out_gb"] = proto.OUT_GB  # the copy is now measured at dispatch
+            count += 1
+            if not dry:
+                t.update(params=s["params"], spec=s)
+                db.execute("UPDATE task SET params=?,spec=? WHERE key=?", (json.dumps(t["params"]), frozen.task_json(t), key))
+    say(f"bind prerequisites in {len(plans)} plans and restore literal commands in {count} Hub tasks")
+
+
 DB_STEPS = {
+    12: ("bind frozen dependencies to plan versions and store literal commands", db_12),
     10: ("notices become problems posted by hand (taskq problems post); hold and GPU pad off switches go", db_10),
     11: ("compact frozen definitions and plans, merge skip records and remove unused timestamps", db_11),
 }

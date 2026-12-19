@@ -350,6 +350,9 @@ def is_done(s, root):
     A missing file means not done; other read failures (disk gone) raise OSError and are not treated as not done."""
     fd = out_dir(s, root)
     os.stat(root)
+    if s.get("ws") and s.get("done") and s["done"][0].startswith(P.WS_DONE + "/"):
+        import ws_files
+        return ws_files.complete(fd, s["done"][0])
     return not P.done_missing(P.done_items(s.get("done")), lambda a: _C.exists(os.path.join(fd, a)))
 
 
@@ -932,7 +935,7 @@ def lookup(key):
     return None
 
 
-SHELL_FIELDS = ("key", "env", "cmd", "out", "inputs", "res", "vars")
+SHELL_FIELDS = ("key", "env", "out", "inputs", "res")
 
 
 def shell_lines(s, data, repo=REPO):
@@ -943,6 +946,7 @@ def shell_lines(s, data, repo=REPO):
     if bad:
         raise SpecError(f"vars name {bad[0]!r} is not a shell variable name (letters, digits and _, not starting with a digit)")
     e = expand({k: s[k] for k in SHELL_FIELDS if k in s}, data, repo)
+    e["cmd"] = s["cmd"] if _pipeline_step(s) else expand(s["cmd"], data, repo)
     V = P.SHELL_VARS
     lines = [f"{V['key']}={shlex.quote(e['key'])}", f"{V['env']}={shlex.quote((envs_of(e) or [''])[0])}", f"{V['cmd']}={shlex.quote(e['cmd'])}",
              f"{V['out']}={shlex.quote(os.path.join(data, e['out']))}", f"{V['safe']}={shlex.quote(safe(e['key']))}",
@@ -991,7 +995,7 @@ def main(argv):
         print(f"spec.py: {e}", file=sys.stderr)
         return P.EXIT["done_bad"]
     except OSError as e:
-        if cmd != "done":
+        if cmd not in ("done", "complete"):
             raise
         print(f"spec.py: cannot read the data dir: {e}", file=sys.stderr)
         return DISK_RC
@@ -1014,13 +1018,13 @@ def stdin_args():
 
 
 def _main(cmd, args):
-    if cmd in ("shell", "done", "outputs") and args[:1] == ["--stdin"]:
+    if cmd in ("shell", "done", "complete", "outputs") and args[:1] == ["--stdin"]:
         args = stdin_args() + args[1:]
-    if cmd in ("shell", "done", "outputs") and not args:
+    if cmd in ("shell", "done", "complete", "outputs") and not args:
         raise SpecError(f"{cmd} needs arguments")
     if cmd == "collect":
         return collect_cmd(args)
-    if cmd in ("shell", "done", "outputs") and args[:1] == ["--spec"] and len(args) >= 2:
+    if cmd in ("shell", "done", "complete", "outputs") and args[:1] == ["--spec"] and len(args) >= 2:
         s = from_sent(args[1])
         args = args[1:]
     elif cmd == "outputs":
@@ -1032,7 +1036,7 @@ def _main(cmd, args):
         print(f"spec.py: unknown command {cmd}", file=sys.stderr)
         return 2
     data = local_data()
-    if cmd == "done" and not data:
+    if cmd in ("done", "complete") and not data:
         raise SpecError("cannot tell this machine's data dir (TASKQ_DATA or machines.py data)")
     if cmd == "outputs":
         o = outputs(s)
@@ -1044,7 +1048,13 @@ def _main(cmd, args):
                          f"TEST={shlex.quote(test or 'true')}", f"LOGS={shlex.quote(o['logs'] or '')}"]))
     elif cmd == "shell":
         print(shell_lines(s, data) + "\n" + env_function(s, data))
-    elif cmd == "done":
+    elif cmd in ("done", "complete"):
+        if cmd == "complete" and _pipeline_step(s):
+            import ws_files
+            root, marker = out_dir(s, data), s["done"][0]
+            ws_files.complete(root, marker)  # reject links or a malformed marker before writing
+            _C.atomic_write(os.path.join(root, marker), "")
+            _C.fsync_paths(ws_files.dirs_up(root, [marker]))
         return P.EXIT["done_yes"] if is_done(s, data) else P.EXIT["done_no"]
     return 0
 

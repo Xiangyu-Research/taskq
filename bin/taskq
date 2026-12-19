@@ -215,7 +215,7 @@ RELAY_DOC = {"export": "what sending a task needs: files to transfer, views, dir
 SECTIONS = {
     "queue": {
         "submit": Cmd("queue a workspace, a pipeline TOML file, or a command. Preview with -n",
-                      sub("ws"), paths=True, takes=("--nice", "--cmd", "--env", "--mount", "--after", "--memory-gb", "--vram-gb", "--name")),
+                      py("pipeline"), paths=True, takes=("--nice", "--cmd", "--env", "--mount", "--after", "--memory-gb", "--vram-gb", "--name")),
         "nice": Cmd("change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show)", sub("taskq")),
         "show": Cmd("one task on one page: its state, claim, marks, failures, why the last pass sent it nowhere, switches, intents, events, next step "
                     "(--spec: its spec and state; --log: its training parts, events and hub jobs)", py("show")),

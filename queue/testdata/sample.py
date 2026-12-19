@@ -66,7 +66,7 @@ def enqueue(key, nice=2, **kw):
 
 
 def submit(count=5, nice=50, steps=1):
-    import ws
+    import pipeline
     import taskq
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
@@ -75,7 +75,7 @@ def submit(count=5, nice=50, steps=1):
             workdir = root / f"run-{i}"
             workdir.mkdir()
             (workdir / "pipeline.toml").write_text('[[step]]\ncommand = "true"\nenv = "base"\n[step.resources]\ngpu = true\n' * steps)
-        rc = ws.submit(["--nice", str(nice), str(root)])
+        rc = pipeline.main(["--nice", str(nice), str(root)])
         assert rc == 0
     return [t["key"] for t in taskq.read_tasks()]
 

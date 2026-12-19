@@ -15,5 +15,7 @@ from `taskq path envs`. Run `taskq submit PATH -n`, then `taskq submit PATH` whe
 `taskq status --all`.
 For new pipelines use one `command` per step. Mount every persistent output with `mode = "rw"`
 and treat shared `ro` inputs as immutable. A failed or stopped step can propagate deletions too.
-For batch submission, preview the parent and check explicit dependencies and independent write paths.
+Keep workspace symlinks internal. Mount external inputs explicitly. Submit each prerequisite first
+or in the same batch. Preview the parent and check dependencies and independent write paths.
+Resuming a partially completed pipeline uses its frozen steps. Use a fresh directory for a new run.
 Use `taskq submit --cmd COMMAND --mount SOURCE:TARGET:MODE` without a directory for a single command.

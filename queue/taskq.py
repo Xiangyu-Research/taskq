@@ -1210,6 +1210,12 @@ def add_tasks(new, *, receive=False, update_only=False, partial=False, dry_run=F
                     old["added"] = time.time()
                 messages.append(f"spec replaced: {key}")
                 continue
+            if partial and not receive:  # advancement may have raced a new submission
+                path, _ = ws.parse_key(key)
+                plan = ws.saved(path)
+                if not plan or ws.version(plan) != s.get("plan_id"):
+                    errors[key] = f"{key}: submitted plan changed before advancement"
+                    continue
             if not receive and (active := ws.busy(tasks, s["ws"])):
                 errors[key] = f"{s['ws']} already has a queued step: {active}"
                 if partial:
@@ -1414,10 +1420,6 @@ def cmd_show(a):
         if ws.title(t):
             print(f"  {ws.title(t)} of the workspace {s['ws']}")
         for k in ("env", "cmd", "out", "done", "inputs"):
-            if k == "cmd" and s.get("ws"):
-                for i, c in enumerate(ws.commands_of(s["cmd"]), 1):
-                    print(f"  {'cmd' if i == 1 else '':6} {i}. {c}")
-                continue
             print(f"  {k:6} {s[k]}")
     for ts, w, why in sorted(skips(t["key"]))[-5:]:
         print(f"  skipped {time.strftime('%F %T', time.localtime(ts))} by {w}: {why}")

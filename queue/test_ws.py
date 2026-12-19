@@ -66,13 +66,13 @@ def workspace(rel, pipe=PIPE, files=(("train.py", "x" * 1000),)):
 def refused(path, data=DATA):
     try:
         pipeline.load(path, data)
-    except ws.WsError as e:
+    except ValueError as e:
         return str(e)
     return None
 
 
 def submit(*argv):
-    rc, out, err = fixture.capture(ws.submit, list(map(str, argv)))
+    rc, out, err = fixture.capture(pipeline.main, list(map(str, argv)))
     return rc, out + err
 
 
@@ -92,23 +92,11 @@ def mark(path, step):
 p = "/data/x/proj/w1"
 ok("key round trip", ws.key_of(p, 3) == "data/x/proj/w1@3" and ws.parse_key(ws.key_of(p, 3)) == (p, 3))
 ok("not a step key: no @, step 0, not a number", [ws.parse_key(k) for k in ("a/b", "a/b@0", "a/b@x", "@1")] == [None] * 4)
-cmds = ["echo {x} > a", "test -f a", "echo \"$HOME\" | wc -c > b"]
-ok("commands survive step_cmd (braces and quotes)", ws.commands_of(ws.step_cmd(" && ".join(cmds), 2)) == [" && ".join(cmds)])
-run = fixture.tmpdir()
-r = subprocess.run(["bash", "-c", ws.step_cmd(" && ".join(cmds), 2)], cwd=run, capture_output=True, text=True)
-ok("the step's command runs each command in turn and writes the done marker last",
-   r.returncode == 0 and open(os.path.join(run, "a")).read() == "{x}\n" and os.path.isfile(os.path.join(run, ws.done_rel(2))))
-run = fixture.tmpdir()
-r = subprocess.run(["bash", "-c", ws.step_cmd("touch a && false && touch b", 1)], cwd=run, capture_output=True, text=True)
-ok("a command that fails stops the step: no later command, no done marker",
-   r.returncode != 0 and os.path.isfile(os.path.join(run, "a")) and not os.path.exists(os.path.join(run, "b"))
-   and not os.path.exists(os.path.join(run, P.WS_DIR)))
-
 # ---- 2. load ----
 W1 = workspace("proj/w1")
 write(os.path.join(W1, ws.done_rel(9)), "y" * 5000)
 w = pipeline.load(W1, DATA)
-assert w["bytes"] == 1000 + len(PIPE) and w["label"] == "demo"
+assert w["label"] == "demo"
 assert [step["resources"]["gpu"] for step in w["steps"]] == [True, False, False]
 assert w["steps"][-1]["env"] is None and w["mounted"]["mounts"] == []
 for bad in ("", "step = []", "[[step]", '[[step]]\ncmd = "x"', '[params]\nx = [1]\n' + SMALL,
@@ -136,7 +124,7 @@ ok("load refuses: the data dir itself", refused(DATA) is not None)
 outside = os.path.join(os.path.realpath(fixture.tmpdir()), "w9")
 write(os.path.join(outside, P.WS_FILE), PIPE)
 ok("load: a workspace outside the data dir is fine", refused(outside) is None
-   and ws.execution_spec(outside, pipeline.load(outside, DATA), 1)["out"] == ws.mounted_copy(ws.key_of(outside, 1)))
+   and pipeline.execution_spec(outside, pipeline.load(outside, DATA), 1)["out"] == ws.mounted_copy(ws.key_of(outside, 1)))
 os.chmod(os.path.join(W1, "train.py"), 0)
 if not os.access(os.path.join(W1, "train.py"), os.R_OK):
     why = refused(W1)
@@ -170,7 +158,8 @@ try:
     rc, out = submit(WE, "-n")
     ok(f"submit -n with an env file: names the env made from it, locks nothing ({out.strip()})", rc == 0 and ", env ws-" in out and locked == [])
     e = pipeline.load(WE, DATA)["steps"][0]["env"]
-    ok("load: a step's env file becomes the env made from its content, locked on the hub", P.is_ws_env(e)
+    assert not locked and submit(WE)[0] == 0
+    ok("submit: the environment is locked only after validation", P.is_ws_env(e)
        and locked == [(e, "default")] and os.path.isfile(M.spec_path(e)), (e, locked))
     ok("load again, same content: same env, no new lock", pipeline.load(WE, DATA)["steps"][0]["env"] == e and len(locked) == 1)
     wf = workspace("proj/locked", '[[step]]\ncommand = "true"\n' + ENVP, files=(("environment.yml", 'python: "3.12"\npip: [six]\n'),))
@@ -184,8 +173,8 @@ try:
         taskq.write_tasks([])
     why = refused(workspace("proj/wenv_missing", ENVP, files=(("a.py", ""),)))
     ok(f"load refuses: an env file not in the workspace ({why})", why is not None and "environment.yml: no such file inside the workspace" in why)
-    why = refused(workspace("proj/wenv_lock", ENVP, files=(("a.py", ""), ("environment.yml", 'python: "3.12"\npip: [nosuch]\n'))))
-    ok(f"load refuses: an env file that does not lock, with the lock's reason ({why})", why is not None and "no such package: nosuch" in why)
+    rc, why = submit(workspace("proj/wenv_lock", ENVP, files=(("a.py", ""), ("environment.yml", 'python: "3.12"\npip: [nosuch]\n'))))
+    ok(f"submit refuses: an env file that does not lock, with the lock's reason ({why})", rc != 0 and "no such package: nosuch" in why)
 finally:
     envlock.Locker = SAVE_LK
 
@@ -211,14 +200,18 @@ ok(f"advance dry: would queue, changes nothing ({say})", done == [f"would queue 
 good = open(os.path.join(W1, P.WS_FILE)).read()
 write(os.path.join(W1, P.WS_FILE), good + "bogus = 1\n")
 ok("a broken pipeline file cannot change the submitted successor", advance.run(s, dry=True) == ([f"would queue {K2}"], {}))
+rc, preview = submit(W1, "-n")
+ok("manual continuation also ignores a broken definition", rc == 0 and K2 in preview)
 os.remove(os.path.join(W1, P.WS_FILE))
+rc, preview = submit(W1, "-n")
+ok("manual continuation works without the source file", rc == 0 and K2 in preview)
 with open(os.path.join(W1, "result"), "wb") as f:
     f.truncate(2_000_000_000)
 say = []
 done, stuck = advance.run(s, say=say)
 q = queue()
 t2 = q.get(K2) or {}
-ok("a missing pipeline cannot change the plan; the size estimate includes new files", t2["spec"]["out_gb"] == P.OUT_GB + 3)
+ok("a missing pipeline cannot change the plan or the output allowance", t2["spec"]["out_gb"] == P.OUT_GB)
 os.remove(os.path.join(W1, "result"))
 write(os.path.join(W1, P.WS_FILE), good)
 ok(f"advance: step 2 queued at the same nice ({done} {stuck} {say})",
@@ -235,7 +228,7 @@ ok(f"title: label, step i/n and the step's name ({ws.title(t)})", ws.title(t) ==
 ok("title: none for other tasks", ws.title(dict(recipe="toy", params={})) is None)
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "show", K1], capture_output=True, text=True)
 ok(f"taskq show --spec: the step and its commands decoded ({(r.stdout + r.stderr).strip()[-300:]})",
-   r.returncode == 0 and "demo, step 1/3 of the workspace " + W1 in r.stdout and "1. python train.py {x}" in r.stdout
+   r.returncode == 0 and "demo, step 1/3 of the workspace " + W1 in r.stdout and "python train.py {x}" in r.stdout
    )
 r = subprocess.run([os.path.join(os.path.dirname(HERE), "bin", "taskq"), "show", K2], capture_output=True, text=True, env=CLI)
 ok(f"taskq show: the workspace, its step and commands ({(r.stdout + r.stderr).strip()[-300:]})",
@@ -250,13 +243,13 @@ with taskq.Lock():
 os.remove(os.path.join(DATA, P.WS_FILE))
 a = workspace("cycle/a", 'after = ["../b"]\n' + SMALL)
 b = workspace("cycle/b", 'after = ["../a"]\n' + SMALL)
-assert "cycle" in submit(a)[1] and not queue()
-assert submit(os.path.dirname(a))[0] and not queue()
+assert "no submitted pipeline" in submit(a)[1] and not queue()
+assert "make a cycle" in submit(os.path.dirname(a))[1] and not queue()
 leaf = workspace("cycle/leaf", 'after = ["../a"]\n' + SMALL)
-ok("fail closed on a cycle entirely inside the prerequisite graph", "make a cycle" in submit(leaf, "-n")[1] and not queue())
+ok("unsubmitted dependencies must be included in the batch", "no submitted pipeline" in submit(leaf, "-n")[1] and not queue())
 broken = workspace("missing/input", 'after = ["../nowhere"]\n' + SMALL)
 consumer = workspace("missing/consumer", 'after = ["../input"]\n' + SMALL)
-ok("a nested invalid dependency cannot become a runnable leaf", "no pipeline" in submit(consumer, "-n")[1] and not queue())
+ok("a nested invalid dependency cannot become a runnable leaf", "no submitted pipeline" in submit(consumer, "-n")[1] and not queue())
 path = workspace("batch/explicit", SMALL + SMALL)
 mark(path, 1)
 assert submit(path)[0] == 0 and list(queue()) == [ws.key_of(path, 2)]
@@ -285,7 +278,7 @@ with taskq.Lock():
     DB.set_meta(db, ws.plan_key(old), saved)
 os.remove(os.path.join(old, P.WS_FILE))
 ok("advancement does not reread the source file", advance.run(snap()) == ([old2], {})
-   and ws.commands_of(queue()[old2]["spec"]["cmd"]) == ["a"])
+   and queue()[old2]["spec"]["cmd"] == "a")
 first = queue()[old1]
 first["spec"]["plan_id"] = "another-version"
 try:

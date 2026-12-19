@@ -23,6 +23,7 @@ M.MACHINES[M.hub()]["data"] = DATA
 HUB = M.hub()
 fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
 db = TQ.ST().conn()
+import pipeline  # noqa: E402
 import ws  # noqa: E402
 def touch(rel, text="", age=0):
     p = os.path.join(DATA, rel)
@@ -40,7 +41,7 @@ def snap(queue=(), jobs=()):
 
 root = os.path.join(DATA, "work", "chain")
 touch("work/chain/" + proto.WS_FILE, '[[step]]\ncommand = "a"\n[[step]]\ncommand = "b"\n')
-assert ws.submit(["--nice", "42", root]) == 0
+assert pipeline.main(["--nice", "42", root]) == 0
 task, = TQ.read_tasks()
 for state in ("claimed", "free", "stopped", "failed"):
     ok(state+" never advances", A.plan(snap([dict(task, state=state)])) == ([], {}))

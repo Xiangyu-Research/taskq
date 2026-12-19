@@ -603,12 +603,13 @@ def site_for(name, rs, st, mtq, ws=None, states=None, drains=None):
     if states is None:
         states = EV.site_states(name, rs)
     envs = M.ready_envs(name, states) | {k for k, d in (ws or {}).items() if d["state"] == proto.ENV_STATE["ok"]}
-    ready_inputs = {p for k in keys.values() if k.get("accepted") is not False for p in k.get("inputs") or []}
-    pending = {p for t in mine if remote(t) is None or keys.get(t["key"], {}).get("accepted") is False
-               for p in spec[t["key"]].get("inputs") or ()} - ready_inputs
+    ready_inputs = {p for k in keys.values() if k.get("accepted") is not False
+                    for field in ("inputs", "views", "placed") for p in k.get(field) or ()}
+    staging = [spec[t["key"]] for t in mine if remote(t) is None or keys.get(t["key"], {}).get("accepted") is False]
+    pending = {p for sp in staging for p in sp.get("inputs") or ()} - ready_inputs
     site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, ready_inputs,
                        envs, (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on), reserved=sum(reserved.values()),
-                       drained=drained, ws=ws, pending_inputs=pending)
+                       drained=drained, ws=ws, pending_inputs=pending, staging=any(sp.get("plan_id") for sp in staging))
     return site
 
 

@@ -75,54 +75,12 @@ def _rel(spec, what, r, depth=1):
     return n
 
 
-def export_ws(spec, root):
-    """A workspace step (queue/ws.py): every file of its workspace dir but the top-level proto.WS_DIR, at out over there; only rw
-    targets return to the store. Internal links point into the copy, external targets go to their own paths (ws.exec_rel) shared like
-    other inputs. links lists [the link in the copy, its target, the real path on the store]."""
-    import ws as WS
-    import ws_files as W
-    out = _rel(spec, "output dir", spec["out"], 2)
-    if out != WS.mounted_copy(spec["key"]):
-        raise RelayError(f"{spec['key']}: invalid pipeline copy path")
-    links = {}
-    try:
-        mounted = spec["params"]["mounted"]
-        files = {} if mounted.get("virtual") else W.scan(spec["ws"], links, sendable=True)
-        got, views, ls = [(f"{out}/{r}", os.path.join(spec["ws"], r)) for r in sorted(files)], [], []
-        for r, t in sorted(links.items()):
-            if C.under(t, spec["ws"]):
-                ls.append([f"{out}/{r}", f"{out}/{os.path.relpath(t, spec['ws'])}", t])
-                continue
-            to = _rel(spec, f"place of the link {r}", WS.exec_rel(t, root), 2)
-            if C.under(to, out) or C.under(out, to):
-                raise RelayError(f"{spec['key']}: the link {r} points to {t}, whose place over there ({to}) overlaps the copy ({out})")
-            if os.path.isdir(t):
-                fs = W.tree(t)
-                if not fs:
-                    raise RelayError(f"{spec['key']}: the link {r} points to the empty dir {t}")
-                got += [(f"{to}/{f}", p) for f, p in fs]
-                views.append(to)
-            else:
-                got.append((to, t))
-            ls.append([f"{out}/{r}", to, t])
-    except (W.Unsent, OSError) as e:
-        raise RelayError(f"{spec['key']}: {e}") from None
-    seen = {}
-    for a, p in got:
-        if seen.setdefault(a, p) != p:
-            raise RelayError(f"{spec['key']}: {a} maps to two different files on the store ({seen[a]}, {p})")
-    return dict(params=spec["params"], files=list(seen.items()), texts={}, views=list(dict.fromkeys(views)), outs=[out], cleanup=[out],
-                links=ls)
-
-
 def export(spec, root):
     if spec.get("ws"):
         import mounted
-        from ws_files import Unsent
         try:
-            mounted.config(spec)
-            return mounted.export(spec, root, export_ws(spec, root))
-        except (ValueError, OSError, Unsent) as e:
+            return mounted.export(spec, root)
+        except (ValueError, OSError) as e:
             raise RelayError(f"{spec['key']}: {e}") from None
     remote, got, vs = _inputs(spec, root)
     files, seen = [], {}

@@ -432,6 +432,13 @@ def mixed_hub(previous, scenario="previous"):
     assert claim and claim[0] == keys[0] and claim[2], (initial.returncode, initial.stdout, initial.stderr)
     lease = (*worker_args, "--token", claim[2], keys[0])
     _, before = status(previous, q, d, **kw)
+    # The v12 cutover is transactional. A rollback restores the snapshot, including the lease.
+    import migrate
+    recovery = db + ".rollback"
+    with sqlite3.connect(db, isolation_level=None) as conn, sqlite3.connect(recovery) as backup:
+        conn.backup(backup)
+        migrate.upgrade_db(conn, lambda _: None)
+    rollback_kw = dict(kw, TASKQ_DB=recovery)
     _, after = status(CORE, q, d, **kw)
     ok("Hub upgrade sees the existing active claim, frozen spec and pending task; does not reassign the active task",
        before == after and after[keys[0]]["state"] == "claimed" and after[keys[1]]["state"] == "free"
@@ -468,7 +475,7 @@ else:
         marker, datafile = (os.path.join(d, path) for path in reversed(paths))
         identities = [(os.stat(path).st_ino, os.stat(path).st_mtime_ns) for path in (marker, datafile)]
         for core in (previous, CORE):
-            snapshot = status(core, q, d, **kw)[0]
+            snapshot = status(core, q, d, **(rollback_kw if core == previous else kw))[0]
             r = run(["-c", action, os.path.join(core, "queue"), "plan", stage, d, keys[0], MACHINE, claim[2],
                      json.dumps(snapshot)], env_for(core, q, d, **kw))
             plan = marked(r.stdout)
@@ -478,16 +485,20 @@ else:
                item["state"] == "done" and "fetch" not in plan[0]["steps"] and not plan[0]["stuck"]
                and identities == [(os.stat(path).st_ino, os.stat(path).st_mtime_ns) for path in (marker, datafile)],
                (core, item, plan))
-    _, rollback = status(previous, q, d, **kw)
-    r = invoke(previous, "release", *lease)
-    ok("previous Hub client reads the new heartbeat and releases with its original token",
+    _, rollback = status(CORE, q, d, **kw)
+    r = invoke(CORE, "release", *lease)
+    ok("the migrated Hub renews and releases the previous client's original token",
        b.returncode == r.returncode == 0 and rollback[keys[0]]["beat"] >= before[keys[0]]["beat"]
        and not status(CORE, q, d, **kw)[1][keys[0]]["worker"], (b.stderr, r.stderr, rollback))
     claim = claimed(invoke(CORE, *next_args, "--exclude", keys[0]))
     assert claim and claim[0] == keys[1] and claim[2]
-    ok("candidate claims the old pending task; rollback can beat and release its claim",
-       all(invoke(previous, cmd, *worker_args, "--token", claim[2], keys[1]).returncode == 0
+    ok("candidate claims the old pending task and can beat and release it",
+       all(invoke(CORE, cmd, *worker_args, "--token", claim[2], keys[1]).returncode == 0
            for cmd in ("beat", "release")))
+    kw = rollback_kw
+    ok("restoring the pre-upgrade snapshot preserves the original lease for the previous Hub",
+       all(invoke(previous, cmd, *lease).returncode == 0 for cmd in ("beat", "release")))
+    kw = dict(kw, TASKQ_DB=db)
 
     events = r"""import sys
 sys.path.insert(0, sys.argv[1])
@@ -500,13 +511,13 @@ else:
     with db.connect() as conn:
         print(events.flush(conn))
 """
-    for core, command, result in [(previous, "spool", ""), (CORE, "replay", "2"), (previous, "replay", "0")]:
+    for core, command, result in [(previous, "spool", ""), (CORE, "replay", "2"), (CORE, "replay", "0")]:
         r = run(["-c", events, os.path.join(core, "queue"), command], env_for(core, q, d, **kw))
         assert r.returncode == 0 and r.stdout.strip() == result, (r.stdout, r.stderr)
     with sqlite3.connect(db) as conn:
         rows = conn.execute("SELECT key,msg FROM log WHERE uid='upgrade-fixture'").fetchall()
         integrity = conn.execute("PRAGMA integrity_check").fetchone()
-    ok("old SQLite event spool replays once across upgrade and rollback; Hub database passes integrity check",
+    ok("old SQLite event spool replays once after upgrade; Hub database passes integrity check",
        rows == [(keys[0], "old held event")] and integrity == ("ok",), (rows, integrity))
 
 

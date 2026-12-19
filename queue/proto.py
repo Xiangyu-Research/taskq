@@ -185,8 +185,8 @@ BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (sync/agent
 # ---------------- workspaces (queue/ws.py): each step runs one command in a private copy; only writable mounts return ----------------
 WS_FILE = "pipeline.toml"     # the pipeline file at the top of a workspace (schema.PIPELINE_FIELDS)
 WS_DIR = ".taskq"             # taskq's own files inside a workspace (reserved for task metadata)
-WS_DONE = ".taskq/done"       # <WS_DONE>/<step>: in the copy, written by the step's command after the command exits 0; in the workspace dir, written last once the step is back
-WS_SENT = ".taskq/sent.json"  # in the workspace dir: what the current step's copy was sent with, {"step", "to", "files": [[rel, size, mtime_ns]], "links": [[rel, target rel to the data dir]]} (rel to the workspace dir)
+WS_DONE = ".taskq/done"       # <WS_DONE>/<step>: in the copy, written by the worker after success; in the workspace dir, written last once the step is back
+WS_SENT = ".taskq/sent.json"  # assignment identity and writable baseline for publication
 WS_LOGS = ".taskq/logs"       # in the workspace dir: the steps' part logs, brought back with it
 WS_SEP = "@"                  # task key of a step: <workspace dir path without the leading />@<step> (steps count from 1)
 WS_COMMANDS = "commands"  # state metadata for directory-free submissions
@@ -872,7 +872,7 @@ ETA_FILES = dict(raw="raw", pred="predictions.jsonl", starts="starts.json", runn
 WHEELHOUSE = "wheelhouse"      # under the state dir: each locked file wheelhouse/<first 2 of sha256>/<sha256>
 ENVLOCK_TOOLS = "envlock"      # under the state dir: the standalone Python and micromamba that taskq env lock unpacks
 LOCK_SUFFIX = ".lock.json"     # lock next to an env description <name>.<variant>.lock.json
-WS_ENVS = "ws_envs"            # under the state dir: <name>.yml and its locks of the envs workspace steps name by a file (sites/envs.py ws_env)
+WS_ENVS = "ws_envs"            # under the state dir: <name>.yml and its locks of the envs workspace steps name by a file (sites/envs.py workspace_spec)
 WS_ENV_PREFIX = "ws-"          # such an env's name: this, then the first WS_ENV_HASH hex digits of the file's sha256
 WS_ENV_HASH = 12
 WS_ENV_SUFFIXES = (".yml", ".yaml")  # a workspace step's env ending in one of these is a file in the workspace, not an env name

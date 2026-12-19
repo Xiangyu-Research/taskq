@@ -608,18 +608,25 @@ Use `[[step]]` with a single `command`, an optional `name`, one optional `env`, 
 Set `gpu = true` to request `vram_gb`. A comma-separated list in `env` is invalid.
 The project generates combinations and verifies its own results. A nonzero exit fails that step.
 Keep scripts idempotent and resume from files under writable targets. Later steps run in order,
-possibly on another executor. Only confirmed success advances the pipeline.
+possibly on another executor. The worker runs the literal shell command, then writes a regular
+completion file atomically after successful exit and process cleanup. The store publishes that
+marker last, after verifying and committing the returned data. Invalid markers block advancement.
 
 A pipeline can name itself with `name`. Its top-level `after` names other pipelines by directory,
 TOML path or a submitted workspace key printed by submit. A key waits for the entire pipeline.
+Submit prerequisites first or in the same batch. Each dependency binds the submitted plan version.
+A changed or missing prerequisite blocks dispatch. Both manual continuation after a completed
+step and automatic advancement use the frozen steps, even if the source file changed.
 Relative paths start at the pipeline directory. Submit a directory with no pipeline at the top
 to discover mounted pipelines beneath it. Discovery skips hidden and linked directories and stops
 at each pipeline. The hub checks the batch before inserting all first steps in one transaction.
-Use `taskq submit -n` to preview the remaining steps. Preview checks for duplicate keys and busy
-workspaces without queuing tasks or creating environment locks. Use separate directories for distinct runs.
+Use `taskq submit -n` to preview the remaining steps. Preview validates mount collisions, environment files,
+the dependency graph, duplicate keys and busy workspaces without queuing tasks or creating environment locks. Use separate directories for distinct runs.
 
 Declare `[[mounts]]` with `source`, `target` and `mode`. Sources must be visible to the store.
 Targets are disjoint relative paths below the workspace, outside its reserved `.taskq` directory.
+All local mount sources are excluded from the ordinary workspace before adding any target.
+Targets cannot hide ordinary files or links. Declaration order has no effect on the copied data.
 A source may be a file or directory, including a hidden path. A missing writable source starts
 as a directory. Mount its parent to produce a new file. Input availability is checked during
 staging, so a previous pipeline can create it. Submission freezes the plan and does not snapshot
@@ -627,8 +634,8 @@ file contents. Leave the sources alone once submitted. Missing plans block dispa
 advancement. Only submission reads pipeline files to discover prerequisites.
 
 * `ro` shares a cached copy per executor and input version. The command must never modify it.
-  TaskQ does not impose OS-level write protection. External links in the workspace also share
-  inputs. Specify dependencies with `after` even for linked data.
+  TaskQ does not impose OS-level write protection. Workspace links must point inside the copied
+  workspace. Declare external inputs as explicit mounts and dependencies with `after`.
 * `rw` starts from the store's contents. Only one task may use the writable source at a time.
   Arrange this in the project using separate directories or dependencies. The executor sends
   its inventory, the store verifies incoming files and applies additions, changes and deletions.
@@ -639,8 +646,12 @@ advancement. Only submission reads pipeline files to discover prerequisites.
 * Unmounted files belong to the step. Keep cross-step outputs and checkpoints under `rw`.
   A pipeline with no mounts only returns task metadata and logs.
 
+When a step becomes eligible for dispatch, the hub measures the same inventory used for transfer.
+It budgets ordinary files, each private writable copy, uncached read-only inputs and the step's
+output allowance. Missing read-only inputs block dispatch. An accepted shared copy is charged once.
+
 Use `taskq submit --cmd 'sh run.sh' --mount ./run.sh:run.sh:ro --mount ./out:out:rw` to send
-one command without a local workspace. Relative paths start at the calling directory.
+one command without a local workspace. Relative paths in `--env`, `--mount` and `--after` start at the calling directory.
 Repeat `--mount` and `--after` as needed. Optional flags include `--name`, `--env`, `--gpu`,
 `--memory-gb`, `--vram-gb`, `--nice` and `-n`. Only declared files reach the executor.
 The hub keeps the frozen plan and creates bookkeeping under its state directory at staging.
@@ -667,8 +678,7 @@ for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `back
   `place` writes the task's small text inputs and checks every file again under the executor's lock (`R/state/data.lock`); anything
   still missing fails the stage, which is retried, and the task is added to that queue only after that check. A stage interrupted
   halfway sends only what is not there yet when it runs again. A task's `views` are the input dirs it reads whole, `placed` its input
-  files outside them; the hub keeps both, and the list of input files, in its record of the task. What a workspace's links point to
-  is an input of its steps the same way (Workspaces).
+  files outside them; the hub keeps both, and the list of input files, in its record of the task.
 - **cleanup** (`gc`, `queue/relay_store.py`): dropping a task removes its outputs and cleanup paths at once (those no other task uses);
   its input paths no other task uses go cold (relay state `cold`, with the time). When a machine with a `budget` has less free space than
   the first item, each pass removes its cold paths oldest first until that much is free again; paths a staged task uses are never
@@ -940,6 +950,9 @@ without changing the queue. If a root is unreachable or uses another format, res
 With `--apply` it holds the scheduling lock, snapshots the database and format stamp under the Hub state directory and
 runs the pending schema upgrades in one transaction. It keeps the newest `proto.SNAPSHOT_KEEP` snapshots. Repeating
 the command after a successful upgrade leaves the existing database and executor roots untouched.
+Schema 12 stores literal pipeline commands and prerequisite plan IDs. The upgrade preserves
+claims and frozen placements so existing executor copies finish under their original assignments.
+Rolling back across the schema boundary requires restoring the matching Hub snapshot.
 
 ### Moving a dir tree
 

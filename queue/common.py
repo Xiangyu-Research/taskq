@@ -39,16 +39,16 @@ def _cfg():
     return cfg
 
 
-def walk_files(top, skip=()):
+def walk_files(top, skip=(), *, exclude=()):
     """Yield (path, lstat) for every non-directory entry. Skip these top-level names, never follow links or swallow read errors."""
     import stat
     with os.scandir(top) as entries:
         for e in entries:
-            if e.name in skip:
+            if e.name in skip or e.path in exclude:
                 continue
             st = e.stat(follow_symlinks=False)
             if stat.S_ISDIR(st.st_mode):
-                yield from walk_files(e.path)
+                yield from walk_files(e.path, exclude=exclude)
             else:
                 yield e.path, st
 

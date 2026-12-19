@@ -50,8 +50,8 @@ open(os.path.join(OLD, "inputs", "in.txt"), "w").write("x")
 os.makedirs(os.path.join(W, "sub"))
 open(os.path.join(W, P.WS_FILE), "w").write('name = "demo"\n[[mounts]]\nsource="../../inputs"\ntarget="shared"\nmode="ro"\n[[step]]\ncommand = "a"\nenv = "e1"\n'
                                            '[[step]]\ncommand = "b"\nenv = "e1"\n')
-os.symlink(os.path.join(OLD, "inputs", "in.txt"), os.path.join(W, "sub", "abs.txt"))
-os.symlink("../../../inputs/in.txt", os.path.join(W, "sub", "rel.txt"))
+os.symlink(os.path.join(W, P.WS_FILE), os.path.join(W, "sub", "abs.txt"))
+os.symlink("../" + P.WS_FILE, os.path.join(W, "sub", "rel.txt"))
 
 
 def run(*argv):
@@ -206,9 +206,9 @@ ok("--apply: progress, stored, mark and intent follow the key; the intent's path
    and [tuple(x) for x in db().execute("SELECT key, args FROM intent")] == [(N1, json.dumps({"from": os.path.join(W2, "sub")}))])
 ok("--apply: the event log keeps the old key", [e.get("key") for e in events.query(db()) if e.get("source") == "test"] == [K1])
 ok("--apply: the absolute link points under NEW, the relative one is untouched",
-   os.readlink(os.path.join(W2, "sub", "abs.txt")) == os.path.join(NEW, "inputs", "in.txt")
-   and os.readlink(os.path.join(W2, "sub", "rel.txt")) == "../../../inputs/in.txt"
-   and open(os.path.join(W2, "sub", "abs.txt")).read() == "x")
+   os.readlink(os.path.join(W2, "sub", "abs.txt")) == os.path.join(W2, P.WS_FILE)
+   and os.readlink(os.path.join(W2, "sub", "rel.txt")) == "../" + P.WS_FILE
+   and open(os.path.join(W2, "sub", "abs.txt")).read().startswith('name = "demo"'))
 ok("moved: step 1 reads as done, advance queues nothing again",
    q[N1]["state"] == "done" and advance.run(snap()) == ([], {}) and sorted(queue()) == [N1, N2])
 r = subprocess.run([TQ, "show", N1], capture_output=True, text=True, env=CLI)

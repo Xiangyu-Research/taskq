@@ -4,6 +4,7 @@ from unittest import TestCase
 
 from testdata import fixture
 fixture.use()
+import mounted  # noqa: E402
 import ws_files as W  # noqa: E402
 
 ok = fixture.passed
@@ -25,9 +26,11 @@ def test_scan(tmp):
     os.symlink(os.path.join(ds, "x.txt"), os.path.join(ws, "sub", "l.txt"))
     os.symlink("../scan_ds", os.path.join(ws, "dirlink"))
     links = {}
-    got = W.scan(ws, links)
-    assert sorted(got) == ["a.txt", "sub/.taskq/c.txt", "sub/b.txt"] and links == {"sub/l.txt": os.path.join(ds, "x.txt"), "dirlink": ds}, (got, links)
-    ok("scan: links to a file or dir outside are listed with their real targets, not as files")
+    with raises(W.Unsent, "ro mount"):
+        W.scan(ws, links)
+    os.unlink(os.path.join(ws, "dirlink"))
+    os.unlink(os.path.join(ws, "sub", "l.txt"))
+    ok("external inputs require explicit mounts")
 
     def refused(target, word):
         p = os.path.join(ws, "bad")
@@ -49,19 +52,19 @@ def test_scan(tmp):
     refused("nowhere", "does not exist")
     refused(tmp, "holds the workspace")
     os.makedirs(os.path.join(tmp, ".hid", "k"), exist_ok=True)
-    refused(os.path.join(tmp, ".hid", "k"), "hidden path")
+    refused(os.path.join(tmp, ".hid", "k"), "ro mount")
     with raises(W.Unsent, "no workspace dir"):
         W.scan(os.path.join(tmp, "none"))
     ok("scan: a link to .taskq, to a dir holding the workspace, to a hidden path, or dangling is refused with the way out; a missing workspace dir too")
     os.symlink("../x.txt", os.path.join(ds, "d", "again.txt"))
     os.symlink("..", os.path.join(ds, "d", "up"))
-    with raises(W.Unsent, "loop"):
-        W.tree(ds)
+    with raises(OSError, "loop"):
+        mounted.readonly(ds)
     os.remove(os.path.join(ds, "d", "up"))
-    assert W.tree(ds) == [("d/again.txt", os.path.join(ds, "x.txt")), ("d/y.txt", os.path.join(ds, "d/y.txt")), ("x.txt", os.path.join(ds, "x.txt"))]
+    assert [(r, p) for r, p, _ in mounted.readonly(ds)[1]] == [("d/again.txt", os.path.join(ds, "x.txt")), ("d/y.txt", os.path.join(ds, "d/y.txt")), ("x.txt", os.path.join(ds, "x.txt"))]
     os.symlink("gone.txt", os.path.join(ds, "dangle"))
-    with raises(W.Unsent, "does not exist"):
-        W.tree(ds)
+    with raises(FileNotFoundError, "No such file"):
+        mounted.readonly(ds)
     ok("tree (a linked dir): every file, links followed to their real files; a loop or a dangling link inside is refused")
 
 

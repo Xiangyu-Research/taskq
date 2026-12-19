@@ -119,6 +119,12 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
     ex = meta_op(None, "export", dict(spec=real), 0)
     if mounted and "mounted_dirs" not in ex:
         raise RelayError("store bundle does not support mounts yet")
+    if mounted:
+        from mounted import check_copy
+        try:
+            check_copy(real["out"], ex["writable"], ex["files"], ex["links"], ex["mounted_dirs"])
+        except ValueError as e:
+            raise RelayError(str(e)) from None
     if real.get("ws") and waiting(key, say):
         return None
     lay = layout(ex)
@@ -193,9 +199,7 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             kept = True
             if real.get("ws"):
                 RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
-                                         virtual=mounted["virtual"], token=token, writable=ex["writable"],
-                                         files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"] if C.under(rel, outs[0])],
-                                         links=[[os.path.relpath(r, outs[0]), to] for r, to, _ in ex.get("links") or []]))
+                                         virtual=mounted["virtual"], token=token, writable=ex["writable"]))
             if cancelled():
                 return None
             if add:
@@ -504,12 +508,8 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     check_claim(name, key, token)
     if token and k and k.get("claim_token") not in (None, token):
         raise RelayError(f"{key}: the staging record belongs to a different claim")
-    try:
-        real = lookup(key)
-    except Gone:
-        if not k:
-            raise
-        real = saved_definition(key, k, worker=False)
+    # A placement owns its publication receipt even if the Hub definition has changed.
+    real = saved_definition(key, k, worker=False) if k and k.get("frozen") else lookup(key)
     if not k:
         raise RelayError(f"no record of {key} staged to {RM.conf(name)['label']}")
     o = S.outputs(real)

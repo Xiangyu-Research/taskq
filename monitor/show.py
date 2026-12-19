@@ -105,7 +105,7 @@ def gather(key, q=None, rows=None, *, queue_ok=True):
         import ws
         w = ws.of_task(x)
         if w:
-            out["ws"] = dict(path=w["ws"], title=ws.title(x), cmds=ws.commands_of((sp or {}).get("cmd")))
+            out["ws"] = dict(path=w["ws"], title=ws.title(x), cmds=[sp["cmd"]] if sp and sp.get("cmd") else [])
         out.update(nice=x.get("nice"), exp=x.get("exp"), state=x.get("state"), note=x.get("note"), claim=ci if ci["worker"] or ci["assigned"] else None,
                    stopped=taskq.stopped_info(key) or None, input_since=x.get("input_since"), failures=x.get("failures") or 0,
                    skipped_by=x.get("skipped_by") or [], retry_at={n: hm(t) for n, t in (x.get("retry_at") or {}).items()},

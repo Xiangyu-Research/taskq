@@ -48,6 +48,11 @@ for n in names:
     ok(f"{n}.yml loads and has a check", good)
     ok(f"{n}.check.py compiles", bool(compile(open(E.check_file(n), encoding="utf-8").read(), n, "exec")))
 ok("alt builds on base", E.load("alt")["base"] == "base")
+def pin_env(root, rel):
+    env, contents = E.workspace_spec(root, rel)
+    return E.pin_workspace(env, rel, contents)
+
+
 def env_error(fn, *args, **kw):
     try:
         fn(*args, **kw)
@@ -272,19 +277,19 @@ WSD = fixture.tmpdir(prefix="ws.", dir=os.environ.get("TMPDIR"))
 open(f"{WSD}/environment.yml", "w").write('python: "3.12"\npip: [six]\n')
 open(f"{WSD}/bad.yml", "w").write("pip: [six]\n")
 try:
-    e1 = E.ws_env(WSD, "environment.yml")
-    e1b = E.ws_env(WSD, "environment.yml")
+    e1 = pin_env(WSD, "environment.yml")
+    e1b = pin_env(WSD, "environment.yml")
     ok("an env file: named ws- and the start of its sha256, spec kept in the hub state, locked once", proto.is_ws_env(e1)
        and e1 == proto.WS_ENV_PREFIX + hashlib.sha256(open(f"{WSD}/environment.yml", "rb").read()).hexdigest()[:proto.WS_ENV_HASH]
        and M.spec_path(e1).startswith(os.environ["TASKQ_STATE"]) and e1b == e1 and locked == [(e1, "default")], locked)
     W2 = fixture.tmpdir(prefix="ws2.", dir=os.environ.get("TMPDIR"))
     shutil.copy(f"{WSD}/environment.yml", W2)
-    ok("same content from another workspace: the same env, no new lock", E.ws_env(W2, "environment.yml") == e1
+    ok("same content from another workspace: the same env, no new lock", pin_env(W2, "environment.yml") == e1
        and len(locked) == 1)
     open(f"{WSD}/environment.yml", "a").write("# changed\n")
-    e2 = E.ws_env(WSD, "environment.yml")
+    e2 = pin_env(WSD, "environment.yml")
     ok("changed content: a new env, locked", e2 != e1 and locked[-1] == (e2, "default"))
-    ok("lock=False: the name only, nothing locked", E.ws_env(WSD, "environment.yml", lock=False) == e2 and len(locked) == 2)
+    ok("workspace_spec: the name and bytes only, nothing locked", E.workspace_spec(WSD, "environment.yml")[0] == e2 and len(locked) == 2)
     path = M.lock_path(e1, "default")
     with open(path) as f:
         good = json.load(f)
@@ -294,15 +299,15 @@ try:
         with open(path, "w") as f:
             f.write(bad)
         before = len(locked)
-        ok("workspace env does not reuse an invalid lock: " + bad[:18], E.ws_env(W2, "environment.yml") == e1
+        ok("workspace env does not reuse an invalid lock: " + bad[:18], pin_env(W2, "environment.yml") == e1
            and len(locked) == before + 1 and E.load_lock(e1, "default") == good)
     with open(path, "w") as f:
         f.write("{broken")
     lock_fail.append("fixture could not regenerate the lock")
-    msg = env_error(E.ws_env, W2, "environment.yml")
+    msg = env_error(pin_env, W2, "environment.yml")
     ok("a workspace env is not published if rebuilding its invalid lock fails", "fixture could not regenerate" in msg, msg)
     lock_fail.clear()
-    E.ws_env(W2, "environment.yml")
+    pin_env(W2, "environment.yml")
     from concurrent.futures import ThreadPoolExecutor
     open(f"{W2}/environment.yml", "a").write("# fresh parallel env\n")
     before = len(locked)
@@ -317,18 +322,18 @@ try:
         return original_write(path, data, *a, **kw)
 
     with patch.object(C, "atomic_write", side_effect=slow_spec_write), ThreadPoolExecutor(2) as pool:
-        out = list(pool.map(lambda _: E.ws_env(W2, "environment.yml"), range(2)))
+        out = list(pool.map(lambda _: pin_env(W2, "environment.yml"), range(2)))
     ok("parallel submissions of the same workspace environment publish the spec and solve only once",
        out[0] == out[1] and len(locked) == before + 1 and staged_specs == [M.spec_path(out[0])])
     msgs = {}
     for what, rel in (("missing", "nosuch.yml"), ("outside", "../x.yml"), ("bad spec", "bad.yml")):
-        msgs[what] = env_error(E.ws_env, WSD, rel)
+        msgs[what] = env_error(pin_env, WSD, rel)
     ok("not a file in the workspace, or a bad spec → EnvError naming the file", "no such file inside the workspace" in msgs.get("missing", "")
        and "no such file inside the workspace" in msgs.get("outside", "") and "got none" in msgs.get("bad spec", "")
        and msgs["bad spec"].startswith("env bad.yml: "), msgs)
     open(f"{WSD}/environment.yml", "a").write("# again\n")
     lock_fail.append("no such package: six==99")
-    msg = env_error(E.ws_env, WSD, "environment.yml")
+    msg = env_error(pin_env, WSD, "environment.yml")
     ok("a failed lock → EnvError with the lock's reason", "locking it (default) failed" in msg and "six==99" in msg, msg)
     lock_fail.clear()
     ok("a plain env name is not an env file", not E.ws_file("base") and E.ws_file("environment.yml") and E.ws_file("e.yaml")

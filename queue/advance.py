@@ -55,7 +55,7 @@ def plan(s):
             continue
         try:
             step = ws.next_spec(prev)
-        except ws.WsError as e:
+        except (ws.WsError, OSError) as e:
             stuck[alert_id("ws", "pipeline", prev["key"])] = f"{root}: {key} not queued: {e}"
             continue
         busy.add(root)
@@ -63,16 +63,12 @@ def plan(s):
     return todo, stuck
 
 
-def add_steps(steps):
-    import taskq
-    return taskq.add_tasks(steps, partial=True)[2]
-
-
 def run(s, dry=False, say=None):
     pending, stuck = plan(s)
     live = cfg.auto("advance") and not dry
     did, lines = [], []
-    errors = add_steps(pending) if live and pending else {}
+    import taskq
+    errors = taskq.add_tasks(pending, partial=True, dry_run=not live)[2] if pending else {}
     for t in pending:
         k = t["spec"]["key"]
         what = ws.describe(t["nice"], t["spec"])

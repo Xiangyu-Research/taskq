@@ -40,7 +40,9 @@ taskq status --all
 With `command`, keep every result and checkpoint in an `rw` mount. Each step gets a fresh copy.
 The hub synchronizes writable files, including deletions. Treat shared `ro` inputs as immutable.
 An omitted mount means scratch space. Use explicit `after = ["../prepare"]` above the first table
-for dependencies. A directory-free command submits metadata without writing a local pipeline.
+for dependencies. Submit prerequisites first or in the same batch. A resumed pipeline uses the
+original frozen steps. Use explicit mounts for external files and keep workspace symlinks internal.
+A directory-free command resolves file arguments relative to the calling directory.
 See [workspace semantics](queue/README.md#workspaces) for details.
 A workspace needs no Git checkout, project file or plugin. Configure the machines once on the account.
 For scheduling, transfers and task configuration see [how taskq works](queue/README.md).

@@ -88,7 +88,7 @@ def output_dirs(sp):
 SPEC_FIELDS = {
     "key": ("str", REQUIRED, "unique task key"),
     "ws": ("str", REQUIRED, "absolute workspace directory on the store"),
-    "cmd": ("str", REQUIRED, "worker launch command with atomic completion marker"),
+    "cmd": ("str", REQUIRED, "literal shell command for this step"),
     "env": ("str?", None, "environment activated for the command"),
     "device": ("device", "cpu", "worker kind, derived from resources.gpu"),
     "res": ("dict", {}, "worker resource limits derived from step.resources"),
@@ -100,7 +100,7 @@ SPEC_FIELDS = {
 # ---------------- a workspace's pipeline file (proto.WS_FILE at the top of the workspace dir; queue/ws.py) ----------------
 PIPELINE_FIELDS = {
     "name": ("str", None, "display name"),
-    "after": ("strs", (), "pipeline paths or submitted workspace task keys"),
+    "after": ("strs", (), "submitted or same-batch pipeline paths or task keys"),
     "mounts": ("steps", (), "sources mapped into the workspace"),
     "step": ("steps", REQUIRED, "commands executed in order"),
 }

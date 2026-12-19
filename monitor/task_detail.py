@@ -21,10 +21,11 @@ def workspace_nodes(db):
     """Edges point to the last required step of each linked pipeline, then to the previous step."""
     if db is None:
         return
-    for name, raw in db.execute("SELECT k,v FROM meta WHERE substr(k,1,?)=?", (len(frozen.WS_PREFIX), frozen.WS_PREFIX)):
-        plan = frozen.unpack_plan(json.loads(raw))
-        path = name[len(frozen.WS_PREFIX):]
-        deps = [f"{p.lstrip('/')}{P.WS_SEP}{n}" for p, n in plan["needs"].items() if n]
+    plans = {name[len(frozen.WS_PREFIX):]: frozen.unpack_plan(json.loads(raw))
+             for name, raw in db.execute("SELECT k,v FROM meta WHERE substr(k,1,?)=?", (len(frozen.WS_PREFIX), frozen.WS_PREFIX))}
+    for path, plan in plans.items():
+        deps = [ws.step_key(p, len(plans[p]["steps"])) for p, version in plan["needs"].items()
+                if p in plans and ws.version(plans[p]) == version]
         for i, sp in enumerate(plan["steps"], 1):
             key = sp["key"]
             yield key, dict(id=key, rule=sp["params"].get("name") or f"Step {i}", scope="workspace",
