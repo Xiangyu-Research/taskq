@@ -3,6 +3,7 @@
 the file service. Run on the hub."""
 import atexit
 import gzip
+import hashlib
 import http.client
 import http.server
 import json
@@ -546,16 +547,22 @@ nonce = "n" * 32
 ok("transfers and agents see the root as before: plain ok, and the challenge is answered even when html is accepted",
    ask(port, "/")[1] == b"ok" and ask(port, "/", Accept="*/*")[1] == b"ok"
    and ask(port, "/", Accept="text/html", **{tunnel.CHALLENGE_HEADER: nonce})[1].split()[:2] == [b"ok", str(tunnel.LEVEL).encode()])
-src, tok = os.path.join(T, "src"), "t" * 24
+src = os.path.join(T, "src")
 os.makedirs(os.path.join(src, "ui"))
 with open(os.path.join(src, "ui", "app.js"), "wb") as f:
     f.write(b"hello")
-with open(os.path.join(D, tok + ".json"), "w") as f:
-    json.dump(dict(files={"ui/app.js": [5, 0, 0o644]}, src=src, dst=None, pid=os.getpid()), f)
-ok("a transfer's file whose name falls under the mount is still the transfer's: a request with a session token never reaches the web side",
-   ask(port, U + "app.js", **{tunnel.TOKEN_HEADER: tok})[:2] == (200, b"hello") and ask(port, U + "app.js", **USER)[1] != b"hello"
-   and ask(port, U + "app.js", **USER, **{tunnel.TOKEN_HEADER: "x" * 24})[:2] == (404, b""))
-os.unlink(os.path.join(D, tok + ".json"))
+with patch.object(tunnel, "srv_dir", return_value=D), patch.object(tunnel, "bind", return_value=f"127.0.0.1:{port}"), \
+        patch.object(tunnel, "url", return_value=f"http://127.0.0.1:{port}"):
+    sv = tunnel.Session({"ui/app.js": [5, os.stat(f.name).st_mtime_ns, 0o644]}, src=src)
+try:
+    token = {tunnel.TOKEN_HEADER: sv.token}
+    frame = ask(port, "/?read", "POST", b'["ui/app.js"]\n', **token)
+    ok("transfer members whose names fall under the web mount can only be downloaded through their session",
+       frame[:2] == (200, b"hello" + hashlib.md5(b"hello").digest()) and ask(port, U + "app.js", **USER)[1] != b"hello"
+       and ask(port, U + "app.js", **USER, **token)[:2] == (404, b"")
+       and ask(port, U + "app.js", **USER, **{tunnel.TOKEN_HEADER: "x" * 24})[:2] == (404, b""))
+finally:
+    sv.close()
 bind_policy(D, LIVEF, LP, ("10.9.9.9",))
 ok("the record names another address: requests from here find nothing, header or not, and are not sent on from the root",
    [ask(port, U + n, **USER) for n in ("", P.API_PATH, P.API_PATH + "echo")] == [NONE] * 3 and ask(port, "/", Accept="text/html", **USER)[:2] == (200, b"ok"))
