@@ -73,7 +73,7 @@ def write_json(p, o):
 
 
 def transfer_update(event):
-    """Single writer in the Hub job. Fold cumulative byte samples from concurrent peers into a job total."""
+    """Single writer in the Hub job. Combine cumulative byte samples from concurrent peers into a job total."""
     target = os.environ.get("TASKQ_XFER")
     if not target:
         return
