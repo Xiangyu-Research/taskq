@@ -261,7 +261,7 @@ Exit codes (`proto.EXIT`):
 | `taskq show`, `stop`, `nice` | 4 not in the queue (several keys: 4 when any is missing) |
 | `taskq submit` | 0 queued or previewed; 2 invalid submission; 3 already queued; 6 every step done |
 | `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log changed within `FRESH_LOG`, or its files could not be read); 4 none of them in the queue. Dependent pipelines wait until their prerequisites finish |
-| `taskq status` | Hub summary or matching tasks. `--all` groups tasks by state. Add search terms to narrow the list |
+| `taskq status` | 1 queue unreadable |
 | `taskq worker next` | 0 claimed; 10 nothing to claim; 11 wait first (leave room for queued, recently stopped tasks); 12 paused (data dir unreadable, or the on-disk format is not this code's: `taskq self migrate`) |
 | `taskq worker beat --strict` | 13 some claims are no longer ours |
 | `taskq worker missing` | 1 not claimed by us |
