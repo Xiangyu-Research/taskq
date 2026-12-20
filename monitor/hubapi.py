@@ -556,7 +556,18 @@ def activity(now, source=None, site=None, key=None, cursor=None):
                                         problems=issues, events=log, sources=sources, automatic=automatic, next=more))
 
 
-DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers, ended=ended,
+def history(now):
+    import telemetry
+    import workload
+    with D.reader() as db:
+        if db is None:
+            raise Refused("failed", "Scheduler history is unavailable")
+        series, incomplete = workload.cumulative(db, now)
+        samples, since = telemetry.history(db, series)
+    return cut(P.API_HISTORY, dict(head(now), series=series, incomplete=incomplete, samples=samples, since=since))
+
+
+DOCS = dict(index=index, history=history, summary=summary, tasks=tasks, task=task, transfers=transfers, ended=ended,
             jobs=jobs_page, job=job_page, activity=activity)
 
 

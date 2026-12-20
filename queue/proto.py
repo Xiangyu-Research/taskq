@@ -1109,6 +1109,7 @@ API_ERRORS = dict(bad_request=400,  # unknown, repeated or missing parameter, or
 # epoch (null: none); a task's word is a key of TASK_WORDS; a machine is its name in the machine table
 API_DOCS = dict(
     index=((), (), "the documents there are (API_INDEX)"),
+    history=((), (), "cumulative completed submissions and GPU time (API_HISTORY)"),
     summary=((), ("machine",), "the hub on one screen, optionally with one machine's resources (API_SUMMARY)"),
     tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
     task=(("key",), ("detail",), "one task and its status; detail=1 includes execution, jobs and diagnostics (API_TASK_PAGE)"),
@@ -1127,6 +1128,11 @@ API_DOC = ("name", "needs", "takes", "text")
 # finish: API_FINISH; running: [API_TASK] including work running on the hub without an executor
 API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "machines", "steps", "soon",
                "window", "done", "failed", "finish", "running", "recent", "completions", "expires")
+# series: hour, day, week, month, year -> [epoch, cumulative completions, cumulative GPU seconds]
+# at each boundary. incomplete counts completions with missing or partial runtime evidence.
+# samples: same windows -> machines (CPU and GPU means and bin values in %, null if absent)
+# and routes (bytes per bin by source/destination). since: start of resource and traffic monitoring.
+API_HISTORY = ("version", "now", "labels", "series", "incomplete", "samples", "since")
 # Queue forecast (monitor/summary.py finish). eta schedules tasks on compatible worker slots with serial transfers.
 # tasks counts the steps in that schedule and work sums their remaining runtime in seconds.
 # pace reports historical running seconds per day within SUMMARY_PACE.

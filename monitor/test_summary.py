@@ -214,6 +214,45 @@ result = SU.finish(reused, [dict(run("a", -DAY, -H), added=10)], NOW, rows[:1], 
 ok("completion from another submission cannot supply a duration for this key", result["eta"] is None and result["unknown"] == 1)
 result = SU.finish({"a": dict(reused["a"], word=TS.RUNNING)}, [dict(run("a", -H, None), added=10)], NOW, rows[:1], [])
 ok("unfinished runs from another submission do not add to today's pace", result["pace"] == 0)
+# The UI can regroup workspaces after a mass cancellation. Stable stage and device keys survive this.
+def queued_step(key, leaf, device="gpu", **extra):
+    params = dict(ws=f"/test/{key}/{leaf}", step="1", n=1)
+    return dict(key=key, spec=dict(params=params, device=device, place=["site-res"], **extra))
+
+
+mixed = {k: task("jobs/", TS.DONE if k in ("long", "short", "cpu") else TS.PENDING)
+         for k in ("long","short","cpu","pending")}
+samples = [run("long", -DAY, -DAY + 8*H), run("short", -DAY, -DAY + 120), run("cpu", -DAY, -DAY + 30)]
+grouped = [queued_step("long","fit-1"),queued_step("short","check-1"),queued_step("cpu","fit-1","cpu"),
+           queued_step("pending","fit-2")]
+for group in ("jobs/", "suite/other/"):
+    mixed["pending"]["step"] = group
+    estimate = SU.finish(mixed, samples, NOW, grouped, [])
+    ok("forecast: the same step keeps its own duration when the display group changes " + group,
+       estimate["work"] == 8*H and estimate["tasks"] == 1,estimate)
+restored = dict(mixed, pending=task("jobs/", TS.STOPPED))
+ok("forecast: a stopped submission is excluded until restored",
+   SU.finish(restored, samples, NOW, grouped, [])["stuck"] == 1)
+historical = dict(samples[0], family=SU.workload.family(grouped[0]["spec"],"old"))
+estimate = SU.finish({"pending":mixed["pending"]}, [historical], NOW, grouped[-1:], [])
+ok("forecast: a retired workspace can still supply a measured duration", estimate["work"] == 8*H)
+interrupted = [run("long",-DAY,-DAY+3*H,done=False),run("long",-6*H,-H)]
+ok("forecast: add resumed running intervals without the stopped time",
+   SU.finish(mixed,interrupted,NOW,grouped,[])["work"] == 8*H)
+ok("forecast: a failed attempt does not become part of the successful duration",
+   SU.finish(mixed,[dict(interrupted[0],failed=True),interrupted[1]],NOW,grouped,[])["work"] == 5*H)
+cold = SU.finish({"pending":mixed["pending"]}, [], NOW, [queued_step("pending","new",hours=2)], [])
+ok("forecast: an explicit duration can cover a new stage", cold["work"] == 2*H)
+ok("forecast: time outside the worker window does not consume work",
+   SU.slot_end(("10:00","14:00"), t0, 0, 3*H) == 23*H)
+slurm_rows = [dict(key=k,spec=dict(device="gpu",place=["site-slurm"])) for k in sim]
+ok("forecast: parallel worker jobs expand the pool, queued jobs do not",
+   SU.forecast(sim, slurm_rows, {}, [], {"a":100,"b":100},replicas={"site-slurm":2}) == (100,2,200))
+busy_runs = [dict(run(str(i),-i*DAY,-i*DAY+18*H),site="site-slurm") for i in range(1,5)]
+ok("forecast: a sustained backlog includes measured allocation gaps, unlike an isolated short run",
+   SU.allocated_slots(busy_runs, {}, t0, {"site-slurm":1}) == {"site-slurm":.75}
+   and not SU.allocated_slots(busy_runs[:1], {}, t0, {"site-slurm":1}))
+
 _work = 5 * H + 12 * H * 0.25 + 12 * H * 2 + 4 * H
 _busy = 12 * H + 4 * H + 48 * H + 6 * DAY + 6 * H + 7 * DAY
 ok("finish: a step's typical run is the median of its runs that ended done and were not cut; a running task needs the time to "

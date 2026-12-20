@@ -17,6 +17,7 @@ import taskstate as TS  # noqa: E402
 import cfg  # noqa: E402
 import plain as PL  # noqa: E402
 import spec as S  # noqa: E402
+import workload  # noqa: E402
 
 M = cfg.mtab()
 
@@ -82,10 +83,15 @@ def copy_progress(row, copy):
     return S.progress_of(copy) if copy and (not copy.get("final") or row["state"] == proto.S_DONE) else row
 
 
-def progress_record(row, pg=None, site=None, suspect=()):
+def progress_record(row, pg=None, site=None, suspect=(), *, task=None):
     pg = row if pg is None else pg
+    data = dict(epochs=pg["epochs"], total=pg["total"], word=row["word"])
+    if task and row["word"] in proto.ACTIVE_WORDS:
+        sp = task.get("spec") or task
+        data.update(family=workload.family(sp, row["step"]),
+                    gpu_share=workload.gpu_share(row["where"], S.kind_of(sp), row.get("worker")))
     return dict(key=row["key"], added=row["added"], state=row["state"], progress=pg["frac"], site=row["where"] or site,
-                data=dict(epochs=pg["epochs"], total=pg["total"], word=row["word"]),
+                data=data,
                 **({"unknown_sources": suspect} if suspect else {}))
 
 
@@ -106,7 +112,7 @@ def progress_rows(s, rows, sites):
             src, copy = best_copy(sources, key)
             yield progress_record(row, copy_progress(row, copy), src.get("name"), missing | incomplete.get(key, set()))
         else:
-            yield progress_record(row)
+            yield progress_record(row, task=task)
 
 
 def build(s, relay=None):

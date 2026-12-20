@@ -234,11 +234,38 @@ code { font:12px/1.5 ui-monospace,monospace }
   .notice .jump { margin-left:0 }
 }
 
-/* Upcoming tasks and task filters */
-.digest,.presets { display:flex; align-items:center; gap:12px }
-.digest { border-top:1px solid var(--line); padding:9px 6px; position:relative; justify-content:space-between }
-.digest .estimate { text-align:right; flex:none }
-.digest:hover,.presets button:hover { background:var(--wash) }
+/* Cumulative completions */
+.chart-controls,.chart-controls > div,.chart-values { display:flex; gap:16px; align-items:center; flex-wrap:wrap }
+.chart-controls { justify-content:space-between; gap:6px }
+.chart-controls button { padding:7px 0; color:var(--muted); border-bottom:2px solid transparent }
+.chart-controls button[aria-pressed=true] { color:var(--ink); border-color:currentColor; font-weight:600 }
+.chart-controls select { font-size:13px; padding:5px 8px }
+.chart-values { margin:10px 0 0; gap:4px 12px }
+.chart-values strong { font-size:17px }
+.gain { color:var(--accent); font-size:13px }
+.plot:not(:empty) { padding:20px 8px 30px 72px }
+.chart-area { position:relative; height:146px; cursor:crosshair; touch-action:pan-y; font-size:12px; color:var(--muted) }
+.chart-rule,.chart-area svg { position:absolute; width:100%; left:0 }
+.chart-rule { border-top:1px solid var(--line) }
+.chart-rule span { position:absolute; right:calc(100% + 10px); transform:translateY(-50%) }
+.chart-area svg { height:100%; overflow:visible }
+.chart-area polyline { stroke:var(--accent); stroke-width:2; fill:none; vector-effect:non-scaling-stroke; stroke-linejoin:round }
+.chart-date { position:absolute; top:calc(100% + 7px); transform:translateX(-50%); white-space:nowrap }
+.chart-date:first-of-type { transform:none }
+.chart-date:last-of-type { transform:translateX(-100%) }
+.chart-cursor { position:absolute; height:100%; border-left:1px solid transparent; pointer-events:none }
+.chart-marker { position:absolute; width:9px; height:9px; border-radius:50%; transform:translate(-55%,-50%); background:var(--accent); border:1px solid var(--bg) }
+.chart-tip { display:none; position:absolute; bottom:100%; width:max-content; max-width:min(225px, 58vw); padding:5px 8px; color:var(--bg); background:var(--ink) }
+.chart-area:is(:hover,:focus-within,:active) .chart-cursor { border-color:var(--muted) }
+.chart-area:is(:hover,:focus-within,:active) .chart-tip { display:block }
+@media(max-width:600px) {
+  .chart-area { height:120px }
+  .chart-date:nth-of-type(even) { display:none }
+  .chart-controls select { width:100% }
+}
+
+.presets { display:flex; align-items:center }
+.presets button:hover { background:var(--wash) }
 .presets { flex-wrap:wrap; gap:6px 18px; border-bottom:1px solid var(--line) }
 .presets :is(button,a) { border-bottom:2px solid transparent; padding:6px 0 10px; color:var(--muted) }
 nav.presets { margin-bottom:16px }
@@ -350,3 +377,30 @@ nav.presets { margin-bottom:16px }
 .pipeline tr.current td:first-child { box-shadow:inset 3px 0 0 var(--ink) }
 .pipeline tr.stint td { color:var(--muted); padding-top:2px; padding-bottom:2px; border-top:0 }
 .pipeline tr.stint td:first-child { padding-left:28px }
+
+/* All overview charts use the same time window. */
+.overview-history { --cpu:#416fb0 }
+@media(prefers-color-scheme:dark) { .overview-history { --cpu:#95bfff } }
+.chart-area polyline { stroke-linecap:round }
+.chart-area polyline.cpu { stroke:var(--cpu) }
+.chart-marker.cpu { background:var(--cpu) }
+.chart-tip { z-index:1; pointer-events:none }
+.chart-rule span { white-space:nowrap }
+.machine-plots { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr)); gap:14px 36px }
+.machine-plots .chart-values { font-size:13px }
+.machine-plots .chart-values strong { margin-right:auto; font-size:14px }
+.cpu-key { color:var(--cpu) }
+.gpu-key { color:var(--accent) }
+.machine-plots .plot { padding-left:48px }
+.machine-plots .chart-area { height:88px }
+.machine-plots .empty { margin:0; padding-block:10px }
+.traffic-list > * { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:10px; width:100%; align-items:center;
+  padding:9px 10px; font-size:13px; border-bottom:1px solid var(--line); text-align:left; overflow-wrap:anywhere }
+.traffic-list span { width:clamp(85px,16vw,184px); text-align:right }
+.traffic-list > div,.traffic-list button:hover { background:var(--wash) }
+.traffic-list > div { color:var(--muted) }
+.traffic-list button[aria-pressed=true] { color:var(--accent); box-shadow:inset 3px 0 var(--accent) }
+@media(max-width:480px) {
+  .traffic-list > * { padding-inline:6px; font-size:12px; gap:4px }
+  .machine-plots .chart-values { gap:6px }
+}

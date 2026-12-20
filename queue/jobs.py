@@ -133,6 +133,7 @@ def transfer_update(event):
                 return
         streams, sent = old.get("streams", {}), old.get("sent")
         confirmed = old.get("confirmed")
+        traffic_bins = old.get("traffic_bins", [])
         if row["stream_started"] is not None:
             key = str(row["stream_started"])
             previous, number, closed, accepted = streams.get(key, (0, 0, False, 0))
@@ -143,7 +144,15 @@ def transfer_update(event):
                 return
             streams[key] = (row["traffic"], row["round"], phase in ("finished", "failed"), done)
             confirmed = (confirmed or 0) + done - accepted
-            sent = (sent or 0) + row["traffic"] - previous
+            delta = row["traffic"] - previous
+            sent = (sent or 0) + delta
+            if delta:
+                # A job may switch direction or peer. Charge each newly observed byte once.
+                lane = [int(row["last"] // 60) * 60, row["channel"], row["receiving"]]
+                if traffic_bins and traffic_bins[-1][:3] == lane:
+                    traffic_bins[-1][3] += delta
+                else:
+                    traffic_bins.append([*lane, delta])
         if counts["reused"] is not None and row["total"] is not None:
             prior = sent - row["traffic"]
             row["total"] += prior
@@ -153,7 +162,7 @@ def transfer_update(event):
                 and counts["checked"] < counts["check_total"]):
             row["phase"] = "checking"
         copied = row["last"] if phase not in ("scanning", "checking") else None
-        write_json(filename, paced(old, dict(row, started=started, sent=sent, confirmed=confirmed, streams=streams, copied=copied, **counts)))
+        write_json(filename, paced(old, dict(row, started=started, sent=sent, confirmed=confirmed, streams=streams, traffic_bins=traffic_bins, copied=copied, **counts)))
     except (OSError, TypeError, ValueError, KeyError, AttributeError):
         pass  # progress reporting cannot interrupt the command or its diagnostics
 

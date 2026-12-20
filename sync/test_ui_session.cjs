@@ -171,7 +171,7 @@ function seed(f) {
     {name:"one",label:"fixture",running:[],slots:3,count:{},held:[]},
     {name:"two",label:"slurm",running:[],scheduler:"slurm",jobs:{running:3,queued:8},count:{},held:[]},
   ]});
-  assert.match(panels.textContent,/fixture状态状态未知运行中—传输中—容量—/);
+  assert.match(panels.textContent,/fixture状态状态未知运行中—已就绪—容量—/);
   assert.match(panels.textContent,/运行 3 · 排队 8/);
   f.learn({words:["ready","pending","stopped","done"].map(w=>[w,w])});
   const queue = {now:1,queue_ok:true,tasks:[

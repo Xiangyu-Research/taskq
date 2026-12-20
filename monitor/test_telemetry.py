@@ -1,0 +1,110 @@
+"""Overview time series and resource accounting on an isolated hub."""
+import json
+import os
+import sys
+from datetime import datetime, timedelta
+from unittest.mock import patch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "queue", "testdata")]
+import fixture  # noqa: E402
+D = fixture.use_hub()
+import events  # noqa: E402
+import hubapi  # noqa: E402
+import jobs  # noqa: E402
+import overview  # noqa: E402
+import proto as P  # noqa: E402
+import telemetry as T  # noqa: E402
+import workload as W  # noqa: E402
+
+ok = fixture.ok
+now = datetime(2028, 3, 31, 12)
+at = int(now.timestamp())
+db = D.connect(create=True)
+directory = fixture.tmpdir()
+
+
+def sample(key, offset, word, share=None, added=1):
+    details = dict(word=word)
+    if share is not None:
+        details.update(gpu_share=share)
+    state = "done" if word == "done" else "claimed"
+    events.snapshot(db, [dict(key=key, added=added, state=state, site="site-res", data=details)], t=at+offset)
+
+
+sample("baseline", -4000, "pending")
+sample("baseline", -3600, "done")
+sample("resumed", -3400, "ready")
+sample("resumed", -3200, "running", 0.5)
+sample("resumed", -3100, "overdue")
+sample("resumed", -3000, "stopped")
+sample("resumed", -900, "running", 1)
+sample("resumed", -800, "back")
+sample("resumed", -700, "done")
+sample("resumed", -500, "pending")
+sample("resumed", -400, "done")
+sample("resumed", -300, "ready", added=2)
+sample("resumed", -130, "running", 0, added=2)
+sample("resumed", -60, "done", added=2)
+sample("old", -50, "done")
+sample("open", -80, "running", 1)
+sample("future", -10, "ready")
+sample("future", 2, "done")
+doc = hubapi.history(now)
+series = doc["series"]
+ok("windows have an opening balance and minute/hour/day/month boundaries, including leap month ends",
+   tuple(doc) == P.API_HISTORY and [len(series[k]) for k in ("hour","day","week","month","year")] == [61,25,8,32,13]
+   and series["year"][-2][0] == (now-timedelta(days=31)).timestamp())
+ok("completion at the boundary is already in the opening balance; per-submission deduplication and distinct resubmissions",
+   series["hour"][0][1:] == [1,0] and series["hour"][-2][1:] == [3,200]
+   and all(rows[-1][1:] == [3,200] for rows in series.values()) and doc["incomplete"] == 1, series["hour"][-2:])
+ok("GPU time uses the given worker, distinguishes CPUs and does not guess a mixed worker's type",
+   W.gpu_share("site-res", worker="site-res-gpu0") == 1 and W.gpu_share("site-res", "cpu") == 0
+   and W.gpu_share("site-res") is None and W.gpu_share("site-slurm") == 1)
+row = dict(key="k", added=1, state="claimed", where="site-slurm", word="running", step="sim", frac=0, epochs=0, total=100)
+with patch.dict(W.M.MACHINES["site-slurm"]["jobs"]["gpu"], slots=2):
+    record = overview.progress_record(row, task={"spec":{"device":"gpu"}})
+ok("persist the share used at run time even if the slot configuration later changes", record["data"]["gpu_share"] == .5)
+
+live = dict(id=42, started=at-1000, state="running", step="relay_fetch", to="site-slurm")
+filename = jobs.path(directory, 42, "xfer")
+
+
+def send(ago, start, n, receiving):
+    with patch.dict(os.environ, TASKQ_XFER=json.dumps([filename, live["started"]])):
+        jobs.transfer_update(dict(phase="copying", channel="site-slurm", last=at-ago, stream_started=at-start,
+                                  traffic=n, moved=n, receiving=receiving, round=0))
+
+
+def read(n):
+    return {"site-res":dict(time=at-n,resources=dict(cpu=20 if n else 0,gpus=[dict(util=40),dict(util=60)])),
+            "site-slurm":dict(time=at-n,worker_usage=[dict(worker="a",cpu=100,cpus=1,gpu_util=40),
+                                                    dict(worker="b",cpu=0,cpus=3,gpu_util=None)])}
+
+
+send(180, 200, 120, True)
+send(180, 200, 120, True)
+T.record(db, at-180, read(180), [live], directory)
+send(180, 200, 130, True)
+send(60, 200, 150, True)
+send(60, 70, 1000, False)
+T.record(db, at-60, read(180), [dict(live,state="done")], directory)
+T.record(db, at, read(0), [], directory)
+doc = hubapi.history(now)
+samples = doc["samples"]["hour"]
+res, slurm = samples["machines"][:2]
+ok("a repeated site snapshot counts once, zero is a reading and gaps stay empty",
+   res["cpu"]["mean"] == 10 and res["gpu"]["mean"] == 50 and res["cpu"]["values"][-3:] == [None,None,0])
+ok("cluster utilization is weighted by allocated CPU count and ignores missing GPU metrics",
+   slurm["cpu"]["mean"] == 25 and slurm["gpu"]["mean"] == 40)
+routes = {(r["source"], r["destination"]):r["bytes"] for r in samples["routes"]}
+ok("traffic counts increments across snapshots once per stream and keeps the two directions after job removal",
+   routes["site-slurm","hub"][-4:] == [130,0,20,0] and sum(routes["hub","site-slurm"]) == 1000 and
+   all(sum(sum(r["bytes"]) for r in s["routes"]) == 1150 for s in doc["samples"].values()), routes)
+ok("old jobs charge their observed byte count once",
+   list(T.traffic(live, dict(sent=200,last=at), 10)) == [(at,"site-slurm","hub",190)])
+T.record(db, at+2*86400, read(-2*86400), [], directory)
+ok("minute history expires independently of hour history",
+   D.get_meta(db,T.bucket_key(T.MINUTE,at)) is None and D.get_meta(db,T.bucket_key(T.HOUR,at)) is not None)
+db.close()
+fixture.finish()

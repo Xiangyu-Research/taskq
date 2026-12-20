@@ -616,9 +616,14 @@ def record_view(s, db, *, active_only=False):
     data = summary.observations(queue, (s.get("jobs") or {}).get(hub), sites=s.get("site_views"))
     rows = taskstate.observe(tasks, s["now"], data["relay"], data["hub_jobs"])
     # Progress passes never collect Store copies. Do not rewrite unrelated history.
-    records = ((overview.progress_record(rows[t["key"]]) for t in active) if active_only
+    records = ((overview.progress_record(rows[t["key"]], task=t) for t in active) if active_only
                else overview.progress_rows(s, rows, data["relay"]))
     events.snapshot(db, records)
+    try:
+        import telemetry
+        telemetry.record(db, time.time(), data["relay"], data["hub_jobs"], cfg.state(proto.JOBS))
+    except Exception as e:  # dashboard history must not interrupt scheduling
+        print(f"resource history not recorded: {e}", file=sys.stderr)
     if publish:
         web_snapshot(data, s["now"], rows)
 

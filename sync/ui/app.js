@@ -200,7 +200,7 @@
   const fmt = n => n.toLocaleString("zh-CN");
   const count = n => h("span", {class:"muted"}, "(" + fmt(n) + ")");
   const jump = (href, text) => h("a", {class:"jump", href}, text);
-  const active = ["running", "overdue"], waiting = ["ready", "pending", "sending"], underway = ["sending", ...active];
+  const active = ["running", "overdue"], underway = ["sending", ...active];
   const taskList = (words, extra) => link("tasks", {word:words.join(",") || "all", ...extra});
   function notice(text, action) {
     return h("div", {class:"notice"}, icon("alert"), h("div", null, text), action);
@@ -238,13 +238,6 @@
     if (frac == null) return h("span", {class:"muted"}, t.since && active.includes(t.word) ? ["已运行 ",elapsed(t.since,now)] : "—");
     return h("div", {class:"line", title:t.total ? `${t.epochs} / ${t.total}` : null}, meter(frac), pct(frac));
   }
-  function eta(t, now) {
-    if (t.word === "overdue") return state(t.word);
-    if (!t.eta || t.eta <= now) return h("span", {class:"muted"}, "—");
-    return clock(h("span", {class:"estimate"}), now, at => t.eta > at
-      ? [time(t.eta, at), h("small", null, span(t.eta - at) + "后")] : "—");
-  }
-
   function choice(title, options, value, change) {
     return h("select", {"aria-label":title, onchange:e => change(e.target.value)},
       options.map(([v, text]) => h("option", {value:v, selected:v === value}, text)));
@@ -311,15 +304,17 @@
   function metrics(d, n) {
     const sum = words => words.reduce((a,w) => a + (n[w] || 0), 0);
     const f = d.finish, left = n.all - (n.done || 0);
-    const metric = (title, value, words) => h(words ? "a" : "div", {class:"metric", href:words ? taskList(words) : null},
+    const metric = (title, value, words, hint) => h(words ? "a" : "div", {class:"metric", title:hint, href:words ? taskList(words) : null},
       h("span", {class:"metric-name"}, title), h("strong", null, d.queue_ok ? value : "—"));
-    const duration = f.eta > d.now ? span(f.eta - d.now) :
+    const partial = f.unknown || f.stuck;
+    const hint = "已估算 " + fmt(f.tasks || 0) + " 个任务，缺少估算 " + fmt(f.unknown || 0) + " 个，受阻 " + fmt(f.stuck || 0) + " 个";
+    const duration = f.eta > d.now ? span(f.eta - d.now) + (partial ? "（部分）" : "") :
       f.tasks || f.unknown ? "未知" : f.stuck ? "受阻" : left ? "未知" : "已完成";
     return h("section", {class:"panel metrics", "aria-label":"队列统计"},
       metric("运行中", fmt(sum(active)), underway),
-      metric("等待中", fmt(sum(waiting))),
-      metric("未完成", fmt(left)),
-      metric("预计剩余时间", duration));
+      metric("已就绪", fmt(n.ready || 0), ["ready"]),
+      metric("未分配", fmt(n.pending || 0), ["pending"]),
+      metric("预计剩余时间", duration, null, hint));
   }
 
   function alertText(text) {
@@ -407,14 +402,14 @@
       const status = m.paused ? "已暂停" : m.stale ? "数据已过期" : !d.queue_ok ? "状态未知" : "正常";
       return gridRow(m.label,[["机器",h("strong",null,m.label),"lead"],["状态",status],
         ["运行中",known ? fmt(m.running.length) : "—"],
-        ["传输中",known ? fmt((m.count.sending || 0) + (m.count.back || 0)) : "—"],
+        ["已就绪",known ? fmt(m.count.ready || 0) : "—"],
         ["容量",m.scheduler === "slurm" ? (m.jobs && !m.stale ? `运行 ${m.jobs.running} · 排队 ${m.jobs.queued}` : "—") :
           m.free_slots == null ? "—" : `空闲 ${m.free_slots} / ${m.slots}`],
         ["GPU 利用率",gpuCell(m.name,n => gpuFigures(n).util,"span")],
         ["显存",gpuCell(m.name,n => gpuFigures(n).memory,"span")]],() => openMachine(m.name,d));
     });
     return rows.length ? gridTable("machine-table","repeat(7,max-content)",
-      ["机器","状态","运行中","传输中","容量","GPU 利用率","显存"],rows) : empty("尚未配置机器");
+      ["机器","状态","运行中","已就绪","容量","GPU 利用率","显存"],rows) : empty("尚未配置机器");
   }
   function readGpus(d) {
     const now = performance.now();
@@ -640,57 +635,203 @@
 
   const empty = text => h("p", {class:"empty muted"}, text);
 
-  function upNext(d) {
-    const soon = d.soon.filter(t=>t.eta>d.now);
-    return h("section",{class:"panel running"},
-      h("div",{class:"section-title"},h("h2",null,"即将完成")),
-      soon.length ? soon.slice(0,3).map(t=>h("div",{class:"digest"},identity(t),eta(t,d.now))) :
-      empty(d.running.length ? "未来 24 小时暂无预计完成的任务" : "暂无运行中的任务"));
+  const decimal = x => x.toLocaleString("zh-CN",{maximumFractionDigits:2});
+  const percent = x => x == null ? "—" : decimal(x)+"%";
+  function linePlot(title, period, times, series, format, {percentScale=false, minimum=1, cumulative=false}={}) {
+    const observed = series.flatMap(s=>s.values).filter(Number.isFinite);
+    if (!observed.length) return empty("该时段暂无采样");
+    const last = times.length-1;
+    const high = Math.max(...observed), low = cumulative ? Math.min(...observed) : 0;
+    const tick = Math.max(minimum, (high-low)/4);
+    const base = 10 ** Math.floor(Math.log10(tick));
+    const step = percentScale ? 50 : [1,2,5,10].find(v=>v*base>=tick)*base;
+    const bottom = Math.max(0,Math.floor(low/step)-Number(low === high))*step;
+    const lines = Math.max(2,Math.ceil((high-bottom)/step));
+    const x = i => 100*i/last, y = v => 100*(1-(v-bottom)/(lines*step));
+    const svg = document.createElementNS("http://www.w3.org/2000/svg","svg");
+    svg.setAttribute("viewBox","0 0 100 100");
+    svg.setAttribute("preserveAspectRatio","none");
+    svg.setAttribute("aria-hidden","true");
+    for (const {values,kind} of series) {
+      let points = [];
+      // Break the line at missing observations. Round caps also show isolated readings.
+      for (const [i,v] of [...values,null].entries()) {
+        if (Number.isFinite(v)) points.push(x(i)+","+y(v));
+        else if (points.length) {
+          const line = document.createElementNS(svg.namespaceURI,"polyline");
+          line.setAttribute("points",(points.length === 1 ? [points[0],points[0]] : points).join(" "));
+          line.setAttribute("class",kind || "");
+          svg.append(line);
+          points = [];
+        }
+      }
+    }
+    const grid = Array.from({length:lines+1},(_,i)=>{
+      const rule = h("div",{class:"chart-rule"},h("span",null,format(bottom+i*step)));
+      rule.style.bottom = 100*i/lines+"%";
+      return rule;
+    });
+    const labels = Array.from({length:5},(_,j)=>{
+      const i = Math.round(last*j/4), stamp = full(times[i]);
+      const label = h("span",{class:"chart-date"},period === "year" ? stamp.slice(0,7) :
+        ["week","month"].includes(period) ? stamp.slice(5,10) : stamp.slice(11));
+      label.style.left = x(i)+"%";
+      return label;
+    });
+    const markers = series.map(s=>h("div",{class:"chart-marker "+(s.kind || "")}));
+    const tip = h("span",{class:"chart-tip"});
+    const cursor = h("div",{class:"chart-cursor",role:"slider",tabindex:0,"aria-label":title,
+      "aria-valuemin":0,"aria-valuemax":last},markers,tip);
+    function select(i) {
+      const desc = [full(times[i]),...series.map((s,j)=>{
+        const v = s.values[i];
+        markers[j].hidden = v == null;
+        if (v != null) markers[j].style.top = y(v)+"%";
+        return (s.label || "")+(v == null ? "—" : format(v))+(s.unit || "");
+      })].join(" · ");
+      cursor.setAttribute("aria-valuenow",i);
+      cursor.setAttribute("aria-valuetext",desc);
+      cursor.style.left = x(i)+"%";
+      tip.textContent = desc;
+      tip.style.transform = "translateX(-"+x(i)+"%)";
+    }
+    const area = h("div",{class:"chart-area"},grid,svg,labels,cursor);
+    area.onpointermove = area.onpointerdown = e=>{
+      const rect = area.getBoundingClientRect();
+      select(Math.max(0,Math.min(last, Math.round((e.clientX-rect.left)/rect.width*last))));
+    };
+    area.onpointerleave = ()=>{ if (document.activeElement !== cursor) select(last); };
+    cursor.onkeydown = e=>{
+      const i = Number(cursor.getAttribute("aria-valuenow"));
+      const target = {ArrowLeft:i-1,ArrowRight:i+1,ArrowDown:i-1,ArrowUp:i+1,Home:0,End:last}[e.key];
+      if (target != null) { e.preventDefault(); select(Math.max(0,Math.min(last,target))); }
+    };
+    select(last);
+    return h("div",{class:"plot"},area);
+  }
+
+  function usageCharts(period, times, machines, name) {
+    return h("section",{class:"panel usage-charts"},h("h2",null,"机器利用率"),
+      h("div",{class:"machine-plots"},machines.map(m=>h("div",null,
+        h("div",{class:"chart-values"},h("strong",null,name(m.name)),
+          h("span",{class:"cpu-key"},"CPU 平均 "+percent(m.cpu.mean)),
+          h("span",{class:"gpu-key"},"GPU 平均 "+percent(m.gpu.mean))),
+        linePlot(name(m.name)+" 利用率",period,times,[
+          {label:"CPU ",values:m.cpu.values,kind:"cpu"},{label:"GPU ",values:m.gpu.values}
+        ],percent,{percentScale:true})))));
+  }
+
+  function trafficChart(period, times, routes, name, since) {
+    const seconds = times.at(-1)-times[0];
+    const root = h("section",{class:"panel traffic-chart"},h("h2",null,"传输量"));
+    if (!routes.length) {
+      root.append(empty(since && since <= times[0] ? "该时段未记录到传输" : "该时段暂无传输记录"));
+      return root;
+    }
+    const all = times.slice(1).map((_,i)=>routes.reduce((n,r)=>n+r.bytes[i],0));
+    const totals = [{bytes:all},...routes].map(r=>({...r,total:r.bytes.reduce((n,b)=>n+b,0)}));
+    const display = h("div");
+    const buttons = totals.map((r,i)=>{
+      const title = i ? name(r.source)+" → "+name(r.destination) : "全部方向";
+      const b = btn("",[h("strong",null,title),h("span",null,size(r.total)),
+        h("span",null,size(r.total/seconds)+"/s")],()=>{
+          remember({direction:i ? [r.source,r.destination] : null});
+          show(i);
+        });
+      b.setAttribute("aria-label",title);
+      return b;
+    });
+    function show(i) {
+      buttons.forEach((b,j)=>b.setAttribute("aria-pressed",String(i===j)));
+      const r = totals[i];
+      const values = r.bytes.map((v,j)=>since && times[j+1]<since && !v ? null : v);
+      display.replaceChildren(linePlot(buttons[i].getAttribute("aria-label")+"传输量",period,times.slice(1),[{values}],size));
+    }
+    const [from,to] = history.state?.direction || [];
+    show(Math.max(0,totals.findIndex(r=>r.source===from && r.destination===to)));
+    root.append(display,h("div",{class:"traffic-list"},
+      h("div",null,"方向",h("span",null,"总传输量"),h("span",{title:"已记录字节数除以所选时段总秒数"},"平均带宽")),buttons));
+    return root;
+  }
+
+  function overviewHistory() {
+    const ranges = [["hour","过去 1 小时 · 每分钟"],["day","过去 1 天 · 每小时"],
+      ["week","过去 1 周 · 每天"],["month","过去 1 个月 · 每天"],["year","过去 1 年 · 每月"]];
+    let period = history.state?.period || "day", field = history.state?.gpu ? 2 : 1;
+    let data, fetching = false, next = 0;
+    const status = h("small",null,"正在读取历史记录…"), charts = h("div",{class:"stack"});
+    const modes = ["已完成任务","GPU 小时"].map((name,i) => btn("",name,()=>{
+      field = i + 1;
+      remember({gpu:field === 2});
+      draw();
+    }));
+    const root = h("div",{class:"overview-history"},
+      h("div",{class:"chart-controls"},
+        h("div",{role:"group","aria-label":"累计指标"},modes),
+        choice("时间范围",ranges,period,value=>{ period=value; remember({period}); draw(); })),
+      status,charts);
+
+    function draw() {
+      modes.forEach((b,i)=>b.setAttribute("aria-pressed",String(i + 1 === field)));
+      if (!data) return;
+      const rows = data.series[period], gpu = field === 2;
+      const times = rows.map(r=>r[0]), values = rows.map(r=>gpu ? r[field] / 3600 : r[field]);
+      const high = values.at(-1), delta = high-values[0], unit = gpu ? " GPU 小时" : " 个任务";
+      const rate = {hour:"每分钟",day:"每小时",week:"每天",month:"每天",year:"每月"}[period];
+      const {machines,routes} = data.samples[period], name = n => data.labels[n] || n;
+      const ref = charts.contains(document.activeElement) && focusTarget(document.activeElement);
+      charts.replaceChildren(
+        h("section",{class:"panel completions","aria-label":"累计完成情况"},
+          h("div",{class:"chart-values"},h("strong",null,"本期 "+decimal(delta)+unit),
+            h("span",{class:"gain"},rate+"平均 "+decimal(delta/(values.length-1))+unit),
+            h("span",{class:"muted"},"累计 "+decimal(high)+unit)),
+          linePlot("查看累计值",period,times,[{values,unit}],decimal,{minimum:gpu ? 0.01 : 1,cumulative:true}),
+          gpu && data.incomplete ? h("small",null,fmt(data.incomplete)+" 个任务的运行记录不完整，仅累计可核实的 GPU 时间。") : null),
+        usageCharts(period,times.slice(1),machines,name),
+        trafficChart(period,times,routes,name,data.since));
+      if (data.since && data.since>times[0]) charts.append(h("small",null,
+        "机器和传输自 "+full(data.since)+" 开始采样。更早的传输仅包含保留的记录。"));
+      if (ref) restoreFocus(charts,ref);
+    }
+    draw();
+    async function refresh(view) {
+      if (fetching || performance.now() < next) return;
+      fetching = true;
+      try {
+        const read = await get("history");
+        if (S.view !== view) return;
+        if (!ranges.every(([key])=>Array.isArray(read.series?.[key]) && read.series[key].length > 1 &&
+          read.series[key].every(r=>Array.isArray(r) && r.length === 3 && r.every(Number.isFinite)) &&
+          Array.isArray(read.samples?.[key]?.machines) && Array.isArray(read.samples[key].routes))) throw new Error();
+        data = read;
+        draw();
+        status.textContent = read.stale ? "历史记录刷新延迟" : "";
+        next = performance.now() + 60000;
+      } catch {
+        if (S.view === view) status.textContent = data ? "历史记录刷新失败，显示上次读数" : "无法获取历史记录";
+        next = performance.now() + EVERY;
+      } finally {
+        fetching = false;
+      }
+    }
+    return {root,refresh};
   }
 
   function Overview() {
-    const root = h("div", {class:"overview"});
-    const transfers = h("section", {class:"panel overview-transfers"},empty("正在读取传输信息…"));
-    let fetching = false, next = 0;
+    const root = h("div", {class:"overview"}), charts = overviewHistory();
+    const current = h("div");
+    root.append(current,charts.root);
     return {
       root, need: () => ["summary"],
       paint(d) {
         const n = totals(d), issues = attention(d,n);
         document.title = d.queue_ok ? "概览 · " + ((n.running || 0) + (n.overdue || 0)) + " 个任务运行中" : "队列不可用";
-        const pulse = d.queue_ok ? [upNext(d)] : [empty("无法获取运行中的任务")];
-        root.replaceChildren(...issues.slice(0, 2),
-          issues.length > 2 ? h("details", {class:"alerts",open:root.querySelector(".alerts")?.open},
+        current.replaceChildren(...issues.slice(0, 2),
+          issues.length > 2 ? h("details", {class:"alerts",open:current.querySelector(".alerts")?.open},
             h("summary",null,`另有 ${issues.length-2} 条提醒`), issues.slice(2)) : "",
-          metrics(d,n),
-          h("div",{class:"stack"},...pulse,
-            h("section",{class:"panel"},h("div",{class:"section-title"},h("h2",null,"机器"),count(d.machines.length)),
-              machineTable(d)),
-            transfers));
+          metrics(d,n));
       },
-      async secondary() {
-        if (fetching || performance.now() < next) return;
-        fetching = true;
-        try {
-          const read = await get("transfers");
-          if (this !== S.view) return;
-          if (!Array.isArray(read.transfers) || !Number.isFinite(read.now)) throw new Refused("document", "传输数据无效");
-          const d = {...read, now:read.now + read.age};
-          const rows = ongoing(d);
-          transfers.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "传输"), count(rows.length)),
-            d.stale ? notice("传输状态刷新延迟，显示上次读数") : "",
-            rows.length ? transferTable(rows.slice(0,3).map(x => transfer(x, d, "row"))) : empty("暂无正在进行的传输"));
-          refreshTransfer(d.transfers,d);
-          S.docs.transfers = read;
-          next = d.transfers.length ? 0 : performance.now() + EVERY;
-        } catch {
-          if (this === S.view) {
-            next = performance.now() + EVERY;
-            transfers.replaceChildren(h("h2", null, "传输"), empty("无法获取传输状态"));
-          }
-        } finally {
-          fetching = false;
-        }
-      },
+      secondary() { charts.refresh(this); },
     };
   }
 
@@ -1232,7 +1373,7 @@
   const problemWords = ["failed","bad","missing","stopped"];
   // Keep protocol values intact for URLs, filtering and sorting.
   const glossary = {
-    overdue:"超出预计", running:"运行中", sending:"传输中", ready:"就绪", back:"结果回传中",
+    overdue:"超出预计", running:"运行中", sending:"传输中", ready:"已就绪", back:"结果回传中",
     failed:"失败", missing:"缺少输入", stopping:"正在停止", stopped:"已停止", bad:"配置无法读取", pending:"待分配",
     done:"已完成", unobserved:"状态待确认", planned:"已计划", observed:"仅有观测记录",
     unknown:"未知", blocked:"受阻", waiting:"等待中", lost:"已失联", queued:"排队中", cancelled:"已取消",
@@ -1472,7 +1613,7 @@
 
   function paint(view, d) {
     const arrays = {
-      overview: ["machines", "steps", "attention","running","soon"],
+      overview: ["machines", "steps", "attention","running"],
       tasks: ["tasks"], transfers: ["transfers"], machines:["machines"], activity:["events"],
     };
     if (!Number.isFinite(d.now) || !(arrays[view.name] || []).every(k => Array.isArray(d[k]))) {
@@ -1507,7 +1648,7 @@
   }
 
   function restoreFocus(root,target) {
-    Array.from(root.querySelectorAll("a,button,select,summary,pre")).find(el=>focusTarget(el)===target)?.focus({preventScroll:true});
+    Array.from(root.querySelectorAll("a,button,select,summary,pre,[role=slider]")).find(el=>focusTarget(el)===target)?.focus({preventScroll:true});
   }
 
   function go() {
@@ -1608,7 +1749,7 @@
     $("banner-act").disabled = false;
     $("view").setAttribute("aria-busy", "false");
     banner();
-    const live = ["overview", "transfers"].includes(view.name) && S.docs.transfers?.transfers?.length;
+    const live = view.name === "transfers" && S.docs.transfers?.transfers?.length;
     const delay = S.error ? EVERY : live ? LIVE : ["overview", "tasks"].includes(view.name) ? 2000 : EVERY;
     if (again && !document.hidden) S.timer = setTimeout(tick, delay);
   }

@@ -469,21 +469,25 @@ def runs(db, since):
     if db is None:
         return intervals, moves
     previous, active = {}, {}
-    rows = db.execute("SELECT key,added,t,site,json_extract(data,'$.word') FROM progress WHERE t>=? ORDER BY t", (since,))
-    for k, added, t, site, word in rows:
+    rows = db.execute("SELECT key,added,t,site,json_extract(data,'$.word'),data FROM progress WHERE t>=? ORDER BY t", (since,))
+    for k, added, t, site, word, data in rows:
         identity = k, added
         last = previous.get(identity)
-        if last and last[0] == word:
+        if last and last[:2] == (word, site):
             continue
         if last and last[0] in ("sending", "back") and word in (*proto.ACTIVE_WORDS, "ready", "done"):
             moves.append((k, last[1] or site, last[0], t - last[2], added))
         if word in proto.ACTIVE_WORDS:
+            if identity in active and active[identity]["site"] != site:
+                active.pop(identity)["end"] = t
             if identity not in active:
                 run = dict(key=k, added=added, start=t, end=None, done=False, cut=last is None, site=site)
+                observation = json.loads(data)
+                run.update({name: observation[name] for name in ("family", "gpu_share") if name in observation})
                 active[identity] = run
                 intervals.append(run)
         elif run := active.pop(identity, None):
-            run.update(end=t, done=word in ("done", "back"))
+            run.update(end=t, done=word in ("done", "back"), failed=word in ("failed", "bad", "missing"))
         previous[identity] = word, site, t
     return intervals, moves
 

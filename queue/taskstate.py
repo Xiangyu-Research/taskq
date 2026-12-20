@@ -146,6 +146,7 @@ def compute(queue, sites, now, *, pending=()):
         if f:
             row["observed"] = f.get("observed", site.get("time"))
         if f and word == RUNNING:
+            row["worker"] = f.get("worker")
             pg = S.progress_of(f)
             if f.get("runs") and f["runs"][-1].get("phase"):
                 row["phase"] = f["runs"][-1]["phase"]

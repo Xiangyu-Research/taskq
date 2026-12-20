@@ -926,9 +926,19 @@ The read-only console at `<public address>/ui/` shares its status documents with
   Run `taskq self test test_ui.sh` to exercise the local fixtures. Set `TQTEST_NODE` to the Node executable
   if it is outside the test PATH. Set `TQTEST_NODE_PATH` and `TQTEST_BROWSERS` to the Playwright module directory
   and browser cache for the Chromium and WebKit checks. Use `TQTEST_WEBKIT` to specify a local WebKit launcher.
-- **Finish estimate** (`monitor/summary.py`) uses stage progress, historical step runtimes, worker slots
-  and transfer times for queued work. The page shows how
-  many tasks the forecast covers when some are blocked or lack an estimate.
+- **Finish estimate** (`monitor/summary.py`, `monitor/workload.py`) schedules running tasks, prepared tasks and queued work
+  on eligible workers with serial transfers. Runtime samples are grouped by device and workspace step, independent of the summary's
+  directory groups. They include earlier intervals of resumed tasks and exclude failed attempts. The model uses site medians
+  with at least three samples, falls back to comparable steps or the declared hours, and favors live progress estimates.
+  Resident worker windows restrict available hours. Slurm capacity uses observed workers and throughput on recent busy days.
+  A partial estimate covers only tasks with a usable duration and placement. Hover over the estimate for the counts.
+- **History** (`taskq hub get history`) uses the first observed transition to done per submission. Only observed active time
+  is counted towards GPU hours, split by slots on a shared GPU, with the current executor configuration as a fallback for
+  older samples. A task contributes at completion. The chart shows the opening balance, cumulative totals and interval gains.
+  The Hub saves resource samples and traffic independently of open browsers. It keeps minute buckets for 26 hours and
+  hourly aggregates for 368 days. Resident machines report host utilization, Slurm reports allocated workers. Means exclude
+  absent observations. Traffic counts observed bytes including retries, with earlier jobs assigned to their last recorded
+  time and direction. Average bandwidth divides bytes by the whole selected period, including idle time.
 - **Text** (`monitor/views.py`): what `taskq status` (with `--all` or `<words>`) and `taskq problems` print, drawn
   from the documents alone, so the console and the commands show the same.
 

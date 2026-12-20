@@ -10,6 +10,7 @@ const running = [
   { key: "train/<b>& ?#%例", stage_title:"验证 <b>& ?#%例", step: "train", phase: "Verification", group: "moon", where: "two", word: "running", frac: 0.998, eta: now + 180, since: now - 120, last: now - 60, added:now-2000.9 },
 ];
 const tasks = [...running, ...Array.from({length:205}, (_,i) => ({key:"run/" + i, stage_title:"评分 " + i, step:"score", word:"done"}))];
+Object.assign(tasks.at(-1),{word:"ready",where:"one"});
 Object.assign(tasks[2],{title:"raw, step 1/1",stage_title:"验证样本 · <demo>",group:"workspace/jobs/batch-a/",finished:now-90000,added:now-92000,last_site:"one"});
 Object.assign(tasks[3],{finished:now-130,added:now-300,last_site:"two"});
 Object.assign(tasks[4],{finished:now-260,added:now-1000,last_site:"one"});
@@ -24,8 +25,8 @@ const pipeline = {...flow,nodes:[
 const buildJob = {id:41,step:"env_build",name:"build",state:"done",started:now-100,ended:now-10,
   to:"one",envs:["analysis"],record:"123456789012345678901234"};
 const summary = { ...base, attention: [], running, machines: running.map(t => ({
-  name:t.where, label:base.labels[t.where], count:{running:1}, slots:1, running:[t], held:[]
-})), steps:[{step:"train",total:2,count:{running:2}}, {step:"score",total:205,count:{done:205}}],
+  name:t.where, label:base.labels[t.where], count:{running:1,ready:t.where==="one"?1:0,sending:4}, slots:1, running:[t], held:[]
+})), steps:[{step:"train",total:2,count:{running:2}}, {step:"score",total:205,count:{done:204,ready:1}}],
   recent:[tasks[3],tasks[4]],completions:[0,0,0,0,0,0,0,0,0,1,0,2],
   finish:{tasks:1,unknown:1,over:604800,eta:now+180}, soon:[running[1]], window:86400, done:3,failed:0 };
 summary.machines[0].environments=[{name:"analysis",state:"ok"}];
@@ -69,6 +70,18 @@ async function test(browser) {
     if (filename === cachedPage) {
       assert.ok(r.request().headers()["if-none-match"]);
       return r.fulfill({status:304,headers:{Age:String(cachedAge),ETag:r.request().headers()["if-none-match"],...(filename==="transfers" && cachedAge===75?{"X-Taskq-Stale":"1"}:{})}});
+    }
+    if (filename === "history") {
+      const series = Object.fromEntries(Object.entries({hour:60,day:24,week:7,month:31,year:12}).map(([key,n])=>
+        [key,Array.from({length:n+1},(_,i)=>[now-(n-i)*3600,204-n+i,3600*(60-n+i)])]));
+      const samples = Object.fromEntries(Object.entries(series).map(([key,rows])=>{
+        const n=rows.length-1;
+        const cpu = {mean:20,values:Array(n).fill(20)}, gpu={mean:50,values:Array.from({length:n},(_,i)=>i%3===0?null:50)};
+        return [key,{machines:[{name:"one",cpu,gpu},{name:"two",cpu,gpu:{mean:null,values:Array(n).fill(null)}}],
+          routes:[{source:"one",destination:"two",bytes:Array(n).fill(3600000)},
+            {source:"two",destination:"one",bytes:Array(n).fill(1800000)}]}];
+      }));
+      return r.fulfill({json:{...base,series,samples,incomplete:2,since:now-86400},headers:{Age:"0"}});
     }
     if (filename === "summary") {
       if (offline) return r.abort();
@@ -168,23 +181,36 @@ async function test(browser) {
   await p.emulateMedia({colorScheme:"light"});
   await p.goto("https://test.invalid/ui/");
   await ready();
-  await p.waitForSelector(".overview .machine-table");
-  await p.waitForSelector(".overview .transfer-table");
   assert.doesNotMatch(await text("body"),/数据时间/);
-  assert.deepEqual([...new Set(requests)].sort(), ["summary","transfers"]);
-  assert.match(await text(".machine-table"), /First/);
+  await p.waitForSelector(".chart-area polyline");
+  assert.deepEqual([...new Set(requests)].sort(), ["history","summary"]);
+  assert.equal(await p.locator(".overview .machine-table,.overview .transfer-table").count(),0);
   assert.doesNotMatch(await text(".overview"), /Progress by step/);
-  assert.match(await text(".running"), /Verification/);
-  assert.doesNotMatch(await text(".running"),/小样本训练/);
+  assert.doesNotMatch(await text(".overview"),/即将完成|未完成/);
+  assert.match(await text(".completions .chart-values"),/本期 24 个任务[\s\S]*每小时平均 1 个任务[\s\S]*累计 204 个任务/);
+  assert.match(await text(".machine-plots"),/First[\s\S]*CPU 平均 20%[\s\S]*GPU 平均 50%[\s\S]*Second[\s\S]*GPU 平均 —/);
+  assert.equal(await p.locator(".machine-plots polyline.cpu").count(),2);
+  assert.match(await text(".traffic-list"),/平均带宽[\s\S]*129.6 MB[\s\S]*1.5 KB\/s[\s\S]*First → Second[\s\S]*86.4 MB[\s\S]*1 KB\/s/);
+  await p.click('.traffic-list button[aria-label="Second → First"]');
+  assert.match(await p.locator(".traffic-chart .chart-cursor").getAttribute("aria-valuetext"),/1.8 MB/);
+  await p.click('.chart-controls button:text("GPU 小时")');
+  for (const [key,n] of Object.entries({hour:60,day:24,year:12,month:31,week:7})) {
+    await p.selectOption(".chart-controls select",key);
+    assert.equal(await p.locator(".completions .chart-area polyline").evaluate(e=>e.points.length),n+1);
+    assert.equal(await text(".completions .chart-values strong"),"本期 "+n+" GPU 小时");
+    assert.match(await text(".gain"),/平均 1 GPU 小时/);
+    assert.equal(await p.locator(".traffic-chart polyline").evaluate(e=>e.points.length),n);
+    assert.equal(await p.locator(".machine-plots polyline.cpu").first().evaluate(e=>e.points.length),n);
+  }
+  await p.locator(".completions .chart-cursor").press("Home");
+  assert.match(await p.locator(".completions .chart-cursor").getAttribute("aria-valuetext"),/53 GPU 小时/);
+  assert.match(await text(".completions"),/2 个任务的运行记录不完整/);
   assert.equal(await p.locator(".overview .section-title a, .overview .disclosure").count(),0);
   assert.equal(await p.locator(".overview h1").count(),0);
-  assert.match(await text(".overview .machine-table"), /First[\s\S]*Second[\s\S]*运行 1 · 排队 1/);
   assert.equal(await p.locator(".history,.job-log").count(),0);
-  assert.deepEqual(await p.locator(".metric").allTextContents(),["运行中2","等待中0","未完成2","预计剩余时间3 分钟"]);
+  assert.deepEqual(await p.locator(".metric").allTextContents(),["运行中2","已就绪1","未分配0","预计剩余时间3 分钟（部分）"]);
   assert.equal(await p.locator(".metrics").evaluate(e => getComputedStyle(e).borderBottomWidth),"0px");
-  assert.equal(await p.locator(".running .section-title").evaluate(e => getComputedStyle(e).borderTopWidth),"0px");
   assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
-  assert.match(await text(".overview .transfer-table"), /store → First[\s\S]*50 B \/ 200 B[\s\S]*2 分钟/);
   assert.equal(await p.locator(".backup-status").count(),0);
   assert.equal(await p.locator("html").getAttribute("lang"),"zh-CN");
   assert.deepEqual(await p.locator("header a").allTextContents(),["概览","任务","机器","传输"]);
@@ -195,14 +221,13 @@ async function test(browser) {
   assert.equal(await scheme(),"dark");
   await p.emulateMedia({colorScheme:"light"});
   assert.equal(await scheme(),"light");
-  assert.equal(await p.locator(".running .identity").first().getAttribute("aria-label"), running[1].stage_title);
   const cached = p.waitForResponse(r => r.url().endsWith("/summary") && r.request().headers()["if-none-match"] === 'W/"initial"');
   await refresh();
   assert.equal((await cached).status(),browser.browserType() === webkit ? 200 : 304);
   await ready();
   assert.equal(await p.locator("#banner").isVisible(),false);
   overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:3,count:{pending:3}}]};
-  await p.locator(".metric").filter({hasText:"未完成"}).locator("strong").filter({hasText:"5"}).waitFor({timeout:9000});
+  await p.locator(".metric").filter({hasText:"未分配"}).locator("strong").filter({hasText:"3"}).waitFor({timeout:9000});
   assert.equal(await p.locator(".overview .notice").count(),0,"historical failures alone need no action");
   assert.doesNotMatch(await text(".overview"),/完成趋势|等待分布|看事件|查看全部|全部运行中任务/);
   overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:1,count:{failed:1}}]};
@@ -215,9 +240,11 @@ async function test(browser) {
   for (const w of [320,390,768,1024,1440]) await fits(w);
 
   // A task opens over the page it was clicked on, with everything at once.
-  await p.click(".running .identity >> nth=0");
+  assert.equal(await p.locator(".chart-controls select").inputValue(),"week");
+  await p.locator(".metric").filter({hasText:"运行中"}).click();
+  await p.locator(".task-row .identity").filter({hasText:"Verification"}).click();
   await dialog.locator("pre").waitFor();
-  assert.match(p.url(),/\/ui\/(#)?$/);
+  assert.match(p.url(),/#tasks/);
   assert.equal(await title(), running[1].stage_title);
   const taskText = await text("dialog");
   assert.match(taskText,/Verification[\s\S]*优先级[\s\S]*机器[\s\S]*进度[\s\S]*Second[\s\S]*99\.8%[\s\S]*事件[\s\S]*日志/);
@@ -237,6 +264,9 @@ async function test(browser) {
   await ready();
   await p.waitForSelector(".machine-table");
   assert.equal(await rowsOf(".machine-table").count(),2);
+  assert.equal(await rowsOf(".machine-table").first().locator(".cell").nth(3).innerText(),"1");
+  assert.match(await text(".machine-table"),/已就绪/);
+  assert.doesNotMatch(await text(".machine-table"),/传输中/);
   assert.match(await text(".machine-table"),/机器[\s\S]*状态[\s\S]*容量[\s\S]*First[\s\S]*Second[\s\S]*运行 1 · 排队 1/);
   const firstRead = p.waitForResponse(r => r.url().includes("summary?machine=one"));
   await rowsOf(".machine-table").first().click();
@@ -264,6 +294,8 @@ async function test(browser) {
   await p.waitForSelector(".task-row .identity");
   assert.equal(await p.locator("#search,.filter-options,.matches,select").count(),0);
   await agePage("tasks",".task-row:not(.headings)", /2 分钟后|运行中/);
+  await p.click('.presets [aria-label="已就绪"]');
+  assert.equal(await text(".task-row .state"),"已就绪");
   await p.click('.presets [aria-label="运行中"]');
   assert.equal(await p.locator(".task-row:not(.headings) .identity").count(),2);
   await p.click('[aria-label="按此列排序：进度"]');
@@ -389,7 +421,7 @@ async function test(browser) {
   await p.click('[data-view="overview"]');
   await p.waitForSelector(".notice");
   assert.match(await text(".overview"),/不可用/);
-  assert.match(await text(".overview-transfers"),/暂无正在进行的传输/);
+  await p.waitForSelector(".completions .chart-area");
   offline = true;
   await refresh();
   await p.waitForSelector("#banner");
@@ -399,7 +431,7 @@ async function test(browser) {
   overview = {...summary, running:[], steps:[], machines:[], soon:[], finish:{tasks:0}, checked:null};
   await p.click("#banner-act");
   await p.waitForSelector("#banner",{state:"hidden"});
-  assert.match(await text(".overview"),/暂无运行中的任务/);
+  assert.match(await text(".metrics"),/已完成/);
   assert.doesNotMatch(await text(".overview"),/NaN|undefined/);
   overview = {...summary,checked:now-3600};
   await refresh();
@@ -435,7 +467,7 @@ async function test(browser) {
   // A secondary page reading is subject to the same boundary. The naked
   // gateway 404 is distinct from the structured no-such-task response above.
   bare = true;
-  deny = "transfers";
+  deny = "history";
   await p.goto("https://test.invalid/ui/#");
   await p.reload();
   await p.waitForSelector("#banner");
