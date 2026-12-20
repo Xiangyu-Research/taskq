@@ -1953,7 +1953,6 @@ class Inventory:
     """A complete snapshot and one resumable SQLite file, both private to the Store."""
     def __init__(self, path, identity, force, stack):
         import sqlite3
-        import proto
 
         self.path, self.pending = path, path + ".pending"
         self.run, now = secrets.randbits(63), time.time()
@@ -1963,21 +1962,20 @@ class Inventory:
             if os.path.isfile(filename):
                 db = stack.enter_context(closing(work_db(filename)))
                 try:
-                    row = db.execute("SELECT tree, checked, started FROM inventory").fetchone()
-                    if row and row[0] == identity:
-                        return db, row[1], row[2]
+                    row = db.execute("SELECT checked FROM inventory WHERE tree=?", (identity,)).fetchone()
+                    if row and isinstance(row[0], (int, float)):
+                        return db, row[0]
                 except sqlite3.DatabaseError:
                     pass
                 db.close()
-            return None, None, None
+            return None, None
 
-        def recent(at):
-            return isinstance(at, (float, int)) and 0 <= now - at < proto.BACKUP_VERIFY_EVERY
-
-        self.old, checked, _ = existing(path)
-        self.full = force or not recent(checked) or os.path.exists(self.pending)
-        self.db, _, started = existing(self.pending)
-        self.resume = not force and self.db is not None and recent(started)
+        self.old, checked = existing(path)
+        self.db, pending_checked = existing(self.pending)
+        self.resume = not force and self.db is not None
+        # Incremental runs inherit the last audit time. An interrupted audit
+        # must finish checking entries that only the older index confirms.
+        self.full = force or self.old is None or (self.resume and pending_checked != checked)
         if not self.resume:
             if self.db:
                 self.db.close()

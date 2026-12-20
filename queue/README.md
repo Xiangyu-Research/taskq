@@ -263,7 +263,6 @@ table). This file and `../README.md` refer to them by name.
 | `GIT_ALERT` | 2 h | hub run reports failing origin checks once they have failed this long |
 | `HOUSEKEEP_EVERY` | 24 h | daily upkeep: drop input file lists no record names, compact the hub database, prune bundles |
 | `BACKUP_EVERY` | 24 h | a backup machine's backup_paths are copied there again this long after the last copy started |
-| `BACKUP_VERIFY_EVERY` | 7 d | recheck backup destinations even for unchanged source files |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
 | `RETRY_WAITS` | 30 min, 90 min, 270 min | a failure of a class in RETRY_CLASSES is run again on its executor after each wait |
 | `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (resident.plan) |
@@ -730,11 +729,12 @@ operations is at the top of site_ops.py.
   The store validates sources and destinations before copying. Missing, nested, conflicting or unsafe roots fail the job.
   A paused or unreachable machine delays the backup. Remote sources stream through the store.
   The hub runs a job per target every `BACKUP_EVERY`. A manual stop stays in job history and waits for the next interval. Unexpected failures still alert.
-  Each run scans the sources. A SQLite index per tree on the store lets unchanged files skip destination checks
-  until `BACKUP_VERIFY_EVERY`. The store records confirmed file signatures in a pending index. An interrupted run
-  can reuse recent confirmations if the signatures still match. Only a successful scan and transfer replace the
-  last complete index. Run `taskq internal backup <machine> --full` to bypass both indexes and
-  check destination sizes and mtimes immediately, for example after restoring a disk. This does not compare file hashes.
+  Scheduled backups are incremental. Each run scans the sources and reuses matching file signatures
+  from the store's SQLite index without an age limit. Interrupted runs retain confirmed entries in a pending
+  index. Only a successful scan and transfer replace the last complete index. A missing or invalid index
+  requires checking the affected tree. Changes made only at the destination can otherwise go unnoticed.
+  Run `taskq internal backup <machine> --full` after restoring a disk or deleting backup files to bypass both
+  indexes and recheck destination sizes and mtimes. This does not compare file hashes.
   The store walks each directory once. One open command per tree streams names to the destination
   and returns individual checks as they complete. Remote sources use a separate streaming command.
   Each staged file is removed only after the destination confirms it. Links to copied paths point

@@ -347,7 +347,6 @@ GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origi
 GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
 HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: drop input file lists no record names, compact the hub database, prune bundles
 BACKUP_EVERY = 24 * 3600     # a backup machine's backup_paths are copied there again this long after the last copy started
-BACKUP_VERIFY_EVERY = 7 * 86400  # recheck backup destinations even for unchanged source files
 HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
 PROBLEM_KEEP = 24 * 3600     # a problem that went away is remembered this long: back within it, it is listed again but not pushed
                              # again (unless it got worse); back later it is a new problem (pushed again)
@@ -356,7 +355,7 @@ PROBLEM_GONE_PASSES = 2      # a problem is gone once this many passes in a row 
 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
 TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN",
-           "PROGRESS_EVERY", "PROGRESS_GAP", "SITE_PROGRESS_TIMEOUT", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "BACKUP_VERIFY_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
+           "PROGRESS_EVERY", "PROGRESS_GAP", "SITE_PROGRESS_TIMEOUT", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
            "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "MIN_LEFT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_LIVE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",

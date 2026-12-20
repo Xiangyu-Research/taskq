@@ -620,8 +620,13 @@ ok("incremental scan also caches cross-tree links", first["full"] and cached["ca
 (dest / "a").unlink()
 ok("forced audit repairs destination losses", backup(full=True)["files"] == 1 and (dest / "a").exists())
 (dest / "dir/b").unlink()
-with patch.object(proto, "BACKUP_VERIFY_EVERY", 0):
-    ok("periodic verification checks all files", backup()["files"] == 1 and (dest / "dir/b").exists())
+with tunnel.closing(sqlite3.connect(snap)) as db, db:
+    db.execute("UPDATE inventory SET checked=1, started=1")
+with patch.object(tunnel, "examine", side_effect=AssertionError("expired index")):
+    cached = backup()
+ok("an old inventory stays incremental even after a destination-only deletion",
+   not cached["full"] and cached["cached"] == 3 and not (dest / "dir/b").exists())
+ok("manual verification still repairs destination-only deletions", backup(full=True)["files"] == 1 and (dest / "dir/b").exists())
 # Same size and mtime, even to the nanosecond. The ctime changed.
 (source_tree / "a").write_bytes(b"newer")
 os.utime(source_tree / "a", ns=(MT, MT))
@@ -633,7 +638,9 @@ previous = snap.read_bytes()
 (source_tree / "a").write_bytes(b"again")
 with patch.object(tunnel, "transfer", return_value=["a"]):
     ok("unacknowledged data never enters the inventory", backup()["bad"] == ["a"] and snap.read_bytes() == previous)
-ok("incomplete backup forces a fresh check", backup()["full"] and (dest / "a").read_bytes() == b"again")
+resumed = backup()
+ok("an interrupted incremental backup checks the failed file and reuses unchanged entries",
+   not resumed["full"] and resumed["cached"] == 2 and (dest / "a").read_bytes() == b"again")
 previous = snap.read_bytes()
 for target, fault in (("walk_files", OSError("unreadable")), ("examine", RuntimeError("unreachable")), ("examine", KeyboardInterrupt())):
     with patch.object(tunnel, target, side_effect=fault):
@@ -726,11 +733,23 @@ with patch.object(tunnel, "examine", side_effect=[None, KeyboardInterrupt()]):
         raise AssertionError("second file did not interrupt")
     except KeyboardInterrupt:
         pass
+with tunnel.closing(sqlite3.connect(resume["index"] + ".pending")) as db, db:
+    db.execute("UPDATE inventory SET checked=1, started=1")
 with patch.object(tunnel, "examine", wraps=tunnel.examine) as listing:
     result = tunnel.mirror(**resume)
     ok("resume checks only the unacknowledged file", listing.call_count == 1 and result["cached"] == 1
        and same(one, two, ["p", "q"]))
     ok("forced audit rechecks both files", not tunnel.mirror(**resume, full=True)["cached"] and listing.call_count == 3)
+
+with patch.object(tunnel, "examine", side_effect=KeyboardInterrupt()):
+    try:
+        tunnel.mirror(**resume, full=True)
+        raise AssertionError("audit did not interrupt")
+    except KeyboardInterrupt:
+        pass
+(two / "p").unlink()
+ok("resuming an interrupted manual audit ignores the previous complete inventory",
+   tunnel.mirror(**resume)["cached"] == 0 and same(one, two, ["p", "q"]))
 
 unsafe = Path(T) / "outside"
 unsafe.mkdir()
