@@ -164,10 +164,11 @@ async function test(browser) {
   await p.emulateMedia({colorScheme:"light"});
   await p.goto("https://test.invalid/ui/");
   await ready();
-  await p.waitForSelector(".mini");
+  await p.waitForSelector(".overview .machine-table");
+  await p.waitForSelector(".overview .transfer-table");
   assert.doesNotMatch(await text("body"),/数据时间/);
   assert.deepEqual([...new Set(requests)].sort(), ["summary","transfers"]);
-  assert.match(await text(".mini"), /First/);
+  assert.match(await text(".machine-table"), /First/);
   assert.doesNotMatch(await text(".overview"), /Progress by step/);
   assert.match(await text(".running"), /Verification/);
   assert.equal(await p.locator(".trend i").count(),0);
@@ -177,12 +178,12 @@ async function test(browser) {
   assert.equal(await p.locator(".trend i").count(),12);
   assert.equal(await p.locator(".overview h1").count(),0);
   assert.match(await text(".overview"),/run\/1/);
-  assert.match(await text(".mini"), /25%/);
+  assert.match(await text(".overview .machine-table"), /First[\s\S]*Second[\s\S]*运行 1 · 排队 1/);
   assert.equal(await p.locator(".history,.job-log").count(),0);
   assert.match(await text(".metrics"), /未完成\s+2/);
   assert.match(await text(".metrics"), /预计剩余时间\s+3 分钟[\s\S]*已估算 1 \/ 2 个阶段/);
   assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
-  assert.match(await text(".mini"), /预计完成时间 .*剩余 2 分钟/);
+  assert.match(await text(".overview .transfer-table"), /store → First[\s\S]*50 B \/ 200 B[\s\S]*2 分钟/);
   assert.equal(await p.locator(".backup-status").count(),0);
   assert.equal(await p.locator("html").getAttribute("lang"),"zh-CN");
   assert.deepEqual(await p.locator("header a").allTextContents(),["概览","任务","机器","传输"]);
@@ -369,7 +370,7 @@ async function test(browser) {
   await p.click('[data-view="overview"]');
   await p.waitForSelector(".notice");
   assert.match(await text(".overview"),/不可用/);
-  assert.match(await text(".mini-transfers"),/暂无正在进行的传输/);
+  assert.match(await text(".overview-transfers"),/暂无正在进行的传输/);
   offline = true;
   await refresh();
   await p.waitForSelector("#banner");

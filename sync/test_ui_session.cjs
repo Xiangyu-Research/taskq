@@ -57,7 +57,7 @@ function init(handler, clipboard = {writeText:async () => {}}) {
     setTimeout(fn,ms) { const id = ++nextTimer; pending.set(id,[clock+ms,fn]); return id; },
     clearTimeout(id) { pending.delete(id); },
   });
-  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn, transfer, ongoing, historyResult, copyButton, clearCopyFeedback};\n})();"), ctx);
+  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, compareOrder, cleanTaskWords, machineTable, Tasks, learn, transfer, ongoing, historyResult, copyButton, clearCopyFeedback};\n})();"), ctx);
   return { ...ctx.fixture, document, history, el:id => document.getElementById(id), advance(ms) {
     clock += ms;
     for (const [id,[when,fn]] of [...pending]) if (when <= clock) { pending.delete(id); fn(); }
@@ -167,14 +167,12 @@ function seed(f) {
   assert.deepEqual([...words], ["ready","pending"]);
   assert.equal(f.cleanTaskWords(words, ["ready","pending","done"]), false);
 
-  const panels = f.machines({now:1,queue_ok:false,machines:[
+  const panels = f.machineTable({now:1,queue_ok:false,machines:[
     {name:"one",label:"fixture",running:[],slots:3,count:{},held:[]},
     {name:"two",label:"slurm",running:[],scheduler:"slurm",jobs:{running:3,queued:8},count:{},held:[]},
   ]});
-  assert.match(panels.textContent,/运行状态未知/);
-  assert.match(panels.textContent,/空闲槽位未知/);
-  assert.match(panels.textContent,/3 个运行，8 个排队/);
-  assert.doesNotMatch(panels.textContent,/空闲$|空闲槽位 [0-9]/);
+  assert.match(panels.textContent,/fixture状态状态未知运行中—传输中—容量—/);
+  assert.match(panels.textContent,/运行 3 · 排队 8/);
   f.learn({words:["ready","pending","stopped","done"].map(w=>[w,w])});
   const queue = {now:1,queue_ok:true,tasks:[
     ...Array.from({length:820},(_,i)=>({word:"stopped",key:"held-"+i,rank:i+27})),
@@ -227,21 +225,20 @@ function seed(f) {
   assert.match(f.historyResult({...stageJob,step:"relay_fetch"}),/已完成/);
   const blocked = {...stageJob,channel:"one",waiting:"staging",total:null,sent:0};
   const holder = {...stageJob,id:7,channel:"one",waiting:null,total:100};
-  assert.doesNotMatch(f.transfer(blocked,{...siteLabels,transfers:[blocked,holder]},true).textContent,/#7/);
+  assert.doesNotMatch(f.transfer(blocked,{...siteLabels,transfers:[blocked,holder]},"row").textContent,/#7/);
   const active = {...holder,phase:"copying",last:10,clocked:true,moved:20,speed:2,sent:20};
-  const mini = (x,d=siteLabels) => f.transfer(x,d,true).textContent;
-  assert.match(mini(active),/20%.*剩余 40 秒/);
+  const mini = (x,d=siteLabels) => f.transfer(x,d,"row").textContent;
+  assert.match(mini(active),/传输中.*20 B \/ 100 B速度2 B\/s.*剩余40 秒/);
   for (const d of [{...siteLabels,stale:true},{...siteLabels,now:19}]) {
-    assert.match(mini(active,d),/等待进度更新/);
-    assert.doesNotMatch(mini(active,d),/B\/s|预计完成时间/);
+    assert.match(mini(active,d),/速度0 B\/s.*剩余—/);
   }
-  assert.match(mini({...active,phase:"finished"}),/已校验/);
+  assert.match(mini({...active,phase:"finished"}),/已校验.*100 B \/ 100 B/);
   const discovery = {...active,total:null,phase:"scanning",scanned:12345};
-  assert.match(mini(discovery),/已扫描 12,345 项/);
+  assert.match(mini(discovery),/扫描中/);
   assert.doesNotMatch(mini(discovery),/%|预计完成时间/);
-  assert.match(mini({...discovery,phase:"copying"}),/已传 20 B/);
+  assert.match(mini({...discovery,phase:"copying"}),/传输中.*20 B/);
   const checking = {...discovery,step:"backup",source:"box",destination:"one",phase:"checking",checked:222,check_total:345,reused:12000,confirmed:17};
-  assert.match(mini(checking),/First 已核对 222 项/);
+  assert.match(mini(checking),/核对中路线box → First任务备份核对222 \/ 345 项/);
   const report = f.transfer(checking,siteLabels,false).textContent;
   assert.match(report,/核对222 \/ 345 项0 项\/s传输20 B \/ 0 B/);
   assert.doesNotMatch(report,/源端|目标端|已扫描/);
