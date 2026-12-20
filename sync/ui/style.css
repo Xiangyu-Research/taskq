@@ -69,6 +69,12 @@ summary { padding:6px 0 12px }
 .line { white-space:nowrap; display:flex; align-items:center; gap:8px; min-width:0 }
 .meter { height:4px; display:block; width:100%; background:var(--line); overflow:hidden }
 .meter i { background:var(--ink); display:block; height:100% }
+.twin { display:grid; grid-template-columns:2.5em minmax(0,1fr) 19em; gap:10px; align-items:center; margin-top:6px }
+.twin > small:last-child { display:grid; grid-template-columns:minmax(0,1fr) 7em; gap:10px; text-align:right; white-space:nowrap }
+@media(max-width:520px) {
+  .twin { grid-template-columns:2.5em minmax(0,1fr); row-gap:2px }
+  .twin > small:last-child { grid-column:2; grid-template-columns:auto auto; justify-content:space-between; text-align:left }
+}
 .run-list > .jump { margin:12px 0 }
 .empty,.loading { padding:20px 0; color:var(--muted) }
 .machine,.mini,.detail .section-title { border-top:1px solid var(--line) }
@@ -83,11 +89,14 @@ summary { padding:6px 0 12px }
 .mini .route { flex-wrap:wrap }
 .route { font-size:14px; overflow-wrap:anywhere }
 .route small { white-space:nowrap }
-.volume { font-size:13px; margin:12px 0 6px }
-.volume span { margin-left:auto }
-.mini > small,.transfer-eta { margin-top:6px }
-.transfer-eta { color:var(--ink); font-size:14px }
-.transfer-eta time { font-weight:600 }
+.volume { font-size:13px; margin:12px 0 6px; justify-content:space-between; flex-wrap:wrap }
+.transfer .task-name { margin-left:10px; font-size:13px; font-weight:400; color:var(--muted) }
+.transfer.panel .route { margin-bottom:6px }
+.transfer.panel .route > small:not(.caution) { color:var(--ink) }
+.transfer.panel .route > .caution + small { margin-left:12px }
+.transfers .ended { margin-top:28px; padding-top:14px; border-top:1px solid var(--edge) }
+.transfers .more { margin-top:14px; width:100% }
+.mini > small { margin-top:6px }
 .controls { display:flex; flex-direction:column; gap:12px; margin-bottom:10px }
 .search { flex:1; min-width:0 }
 .search input { width:100%; font-size:14px }
@@ -114,17 +123,11 @@ dd { font-weight:500; overflow-wrap:anywhere }
 .hint,pre { background:var(--wash); margin-top:10px; padding:10px; overflow-wrap:anywhere }
 .hint strong { margin-right:10px }
 pre { font:13px/1.5 ui-monospace,monospace }
-.transfer.panel { padding:12px 0 6px }
-.transfer.panel + .transfer { border-top:1px solid var(--edge) }
+.transfer.panel { display:block; padding:14px 18px 8px; border:1px solid var(--line); border-radius:8px }
+.transfer.panel + .transfer { margin-top:14px }
 .transfer.panel .route { flex-wrap:wrap }
-.transfer.panel h2 a:hover { text-decoration:underline }
+.transfer.panel:hover { background:var(--wash) }
 .transfer.panel .route small { white-space:normal }
-.x-ends { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin:14px 0 4px; padding:12px 0; border-block:1px solid var(--line) }
-.x-ends > div { display:grid; gap:4px; align-content:start; overflow-wrap:anywhere }
-.x-ends > div > * { word-break:keep-all; text-wrap:balance }
-@media(max-width:370px) {
-  .x-ends { font-size:13px }
-}
 .job-log { margin-top:8px }
 .job-log .section-title { min-height:0; padding-bottom:6px }
 .job-log pre { margin:0; max-height:17em; overflow:auto; tab-size:4 }
@@ -314,8 +317,7 @@ nav.presets { margin-bottom:16px }
   .tabs { justify-content:space-between; gap:0 }
   .tools { gap:0 16px }
   .tools button,.tools .jump,.filter-options summary { min-height:44px }
-  .transfer.panel .facts { grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px }
-  .x-ends { gap:8px }
+  .transfer.panel { padding:12px 12px 6px }
   .task-row .update { display:block }
   .update .estimate { display:block; margin-top:4px }
 }

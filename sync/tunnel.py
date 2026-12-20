@@ -85,6 +85,7 @@ def log(msg):
 
 
 XFER_STREAM = None  # site_ops streams events to the Hub. Direct taskq copy uses only the readable log.
+XFER_COUNTS = {}  # channel -> inventory counts of this process's transfers, cumulative like a backup's
 
 
 def transfer_event(**fields):
@@ -1424,10 +1425,23 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
     bad, selected = [], {}
     stream = Stream(name, src, dst, sending, background=background) if not here else None
     progress = None
+    counts = XFER_COUNTS.setdefault(name, dict(scanned=0, checked=0, reused=0, found=0))
+    last_report = 0
+
+    def report(force=False):
+        nonlocal last_report
+        now = time.monotonic()
+        if force or now - last_report >= 1:
+            last_report = now
+            phase = "checking" if counts["checked"] < counts["scanned"] else "scanning"
+            transfer_event(channel=name, phase=phase, last=time.time(), check_total=counts["scanned"], **counts)
 
     def discover(emit, stop):
+        def found(item):
+            counts["scanned"] += 1
+            emit(item)
         if select:
-            select(lambda r: emit((r, files[r])))
+            select(lambda r: found((r, files[r])))
             return
         for r, row in files.items():
             if row is None:
@@ -1440,14 +1454,16 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
                     if st.st_ctime_ns != versions[r]:
                         raise RuntimeError(f"read-only source changed during staging: {path}")
                     row += (st.st_ctime_ns,)
-            emit((r, row))
+            found((r, row))
 
     def check(rows, stop, emit):
         if sending:
             for r, row, had in compare_files(name, dst, rows, stop, False):
+                counts["checked"] += 1
                 emit((r, row, equivalent(row, had, resolution)))
         else:
             for r, row in rows:
+                counts["checked"] += 1
                 try:
                     with owned_parent(dst, r) as (fd, leaf):
                         if matches_at(fd, leaf, *row, resolution):
@@ -1459,11 +1475,18 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
     def advance(wait=False):
         if stream:
             bad.extend(rel for rel, ok in stream.drain(wait) if not ok)
+        report()
 
     skipped = 0
+    inspect_target = not here and resolution is not None and not select
 
     def consume(r, row, same=False):
         nonlocal progress, skipped
+        if not inspect_target:
+            counts["checked"] += 1
+        if not same:
+            counts["found"] += row[0]
+        report()
         selected[r] = row
         if same:
             skipped += row[0]
@@ -1492,8 +1515,8 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
         try:
             # Local copies check through the opened destination fd. Writable
             # inputs always replace. Publication selects against its live tree.
-            inspect_target = not here and resolution is not None and not select
             pipeline(discover, check if inspect_target else None, consume, idle=advance)
+            report(force=True)
             if not progress:
                 if selected:
                     log(transfer_summary(selected, bad, 0, time.monotonic() - t0))
@@ -2122,7 +2145,7 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
 
     if counts is None:
         counts = {}
-    for key in ("scanned", "checked", "reused"):
+    for key in ("scanned", "checked", "reused", "found"):
         counts.setdefault(key, 0)
 
     last_report = last_commit = 0
@@ -2190,6 +2213,7 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
                         raise RuntimeError(f"not enough free space at {staging} to relay {r} ({v[0]} bytes)")
                     advance(True)
             inflight[r] = v
+            counts["found"] += v[0]
             if reader:
                 reader.put(r, (v[0], v[1], v[3], v[2]))
             else:

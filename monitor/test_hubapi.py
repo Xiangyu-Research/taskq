@@ -340,6 +340,11 @@ update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_003, chec
 sample = J.read_json(J.path(JD, 12, "xfer"))
 ok("inventory updates coexist with active traffic and its own clock",
    (sample["phase"], sample["checked"], sample["last"], sample["confirmed"]) == ("copying", 8, 1_800_000_002, 8))
+update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_007, checked=10, check_total=10, found=40))
+sample = J.read_json(J.path(JD, 12, "xfer"))
+ok("an idle open stream keeps its bytes while the inventory moves on: no speed, the inventory's clock, checking rate",
+   (sample["moved"], sample["speed"], sample["last"], sample["checked"], sample["found"]) == (9, 0, 1_800_000_007, 10, 40)
+   and 0 < sample["check_speed"] <= 10, sample)
 before_rollback = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc).timestamp()
 with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as stream, patch.object(
         tunnel.time, "time", side_effect=[before_rollback - 600, before_rollback - 600, before_rollback - 400,
@@ -419,6 +424,14 @@ history = retained()
 ok("retained jobs supply transfer history without log bodies",
    all("log" not in r for r in history) and [(r["id"], r["state"], r["rc"]) for r in history]
    == [(4, "done", 0), (9, "stopped", 143), (7, "failed", 1)], history)
+done = HA.ended(NOW, JD)
+ok("ended: the ended jobs that move data, newest end first, with state, end, exit code and their last sample",
+   tuple(done) == P.API_ENDED and all(tuple(r) == P.API_ENDED_TRANSFER for r in done["ended"])
+   and [(r["id"], r["state"], r["ended"], r["rc"]) for r in done["ended"]]
+   == [(4, "done", 1_800_000_200, 0), (9, "stopped", 1_800_000_100, 143), (7, "failed", 1_800_000_100, 1)]
+   and json.loads(json.dumps(done)) == done, done)
+with patch.object(P, "XFER_ENDED", 1):
+    ok("ended: at most XFER_ENDED jobs", [r["id"] for r in HA.ended(NOW, JD)["ended"]] == [4])
 valid_id = next(r["record"] for r in history if r["id"] == 7)
 log = HA.job_page(NOW, "7", valid_id, JD)
 ok("the selected job's recent log", tuple(log) == P.API_JOB_PAGE and log["job"]["id"] == 7 and log["log"] == "failed <file>")

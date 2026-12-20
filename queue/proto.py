@@ -863,7 +863,9 @@ XFER_HANDOFF_TTL = 30
 XFER_MIN_LEFT = 10 * 60  # minimum remaining CPU allocation time for a queued transfer
 XFER_MARK = "@@taskq-transfer "
 XFER_SAMPLE = 1  # seconds between local byte samples, independent of remote process polling
-XFER_COUNTS = ("scanned", "checked", "check_total", "reused")
+XFER_COUNTS = ("scanned", "checked", "check_total", "reused", "found")  # found: bytes selected for sending so far
+XFER_PACE = 10  # seconds over which the hub job measures the checking rate (check_speed, items per second)
+XFER_ENDED = 50  # most ended transfer jobs the ended document lists
 XFER_PHASES = ("scanning", "checking", "waiting", "preparing", "copying", "verifying", "finished", "failed")
 XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "last", "stream_started", "traffic")
 
@@ -1101,6 +1103,7 @@ API_DOCS = dict(
     job=(("job", "record"), (), "one retained Hub job and its bounded log preview (API_JOB_PAGE)"),
     activity=((), ("source", "site", "key", "cursor"), "ten events, with scheduler controls and problems only on the global first page (API_ACTIVITY)"),
     transfers=((), (), "active transfer progress and backup status (API_TRANSFERS)"),
+    ended=((), (), "the latest ended transfer jobs with their last progress (API_ENDED)"),
 )
 API_INDEX = ("version", "documents")  # documents: [API_DOC]
 API_DOC = ("name", "needs", "takes", "text")
@@ -1156,7 +1159,10 @@ API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups")
 API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started", "record")
 # key: associated task, if any. source and destination: machine IDs for the current leg.
 API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "confirmed", *XFER_COUNTS, "waiting", "channel", "clocked",
-                                   "key", "source", "destination", "phase", "round", "stage_title")
+                                   "key", "source", "destination", "phase", "round", "stage_title", "check_speed")
+# ended: [API_ENDED_TRANSFER] newest end first, at most XFER_ENDED; state and rc: the job's, ended: when it ended
+API_ENDED = ("version", "now", "hub", "labels", "ended")
+API_ENDED_TRANSFER = API_TRANSFER + ("state", "ended", "rc")
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
 UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each pass

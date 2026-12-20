@@ -72,6 +72,19 @@ def write_json(p, o):
     C.atomic_write(p, json.dumps(o, ensure_ascii=False))
 
 
+def paced(old, new):
+    """The checking rate over the last XFER_PACE seconds, from the samples this job has written."""
+    t, n = new.get("last"), new.get("checked")
+    if type(t) not in (int, float) or type(n) is not int:
+        return new
+    marks = [m for m in old.get("check_marks") or () if isinstance(m, list) and len(m) == 2
+             and type(m[0]) in (int, float) and type(m[1]) is int and t - P.XFER_PACE <= m[0] <= t and m[1] <= n]
+    if not marks or t - marks[-1][0] >= 1:
+        marks.append([t, n])
+    t0, n0 = marks[0]
+    return dict(new, check_marks=marks, check_speed=round((n - n0) / (t - t0), 1) if t > t0 else old.get("check_speed") or 0)
+
+
 def transfer_update(event):
     """Single writer in the Hub job. Combine cumulative byte samples from concurrent peers into a job total."""
     target = os.environ.get("TASKQ_XFER")
@@ -100,10 +113,14 @@ def transfer_update(event):
             # Scanning and checking continue while the data channel yields to
             # a task. Only a new channel event can release that wait.
             if old.get("waiting") == "foreground":
-                write_json(filename, dict(old, **counts, last=max(old["last"], row["last"])))
+                write_json(filename, paced(old, dict(old, **counts, last=max(old["last"], row["last"]))))
                 return
-            if old.get("phase") == "copying" and old.get("speed") and row["last"] - old["last"] < 2:
-                write_json(filename, dict(old, **counts))
+            # Inventory events of a later file must not hide the open copy stream's bytes.
+            stream = (old.get("streams") or {}).get(str(old.get("stream_started")))
+            if stream and not stream[2]:
+                # An active stream keeps its own clock for its rate; an idle one reports the inventory's.
+                idle = row["last"] - (old.get("copied") or old["last"]) >= 2
+                write_json(filename, paced(old, dict(old, **counts, **(dict(last=max(old["last"], row["last"]), speed=0) if idle else {}))))
                 return
         elif phase == "waiting":
             if row["waiting"] not in ("staging", "foreground", "transfer"):
@@ -135,7 +152,8 @@ def transfer_update(event):
         if (phase == "copying" and not row["speed"] and counts["checked"] is not None
                 and counts["checked"] < counts["check_total"]):
             row["phase"] = "checking"
-        write_json(filename, dict(row, started=started, sent=sent, confirmed=confirmed, streams=streams, **counts))
+        copied = row["last"] if phase not in ("scanning", "checking") else None
+        write_json(filename, paced(old, dict(row, started=started, sent=sent, confirmed=confirmed, streams=streams, copied=copied, **counts)))
     except (OSError, TypeError, ValueError, KeyError, AttributeError):
         pass  # progress reporting cannot interrupt the command or its diagnostics
 

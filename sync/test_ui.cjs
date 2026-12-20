@@ -41,7 +41,7 @@ async function test(browser) {
   const errors = [], requests = [];
   p.on("pageerror", e => errors.push(e.message));
   p.on("console", msg => { if (msg.type() === "error" && !msg.text().includes("Failed to load resource")) errors.push(msg.text()); });
-  let overview = summary, offline = false, unavailable = false, transfers = [transfer], cachedPage = null, cachedAge = 75;
+  let overview = summary, offline = false, unavailable = false, transfers = [transfer], ended = [], cachedPage = null, cachedAge = 75;
   let deny = null, bare = false, hang = false, held = null;
   const history = [{id:6, record:"666666666666666666666666", step:"relay_fetch", name:"fetch:two", label:"fetch of train/small", to:"two", state:"done", started:now-120, ended:now-30}];
   await p.route("**/*", async r => {
@@ -70,6 +70,7 @@ async function test(browser) {
       return r.fulfill({json:overview, headers:overview === summary ? {Age:"0",ETag:'W/"initial"'} : {Age:"0"}});
     }
     if (filename === "transfers") return r.fulfill({json:{...base,transfers:transfers.map(({log,...j})=>j),backups}, headers:{Age:"0",ETag:'W/"transfers"'}});
+    if (filename === "ended") return r.fulfill({json:{...base,ended}, headers:{Age:"0"}});
     if (filename === "jobs") return r.fulfill({headers:{Age:"0"},json:{...base,jobs:[buildJob,...history,...transfers.map(({log,...j})=>({...j,state:"running",current:true}))]}});
     if (filename === "job") {
       const id=Number(url.searchParams.get("job"));
@@ -125,7 +126,7 @@ async function test(browser) {
         assert.match(await text("#banner"), /刷新延迟/);
         assert.equal(await p.locator("#banner-act").isVisible(),false);
       }
-      assert.equal(await p.locator(".transfer.panel .x-ends:visible").count(),3);
+      assert.equal(await p.locator(".live .transfer.panel .route:visible").count(),3);
       assert.equal(await p.locator(".transfer.panel pre").count(),0);
       const current = await p.locator(selector).first().innerText();
       assert.match(current,expected);
@@ -384,33 +385,37 @@ async function test(browser) {
   transfers = [transfer,
     {id:8,record:"888888888888888888888888", name:"stage:one", key:"runs/worker/train", stage_title:"训练 · 精调 · 折 3",label:"staging for runs/worker/train to First", step:"relay_stage", source:"store", destination:"one", to:"one", channel:"one", waiting:"transfer",sent:0},
     {id:9,record:"999999999999999999999999", name:"fetch:two", key:"a/very/long/parent/experiment/score", step:"relay_fetch", source:"two", destination:"store",
-      to:"two", scanned:500, checked:400, check_total:400, total:12e9, moved:3e9, sent:3e9, confirmed:2e9, speed:30e6, phase:"copying", last:now, clocked:true}];
+      to:"two", scanned:500, checked:400, check_total:400, total:12e9, moved:3e9, sent:3e9, confirmed:2e9, speed:30e6, phase:"copying", last:now, clocked:true},
+    {id:10,record:"101010101010101010101010", name:"fetch:one", key:"runs/broken", step:"relay_fetch", source:"one", destination:"store", to:"one", phase:"failed", last:now, clocked:true}];
   await p.click('[data-view="transfers"]');
-  await p.waitForSelector(".transfer.panel");
+  await p.waitForSelector(".live .transfer.panel");
   await ready();
-  const active = p.locator(".transfer.panel");
+  const active = p.locator(".live .transfer.panel");
   assert.doesNotMatch(await text("body"),/数据时间/);
   assert.equal(await active.count(),3);
-  assert.equal(await p.locator(".transfers details,.transfers pre,.transfers [href^='#job?']").count(),0);
+  assert.equal(await p.locator(".transfers details,.transfers pre").count(),0);
+  assert.equal(await p.locator(".transfers a.transfer.panel[href^='#job?']").count(),4);
   assert.doesNotMatch(await text(".transfers"),/备份计划|作业 #|secret|archive|总量待定/);
   for (const width of [320,390,768,960,1024,1140,1440]) {
     await fits(width);
-    assert.equal(await p.locator(".transfer .x-ends:visible").count(),3);
+    assert.equal(await p.locator(".live .transfer .route:visible").count(),3);
   }
-  assert.match(await active.first().innerText(),/备份[\s\S]*25%[\s\S]*2 分钟[\s\S]*源端 · store[\s\S]*目标端 · First[\s\S]*1 B\/s/);
-  assert.match(await active.nth(1).innerText(),/训练 · 精调 · 折 3[\s\S]*等待传输通道/);
-  assert.match(await active.nth(2).innerText(),/experiment\/score[\s\S]*25%[\s\S]*30 MB\/s/);
-  const sides = active.nth(2).locator(".x-ends > div");
-  assert.match(await sides.nth(0).innerText(),/源端 · Second[\s\S]*已扫描 500 项[\s\S]*已传出 3 GB/);
-  assert.match(await sides.nth(1).innerText(),/目标端 · store[\s\S]*已核对 400 项[\s\S]*已接收并校验 2 GB/);
+  assert.match(await active.first().innerText(),/store → First[\s\S]*备份[\s\S]*剩余 2 分钟[\s\S]*核对[\s\S]*项\/s[\s\S]*传输[\s\S]*50 B \/ 200 B[\s\S]*1 B\/s/);
+  assert.match(await active.nth(1).innerText(),/store → First[\s\S]*训练 · 精调 · 折 3[\s\S]*剩余 —[\s\S]*0 B\/s/);
+  assert.match(await active.nth(2).innerText(),/experiment\/score[\s\S]*3 GB \/ 12 GB[\s\S]*30 MB\/s/);
+  const bars = active.nth(2).locator(".twin");
+  assert.match(await bars.nth(0).innerText(),/核对[\s\S]*400 \/ 400 项/);
+  assert.match(await bars.nth(1).innerText(),/传输[\s\S]*3 GB \/ 12 GB/);
   assert.doesNotMatch(await active.nth(1).innerText(),/runs\/worker/);
-  assert.equal(await active.nth(1).locator('a[href^="#task?"]').getAttribute("title"),"runs/worker/train");
-  assert.match(await text(".transfers"),/正在等待传输通道 · First/);
-  assert.match(await text(".transfers"),/预计完成时间 .*剩余 2 分钟/);
+  assert.equal(await active.nth(1).getAttribute("href"),"#job?job=8&record=888888888888888888888888");
+  assert.equal(await active.nth(1).locator('a').count(),0);
+  assert.doesNotMatch(await text(".transfers"),/等待传输通道|核对中|传输中/);
+  assert.match(await text(".transfers"),/剩余 2 分钟/);
+  assert.doesNotMatch(await text(".transfers"),/传输进度|预计完成时间|\d%|当前速度|作业开始时间|上次更新/);
   assert.equal(await p.locator(".transfers pre").count(),0);
-  await agePage("transfers",".transfer.panel", /剩余 2 分钟/, 4);
-  await agePage("transfers",".transfer.panel", /等待进度更新/, 9);
-  await agePage("transfers",".transfer.panel", /等待进度更新/);
+  await agePage("transfers",".live .transfer.panel", /剩余 2 分钟/, 4);
+  await agePage("transfers",".live .transfer.panel", /剩余 —/, 9);
+  await agePage("transfers",".live .transfer.panel", /剩余 —/);
   assert.doesNotMatch(await text(".transfers"),/\[object |undefined|NaN/);
   await fits(320);
   // Direct links to job logs remain usable outside the transfer view.
@@ -426,19 +431,18 @@ async function test(browser) {
   await p.waitForSelector('.job-log pre:text("more output")');
   assert.equal(await log.evaluate(el=>el.scrollTop),17);
   await p.click(".back");
-  await p.waitForSelector(".transfer.panel .x-ends");
+  await p.waitForSelector(".live .transfer.panel .twin");
   assert.equal(await active.count(),3);
   transfers=[];
   history.unshift({id:7,record:"717171717171717171717171",step:transfer.step,to:transfer.to,name:transfer.name,state:"done",started:now-20,ended:now});
-  await p.waitForSelector(".transfers .empty",{timeout:9000});
-  assert.match(await text(".transfers"),/暂无正在进行的传输/);
-  assert.doesNotMatch(await text(".transfers"),/备份计划|下次最早运行时间/);
-  await p.click('[href="#jobs?scope=transfers"]');
-  await p.waitForSelector(".job-row");
-  assert.match(await text(".collection"),/#7[\s\S]*已完成[\s\S]*20 秒[\s\S]*#6/);
-  assert.equal(await p.locator(".job-log").count(),0);
+  ended = [{...transfer,...history[0],phase:"finished"}];
+  await p.waitForSelector(".transfers .live .empty",{timeout:9000});
+  await p.waitForSelector(".ended .transfer.panel >> text=200 B / 200 B",{timeout:9000});
+  assert.match(await text(".transfers"),/正在传输[\s\S]*暂无正在进行的传输[\s\S]*已结束[\s\S]*用时 20 秒 \/ 剩余 0 秒[\s\S]*200 B \/ 200 B/);
+  assert.doesNotMatch(await text(".transfers"),/备份计划|下次最早运行时间|传输历史/);
+  assert.equal(await p.locator('.transfers [href^="#jobs"]').count(),0);
   unavailable=true;
-  await p.locator(".job-row").first().click();
+  await p.locator(".ended .transfer.panel").first().click();
   await p.locator("#banner").filter({hasText:"无法读取作业记录"}).waitFor();
   unavailable=false;
   await p.click("#banner-act");
@@ -447,16 +451,21 @@ async function test(browser) {
   assert.match(await log.innerText(),/job 7/);
   await fits(320);
   await p.click(".back");
-  await p.waitForSelector(".job-row");
-  history.push(...Array.from({length:49}, (_, i) => ({...history[1],id:100+i})));
-  await refresh();
-  await p.waitForSelector(".collection .more");
-  assert.equal(await p.locator(".job-row").count(),10);
-  await p.click(".collection .more");
-  assert.equal(await p.locator(".job-row").count(),30);
-  history.length=0;
-  await refresh();
-  await p.waitForSelector(".collection .empty");
+  await p.waitForSelector(".ended .transfer.panel");
+  ended.push(...Array.from({length:9}, (_, i) => ({...ended[0],id:100+i,ended:now-i-1})));
+  const reopen = async () => {
+    await p.click('[data-view="overview"]');
+    await p.waitForSelector(".overview");
+    await p.click('[data-view="transfers"]');
+  };
+  await reopen();
+  await p.waitForSelector(".ended .more");
+  assert.equal(await p.locator(".ended .transfer.panel").count(),5);
+  await p.click(".ended .more");
+  assert.equal(await p.locator(".ended .transfer.panel").count(),10);
+  ended=[];
+  await reopen();
+  await p.waitForSelector(".ended .empty");
   overview = {...summary,queue_ok:false,attention:[{id:"overdue:"+running[0].key,text:"Delayed",more:[]}]};
   await p.click('[data-view="overview"]');
   await p.waitForSelector(".notice");

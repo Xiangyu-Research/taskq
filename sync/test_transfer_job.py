@@ -139,7 +139,7 @@ try:
         assert stats["same"] == stats["files"] == 1 and not stats["bad"]
         counts = {}
         audit = T.mirror(site, str(src), str(dst), index=index, full=True, counts=counts)
-        assert counts == {"scanned": 2, "checked": 2, "reused": 0} and audit["same"] == 2
+        assert counts == {"scanned": 2, "checked": 2, "reused": 0, "found": 0} and audit["same"] == 2
         fixture.ok("signed peer checks and delivers before scan EOF, then checks every indexed file from scratch", True)
         fixture.ok("one allocation across scan, send, fetch and backup", len(children) == 1)
         # A real second Hub process registers before this one gives up its slot.

@@ -2,6 +2,7 @@
 """Tests for sync/tunnel.py: simulate the other side here (a fake ssh runs commands under a local HOME), with the server on 127.0.0.1. Run on the hub."""
 import atexit
 import hashlib
+import io
 import json
 import os
 import re
@@ -610,11 +611,11 @@ def backup(**kw):
 
 counts = {}
 first = backup(counts=counts)
-assert counts == dict(scanned=3, checked=3, reused=0)
+assert counts == dict(scanned=3, checked=3, reused=0, found=12)
 with patch.object(tunnel, "examine", side_effect=AssertionError("unchanged tree probed destination")):
     cached = backup(counts=counts)
 ok("scans accumulate across trees and distinguish fresh checks from reused records",
-   counts == dict(scanned=6, checked=3, reused=3))
+   counts == dict(scanned=6, checked=3, reused=3, found=12))
 ok("incremental scan also caches cross-tree links", first["full"] and cached["cached"] == 3 and cached["same"] == 2
    and os.readlink(dest / "symlink") == "../ws/w.txt")
 (dest / "a").unlink()
@@ -669,7 +670,7 @@ saved = (dest / "dir/b").read_bytes()
 (dest / "only-link").symlink_to("only-there/archive")
 audit = {}
 ok("forced audit checks all source entries from zero and keeps destination-only files, trees and links",
-   not backup(full=True, counts=audit)["bad"] and audit == dict(scanned=2, checked=2, reused=0)
+   not backup(full=True, counts=audit)["bad"] and audit == dict(scanned=2, checked=2, reused=0, found=0)
    and (dest / "dir/b").read_bytes() == saved and (dest / "only-there/archive").read_bytes() == b"keep"
    and os.readlink(dest / "only-link") == "only-there/archive")
 make(source_tree, {"dir/b": 7})
@@ -1029,7 +1030,14 @@ ok("local push where a hard link fails (another disk): copied, MD5 of the copy c
 lnl = os.path.join(T, "lnolink")
 assert not tunnel.push("hub", lsrc, lnl, list(FILES))
 assert os.path.samefile(os.path.join(lsrc, "a/x.bin"), os.path.join(lnl, "a/x.bin"))
-bad = tunnel.push("hub", lsrc, lnl, list(FILES), link=False)
+tunnel.XFER_COUNTS.clear()
+with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as events:
+    bad = tunnel.push("hub", lsrc, lnl, list(FILES), link=False)
+inventory = [json.loads(line[len(proto.XFER_MARK):]) for line in events.getvalue().splitlines()]
+inventory = [e for e in inventory if e["phase"] in ("scanning", "checking")]
+ok("a push reports its inventory: files listed and checked, bytes selected for sending",
+   inventory and {k: inventory[-1][k] for k in ("scanned", "checked", "check_total", "found")}
+   == dict(scanned=4, checked=4, check_total=4, found=sum(FILES.values())), inventory[-1:])
 ok("local push with link=False (a workspace copy, which its step may change in place): copied even where a hard link would work",
    not bad and same(lsrc, lnl, FILES) and os.stat(os.path.join(lnl, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino)
 LITEMS = [(r_, n, MT) for r_, n in FILES.items()]

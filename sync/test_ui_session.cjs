@@ -57,7 +57,7 @@ function init(handler, clipboard = {writeText:async () => {}}) {
     setTimeout(fn,ms) { const id = ++nextTimer; pending.set(id,[clock+ms,fn]); return id; },
     clearTimeout(id) { pending.delete(id); },
   });
-  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn, transfer, historyResult, scrollAnchor, locateAnchor, copyButton, clearCopyFeedback};\n})();"), ctx);
+  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn, transfer, ongoing, historyResult, scrollAnchor, locateAnchor, copyButton, clearCopyFeedback};\n})();"), ctx);
   return { ...ctx.fixture, document, history, el:id => document.getElementById(id), advance(ms) {
     clock += ms;
     for (const [id,[when,fn]] of [...pending]) if (when <= clock) { pending.delete(id); fn(); }
@@ -244,14 +244,18 @@ function seed(f) {
   const checking = {...discovery,step:"backup",source:"box",destination:"one",phase:"checking",checked:222,check_total:345,reused:12000,confirmed:17};
   assert.match(mini(checking),/First 已核对 222 项/);
   const report = f.transfer(checking,siteLabels,false).textContent;
-  assert.match(report,/源端 · box已扫描 12,345 项已传出 20 B复用核对记录 12,000 项/);
-  assert.match(report,/目标端 · First已核对 222 项已接收并校验 17 B当前待核对 123 项/);
-  assert.match(report,/核对中/);
-  assert.doesNotMatch(report,/%|预计完成时间|总量待定/);
+  assert.match(report,/核对222 \/ 345 项0 项\/s传输20 B \/ 0 B/);
+  assert.doesNotMatch(report,/源端|目标端|已扫描/);
+  assert.match(report,/^box → First备份用时 5 秒 \/ 剩余 —/);
+  assert.doesNotMatch(report,/核对中|%|预计完成时间|总量待定/);
+  assert.deepEqual(f.ongoing({transfers:[checking,{...checking,id:3,phase:"failed"}]}),[checking]);
   const paused = f.transfer({...checking,phase:"copying",waiting:"foreground"},siteLabels,false).textContent;
-  assert.match(paused,/暂停.*已扫描 12,345 项.*已核对 222 项/);
-  assert.doesNotMatch(paused,/传输中|测速中|B\/s|预计完成时间/);
-  assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/等待扫描.*等待核对/);
+  assert.match(paused,/222 \/ 345 项/);
+  assert.doesNotMatch(paused,/暂停|传输中|测速中|预计完成时间/);
+  assert.match(paused,/剩余 —.*0 项\/s.*0 B\/s/);
+  assert.match(f.transfer({...checking,state:"done",ended:65},siteLabels,false).textContent,/用时 1 分钟 \/ 剩余 0 秒/);
+  assert.match(f.transfer({...checking,state:"failed",rc:3,ended:65},siteLabels,false).textContent,/失败（退出码 3）用时 1 分钟 \/ 剩余 —/);
+  assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/0 \/ 0 项.*0 B \/ 100 B/);
   const anchor = f.scrollAnchor(["old a","old b","retain c","retain d","retain e"],2);
   assert.equal(f.locateAnchor(["old b","retain c","retain d","retain e","new f"],anchor),1);
   assert.equal(f.locateAnchor(["new f","new g"],anchor),-1);

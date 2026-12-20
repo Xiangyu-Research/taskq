@@ -390,6 +390,17 @@ def transfers(now, d=None):
     return cut(P.API_TRANSFERS, dict(head(now), transfers=rows, backups=list(backups.values())))
 
 
+def ended(now, d=None):
+    """d: the hub's jobs dir (tests pass their own)."""
+    import cfg
+    d = d or cfg.state(P.JOBS)
+    rows = [(j, ref) for j, ref in displayed_jobs(d) if j.get("step") != P.ENV_BUILD and j["state"] != "running"]
+    rows.sort(key=lambda x: (-(epoch(x[0].get("ended")) or 0), -x[0]["id"]))
+    rows = [dict(transfer_row(d, j, ref), state=j["state"], ended=epoch(j.get("ended")), rc=j.get("rc"))
+            for j, ref in named_jobs(rows[:P.XFER_ENDED])]
+    return cut(P.API_ENDED, dict(head(now), ended=[cut(P.API_ENDED_TRANSFER, r) for r in rows]))
+
+
 def transfer_row(d, j, ref):
     import cfg
     host = cfg.mtab().backup_host()
@@ -401,7 +412,7 @@ def transfer_row(d, j, ref):
     source, destination = (channel, host) if receiving else (host, channel)
     fields = {k: sample.get(k) for k in P.XFER_FIELDS if k not in ("traffic", "receiving", "channel", "stream_started")}
     fields["last"] = epoch(fields["last"])
-    fields.update((k, sample.get(k)) for k in ("sent", "confirmed", *P.XFER_COUNTS))
+    fields.update((k, sample.get(k)) for k in ("sent", "confirmed", "check_speed", *P.XFER_COUNTS))
     return cut(P.API_TRANSFER, dict(job_row(j, ref), **fields,
                                          clocked=bool(sample), channel=channel,
                                          source=source, destination=destination))
@@ -485,7 +496,7 @@ def activity(now, source=None, site=None, key=None, cursor=None):
                                         problems=issues, events=log, sources=sources, automatic=automatic, next=more))
 
 
-DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers,
+DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers, ended=ended,
             jobs=jobs_page, job=job_page, activity=activity)
 
 
