@@ -70,15 +70,15 @@ async function test(browser) {
       return r.fulfill({json:overview, headers:overview === summary ? {Age:"0",ETag:'W/"initial"'} : {Age:"0"}});
     }
     if (filename === "transfers") return r.fulfill({json:{...base,transfers:transfers.map(({log,...j})=>j),backups}, headers:{Age:"0",ETag:'W/"transfers"'}});
-    if (filename === "jobs") return r.fulfill({json:{...base,jobs:[buildJob,...history,...transfers.map(({log,...j})=>({...j,state:"running",current:true}))]}});
+    if (filename === "jobs") return r.fulfill({headers:{Age:"0"},json:{...base,jobs:[buildJob,...history,...transfers.map(({log,...j})=>({...j,state:"running",current:true}))]}});
     if (filename === "job") {
       const id=Number(url.searchParams.get("job"));
       const job=[buildJob,...history,...transfers].find(j=>j.id===id);
       assert.equal(url.searchParams.get("record"),job.record);
       if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Could not read log"}}});
-      return r.fulfill({json:{...base,job,log:job===buildJob?"build succeeded":job.log || "job "+id+"\n<em>finished</em>"}});
+      return r.fulfill({headers:{Age:"0"},json:{...base,job,log:job===buildJob?"build succeeded":job.log || "job "+id+"\n<em>finished</em>"}});
     }
-    if (filename === "activity") return r.fulfill({json:{...base,problems:[],switches:[],intents:[],automatic:true,
+    if (filename === "activity") return r.fulfill({headers:{Age:"0"},json:{...base,problems:[],switches:[],intents:[],automatic:true,
       sources:["relay","taskq"],events:[
         {at:now,site:"one",source:"relay",key:flow.key,message:"<test>"},
         {at:now,source:"taskq",key:flow.key,kind:"submitted",message:"train/small queued by tester"}]}});
@@ -87,17 +87,17 @@ async function test(browser) {
     if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Hub queue unavailable"}}});
     const task = tasks.find(t => t.key === url.searchParams.get("key"));
     if (url.searchParams.get("key")==="store")
-      return r.fulfill({json:{...base,task:{key:"store",word:"pending"},why:{queued:true,state:"free",places:["two"],
+      return r.fulfill({headers:{Age:"0"},json:{...base,task:{key:"store",word:"pending"},why:{queued:true,state:"free",places:["two"],
         placement:{op:"wait",kind:"store",why:{code:"store_unknown"},by_site:[]}}}});
     if (url.searchParams.get("key")==="limits")
-      return r.fulfill({json:{...base,task:{key:"limits",word:"pending"},why:{queued:true,state:"free",places:[],
+      return r.fulfill({headers:{Age:"0"},json:{...base,task:{key:"limits",word:"pending"},why:{queued:true,state:"free",places:[],
         placement:{op:"wait",kind:"worker",by_site:[["one",{code:"limits",workers:{"a: full; b":[["cpus",16,8],["mem",128,64]]}}]]}}}});
     if (url.searchParams.get("key")==="waiting")
-      return r.fulfill({json:{...base,task:{key:"waiting",word:"pending"},why:{queued:true,state:"free",places:["one","two"],
+      return r.fulfill({headers:{Age:"0"},json:{...base,task:{key:"waiting",word:"pending"},why:{queued:true,state:"free",places:["one","two"],
         placement:{op:"wait",kind:"mixed",why:null,
           by_site:[["one",{code:"full"}],["two",{code:"unavailable"}]]}}}});
     if (url.searchParams.get("key")==="eval/small")
-      return r.fulfill({json:{...base,task:null,pipeline,why:{word:"planned",queued:false}}});
+      return r.fulfill({headers:{Age:"0"},json:{...base,task:null,pipeline,why:{word:"planned",queued:false}}});
     if (!task) return r.fulfill({status:404,json:{error:{kind:"not_found", text:"No such task"}}});
     const detail=url.searchParams.get("detail")==="1";
     return r.fulfill({json:{...base,task,pipeline:task.key===flow.key ? pipeline : null,
@@ -121,7 +121,10 @@ async function test(browser) {
     await ready();
     cachedPage = null;
     if (name === "transfers" && age > 8) {
-      if (age === 75) assert.match(await text("#banner"), /刷新延迟/);
+      if (age === 75) {
+        assert.match(await text("#banner"), /刷新延迟/);
+        assert.equal(await p.locator("#banner-act").isVisible(),false);
+      }
       assert.equal(await p.locator(".transfer.panel .x-ends:visible").count(),3);
       assert.equal(await p.locator(".transfer.panel pre").count(),0);
       const current = await p.locator(selector).first().innerText();
@@ -436,7 +439,7 @@ async function test(browser) {
   assert.equal(await p.locator(".job-log").count(),0);
   unavailable=true;
   await p.locator(".job-row").first().click();
-  await p.waitForSelector("#banner");
+  await p.locator("#banner").filter({hasText:"无法读取作业记录"}).waitFor();
   unavailable=false;
   await p.click("#banner-act");
   await p.click('[aria-label="查看日志"]');
