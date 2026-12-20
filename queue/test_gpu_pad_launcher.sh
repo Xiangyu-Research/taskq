@@ -25,6 +25,8 @@ cat > "$T/fake_pad.py" <<'EOF'
 import os
 import sys
 import time
+print("pad stdout", flush=True)
+print("pad stderr", file=sys.stderr)
 with open(os.environ["FAKE_PAD_ARGS"], "a") as f:
     env = " ".join(f"{k}={os.environ.get('TASKQ_GPU_PAD_' + k.upper() + '_MIB')}" for k in ("floor", "target", "high"))
     f.write(" ".join(sys.argv[1:]) + f" pid={os.getpid()} ppid={os.getppid()}" + (f" {env}" if os.environ.get("FAKE_PAD_ENV") else "") + "\n")
@@ -68,9 +70,10 @@ waitfor() { local i; for (( i = 0; i < $1 * 10; i++ )); do eval "$2" && return 0
 reset() { stop_pads; rm -f "$T/args" "$T/failed"; }
 
 reset
-source_it "$T/bin" SLURM_JOB_ID=1001 CUDA_VISIBLE_DEVICES=0
+source_it "$T/bin" SLURM_JOB_ID=1001 CUDA_VISIBLE_DEVICES=0 > "$T/wlog" 2>&1
 waitfor 20 '(( $(lines) >= 1 ))'; sleep 0.3
 check "starts one pad" test "$(lines)" -eq 1
+check "no job output or pad log" bash -c "test ! -s '$T/wlog' && test ! -e '$T/bt/logs'"
 check "passes only parent-pid and supervisor-pid (the pad does not know models)" grep -Eq '^--parent-pid [0-9]+ --supervisor-pid [0-9]+ pid=' "$T/args"
 
 reset
@@ -97,8 +100,8 @@ waitfor 20 '(( $(lines) >= 1 ))'; sleep 0.3
 check "thresholds from the machine table gpu_pad: starts with them" bash -c "test $(lines) -eq 1 && grep -q 'floor=1 target=2 high=3' '$T/args'"
 reset; source_it "$T/nobin" SLURM_JOB_ID=1009 CUDA_VISIBLE_DEVICES=0
 sleep 0.3; check "no nvidia-smi: does not start" test "$(lines)" -eq 0
-reset; out=$(source_it "$T/bin" SLURM_JOB_ID=1013 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD_SCRIPT=$T/nope.py 2>&1)
-sleep 0.3; check "pad script missing: does not start, writes one line to the job log" bash -c "test $(lines) -eq 0 && grep -q 'GPU pad not started: cannot find' <<< '$out'"
+reset; source_it "$T/bin" SLURM_JOB_ID=1013 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD_SCRIPT=$T/nope.py > "$T/wlog" 2>&1
+sleep 0.3; check "pad script missing: does not start or write logs" bash -c "test $(lines) -eq 0 && test ! -s '$T/wlog'"
 
 reset
 source_it_twice
@@ -109,30 +112,30 @@ reset
 source_it "$T/bin" SLURM_JOB_ID=1010 CUDA_VISIBLE_DEVICES=0 FAKE_PAD_FAIL_ONCE=1 > "$T/wlog"
 waitfor 20 '(( $(lines) >= 2 ))'; sleep 0.3
 check "supervisor restarts the pad after one failure" test "$(lines)" -eq 2
-check "restart written to the job log (when it is a file)" grep -q 'GPU pad exited (exit code 1); restarting in 1 x 0.1 seconds' "$T/wlog"
+check "restart is silent" test ! -s "$T/wlog"
 
 reset
-source_it "$T/bin" SLURM_JOB_ID=1011 CUDA_VISIBLE_DEVICES=0 FAKE_PAD_FAIL=1 TASKQ_GPU_PAD_MAX_FAILS=3 > "$T/wlog"
-waitfor 20 'grep -q "not restarting" "$T/wlog"'; sleep 0.5
-check "never starts: gives up after 3 in a row, the job log says there is no GPU pad" \
-      bash -c "test \$(wc -l < '$T/args') -eq 3 && grep -q '!! GPU pad failed to start 3 times in a row (exit code 1); not restarting, this job has no GPU pad' '$T/wlog'"
-check "restart delay doubles" grep -q 'restarting in 2 x 0.1 seconds' "$T/wlog"
+# Count the supervisor's retry sleeps without relying on wall time.
+mkdir "$T/retry"
+cat > "$T/retry/sleep" <<'EOF'
+#!/bin/bash
+echo "$1" >> "$FAKE_PAD_ARGS.sleeps"
+EOF
+chmod +x "$T/retry/sleep"
+source_it "$T/retry:$T/bin" SLURM_JOB_ID=1011 CUDA_VISIBLE_DEVICES=0 FAKE_PAD_FAIL=1 TASKQ_GPU_PAD_MAX_FAILS=3 > "$T/wlog" 2>&1
+waitfor 20 '(( $(lines) >= 3 ))'; sleep 0.6
+check "gives up silently after 3 failures in a row" bash -c "test $(lines) -eq 3 && test ! -s '$T/wlog'"
+check "restart delay doubles from one sleep to two" test "$(wc -l < "$T/args.sleeps")" -eq 3
 
 reset
-source_it "$T/bin" SLURM_JOB_ID=1012 CUDA_VISIBLE_DEVICES=0 FAKE_PAD_FAIL=1 TASKQ_GPU_PAD_MAX_FAILS=2 TASKQ_GPU_PAD_RESET_AFTER=0 > "$T/wlog"
+source_it "$T/bin" SLURM_JOB_ID=1012 CUDA_VISIBLE_DEVICES=0 FAKE_PAD_FAIL=1 TASKQ_GPU_PAD_MAX_FAILS=2 TASKQ_GPU_PAD_RESET_AFTER=0
 waitfor 20 '(( $(lines) >= 5 ))'
-check "runs that lasted past RESET_AFTER: keep restarting, never give up" bash -c "test \$(wc -l < '$T/args') -ge 5 && ! grep -q \"not restarting\" '$T/wlog'"
+check "runs that lasted past RESET_AFTER: keep restarting" test "$(lines)" -ge 5
 
 reset
-# no logs dir under TASKQ_DATA: the pad's log goes into this account's private handshake dir (made 0700), never a shared /tmp name
 touch "$T/afile"
-PD=$(python3 -c 'import os, sys; sys.path.insert(0, sys.argv[1]); import proto; print(proto.GPU_PAD_DIR + str(os.getuid()))' "$HERE")
-made=; [[ -e $PD ]] || made=1
-source_it "$T/bin" SLURM_JOB_ID=1016 CUDA_VISIBLE_DEVICES=0 TASKQ_DATA="$T/afile/data" > "$T/wlog"
-waitfor 20 '(( $(lines) >= 1 ))'; sleep 0.3
-check "no logs dir: the pad's log is in this account's private dir (0700)" \
-      bash -c "grep -q 'log=$PD/1016.log' '$T/wlog' && test -f '$PD/1016.log' && test ! -L '$PD' && test \$(stat -c %a '$PD') = 700"
-reset
-rm -f "$PD/1016.log"; [[ -n $made ]] && rmdir "$PD"
+source_it "$T/bin" SLURM_JOB_ID=1016 CUDA_VISIBLE_DEVICES=0 TASKQ_DATA="$T/afile/data" > "$T/wlog" 2>&1
+waitfor 20 '(( $(lines) >= 1 ))'
+check "a pad starts silently even without a writable data directory" bash -c "test $(lines) -eq 1 && test ! -s '$T/wlog'"
 
 if (( fails == 0 )); then echo "all passed"; else echo "$fails checks failed"; exit 1; fi

@@ -202,7 +202,7 @@ def active_tails(key, sites, now=None):
         return
     now = now or datetime.now()
     label = "stale snapshot" if TS.stale_observation(row, now) else "snapshot"
-    for name, lines in ((row.get("tails") or {}).get(key) or {}).items():
+    for name, lines in TS.task_tails(row, key).items():
         yield site, name, lines, captured, label
     if key in (row.get("tail_clipped") or ()):
         yield site, "log preview", ["Additional lines did not fit the executor snapshot budget."], captured, label

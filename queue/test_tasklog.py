@@ -128,10 +128,11 @@ with taskq.Lock():
     taskq.ST().put_tasks([dict(key=KEY, order=1, nice=0, added=time.time(), recipe=proto.WS_RECIPE, params={})])
     taskq.ST().claim_new(KEY, dict(assigned="site-res", since=time.time(), token=claim_token))
 captured = time.time()
+part = os.path.basename(proto.task_log(KEY, "123"))
 active = dict(time=captured, tasks={KEY: dict(state=proto.S_CLAIMED, claim_token=claim_token)},
-              tails={KEY: {"job.log": ["live step 9"]}, "another": {"b": ["private"]}})
+              tails={KEY: {part: ["live step 9"], "gpu_pad_123.log": ["pad heartbeat"]}, "another": {"b": ["private"]}})
 old = dict(time=captured, tasks={KEY: dict(state=proto.S_CLAIMED, claim_token="previous-fixture")},
-           tails={KEY: {"other.log": ["previous attempt only"]}})
+           tails={KEY: {part: ["previous attempt only"]}})
 hubstate.put_site("site-res", active)
 hubstate.put_site("site-slurm", old)
 env["TASKQ_DATA"] = D
@@ -139,7 +140,7 @@ env["TASKQ_MACHINE"] = "hub"
 p = subprocess.run([sys.executable, tq, "log", KEY], capture_output=True, text=True, env=env)
 ok("taskq log without --data: refused (taskq show --log is the everyday form)", p.returncode == 2 and "--data" in p.stderr, p.stderr)
 p = subprocess.run([sys.executable, tq, "show", KEY, "--log"], capture_output=True, text=True, env=env)
-ok("show --log includes the matching current Hub snapshot only", "live step 9" in p.stdout
+ok("show --log includes only current task output from a mixed snapshot", "live step 9" in p.stdout and "pad heartbeat" not in p.stdout
    and "private" not in p.stdout and "previous attempt only" not in p.stdout and claim_token not in p.stdout, p.stdout)
 stale = dict(active, time=captured - proto.SITE_FRESH - 2)
 ok("a matching older snapshot is marked stale", list(L.active_tails(KEY, {"site-res": stale}))[0][-1] == "stale snapshot")

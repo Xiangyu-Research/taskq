@@ -108,7 +108,7 @@ def execution(t, node, d, now):
     sp = t.get("spec") or node.get("spec") or {}
     snapshot = TS.claim_snapshot(t, d["relay"], now) if t else None
     site = d["relay"].get(TS.claim_site(t), {}) if snapshot else {}
-    tails = (site.get("tails") or {}).get(t.get("key"), {}) if snapshot else {}
+    tails = TS.task_tails(site, t["key"]) if snapshot else {}
     try:
         environments = spec.envs_of(sp)
     except spec.SpecError:

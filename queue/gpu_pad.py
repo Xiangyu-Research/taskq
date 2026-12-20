@@ -6,11 +6,11 @@
 import argparse
 import os
 import signal
-import socket
 import stat
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -22,7 +22,6 @@ MIB_F, READY_F, START_F = proto.GPU_PAD_FILES  # handshake files with the worker
 MIB = 1024 * 1024
 STABLE_TOL_MIB = 1024
 FALLBACK_TARGET_MARGIN_MIB = 1500
-HEARTBEAT = 600
 
 
 def env_int(name):
@@ -110,37 +109,25 @@ class TorchBackend:
             self.torch.cuda.empty_cache()
 
 
-def log(msg):
-    print(f"{time.strftime('%F %T')} {msg}", flush=True)
-
-
 def visible_devices_ok(cuda_visible, count):
     return bool(cuda_visible) or count <= 1
 
 
 class Pad:
-    def __init__(self, backend, cfg, logger=log):
+    def __init__(self, backend, cfg):
         self.b = backend
         self.c = cfg
         self.base = None if cfg.dry_run else cfg.base
-        self.log = logger
         self.chunks = {d: [] for d in backend.device_ids()}
         self.devices = list(self.chunks)
-        self.start = time.monotonic()
-        self.last_heartbeat = {d: float("-inf") for d in self.devices}  # log the first reading even on a newly booted host
         self.next_try = {d: 0.0 for d in self.devices}
-        self.skip_total = set()
         self.train_ref = {d: 0 for d in self.devices}
-        self.changed = {d: self.start for d in self.devices}
+        self.changed = dict.fromkeys(self.devices, time.monotonic())
         self.seen_start = self._start_mtime()
         self.wait_new = {}
         self.stopped = False
         self._steps = 0
         self.initial_ppid = os.getppid()
-        self.log(f"start: job={os.environ.get('SLURM_JOB_ID', '')} host={socket.gethostname()} pid={os.getpid()} "
-                 f"floor={cfg.floor_mib}MiB target={cfg.target_mib}MiB high={cfg.high_mib}MiB settle={cfg.settle:g}s start_hold={cfg.start_hold:g}s "
-                 f"min_train={cfg.min_train_mib}MiB base={cfg.base or '(none)'} devices={self.devices} "
-                 f"parent={cfg.parent_pid} supervisor={cfg.supervisor_pid} dry_run={cfg.dry_run}")
 
     def _start_mtime(self):
         """mtime of <base>.start when it is a regular file of this account (a link or another account's file counts as absent)."""
@@ -183,21 +170,10 @@ class Pad:
     def _step_dev(self, dev, now):
         try:
             used, total, fallback = self.b.mem(dev)
-        except Exception as e:
-            self.log(f"dev {dev}: cannot read GPU memory ({e})")
+        except Exception:
             return
         if total < self.c.min_total_mib:
-            if dev not in self.skip_total:
-                self.log(f"dev {dev}: total={total}MiB is below min_total={self.c.min_total_mib}MiB (--min-total-mib); "
-                         f"not padding this GPU")
-                self.skip_total.add(dev)
             return
-        state, used = self._decide(dev, used, total, fallback, now)
-        if now - self.last_heartbeat[dev] >= HEARTBEAT:
-            self.log(f"heartbeat dev {dev}: used={used}MiB total={total}MiB pad={self.b.pad_mib(dev)}MiB {state}")
-            self.last_heartbeat[dev] = now
-
-    def _decide(self, dev, used, total, fallback, now):
         train = max(0, used - self.b.pad_mib(dev))
         if abs(train - self.train_ref[dev]) > STABLE_TOL_MIB:
             self.train_ref[dev], self.changed[dev] = train, now
@@ -207,9 +183,8 @@ class Pad:
         floor, target = self.c.floor_mib + margin, self.c.target_mib + margin
         if train < self.c.min_train_mib:
             if used < floor:
-                used = self._allocate(dev, floor, used, total)
-            return f"no training (train={train}MiB); holding floor", used
-        state = f"train={train}MiB"
+                self._allocate(dev, floor, used, total)
+            return
         waiting = False
         if dev in self.wait_new:
             before, t0 = self.wait_new[dev]
@@ -219,21 +194,16 @@ class Pad:
                 waiting = True
         if used > self.c.high_mib:
             excess = used - self.c.high_mib + self.c.release_hysteresis_mib
-            used -= self._release(dev, f"used={used}MiB > high={self.c.high_mib}MiB", excess)
-            return state, used
+            self._release(dev, excess)
+            return
         if used < floor:
             used = self._allocate(dev, floor, used, total)
-        if waiting:
-            return f"{state}, waiting for the new training to start (was {self.wait_new[dev][0]}MiB)", used
-        if now - self.changed[dev] < self.c.settle:
-            return f"{state}, training memory still changing; waiting for it to settle", used
-        if used < target:
-            used = self._allocate(dev, target, used, total)
-        return state, used
+        if not waiting and now - self.changed[dev] >= self.c.settle and used < target:
+            self._allocate(dev, target, used, total)
 
     def _allocate(self, dev, target, used, total):
         if self.c.dry_run:
-            self.log(f"dry-run dev {dev}: used={used} target={target}, would add {target - used}MiB")
+            print(f"dry-run dev {dev}: used={used} target={target}, would add {target - used}MiB")
             return used
         while used < target and not self.stopped:
             if time.monotonic() < self.next_try[dev]:
@@ -242,20 +212,17 @@ class Pad:
             if used + mib > self.c.high_mib:
                 return used  # Prefer one chunk below target/floor over an immediate release cycle.
             if total - used - mib < self.c.min_free_mib:
-                self.log(f"dev {dev}: adding {mib}MiB would leave less than min_free={self.c.min_free_mib}MiB; stopping")
                 return used
             try:
                 self.chunks[dev].append(self.b.alloc(dev, mib))
-            except Exception as e:
-                self.log(f"dev {dev}: failed to allocate {mib}MiB ({e}); retrying in 60 seconds")
+            except Exception:
                 self.next_try[dev] = time.monotonic() + 60
                 return used
             used += mib
-            self.log(f"dev {dev}: added {mib}MiB, pad={self.b.pad_mib(dev)}MiB")
         return used
 
-    def _release(self, dev, reason, excess=None, *, keep_floor=False):
-        """Return the number of MiB released. Omit excess to drop all reservations on exit."""
+    def _release(self, dev, excess=None, *, keep_floor=False):
+        """Omit excess to drop all reservations on exit."""
         chunks, size = self.chunks[dev], self.c.chunk_mib
         n = len(chunks)
         if excess is not None:
@@ -266,12 +233,9 @@ class Pad:
             del chunks[-n:]
         if n or (excess is None and self.b.pad_mib(dev)):
             self.b.empty_cache(dev)
-            self.log(f"dev {dev}: {reason}; released {n * size}MiB ({n} chunks), pad={self.b.pad_mib(dev)}MiB")
-        return n * size
 
     def step(self):
         if self.parent_gone():
-            self.log("parent or supervisor exited; releasing and exiting")
             return False
         now = time.monotonic()
         st = self._start_mtime()
@@ -284,7 +248,7 @@ class Pad:
                 try:
                     used = self.b.mem(dev)[0]
                     floor = self.c.floor_mib
-                    self._release(dev, "new training starting; dropping to floor", used - floor, keep_floor=True)
+                    self._release(dev, used - floor, keep_floor=True)
                     # A backend may have kept freed chunks in its allocator.
                     # Confirm the actual usage, including leftovers from a
                     # previous failed release, before acknowledging the start.
@@ -295,8 +259,7 @@ class Pad:
                     if pad and (not self.chunks[dev] or after - floor >= self.c.chunk_mib):
                         ready = False
                     baseline[dev] = max(0, after - pad)
-                except Exception as e:
-                    self.log(f"dev {dev}: cannot confirm room for training ({e}); retrying")
+                except Exception:
                     ready = False
             if not ready or not self._write_ready(st):
                 self._write_mib()
@@ -328,15 +291,10 @@ class Pad:
             pass
         finally:
             for dev in self.devices:
-                try:
-                    self._release(dev, "exit")
-                except Exception as e:
-                    self.log(f"dev {dev}: pad exit cleanup could not confirm release ({e})")
-            try:
+                with suppress(Exception):
+                    self._release(dev)
+            with suppress(Exception):
                 self._write_mib()
-            except Exception as e:
-                self.log(f"cannot confirm GPU pad memory at exit ({e})")
-            self.log("finished")
 
 
 def parse_args(argv=None):
@@ -373,24 +331,24 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     a = parse_args(argv)
     if a.dry_run:
-        log("dry-run: read GPU memory only, do not allocate")
+        print("dry-run: read GPU memory only, do not allocate")
     d = os.path.dirname(a.base)
     if a.base == private_base() and not C.private_dir(d):
-        log(f"{d} (the handshake with the worker) is not a private dir of this account (another account made it, or it is a link); not padding")
+        print(f"{d} (the handshake with the worker) is not a private dir of this account (another account made it, or it is a link); not padding")
         return 1
     try:
         backend = TorchBackend(device=a.device)
     except Exception as e:
-        log(f"failed to initialize GPU: {e}")
+        print(f"failed to initialize GPU: {e}")
         return 1
     if backend.device_count() <= 0:
-        log("no visible GPU")
+        print("no visible GPU")
         return 1
     if not visible_devices_ok(os.environ.get("CUDA_VISIBLE_DEVICES"), backend.device_count()):
-        log("no CUDA_VISIBLE_DEVICES but several GPUs visible; refusing to run (might touch someone else's GPU)")
+        print("no CUDA_VISIBLE_DEVICES but several GPUs visible; refusing to run (might touch someone else's GPU)")
         return 1
     if a.device is not None and a.device >= backend.device_count():
-        log(f"--device {a.device} is beyond the {backend.device_count()} visible GPUs")
+        print(f"--device {a.device} is beyond the {backend.device_count()} visible GPUs")
         return 1
     pad = Pad(backend, Config(**vars(a)))
     signal.signal(signal.SIGTERM, pad.stop_now)
@@ -398,7 +356,7 @@ def main(argv=None):
     try:
         pad.run()
     except OSError as e:
-        log(f"GPU pad stopped after I/O error ({e})")
+        print(f"GPU pad stopped after I/O error ({e})")
         return 1
     return 0
 

@@ -481,7 +481,7 @@ def live_logs(data, tasks, clipped=None):
     """Give each active claim a recent task line before spending the site's allowance on extras."""
     import taskq
     clipped = set() if clipped is None else clipped
-    out, active, pads, old_lines = {}, [], [], []
+    out, active, old_lines = {}, [], []
     limit = left = proto.LIVE_TAIL_LIMIT
     buffered = 0
     for t in tasks:
@@ -504,8 +504,6 @@ def live_logs(data, tasks, clipped=None):
                     buffered += n
                 else:
                     clipped.add(key)
-        if worker.isdigit():
-            pads.append((key, f"{proto.WORKER_LOGS}/gpu_pad_{worker}.log"))
     for i, (key, name, line) in enumerate(active):
         quota = left // (len(active) - i)
         raw = line.encode()
@@ -521,21 +519,6 @@ def live_logs(data, tasks, clipped=None):
             left -= n
         else:
             clipped.add(key)
-    for key, path in pads:
-        if left <= 1:
-            clipped.add(key)
-            continue
-        lines = taskq.read_tail(os.path.join(data, path), proto.LIVE_TAIL_LINES)
-        selected = []
-        for line in reversed(lines):
-            n = len(line.encode()) + 1
-            if n > left:
-                clipped.add(key)
-                break
-            selected.append(line)
-            left -= n
-        if selected:
-            out.setdefault(key, {})[os.path.basename(path)] = list(reversed(selected))
     return out
 
 

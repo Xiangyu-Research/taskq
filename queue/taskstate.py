@@ -81,6 +81,13 @@ def claim_snapshot(task, sites, now=None):
     return f if P.same_claim(f, task.get("claim_token")) else None
 
 
+def task_tails(site, key):
+    """Older executor snapshots can also contain a shared GPU pad log."""
+    safe = P.safe(key)
+    return {name: lines for name, lines in ((site.get("tails") or {}).get(key) or {}).items()
+            if P.is_part_log(name, safe)}
+
+
 def effective_state(t, now):
     """A hold protects a task even while a stop, completion or read error is being resolved."""
     state = t.get("state")

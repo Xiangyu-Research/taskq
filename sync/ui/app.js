@@ -965,7 +965,7 @@
 
   function taskOutput(d) {
     const e=d.execution;
-    if (!Object.keys(e?.logs || {}).length) return empty("暂无工作进程输出");
+    if (!Object.keys(e?.logs || {}).length) return empty("暂无任务输出");
     return h("pre",null,Object.values(e.logs).map(lines => lines.join("\n")).join("\n"));
   }
 

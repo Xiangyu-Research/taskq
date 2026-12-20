@@ -24,7 +24,7 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
    - Switches in force (queue off, drained workers or machines, pauses, with reason and end time): `taskq switches`; who changed them: `taskq events --source switch`.
    - The hub loop: `taskq hub run --check`; `<state>/hub-run.json` (`loop`: idle or in a pass, the reasons waiting, when the next periodic pass starts, failures; `last_pass`; `timers`).
    - Run `taskq site agent status` to see when each agent last called the hub. On that machine look in `~/.taskq/logs/` for `agent-<machine>.log` and `agent-<machine>.clock.log` (clock commands, including `@reboot`). If either file is missing, check `~/.local/state/taskq/` for an existing log.
-   - Logs on an executor (under its root): the worker's own (worker, GPU pad, Slurm job output) in `data/logs/workers/` (`taskq jobs log <id> <machine>` for a resident worker); training output in the part log `data/logs/tasks/<key>__<job>_part<part>.log` (the fetch brings it to the same place in the store). GPU usage records are in each machine's state dir (its root's `state/` when it has one).
+   - Worker and Slurm job output live under `data/logs/workers/` on the executor. Use `taskq jobs log <id> <machine>` for a resident worker. Training output goes to `data/logs/tasks/<key>__<job>_part<part>.log` and the fetch brings it to the same place in the store. GPU usage records are in each machine's state dir (its root's `state/` when it has one).
    - Whether config is right: `taskq check` (`--quick` does not contact the store).
 
 ## When something is wrong

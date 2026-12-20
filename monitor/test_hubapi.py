@@ -682,13 +682,18 @@ c.close()
 preview = HA.task(NOW, "work/demo@2", d)
 ok("a future stage has details without a queue record", preview["task"] is None and preview["why"]["word"] == "planned")
 with patch.object(SU.TS, "claim_site", return_value="site-res"):
-    sample = dict(relay={"site-res":dict(time=NOW.timestamp(), tasks={"a":dict(claim_token="old", worker="w")},
-                                        tails={"a":{"run.log":["old"]}})})
+    part = os.path.basename(P.task_log("a", "123"))
+    tails = {part: ["old"], "gpu_pad_123.log": ["heartbeat"]}
+    sample = dict(relay={"site-res":dict(time=NOW.timestamp(), tasks={"a":dict(claim_token="old", worker="123")},
+                                        tails={"a":tails})})
     ok("a replaced claim cannot display another worker's log",
        not WF.execution(dict(key="a", claim_token="new"), {}, sample, NOW)["logs"])
-    sample["relay"]["site-res"]["tails"]["a"]["run.log"] = ["token=hidden"]
-    ok("live console logs redact credentials", WF.execution(dict(key="a", claim_token="old"), {}, sample, NOW)["logs"]
-       == {"run.log":["[redacted]"]})
+    current = dict(key="a", claim_token="old")
+    tails[part] = ["token=hidden", "step 3"]
+    ok("task details show only the task log and redact credentials",
+       WF.execution(current, {}, sample, NOW)["logs"] == {part: ["[redacted]", "step 3"]})
+    del tails[part]
+    ok("a GPU pad alone provides no task output", not WF.execution(current, {}, sample, NOW)["logs"])
 
 fake_job(80, P.ENV_BUILD, "site-res", "password=hidden\nready\n", rc=0)
 with patch("hubstate.view_sites", side_effect=AssertionError("jobs should not read executor state")):

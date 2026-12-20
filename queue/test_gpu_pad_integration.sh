@@ -92,8 +92,8 @@ PADLOG=$TASKQ_DATA/logs/workers/gpu_pad_999001.log
 source "$HERE/gpu_pad_start.sh"
 SUP=$!
 sleep 4
-check "pad starts, only one" test -f "$PADLOG"
-check "log has target=8000 and settle=4s" bash -c "grep -q 'target=8000' '$PADLOG' && grep -q 'settle=4s' '$PADLOG'"
+check "pad starts and reports its memory" test -s "$T/padsig.mib"
+check "pad creates no log file" test ! -e "$PADLOG"
 aborted
 check "pads to floor 5000 before training starts (now $(used)MiB)" test "$(used)" -ge 5000 -a "$(used)" -le 5600
 start_train
@@ -144,7 +144,6 @@ bash -c '
 ' &
 PARENT=$!
 wait_for 30 filled
-PL=$TASKQ_DATA/logs/workers/gpu_pad_999005.log
 U=$(used)
 aborted
 check "parent test: pad first pads to about 8GB (now ${U}MiB)" test "$U" -ge 7000
@@ -155,7 +154,7 @@ U=$(used)
 aborted
 check "released after the parent exits (now ${U}MiB, at start ${BASE}MiB)" test "$U" -le $(( BASE + 300 ))
 wait_for 15 parent_done
-check "log explains the parent exit" grep -q 'parent or supervisor' "$PL"
+check "pad reports zero after the parent exits" grep -qx 0 "$T/padsig5.mib"
 check "pad and supervisor are both gone after the parent exits" parent_done
 
 aborted

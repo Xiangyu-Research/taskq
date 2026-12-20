@@ -417,8 +417,8 @@ A bundle packs the worker and its execution policies into one executable Python 
 It requires Python 3 and the other runtime files in the bundle. Inspect with `python3 -m zipfile -l worker.pyz`.
 The small `consume.py` launcher preserves the self-test and handoff used by installed workers.
 
-On the hub, `taskq show KEY --log` includes the most recent snapshot of an active task's output and its
-Slurm GPU pad log when present. Each executor probe returns up to `LIVE_TAIL_LINES` lines per log and
+On the hub, `taskq show KEY --log` and the web console show the latest snapshot of the active task's own output.
+Each executor probe returns up to `LIVE_TAIL_LINES` lines per task and
 `LIVE_TAIL_LIMIT` bytes of text per site. The next successful probe replaces the snapshot. Check the timestamp
 if the site is offline. Explicit `--data` and JSON output keep the original history format.
 TaskQ filters common token and password patterns in snapshots and new failure records. This filter can miss secrets.
@@ -951,7 +951,7 @@ Inside a Slurm job, when the machine table has `gpu_pad=(floor, target, high)` (
 the job: hold floor while nothing trains; grow to target once training memory is stable; yield when total usage exceeds high. The worker
 requests room before training and waits for the pad to acknowledge that request or report zero usage.
 If the pad cannot publish its memory usage, it releases the allocation and exits so the supervisor can retry.
-`--dry-run` leaves the live handshake files untouched.
+The pad runs silently and creates no log file. A manual `--dry-run` prints proposed allocations and leaves the live handshake files untouched.
 The pad and the worker talk through files in this account's private dir on the node (`proto.gpu_pad_base`: `/tmp/taskq_gpu_pad_<uid>/<job>.mib`,
 `.ready`, `.start`; the pad does not run when that dir is a link or another account's), read and written only as regular files of this
 account, never through a link.

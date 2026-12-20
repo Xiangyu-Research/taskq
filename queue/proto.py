@@ -179,7 +179,7 @@ def gpu_pad_base(job, uid):
 
 # ---------------- logs ----------------
 TASK_LOGS = "logs/tasks"       # under the data dir: part logs <safe key>__<job>_part<part>.log
-WORKER_LOGS = "logs/workers"   # workers, GPU pad, Slurm's %x_%j.out
+WORKER_LOGS = "logs/workers"   # workers, Slurm's %x_%j.out
 WORKER_GPU_LOG = "worker_{}_gpu.csv"  # in WORKER_LOGS: a GPU worker's nvidia-smi samples (timestamp, index, memory used, memory total, utilization), one line per GPU each minute
 LOG_PART = "part"
 SEGLOG_CACHE = "logs/seglogs.json"  # under the data dir: what collect last read from each part log (spec.seg_logs), so unchanged logs are not reread
@@ -1024,7 +1024,7 @@ def log_line(line):
 # (why: release's reason; lines: the end of the run's part log); while it is there nobody claims the task. The relay copies it into
 # the hub queue (machine: the executor) and drops the copy once it retries the task or the task leaves that executor
 FAIL_TAIL_FIELDS = ("time", "job", "log", "machine", "lines", "why", "occurred")
-LIVE_TAIL_LINES = 8      # per active task or pad, refreshed on each executor probe
+LIVE_TAIL_LINES = 8      # per active task, refreshed on each executor probe
 LIVE_TAIL_LIMIT = 64 * 1024  # maximum UTF-8 text bytes per executor snapshot
 FAIL_TAIL_LINES = 50     # at most this many lines
 FAIL_TAIL_WIDTH = 300    # each cut to this many characters

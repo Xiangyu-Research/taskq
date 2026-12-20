@@ -1528,8 +1528,11 @@ def test_log_site():
     write_bytes(pad, b"heartbeat\n")
     t = rtask(key, "claimed", "123")
     with patch.object(relay.taskq, "claim_info", return_value=dict(worker="123", log="123-1")):
-        tails = SO.live_logs(data, [t])
-        assert list(tails[key].values()) == [["old"] * (proto.LIVE_TAIL_LINES - 2) + ["[redacted]", "step 3"], ["heartbeat"]]
+        with patch.object(relay.taskq, "read_tail", wraps=relay.taskq.read_tail) as read:
+            tails = SO.live_logs(data, [t])
+            read.assert_called_once_with(os.path.join(data, proto.task_log(key, "123-1")), proto.LIVE_TAIL_LINES)
+        assert list(tails[key].values()) == [["old"] * (proto.LIVE_TAIL_LINES - 2) + ["[redacted]", "step 3"]]
+        assert not SO.live_logs(data, [dict(t, key=other)])
         assert not SO.live_logs(data, [dict(t, worker="124"), dict(t, state="pending")])
         with patch.object(proto, "LIVE_TAIL_LIMIT", 2):
             assert not SO.live_logs(data, [t])
@@ -1537,7 +1540,7 @@ def test_log_site():
         contents = [("长" * 120), "short one", ("中" * 60), "last short"]
         lines_by = {proto.task_log(task["key"], "123-1"): ["old " * 30, x] for task, x in zip(others, contents)}
         with patch.object(proto, "LIVE_TAIL_LIMIT", 96), patch.object(relay.taskq, "read_tail",
-             side_effect=lambda p, _: lines_by.get(os.path.relpath(p, data), ["pad optional"])):
+             side_effect=lambda p, _: lines_by[os.path.relpath(p, data)]):
             first_cut, next_cut = set(), set()
             first = SO.live_logs(data, others, first_cut)
             second = SO.live_logs(data, others, next_cut)
@@ -1548,14 +1551,14 @@ def test_log_site():
             limited = set()
             with patch.object(proto, "LIVE_TAIL_LIMIT", 2):
                 assert not SO.live_logs(data, others, limited) and limited == {t["key"] for t in others}, limited
-        ok("bounded site tails prioritize one recent line per task over pad output, report clipped tasks and conserve UTF-8 bytes")
+        ok("bounded site tails prioritize one recent line per task, report clipped tasks and conserve UTF-8 bytes")
     for suffix, make in ((".link", lambda p: os.symlink(pad, p)), (".pipe", os.mkfifo)):
         make(pad + suffix)
         assert relay.taskq.read_tail(pad + suffix) == []
     with patch.object(HS, "put_site") as put:
         relay.write_status(NAME, RS(t, tails={**tails, other: {"test": ["unrelated"]}}), keymap(key))
         assert put.call_args.args[1]["tails"] == tails
-    ok("bounded task and GPU pad log snapshots follow the active claim, ignore other keys and skip unsafe files")
+    ok("task snapshots follow the active claim, ignore worker logs and other keys and skip unsafe files")
     seen, asked = [], []
     with patched(events, lines=lambda src, msgs, **kw: seen.append((src, msgs, kw))), \
             patched(relay, topup=lambda n, rs, **kwargs: ([], "", {}), execute=lambda *a, **k: [], submit=lambda n, subs: (["submitted"], {})):
