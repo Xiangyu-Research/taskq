@@ -180,6 +180,7 @@ def gpu_pad_base(job, uid):
 # ---------------- logs ----------------
 TASK_LOGS = "logs/tasks"       # under the data dir: part logs <safe key>__<job>_part<part>.log
 WORKER_LOGS = "logs/workers"   # workers, GPU pad, Slurm's %x_%j.out
+WORKER_GPU_LOG = "worker_{}_gpu.csv"  # in WORKER_LOGS: a GPU worker's nvidia-smi samples (timestamp, index, memory used, memory total, utilization), one line per GPU each minute
 LOG_PART = "part"
 SEGLOG_CACHE = "logs/seglogs.json"  # under the data dir: what collect last read from each part log (spec.seg_logs), so unchanged logs are not reread
 PROGRESS_FILE = "PROGRESS.json"  # in a task's out dir: {"done": n, "total": m}, written by its command (path in TASKQ_PROGRESS)
@@ -1145,9 +1146,9 @@ API_ATTENTION = ("id", "text", "since", "more")
 API_MACHINE = ("name", "label", "paused", "drains", "read", "stale", "count", "slots", "free_slots", "jobs", "held", "running",
                "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle", "worker_stats")
 # worker_stats (only with summary?machine=): [API_WORKER_STATS] one per Slurm job of this account (squeue) or per resident worker
-# that reported its usage; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it
+# that reported or holds tasks; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it
 # runs; elapsed / left: seconds run / until its time limit; reason: why it waits; start_eta: predicted start of a pending job
-# (taskq site eta), null when unknown; the rest is the worker's last WORKER_USAGE report, null without one
+# (taskq site eta), null when unknown; usage from WORKER_USAGE, the scheduler and recent GPU logs, null when unavailable
 API_WORKER_STATS = ("job", "state", "node", "elapsed", "left", "reason", "start_eta", "gpu", "tasks", "gpu_util", "gpu_used",
                     "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled")
 API_HELD = ("key", "why", "since")

@@ -196,7 +196,7 @@ class Worker:
             sys.exit(1)
         self.logdir = os.path.join(self.data, proto.WORKER_LOGS)
         os.makedirs(self.logdir, exist_ok=True)
-        self.gpucsv = os.path.join(self.logdir, f"worker_{self.W}_gpu.csv")
+        self.gpucsv = os.path.join(self.logdir, proto.WORKER_GPU_LOG.format(self.W))
         self.commit = os.path.basename(os.path.realpath(self.repo))
         self.idle_since = 0
         if self.bundle_cur():

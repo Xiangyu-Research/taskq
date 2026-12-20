@@ -114,6 +114,17 @@ def site_views(records, errors=None):
     return views, opened
 
 
+def site(name):
+    """What relay last read on one executor, or None."""
+    with _db() as db:
+        row = db.execute("SELECT body FROM site WHERE name=?", (name,)).fetchone() if db else None
+    try:
+        record = json.loads(row[0]) if row else None
+        return record if isinstance(record, dict) else None
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
 def nodes_restricted(name):
     """Remember a Slurm access denial across passes and bundle changes for this executor."""
     with _db() as db:

@@ -130,7 +130,22 @@ ok("Slurm jobs: squeue rows joined with their worker's usage report, the time le
    == dict(job="1", state="RUNNING", node="n1", elapsed=660, left=7200, tasks=[LATE], gpu_util=90, mem_used=2048)
    and {k: stats[1][k] for k in ("job", "state", "reason", "start_eta", "tasks", "cpu")}
    == dict(job="2", state="PENDING", reason="(Priority)", start_eta=int(NOW.timestamp()) + 3600, tasks=[], cpu=None), stats)
+older = dict(relay["site-slurm"], tasks={LATE: dict(state="claimed", worker="1")},
+             job_usage={"1": dict(left=3000, cpus=8, mem_limit=4096, cpu_time=100, mem_used=1024, cpu=25.0)})
+with patch("slurm_eta.latest", return_value={}):
+    fallback = HA.worker_stats("site-slurm", older, NOW)[0]
+ok("a job whose worker does not report (an older bundle): the executor's reading of the job and the tasks its claims name",
+   {k: fallback[k] for k in ("left", "cpu", "cpus", "mem_used", "mem_limit", "tasks", "gpu_util")}
+   == dict(left=2400, cpu=25.0, cpus=8, mem_used=1024, mem_limit=4096, tasks=[LATE], gpu_util=None), fallback)
 resident_stats = HA.worker_stats("site-res", dict(time=NOW.timestamp(), worker_usage=[dict(usage, worker="site-res/gpu0", ends=None)]), NOW)
+claimed = HA.worker_stats("site-res", dict(tasks={RUN: dict(state="claimed", worker="site-res-gpu0"),
+                                                 WAIT: dict(state="free", worker="site-res-gpu1")}), NOW)
+ok("a resident claim without a report still names the configured GPU, excluding free tasks",
+   [(x["job"], x["gpu"], x["tasks"], x["left"]) for x in claimed] == [("site-res-gpu0", "0", [RUN], None)], claimed)
+with patch("slurm_eta.latest", return_value={}):
+    mixed = HA.worker_stats("site-slurm", dict(older, worker_usage=[dict(usage, cpu=0, mem_used=None, tasks=[WAIT])]), NOW)[0]
+ok("current claims supersede old task lists, reported zero is real and only missing fields use scheduler data",
+   (mixed["tasks"], mixed["cpu"], mixed["mem_used"], mixed["left"]) == ([LATE], 0, 1024, 7200), mixed)
 ok("resident workers: one row per usage report, with its GPUs and tasks; nothing read gives none",
    [(x["job"], x["gpu"], x["tasks"], x["left"]) for x in resident_stats] == [("site-res/gpu0", "0", [LATE], None)]
    and HA.worker_stats("site-res", dict(time=NOW.timestamp()), NOW) is None)

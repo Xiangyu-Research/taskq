@@ -215,7 +215,8 @@
   }
   function identity(t) {
     const name = taskName(t);
-    const sub = [t.phase || (!t.title && !t.stage_title && stepName(t.step)), !t.stage_title && t.group]
+    const group = t.stage_title ? t.group?.split("/").filter(Boolean).at(-1) : t.group;
+    const sub = [t.phase || (!t.title && !t.stage_title && stepName(t.step)), group]
       .filter(v => v && v !== name);
     return h("a", {class:"identity", href:taskLink(t.key), title:t.key, "aria-label":name},
       h("strong", null, keyText(name)), sub.length ? h("small", null, sub.join(" · ")) : null);
@@ -571,7 +572,7 @@
     const rows = [...m.running].sort((a,b) => compare(a.eta,b.eta));
     return rows.length ? resourceTable(["任务",cluster ? "作业" : "GPU","进度","开始","结束"],rows.map(t => {
       const frac = progressValue(t);
-      return [taskRef(t.key),job.get(t.key) || "—",
+      return [h("a",{class:"ref",href:taskLink(t.key),title:t.key},keyText(taskName(t))),job.get(t.key) || "—",
         frac == null ? "—" : h("span",{class:"line"},meter(frac),h("span",null,pct(frac))),
         relative(t.since,now),t.eta ? h("span",{class:"muted"},relative(t.eta,now)) : "—"];
     })) : empty("暂无运行中的任务");
@@ -995,7 +996,7 @@
         relative(t?.since,d.now),end == null ? "—" : h("span",{class:t?.finished == null ? "muted" : null},relative(end,d.now)),
         relative(t?.last,d.now),relative(t?.added ?? d.execution?.added,d.now)]]),
       d.transfer ? section("传输",transferTable([transfer(d.transfer,{...d,transfers:[d.transfer]},"row")])) : null,
-      d.pipeline?.nodes.length>1 || d.pipeline?.has_links ? contextPanel(d,key) : null,
+      d.pipeline?.nodes.length ? contextPanel(d,key) : null,
       d.jobs===null ? section("传输记录",empty("无法获取传输记录")) :
         d.jobs?.length ? section("传输记录",jobRows([...d.jobs].reverse(),d.now,drawTask)) : null,
       shownTask.feed?.view("事件"),
@@ -1306,7 +1307,7 @@
       const parts = stints(n,d.now), places = new Set(parts.filter(p => p.site).map(p => p.site)), begun = parts[0]?.start, ended = n.word === "done" ? (n.changes || []).findLast(c => c.word === "done")?.at : null;
       const took = begun != null ? (ended ?? d.now) - begun : null;
       rows.push(h("tr",{class:n.key === key ? "current" : null},h("td",null,nodeLink(n,n.key === key)),h("td",null,state(n.word)),
-        h("td",null,n.device?.toUpperCase() || "—"),h("td",null,places.size > 1 ? places.size + " 台" : label(n.where || n.last_site) || "—"),
+        h("td",null,n.device?.toUpperCase() || "—"),h("td",null,places.size > 1 ? places.size + " 台" : label(n.where || n.last_site || parts[0]?.site) || "—"),
         h("td",null,took == null ? "—" : (ended ? "" : "已用 ") + durationText(took))));
       if (places.size > 1) for (const p of parts) rows.push(h("tr",{class:"stint"},
         h("td",null,"↳ ",when(p.start,d.now)),h("td",null,p.site ? "" : "等待重新分配"),h("td"),h("td",null,p.site ? label(p.site) : "—"),

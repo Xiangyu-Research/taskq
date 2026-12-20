@@ -58,3 +58,24 @@ with patch.object(taskq, "TQ", w.qdir):
     w.finish()
     fixture.ok("a worker that ends removes its report", not os.path.exists(path)
                and [x["worker"] for x in SO.worker_usage()] == [])
+
+data = fixture.tmpdir()
+logs = os.path.join(data, C.proto.WORKER_LOGS)
+os.makedirs(logs)
+with open(os.path.join(logs, C.proto.WORKER_GPU_LOG.format("777")), "w") as f:
+    f.write("2026/12/20 10:00:00.000, 0, 100 MiB, 80000 MiB, 10 %\n"
+            "2026/12/20 10:01:00.000, 0, 60000 MiB, 81920 MiB, 90 %\n2026/12/20 10:01:00.001, 1, 2000 MiB, 81920 MiB, 70 %\n")
+with open(os.path.join(logs, C.proto.WORKER_GPU_LOG.format("778")), "w") as f:
+    f.write("2026/12/20 10:00:00.000, 0, 100 MiB, 80000 MiB, 0 %\n")
+with patch.object(taskq, "TQ", w.qdir):
+    older = {r["worker"]: r for r in SO.worker_usage(data)}
+fixture.ok("a GPU log's very first row is a sample", older["778"]["gpu_used"] == 100 and older["778"]["gpu_util"] == 0)
+fixture.ok("a worker without a report (older bundle) gets the GPU part from its GPU log's last sample",
+           tuple(older["777"]) == C.proto.WORKER_USAGE and (older["777"]["gpu_util"], older["777"]["gpu_used"], older["777"]["gpu_total"])
+           == (80, 62000, 163840) and older["777"]["tasks"] is None, older)
+
+import relay  # noqa: E402
+with patch.object(relay.HS, "site", return_value=dict(time=1000, job_usage={"9": dict(cpu_time=100, cpus=4)})):
+    cpu = relay.job_cpu("x", {"9": dict(cpu_time=340, cpus=4), "10": dict(cpu_time=5, cpus=2)}, 1100)
+fixture.ok("the hub turns two readings of a job's CPU time into the share of its cpus used between them",
+           cpu["9"]["cpu"] == 60.0 and cpu["10"]["cpu"] is None)

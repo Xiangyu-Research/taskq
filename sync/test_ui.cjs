@@ -10,7 +10,7 @@ const running = [
   { key: "train/<b>& ?#%例", step: "train", phase: "Verification", group: "moon", where: "two", word: "running", frac: 0.998, eta: now + 180, since: now - 120, last: now - 60, added:now-2000.9 },
 ];
 const tasks = [...running, ...Array.from({length:205}, (_,i) => ({key:"run/" + i, step:"score", word:"done"}))];
-Object.assign(tasks[2],{title:"raw, step 1/1",stage_title:"验证样本 · <demo>",finished:now-90000,added:now-92000,last_site:"one"});
+Object.assign(tasks[2],{title:"raw, step 1/1",stage_title:"验证样本 · <demo>",group:"workspace/jobs/batch-a/",finished:now-90000,added:now-92000,last_site:"one"});
 Object.assign(tasks[3],{finished:now-130,added:now-300,last_site:"two"});
 Object.assign(tasks[4],{finished:now-260,added:now-1000,last_site:"one"});
 const flow = {name:"sun",kind:"Experiment",key:running[0].key,total:2,authors:["tester"],counts:{running:1,planned:1},current:["train"],machines:["one"]};
@@ -109,7 +109,9 @@ async function test(browser) {
       return r.fulfill({headers:{Age:"0"},json:{...base,task:null,pipeline,why:{word:"planned",queued:false}}});
     if (!task) return r.fulfill({status:404,json:{error:{kind:"not_found", text:"No such task"}}});
     const detail=url.searchParams.get("detail")==="1";
-    return r.fulfill({json:{...base,task,pipeline:task.key===flow.key ? pipeline : null,
+    const single = {nodes:[{key:task.key,title:task.stage_title,own:true,known:true,word:"done",device:"gpu",
+      changes:[{at:now-91000,site:"one",word:"running"},{at:now-90000,site:null,word:"done"}]}],has_links:false};
+    return r.fulfill({json:{...base,task,pipeline:task.key===flow.key ? pipeline : task===tasks[2] ? single : null,
       execution:detail?{logs:{train:["latest line"]},added:now-1000}:null,jobs:detail?[]:null,
       why:{action:"log",queued:true,state:"claimed",claim:{assigned:"one",since:now-1000},places:["one","two"],
       timeline:detail?[{at:now-30,source:"relay",message:"<em>Event</em>"},{at:now,source:"health",message:"Last reading"}]:[]}},headers:{Age:"0",ETag:'W/"task"'}});
@@ -277,8 +279,12 @@ async function test(browser) {
   await p.click(".more");
   assert.equal(await p.locator(".task-row:not(.headings)").count(),207);
   await p.click('.presets [aria-label="已结束"]');
-  await p.locator(".task-row .identity").filter({hasText:tasks[2].stage_title}).click();
+  const singleTask = p.locator(".task-row .identity").filter({hasText:tasks[2].stage_title});
+  assert.equal(await singleTask.locator("small").innerText(),"batch-a");
+  await singleTask.click();
   await p.waitForFunction(t => document.querySelector("dialog .dialog-bar strong")?.textContent === t, tasks[2].stage_title);
+  assert.equal(await dialog.locator("table.pipeline tbody tr").count(),1);
+  assert.match(await text("dialog table.pipeline"),/验证样本 · <demo>[\s\S]*GPU[\s\S]*First/);
   assert.match(p.url(),/#tasks/);
   await closeDialog();
 

@@ -150,6 +150,35 @@ def read_status(A):
     return q.stdout if q.returncode == 0 else None
 
 
+def _mib(v):
+    """Slurm memory (1234K, 200G, 512M or plain MiB) -> MiB; unreadable -> None."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)", v or "")
+    return None if not m else round(float(m[1]) * 1024 ** "KMGT".index(m[2] or "M") / 1024)
+
+
+def job_usage():
+    user = os.environ.get("USER", "")
+    q = subprocess.run(["squeue", "-u", user, "-h", "-t", "RUNNING", "-o", "%i|%L|%C|%m"], capture_output=True, text=True, timeout=4)
+    out = {}
+    for line in q.stdout.splitlines() if q.returncode == 0 else ():
+        p = line.split("|")
+        if len(p) == 4 and p[0].strip():
+            out[p[0].strip()] = dict(left=dur(p[1]), cpus=int(p[2]) if p[2].isdigit() else None, mem_limit=_mib(p[3]))
+    if not out:
+        return out
+    try:
+        s = subprocess.run(["sstat", "-a", "-n", "-P", "-j", ",".join(f"{j}.batch" for j in out), "--format=JobID,TRESUsageInTot"],
+                           capture_output=True, text=True, timeout=4)
+    except (OSError, subprocess.TimeoutExpired):
+        return out
+    for line in s.stdout.splitlines() if s.returncode == 0 else ():
+        job, _, tres = line.partition("|")
+        fields = dict(x.split("=", 1) for x in tres.split(",") if "=" in x)
+        if (j := job.removesuffix(".batch")) in out:
+            out[j].update(cpu_time=dur(re.sub(r"\.\d+$", "", fields.get("cpu", ""))), mem_used=_mib(fields.get("mem")))
+    return out
+
+
 def parse_status(name, raw):
     """→ squeue: our jobs (squeue)."""
     if isinstance(raw, dict):

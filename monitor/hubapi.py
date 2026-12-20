@@ -143,35 +143,48 @@ def index(now):
 
 
 def worker_stats(name, snapshot, now):
-    """API_WORKER_STATS rows: each Slurm job of this account with its worker's usage report, or each resident worker that
-    reported; None when neither was read."""
+    """API_WORKER_STATS rows: each Slurm job of this account, or each resident worker that reported or holds tasks, with its
+    worker's usage report, else what the executor read about the job (job_usage) and its GPU log; None when nothing was read."""
+    import cfg
     reports = {str(r["worker"]): r for r in snapshot.get("worker_usage") or ()
                if isinstance(r, dict) and r.get("worker") is not None}
+    jobs = snapshot.get("job_usage") if isinstance(snapshot.get("job_usage"), dict) else {}
     squeue = snapshot.get("squeue")
-    if squeue is None and not reports:
-        return None
+    held = {}
+    tasks = snapshot.get("tasks")
+    for key, v in tasks.items() if isinstance(tasks, dict) else ():
+        if isinstance(v, dict) and isinstance(v.get("worker"), str) and v.get("state") == P.S_CLAIMED:
+            held.setdefault(v["worker"], []).append(key)
     t = now.timestamp()
     read = snapshot["time"] if type(snapshot.get("time")) in (int, float) else t
 
-    def usage(r):
-        ends = r.get("ends")
-        return dict(gpu=r.get("gpus"), tasks=[k for k in r.get("tasks") or () if isinstance(k, str)],
-                    left=max(0, int(ends - t)) if type(ends) in (int, float) else None,
-                    **{k: r.get(k) for k in ("gpu_util", "gpu_used", "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled")})
+    def usage(job, gpu=None):
+        r = reports.get(job) or {}
+        u = jobs.get(job) if isinstance(jobs.get(job), dict) else {}
+        ends, left = r.get("ends"), u.get("left")
+        if type(ends) not in (int, float):
+            ends = read + left if type(left) in (int, float) else None
+        return dict(gpu=r.get("gpus") or gpu, tasks=sorted(held.get(job, ())) or [k for k in r.get("tasks") or () if isinstance(k, str)],
+                    left=max(0, int(ends - t)) if ends is not None else None,
+                    **{k: r.get(k) for k in ("gpu_util", "gpu_used", "gpu_total", "sampled")},
+                    **{k: r.get(k) if r.get(k) is not None else u.get(k) for k in ("cpu", "cpus", "mem_used", "mem_limit")})
 
-    rows = []
     if squeue is None:
-        for job, r in sorted(reports.items()):
-            rows.append(dict(usage(r), job=job, state="RUNNING", node=r.get("host"), elapsed=None, reason=None, start_eta=None))
-        return [cut(P.API_WORKER_STATS, x) for x in rows]
+        rows = []
+        configured = {w["id"]: w.get("gpu") for w in cfg.mtab().workers(name)} if cfg.mtab().resident(name) else {}
+        for job in sorted(reports.keys() | (configured.keys() & held.keys())):
+            rows.append(dict(usage(job, configured.get(job)), job=job, state="RUNNING", node=(reports.get(job) or {}).get("host"),
+                             elapsed=None, reason=None, start_eta=None))
+        return [cut(P.API_WORKER_STATS, x) for x in rows] or None
     import slurm_eta
     starts = slurm_eta.latest(name, t) if any(j[2] == "PENDING" for j in squeue) else {}
+    rows = []
     for j in squeue:
         job, state = str(j[0]), j[2]
         running = state == "RUNNING"
         elapsed = slurm_eta.dur(j[3]) if running else None
         start = starts.get(job) if not running else None
-        rows.append(dict(usage(reports.get(job) or {}), job=job, state=state, node=j[5] if running else None,
+        rows.append(dict(usage(job), job=job, state=state, node=j[5] if running else None,
                          elapsed=None if elapsed is None else elapsed + max(0, int(t - read)),
                          reason=j[5] if state == "PENDING" else None, start_eta=start if type(start) in (int, float) else None))
     return [cut(P.API_WORKER_STATS, x) for x in rows]

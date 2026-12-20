@@ -1096,6 +1096,26 @@ def site_view(name, rs, st, *, rt=None):
     return out
 
 
+def job_cpu(name, usage, at):
+    """The status op's job_usage with cpu: % of each job's cpus used since the previous reading of the same job (none at first)."""
+    if not isinstance(usage, dict):
+        return None
+    before = HS.site(name) or {}
+    old, then = before.get("job_usage") or {}, before.get("time")
+    out = {}
+    for job, u in usage.items():
+        if not isinstance(u, dict):
+            continue
+        u = dict(u, cpu=None)
+        p = old.get(job) if isinstance(old, dict) else None
+        if (isinstance(p, dict) and type(then) in (int, float) and at > then
+                and type(u.get("cpus")) is int and u["cpus"] > 0 and u["cpus"] == p.get("cpus")
+                and type(u.get("cpu_time")) is int and type(p.get("cpu_time")) is int and u["cpu_time"] >= p["cpu_time"]):
+            u["cpu"] = round(100 * (u["cpu_time"] - p["cpu_time"]) / (at - then) / u["cpus"], 1)
+        out[job] = u
+    return out
+
+
 def write_status(name, rs, st, *, view=None, observed=None):
     out = site_view(name, rs, st) if view is None else view
     mine = {proto.safe(k) for k in out}
@@ -1105,7 +1125,8 @@ def write_status(name, rs, st, *, view=None, observed=None):
     workers = None if rs.get("jobs") is None else [
         {k: j.get(k) for k in ("id", "name", "state", "started", "ended", "rc")}
         for j in rs["jobs"] if isinstance(j, dict)]
-    HS.put_site(name, dict(time=observed if observed is not None else time.time(), tasks=out, seglogs=segs, tails=tails,
+    at = observed if observed is not None else time.time()
+    HS.put_site(name, dict(time=at, tasks=out, seglogs=segs, tails=tails, job_usage=job_cpu(name, rs.get("job_usage"), at),
                            tail_clipped=sorted(k for k in (rs.get("tail_clipped") or ()) if k in out), squeue=rs.get("squeue"),
                            resources=rs.get("resources"), free=rs.get("free"), worker_jobs=workers,
                            environments=rs.get("environments"), worker_usage=rs.get("worker_usage"),

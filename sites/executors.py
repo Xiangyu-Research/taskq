@@ -26,7 +26,9 @@ A resident type also provides stop_worker(name, run, w) -> (ok, output): stop wo
 jobs_cmd(name, sub, *args) -> the shell form of queue/jobs.py <sub> on its jobs dir there (relay, monitor/health.py).
 A type may provide job_hours(name) -> hours one worker job may run at most, None = no limit (refill.eligible: a task with hours
 above it goes elsewhere unless resumable), and owns_jobtag(name, tag) -> whether a job tag in the task logs (proto.ENV jobtag)
-came from one of machine name's workers (mtab.machine_of_jobtag, for display).
+came from one of machine name's workers (mtab.machine_of_jobtag, for display), and job_usage() -> {job id: dict(left, cpus,
+mem_limit, cpu_time, mem_used)} for its running jobs, run on the executor inside site_ops status (seconds, MiB; what cannot be read
+is left out), so the console shows what jobs of workers that do not report their own use (older bundles) use.
 """
 import importlib
 import os

@@ -741,6 +741,13 @@ def main():
         ok("refill imports no executor types")
         slurm_topup()
         slurm_job_ends()
+        running = subprocess.CompletedProcess([], 0, "123|14:30:23|30|128G\n")
+        stats = subprocess.CompletedProcess([], 0, "123.batch|cpu=4-13:21:27,energy=0,mem=15165440K,pages=100\n")
+        with patch.object(SL.subprocess, "run", side_effect=[running, stats]):
+            assert SL.job_usage() == {"123": dict(left=52223, cpus=30, mem_limit=131072, cpu_time=393687, mem_used=14810)}
+        with patch.object(SL.subprocess, "run", side_effect=[running, subprocess.TimeoutExpired("sstat", 30)]):
+            assert SL.job_usage() == {"123": dict(left=52223, cpus=30, mem_limit=131072)}
+        ok("slurm.job_usage: batch CPU and memory, keeping time left and limits even when sstat times out")
     finally:
         M.MACHINES["site-slurm2"]["jobs"] = old
 

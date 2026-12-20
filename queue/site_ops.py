@@ -321,14 +321,54 @@ def op_queue(A):
     return dict(action=action, bundle=executing_bundle(), rows=rows)
 
 
-def worker_usage():
-    """Each worker's last usage report (proto.QUEUE["usage"]), at most WORKER_USAGE_FRESH old; unreadable ones are left out."""
+def gpu_log_usage(data, now):
+    """{worker: GPU part of a usage report} from each GPU log written within WORKER_USAGE_FRESH (workers of any bundle keep one)."""
+    d = os.path.join(data, proto.WORKER_LOGS)
+    head, tail = proto.WORKER_GPU_LOG.split("{}")
+    try:
+        names = [n for n in os.listdir(d) if n.startswith(head) and n.endswith(tail)]
+    except OSError:
+        return {}
+    out = {}
+    for n in names:
+        path = os.path.join(d, n)
+        try:
+            at = os.stat(path).st_mtime
+            if now - at > proto.WORKER_USAGE_FRESH:
+                continue
+            with open(path, "rb") as f:
+                offset = max(0, f.seek(0, os.SEEK_END) - 4096)
+                f.seek(offset)
+                if offset:
+                    f.readline()
+                lines = f.read().decode(errors="replace").splitlines()
+        except OSError:
+            continue
+        rows = [[x.strip() for x in ln.split(",")] for ln in lines]
+        rows = [r for r in rows if len(r) == 5]
+        if not rows:
+            continue
+        # nvidia-smi can timestamp different devices a few milliseconds apart.
+        stamp = rows[-1][0].partition(".")[0]
+        last = [r for r in rows if r[0].partition(".")[0] == stamp]
+        try:
+            used, total = (sum(int(r[i].split()[0]) for r in last) for i in (2, 3))
+            utils = [int(r[4].split()[0]) for r in last]
+        except (ValueError, IndexError):
+            continue
+        out[n[len(head):len(n) - len(tail)]] = dict(gpu_used=used, gpu_total=total, gpu_util=round(sum(utils) / len(utils)), sampled=int(at))
+    return out
+
+
+def worker_usage(data=None):
+    """Each worker's last usage report (proto.QUEUE["usage"]), at most WORKER_USAGE_FRESH old, unreadable ones left out; a worker
+    without one (an older bundle) but with a recent GPU log gets the GPU part from it."""
     import taskq
     d = os.path.join(taskq.TQ, proto.QUEUE["usage"])
     try:
         names = [n for n in os.listdir(d) if n.endswith(".json")]
     except OSError:
-        return []
+        names = []
     out, now = [], time.time()
     for n in sorted(names):
         try:
@@ -338,7 +378,21 @@ def worker_usage():
             continue
         if isinstance(r, dict) and type(r.get("sampled")) in (int, float) and now - r["sampled"] <= proto.WORKER_USAGE_FRESH:
             out.append({k: r.get(k) for k in proto.WORKER_USAGE})
+    have = {r["worker"] for r in out if isinstance(r["worker"], str)}
+    for worker, gpu in sorted(gpu_log_usage(data, now).items() if data else ()):
+        if worker not in have:
+            gpu["worker"] = worker
+            out.append({k: gpu.get(k) for k in proto.WORKER_USAGE})
     return out
+
+
+def job_usage(A):
+    """What the executor type reads about its own jobs' use (sites/executors.py job_usage), or None."""
+    try:
+        read = getattr(executor_type(A.get("sched")), "job_usage", None)
+        return read() if read else None
+    except Exception:  # an optional probe must not invalidate the status
+        return None
 
 
 def local_status():
@@ -516,7 +570,7 @@ def op_status(A):
                 seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(data).st_dev,
                 overrides_digest=C.observed_controls(os.path.join(R, proto.ROOT["overrides"])),
                 envs_st=envs_st, now=int(time.time()), out_by_task=outputs_used(data, sp),
-                bundle=executing_bundle(), worker_usage=worker_usage())
+                bundle=executing_bundle(), worker_usage=worker_usage(data), job_usage=job_usage(A))
 
 
 # ---------------- cleanup ----------------
