@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -94,13 +95,51 @@ try:
         src, dst = root / "src", root / "dst"
         src.mkdir()
         (src / "file").write_bytes(b"payload")
-        assert not T.push(site, str(src), str(dst), ["file"], link=False)
-        kind, files = T.listing(site, str(dst))
-        assert not T.pull(site, str(dst), str(root / "out"), [("file", *files["file"])])
-        assert (root / "out/file").read_bytes() == b"payload"
         (src / "other").write_bytes(b"more")
-        stats = T.mirror(site, str(src), str(dst))
+
+        def wait_file(path):
+            deadline = time.monotonic() + 12
+            while not path.exists():
+                assert time.monotonic() < deadline, f"first file was blocked by discovery: {path}"
+                time.sleep(.02)
+            assert path.read_bytes() == b"payload"
+
+        source_file = T.source_file
+        def delayed_source(top, rel):
+            if rel == "other":
+                wait_file(dst / "file")
+            return source_file(top, rel)
+
+        with patch.object(T, "source_file", delayed_source):
+            assert not T.push(site, str(src), str(dst), ["file", "other"], link=False)
+        kind, files = T.listing(site, str(dst))
+        out = root / "out"
+
+        def select(emit):
+            emit("file")
+            wait_file(out / "file")
+            emit("other")
+
+        assert not T.pull(site, str(dst), str(out), [(r, *v) for r, v in files.items()], select=select)
+        assert (out / "other").read_bytes() == b"more"
+        fixture.ok("push and pull deliver the first file while discovery is blocked", True)
+        (dst / "file").unlink()
+        walk = T.walk_files
+
+        def delayed_walk(top):
+            rows = dict(walk(top))
+            yield "file", rows["file"]
+            wait_file(dst / "file")
+            yield "other", rows["other"]
+
+        index = str(root / "snapshot")
+        with patch.object(T, "walk_files", delayed_walk):
+            stats = T.mirror(site, str(src), str(dst), index=index)
         assert stats["same"] == stats["files"] == 1 and not stats["bad"]
+        counts = {}
+        audit = T.mirror(site, str(src), str(dst), index=index, full=True, counts=counts)
+        assert counts == {"scanned": 2, "checked": 2, "reused": 0} and audit["same"] == 2
+        fixture.ok("signed peer checks and delivers before scan EOF, then checks every indexed file from scratch", True)
         fixture.ok("one allocation across scan, send, fetch and backup", len(children) == 1)
     assert not J.current(site) and not box.mailboxes(d)
     assert children[0].wait(timeout=10) == 0

@@ -127,7 +127,7 @@ ok("push keeps the mode", os.stat(os.path.join(dst, "a/b/y.bin")).st_mode & 0o77
 ok("push: no .tunnelpart left, work dir there deleted", not any(p.endswith(".tunnelpart") for p in tree(dst)) and not os.listdir(RWD))
 
 r = run("push", HOST, src, "st/pushed", lst)
-ok("push again: existing files skipped, still all match", r.returncode == 0 and same(src, dst, FILES) and "4 files match" in r.stdout)
+ok("push again: existing files skipped, still all match", r.returncode == 0 and same(src, dst, FILES) and "4 files match" in r.stdout and "tunnel transfer" not in r.stdout)
 
 os.symlink("top.pth", os.path.join(src, "alias"))
 os.link(os.path.join(src, "top.pth"), os.path.join(src, "second"))
@@ -439,12 +439,12 @@ for rel, target in {"l_in": os.path.join(bsrc, "a/x.bin"), "c/l_ws": os.path.joi
 bk = os.path.join(HOME, "st", "bk")
 bdst = os.path.join(bk, "BT")
 moved = {bsrc: bdst, bws: os.path.join(bk, "WS")}
-MIRROR = ("import json, sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import proto, tunnel; "
-          "proto.INVENTORY_LIMIT = int(sys.argv[3]); print('@@MIRROR ' + json.dumps(tunnel.mirror(*sys.argv[4:7], **json.loads(sys.argv[7]))))")
+MIRROR = ("import json, sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import tunnel; "
+          "print('@@MIRROR ' + json.dumps(tunnel.mirror(*sys.argv[3:6], **json.loads(sys.argv[6]))))")
 
 
-def mirror(src=bsrc, dst=bdst, n=1000, env=ENV, host=HOST, **options):
-    r = subprocess.run([sys.executable, "-c", MIRROR, HERE, os.path.join(os.path.dirname(HERE), "queue"), str(n), host, src, dst,
+def mirror(src=bsrc, dst=bdst, env=ENV, host=HOST, **options):
+    r = subprocess.run([sys.executable, "-c", MIRROR, HERE, os.path.join(os.path.dirname(HERE), "queue"), host, src, dst,
                         json.dumps(dict(moved=moved, **options))], capture_output=True, text=True, env=env)
     return r, (json.loads(r.stdout.rsplit("@@MIRROR ", 1)[1]) if "@@MIRROR " in r.stdout else None)
 
@@ -455,8 +455,8 @@ def links(root):
 
 
 BFILES = ["a/x.bin", "b/y.txt", "top.json", "z.bin"]
-r, res = mirror(n=2)
-ok("mirror: every file copied with its mtime, one stream spans several listings", res is not None and same(bsrc, bdst, BFILES)
+r, res = mirror()
+ok("mirror: every file copied with its mtime, one stream for the entire tree", res is not None and same(bsrc, bdst, BFILES)
    and dict(res, bad=None) == dict(files=4, bytes=300_015, links=6, same=0, bad=None) and res["bad"] == []
    and r.stdout.count("continuous tunnel transfer") == 1, r.stdout + r.stderr)
 ok("mirror: symlinks stay symlinks; an absolute one into a copied dir points into its copy, relative to the link; any other stays as it is",
@@ -518,18 +518,66 @@ ok("site_ops.py backup: a missing directory fails the backup before copying",
    r.returncode != 0 and "nosuch is not a dir here" in r.stderr and "@@JSON" not in r.stdout, r.stdout + r.stderr)
 
 
+# Force the scanner and checker to get ahead of a blocked copy. Nothing
+# waits for a group to fill, and no outstanding request limit caps discovery.
+discovered, checked_all = threading.Event(), threading.Event()
+received = []
+count = 21_013
+
+
+def discover(emit, stop):
+    for i in range(count):
+        emit((i,))
+    discovered.set()
+
+
+def compare(rows, stop, emit):
+    for i, in rows:
+        if i == 0:
+            assert discovered.wait(15)
+        emit((i,))
+    checked_all.set()
+
+
+def consume(i):
+    if i == 0:
+        assert checked_all.wait(15)
+    received.append(i)
+
+
+tunnel.pipeline(discover, compare, consume)
+ok("scanner and checker can independently finish with over 20k pending files", received == list(range(count)))
+
+
+def endless(emit, stop):
+    while True:
+        emit(("file",))
+
+
+def relay(rows, stop, emit):
+    for row in rows:
+        emit(row)
+
+
+def fail(rel):
+    raise OSError("stopped")
+
+
+try:
+    tunnel.pipeline(endless, relay, fail)
+    raise AssertionError("transfer error was lost")
+except OSError as e:
+    ok("a transfer failure stops both producers and preserves the original exception", str(e) == "stopped")
+
+
 wide = Path(T, "wide")
 user_files = {"first": 1, "second": 2, "third": 3, "last.tunnelpart": 4, "d/a.tunnelpart": 5, "e/last": 6}
 make(wide, {**user_files, tunnel.part_path("first", "owner"): 7})
 ok("listing retains user .tunnelpart files while excluding staging", tunnel.scan(wide)[1].keys() == user_files.keys())
 namespace = {}
-exec(tunnel.remote_source(tunnel.scan), namespace)
-remaining, found = [""], {}
-while remaining:
-    remaining, page = namespace["scan"](wide, pending=json.loads(json.dumps(remaining)), limit=2)
-    assert len(page) <= 2 and not page.keys() & found.keys()
-    found.update(page)
-ok("remote pages resume inside a wide directory without duplicates or omitted files", found.keys() == user_files.keys())
+exec(tunnel.remote_source(tunnel.walk_files), namespace)
+found = list(namespace["walk_files"](wide))
+ok("remote scan visits every entry exactly once", len(found) == len(user_files) and dict(found).keys() == user_files.keys())
 names = list(user_files) + [f"d/missing{i}" for i in range(600)]
 packed = tunnel.pack(names)
 ok("compressed inventory round-trips paths", tunnel.unpack(packed) == names and len(packed) < len(json.dumps(names)))
@@ -538,15 +586,13 @@ try:
     raise AssertionError("accepted truncated inventory")
 except RuntimeError as e:
     assert "invalid inventory" in str(e)
-observed = []
-with patch.object(time, "monotonic", side_effect=range(100)):
-    namespace["scan"](wide, ["first", "second", "missing"], True, progress=observed.append)
-ok("destination reports completed checks while scanning, including missing paths", observed == [1, 2, 3])
-ok("parallel destination checks return only existing entries",
-   namespace["scan"](wide, names, True) == tunnel.scan(wide, list(user_files), True))
+exec(tunnel.remote_source(tunnel.examine), namespace)
+observed = {r: namespace["examine"](wide, r, None) for r in names}
+ok("per-file checks include missing paths", len(observed) == len(names) and
+   {r: v for r, v in observed.items() if v is not None} == tunnel.scan(wide, list(user_files), True)[1])
 (wide / "alias").symlink_to("d")
 try:
-    namespace["scan"](wide, names + ["alias/a.tunnelpart"], True)
+    namespace["examine"](wide, "alias/a.tunnelpart", None)
     raise AssertionError("followed a parent symlink")
 except RuntimeError as e:
     assert "parent is a symlink" in str(e)
@@ -565,7 +611,7 @@ def backup(**kw):
 counts = {}
 first = backup(counts=counts)
 assert counts == dict(scanned=3, checked=3, reused=0)
-with patch.object(tunnel, "remote", side_effect=AssertionError("unchanged tree probed destination")):
+with patch.object(tunnel, "examine", side_effect=AssertionError("unchanged tree probed destination")):
     cached = backup(counts=counts)
 ok("scans accumulate across trees and distinguish fresh checks from reused records",
    counts == dict(scanned=6, checked=3, reused=3))
@@ -579,17 +625,17 @@ with patch.object(proto, "BACKUP_VERIFY_EVERY", 0):
 # Same size and mtime, even to the nanosecond. The ctime changed.
 (source_tree / "a").write_bytes(b"newer")
 os.utime(source_tree / "a", ns=(MT, MT))
-with patch.object(tunnel, "remote", wraps=tunnel.remote) as listing:
+with patch.object(tunnel, "examine", wraps=tunnel.examine) as listing:
     changed = backup()
 ok("one modified file alone is checked and replaced, even if mtime was restored",
-   [call.args[3] for call in listing.call_args_list] == [["a"]] and changed["files"] == 1 and (dest / "a").read_bytes() == b"newer")
+   [call.args[1] for call in listing.call_args_list] == ["a"] and changed["files"] == 1 and (dest / "a").read_bytes() == b"newer")
 previous = snap.read_bytes()
 (source_tree / "a").write_bytes(b"again")
 with patch.object(tunnel, "transfer", return_value=["a"]):
     ok("unacknowledged data never enters the inventory", backup()["bad"] == ["a"] and snap.read_bytes() == previous)
 ok("incomplete backup forces a fresh check", backup()["full"] and (dest / "a").read_bytes() == b"again")
 previous = snap.read_bytes()
-for target, fault in (("scan", OSError("unreadable")), ("remote", RuntimeError("unreachable")), ("remote", KeyboardInterrupt())):
+for target, fault in (("walk_files", OSError("unreadable")), ("examine", RuntimeError("unreachable")), ("examine", KeyboardInterrupt())):
     with patch.object(tunnel, target, side_effect=fault):
         try:
             backup(full=True)
@@ -598,7 +644,7 @@ for target, fault in (("scan", OSError("unreadable")), ("remote", RuntimeError("
             ok(f"inventory unchanged after {type(fault).__name__}", snap.read_bytes() == previous)
 snap.write_text("truncated")
 ok("corrupt index falls back to full verification", backup()["full"])
-scan_inventory = tunnel.scan
+scan_inventory = tunnel.walk_files
 
 
 def locked(*args, **kw):
@@ -606,7 +652,7 @@ def locked(*args, **kw):
     return scan_inventory(*args, **kw)
 
 
-with patch.object(tunnel, "scan", locked):
+with patch.object(tunnel, "walk_files", locked):
     ok("incremental and forced scans hold the same inventory lock", backup()["cached"] == 3 and backup(full=True)["cached"] == 0)
 (source_tree / "dir/b").unlink()
 ok("removing source keeps old copy", not backup()["bad"] and (dest / "dir/b").exists())
@@ -651,7 +697,7 @@ def vanished(*args, **kwargs):
 with patch.object(tunnel, "transfer", vanished):
     report = backup()
     with tunnel.closing(sqlite3.connect(snap)) as db:
-        removed = not tunnel.Inventory.lookup(db, ["a"])
+        removed = not tunnel.Inventory.lookup(db, "a")
     ok("source deleted during transfer keeps the previous backup and leaves the inventory",
        not report["bad"] and (dest / "a").read_bytes() == safe and removed)
 
@@ -674,19 +720,17 @@ with patch.object(tunnel, "LOCK", T + "/priority"):
 one, two = Path(T) / "resume-src", Path(T) / "resume-dst"
 make(one, {"p": 7, "q": 8})
 resume = dict(name="hub", src=one, dst=two, index=T + "/resume.sqlite")
-destination_read = tunnel.remote
-with patch.object(proto, "INVENTORY_LIMIT", 1):
-    with patch.object(tunnel, "remote", side_effect=[(None, {}), KeyboardInterrupt()]):
-        try:
-            tunnel.mirror(**resume)
-            raise AssertionError("second page did not interrupt")
-        except KeyboardInterrupt:
-            pass
-    with patch.object(tunnel, "remote", wraps=destination_read) as listing:
-        result = tunnel.mirror(**resume)
-        ok("resume checks only the unacknowledged file", listing.call_count == 1 and result["cached"] == 1
-           and same(one, two, ["p", "q"]))
-        ok("forced audit rechecks both pages", not tunnel.mirror(**resume, full=True)["cached"] and listing.call_count == 3)
+with patch.object(tunnel, "examine", side_effect=[None, KeyboardInterrupt()]):
+    try:
+        tunnel.mirror(**resume)
+        raise AssertionError("second file did not interrupt")
+    except KeyboardInterrupt:
+        pass
+with patch.object(tunnel, "examine", wraps=tunnel.examine) as listing:
+    result = tunnel.mirror(**resume)
+    ok("resume checks only the unacknowledged file", listing.call_count == 1 and result["cached"] == 1
+       and same(one, two, ["p", "q"]))
+    ok("forced audit rechecks both files", not tunnel.mirror(**resume, full=True)["cached"] and listing.call_count == 3)
 
 unsafe = Path(T) / "outside"
 unsafe.mkdir()
@@ -701,7 +745,7 @@ except RuntimeError:
 
 # Simulate two remote hosts with one store. Pull then push through the real HTTP protocol.
 remote_dst = Path(T) / "remote-dst"
-relay = dict(host=HOST2, source=HOST, dst=remote_dst, n=2, index=T + "/relay.sqlite")
+relay = dict(host=HOST2, source=HOST, dst=remote_dst, index=T + "/relay.sqlite")
 os.chmod(bsrc + "/top.json", 0o751)
 r, res = mirror(**relay)
 stage = Path(HOME) / ".taskq/tmp/backup"
@@ -887,6 +931,9 @@ for ver, what in ((None, "a server of the previous version (answers GET / withou
     except (ProcessLookupError, TypeError):
         pass
 
+# A fully matching push now completes without opening a data session.
+# Require one missing file for each file-server refusal test.
+os.unlink(os.path.join(dst, "top.pth"))
 p, flog = fake("other", f"127.0.0.1:{PORT}", os.path.join(T, "elsewhere"))
 r = run("push", HOST, src, "st/pushed", lst)
 alive_ = p.poll() is None
@@ -917,6 +964,7 @@ except (ProcessLookupError, TypeError):
 ok("public address check: https anywhere, plain http only to this machine",
    tunnel.url_ok("https://t.example.org") and tunnel.url_ok("http://127.0.0.1:1") and tunnel.url_ok("http://localhost:8")
    and not tunnel.url_ok("http://t.example.org") and not tunnel.url_ok("ftp://t.example.org") and not tunnel.url_ok("https://"))
+os.unlink(os.path.join(dst, "top.pth"))
 r = run("push", HOST, src, "st/pushed", lst, env=dict(ENV, TUNNEL_URL="http://t.example.org"))
 ok("a non-https address for the file server: the transfer refuses before making a session", r.returncode != 0
    and "is not https" in r.stdout + r.stderr and not [f for f in os.listdir(SRV) if f.endswith(".json")])

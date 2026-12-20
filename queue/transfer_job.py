@@ -106,12 +106,20 @@ def allocation(name, submit):
         shutil.rmtree(root, ignore_errors=True)
 
 
-def run_on(name, cmd, timeout, input=None, say=None):
+def argv_on(name, cmd, timeout):
     address = current(name)
     if not address:
-        return C.run_on(name, cmd, timeout=timeout, input=input, say=say)
+        return C.argv_on(name, cmd, timeout)
     wrapped = C.remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)
-    return C.run([sys.executable, __file__, address, wrapped], timeout=timeout, input=input, say=say)
+    return [sys.executable, __file__, address, wrapped]
+
+
+def run_on(name, cmd, timeout, input=None, say=None):
+    try:
+        argv = argv_on(name, cmd, timeout)
+    except LookupError as e:
+        return 255, "", str(e)
+    return C.run(argv, timeout=timeout, input=input, say=say)
 
 
 if __name__ == "__main__":

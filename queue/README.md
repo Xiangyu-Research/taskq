@@ -735,11 +735,18 @@ operations is at the top of site_ops.py.
   can reuse recent confirmations if the signatures still match. Only a successful scan and transfer replace the
   last complete index. Run `taskq internal backup <machine> --full` to bypass both indexes and
   check destination sizes and mtimes immediately, for example after restoring a disk. This does not compare file hashes.
-  The store scans up to `INVENTORY_LIMIT` entries per listing, queues changed files as they are discovered
-  and removes staged files once the destination confirms them. Remote inventory requests and replies are compressed. Links to copied paths
-  point to the copy. Deleting a source file leaves its backup intact.
+  The store walks each directory once. One open command per tree streams names to the destination
+  and returns individual checks as they complete. Remote sources use a separate streaming command.
+  Each staged file is removed only after the destination confirms it. Links to copied paths point
+  to the copy. Deleting a source file leaves its backup intact.
 
 #### Transfer
+
+After admission, sends, fetches and backups use one file pipeline. Discovery, checking and copying
+can advance independently. Temporary SQLite queues hold any backlog on disk. Each file becomes
+eligible immediately, with its own receipt and retry. Active requests and memory are bounded.
+HTTP frames can carry several already available small files. No operation waits to fill a frame.
+Publication still requires a complete verified inbox and an unchanged assignment.
 
 On Slurm sites with shared storage and outbound HTTPS from compute nodes, set
 `transfer_job` to CPU-only sbatch options (partition, qos, cpus, memory, time, account).

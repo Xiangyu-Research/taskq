@@ -31,8 +31,11 @@ def request(partial=None):
     return dict(listing, frm="source", token="t", partial=partial)
 
 
-def pull(frm, src, inbox, items):
-    for rel, *_ in items:
+def pull(frm, src, inbox, items, *, select):
+    chosen = []
+    select(chosen.append)
+    assert set(chosen) <= {r for r, *_ in items}
+    for rel in chosen:
         p = Path(inbox) / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(Path(src) / rel, p)
@@ -119,8 +122,8 @@ write = M.C.atomic_write
 original = (root / P.WS_SENT).read_text()
 
 
-def reassign(*args):
-    pull(*args)
+def reassign(*args, **kw):
+    pull(*args, **kw)
     M.remember(dict(ws=str(root), token="new", to="source", step=1, writable={"out": M.tree(local)}))
 
 

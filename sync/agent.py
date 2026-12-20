@@ -294,7 +294,10 @@ class Command:
                 b = bytearray(os.read(fd, 1 << 16))
                 if not b:
                     return
-                while len(b) < CHUNK and select.select([fd], [], [], 0.05)[0]:
+                # A continuous stream of receipts must not wait for a quiet
+                # interval or a full HTTP body before releasing the first file.
+                until = time.monotonic() + .05
+                while len(b) < CHUNK and (remaining := until - time.monotonic()) > 0 and select.select([fd], [], [], remaining)[0]:
                     more = os.read(fd, min(1 << 20, CHUNK - len(b)))
                     if not more:
                         break

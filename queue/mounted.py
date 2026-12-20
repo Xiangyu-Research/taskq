@@ -95,7 +95,7 @@ def check_links(links):
             raise ValueError(f"cyclic writable link: {rel}")
 
 
-def tree(path, *, hashes=True, retry=False, progress=None):
+def tree(path, *, hashes=True, retry=False, progress=None, found=None):
     """Inventory one writable mount. Missing roots are distinct from empty directories."""
     files, dirs, links = {}, [], {}
     def visit(p, suffix):
@@ -103,6 +103,8 @@ def tree(path, *, hashes=True, retry=False, progress=None):
         if stat.S_ISREG(st.st_mode):
             meta = [st.st_size, st.st_mtime_ns]
             files[suffix] = meta + [fingerprint(p, meta)] if hashes else meta
+            if found:
+                found(suffix, files[suffix])
             if progress:
                 progress()
         elif stat.S_ISDIR(st.st_mode):
@@ -482,16 +484,30 @@ def publish(a, data, sp, tunnel, ops):
                 commit(stamp)
                 return dict(files=0, links=0, deleted=[], receipt=proof)
     count = ops.FileCount(len(want))
-    current = {t: tree(src, retry=retry) for t, src in rw.items()}
-    existing = flatten(out, current)
-    incoming = {}
-    for r, row in want.items():
-        if not matches(existing.get(r), row):
-            incoming[r] = row
-        count.step()
-    count.report()
+    current, incoming = {}, {}
+
+    def select(emit):
+        for r in logs:
+            emit(r)
+        unseen = dict(want)
+
+        def compare(r, actual):
+            if r in unseen:
+                row = unseen.pop(r)
+                if not matches(actual, row):
+                    incoming[r] = row
+                    emit(r)
+                count.step()
+
+        for t, src in rw.items():
+            prefix = join(out, t)
+            current[t] = tree(src, retry=retry, found=lambda rel, v: compare(join(prefix, rel), v))
+        for r in list(unseen):
+            compare(r, None)
+        count.report()
+
     with tempfile.TemporaryDirectory(dir=meta) as inbox:
-        ops.fetch(tunnel, frm, remote, inbox, {**incoming, **logs})
+        ops.fetch(tunnel, frm, remote, inbox, {**want, **logs}, select)
         with ops.lock(ops.root()):
             recheck()
             if marker_stamp():

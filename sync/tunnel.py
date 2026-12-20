@@ -38,7 +38,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from itertools import islice
+from itertools import chain, islice
 from collections import deque
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 
@@ -1326,8 +1326,6 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None)
         except OSError as e:
             log(f"failed {r}: {e}")
             bad.append(r)
-    if progress:
-        progress.sample(progress.traffic, "failed" if bad else "finished")
     return bad
 
 
@@ -1345,87 +1343,358 @@ def upload_chunk(value):
     return value
 
 
-def transfer(name, src, dst, files, *, sending, resolution, link=False, force_remote=False, background=False):
-    """Both directions use the same machine lock, session and retry loop. Finish cleanup before releasing the lock."""
-    transfer_names(files)
-    if not files:
+def pipeline(discover, check, consume, *, idle=None):
+    """Pass one file at a time. A slow peer can spill work to disk without stalling discovery."""
+    import sqlite3
+    stop = threading.Event()
+
+    class Cancelled(Exception):
+        pass
+
+    class Channel:
+        def __init__(self):
+            self.cv = threading.Condition()
+            self.done = False
+            # Private temporary database. No durability needed here: only the
+            # inventory of acknowledged files survives an interrupted run.
+            self.db = stack.enter_context(closing(sqlite3.connect("", check_same_thread=False)))
+            self.db.execute("PRAGMA journal_mode=OFF")
+            self.db.execute("CREATE TABLE pending(id INTEGER PRIMARY KEY, item TEXT)")
+
+        def put(self, row):
+            if stop.is_set():
+                raise Cancelled
+            data = json.dumps(row)
+            with self.cv:
+                self.db.execute("INSERT INTO pending(item) VALUES(?)", (data,))
+                self.cv.notify()
+
+        def run(self, produce, *args):
+            try:
+                produce(*args)
+            except Cancelled:
+                pass
+            finally:
+                with self.cv:
+                    self.done = True
+                    self.cv.notify()
+
+        def read(self, worker, tick=None):
+            last = time.monotonic()
+            while not stop.is_set():
+                with self.cv:
+                    row = self.db.execute("SELECT id,item FROM pending ORDER BY id LIMIT 1").fetchone()
+                    if row:
+                        self.db.execute("DELETE FROM pending WHERE id=?", (row[0],))
+                    elif self.done:
+                        break
+                    else:
+                        self.cv.wait(.05)
+                if row:
+                    yield json.loads(row[1])
+                if tick and time.monotonic() - last >= .05:
+                    tick()
+                    last = time.monotonic()
+            if not stop.is_set():
+                worker.result()
+
+    with ExitStack() as stack:
+        scanned = Channel()
+        ready = Channel() if check else scanned
+        pool = stack.enter_context(ThreadPoolExecutor(2))
+        try:
+            source = pool.submit(contextvars.copy_context().run, scanned.run, discover, scanned.put, stop)
+            worker = source
+            if check:
+                worker = pool.submit(contextvars.copy_context().run, ready.run, check, scanned.read(source), stop, ready.put)
+            for item in ready.read(worker, idle):
+                consume(*item)
+        finally:
+            stop.set()
+
+
+def transfer(name, src, dst, files, *, sending, resolution, link=False, background=False, versions=None, select=None):
+    """Validate the namespace up front. Discover, check and deliver each file independently."""
+    if not files and not select:
         return []
-    direction, root = ("to", dst) if sending else ("from", src)
-    here = not force_remote and local(name)
+    here = local(name)
     if not here and not sending:
         upload_chunk(CHUNK)
-    import transfer_job
-    with transfer_job.scope(name), take_lock(name, background):
-        if here:
-            total = sum(v[0] for v in files.values())
-            log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB {direction} {root}")
-            return local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, files,
-                              link=link, resolution=resolution, progress=Progress(name, not sending, total))
-        if not sending:
-            needed = {}
-            for r, v in files.items():
+    direction, root = ("to", dst) if sending else ("from", src)
+    bad, selected = [], {}
+    stream = Stream(name, src, dst, sending, background=background) if not here else None
+    progress = None
+
+    def discover(emit, stop):
+        if select:
+            select(lambda r: emit((r, files[r])))
+            return
+        for r, row in files.items():
+            if row is None:
+                path = source_file(src, r)
+                st = os.stat(path)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"{r}: the transfer source is not a regular file")
+                row = (st.st_size, st.st_mtime_ns, st.st_mode & MODE_BITS)
+                if versions and r in versions:
+                    if st.st_ctime_ns != versions[r]:
+                        raise RuntimeError(f"read-only source changed during staging: {path}")
+                    row += (st.st_ctime_ns,)
+            emit((r, row))
+
+    def check(rows, stop, emit):
+        if sending:
+            for r, row, had in compare_files(name, dst, rows, stop, False):
+                emit((r, row, equivalent(row, had, resolution)))
+        else:
+            for r, row in rows:
                 try:
                     with owned_parent(dst, r) as (fd, leaf):
-                        if matches_at(fd, leaf, *v, resolution):
+                        if matches_at(fd, leaf, *row, resolution):
                             continue
                 except FileNotFoundError:
                     pass
-                needed[r] = v
-            files = needed
-            if not files:
-                return []
-        total = sum(v[0] for v in files.values())
-        log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB {direction} {name}:{root}")
+                emit((r, row))
+
+    def advance(wait=False):
+        if stream:
+            bad.extend(rel for rel, ok in stream.drain(wait) if not ok)
+
+    skipped = 0
+
+    def consume(r, row, same=False):
+        nonlocal progress, skipped
+        selected[r] = row
+        if same:
+            skipped += row[0]
+            return
+        if progress is None:
+            if here:
+                progress = Progress(name, not sending, None)
+            else:
+                amount = f"{len(files)} files" if sending else "selected files"
+                log(f"tunnel transfer of {amount} {direction} {name}:{root}")
+        if here:
+            bad.extend(local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, {r: row},
+                                  link=link, resolution=resolution, progress=progress))
+        else:
+            while len(stream.pending) >= OUTSTANDING:
+                advance(True)
+            stream.put(r, row)
+            progress = stream.serve.progress
+
+    import transfer_job
+    with transfer_job.scope(name), take_lock(name, background):
         t0 = time.monotonic()
-        stream = Stream(name, src, dst, sending, total, resolution)
-        bad = []
+        if background and here:
+            # A shared-filesystem mirror has already scanned and checked this file.
+            return local_copy(src, home_path(dst), files, resolution=resolution)
         try:
-            for r, row in files.items():
-                if len(stream.pending) >= OUTSTANDING:
-                    bad.extend(rel for rel, ok in stream.drain(True) if not ok)
-                stream.put(r, row)
-            while stream.pending:
-                bad.extend(rel for rel, ok in stream.drain(True) if not ok)
+            # Local copies check through the opened destination fd. Writable
+            # inputs always replace. Publication selects against its live tree.
+            inspect_target = not here and resolution is not None and not select
+            pipeline(discover, check if inspect_target else None, consume, idle=advance)
+            if not progress:
+                if selected:
+                    log(transfer_summary(selected, bad, 0, time.monotonic() - t0))
+                return []
+            total = sum(row[0] for row in selected.values())
+            progress.total = total - skipped
+            while stream and stream.pending:
+                advance(True)
         finally:
-            stream.close()
-        stream.serve.progress.sample(stream.serve.moved, "failed" if bad else "finished")
-        log(transfer_summary(files, bad, stream.serve.moved, time.monotonic() - t0))
+            if stream:
+                stream.close()
+        traffic = stream.serve.moved if stream else progress.traffic
+        progress.sample(traffic, "failed" if bad else "finished")
+        log(transfer_summary(selected, bad, traffic, time.monotonic() - t0))
         return bad
 
 
-def push(name, src, dst, rels, *, link=True, resolution=MTIME_RES):
-    """Push named regular files, following source aliases. Return any files still missing after retries."""
+def push(name, src, dst, rels, *, link=True, resolution=MTIME_RES, versions=None):
+    """Push named regular files, following source aliases."""
     rels = tuple(rels)
     transfer_names(rels)
-    files = {}
-    for r in rels:
-        st = os.stat(source_file(src, r))
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"{r}: the transfer source is not a regular file")
-        files[r] = (st.st_size, st.st_mtime_ns, st.st_mode & MODE_BITS)
-    # Writable workspace inputs must replace even a matching hard link to another task.
-    return transfer(name, src, dst, files, sending=True, resolution=resolution if link else None, link=link)
+    return transfer(name, src, dst, dict.fromkeys(rels), sending=True, resolution=resolution if link else None,
+                    link=link, versions=versions)
 
 
-def pull(name, src, dst, items, resolution=MTIME_RES):
-    """src/<rel> on machine name → dst/<rel> here. items: [(rel, size, mtime_ns)] as listed there (a file no longer like that
-    fails). A file here with that size and mtime is skipped; a received one gets that mtime. Retry files that did not
-    arrive a few times (ROUNDS); return the ones still missing."""
+def pull(name, src, dst, items, resolution=MTIME_RES, *, select=None):
+    """Pull listed files. Publication can select files while inspecting the Store."""
     items = tuple(items)
     transfer_names(row[0] for row in items)
     files = {r: (int(n), int(m)) for r, n, m in items}
     os.makedirs(dst, exist_ok=True)
-    return transfer(name, src, dst, files, sending=False, resolution=resolution)
+    return transfer(name, src, dst, files, sending=False, resolution=resolution, select=select)
 
 
-def scan(top, rels=None, links=False, pending=None, limit=0, regular=False, progress=None):
-    """Stat an inventory, or one paged source inventory with ctime and mode. Also run on transfer peers."""
-    import heapq
+def walk_files(top):
+    """Visit each directory once, without sorting, following links or restarting a directory cursor."""
     import os
     import re
     import stat
+    staging = re.compile(r"\.tq-[0-9a-f]{40}\.tunnelpart")
 
-    page = pending is not None
+    def walk(directory):
+        with os.scandir(os.path.join(top, directory)) as entries:
+            for item in entries:
+                if staging.fullmatch(item.name):
+                    continue
+                rel = os.path.join(directory, item.name)
+                try:
+                    st = item.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode):
+                        yield rel, [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode & 0o777]
+                    elif stat.S_ISLNK(st.st_mode):
+                        yield rel, os.readlink(item.path)
+                    elif stat.S_ISDIR(st.st_mode):
+                        if os.path.islink(item.path):
+                            raise RuntimeError(f"backup source directory changed: {rel}")
+                        yield from walk(rel)
+                except FileNotFoundError:
+                    continue
+    yield from walk("")
+
+
+def examine(top, rel, previous):
+    """Return the target leaf without ever accepting a link in a mirror parent."""
+    import os
+    import stat
+    parent = os.path.dirname(rel)
+    if previous != parent:
+        d = parent
+        while True:
+            if os.path.islink(os.path.join(top, d) if d else top):
+                raise RuntimeError(f"backup parent is a symlink: {top}/{d}")
+            if not d:
+                break
+            d = os.path.dirname(d)
+    path = os.path.join(top, rel)
+    try:
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode):
+            return [st.st_size, st.st_mtime_ns]
+        if stat.S_ISLNK(st.st_mode):
+            return os.readlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def inventory_peer(top, checking):
+    import json
+    import os
+    import sys
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    write = threading.Lock()
+    def reply(i, value):
+        with write:
+            print("@@FILE " + json.dumps([i, value]), flush=True)
+
+    if not checking:
+        total = 0
+        for rel, row in walk_files(top):
+            reply(rel, row)
+            total += 1
+        reply(None, total)
+        return
+
+    read = threading.Lock()
+
+    def worker():
+        previous = None
+        while True:
+            with read:
+                line = sys.stdin.buffer.readline()
+            if not line:
+                return
+            i, rel = json.loads(line)
+            reply(i, examine(top, rel, previous))
+            previous = os.path.dirname(rel)
+
+    with ThreadPoolExecutor(8) as pool:
+        futures = [pool.submit(worker) for _ in range(8)]
+        for future in futures:
+            future.result()
+    reply(None, None)
+
+
+def peer_files(name, top, stop, rows=None):
+    """One duplex command for the tree. Match out-of-order answers to individual requests."""
+    import proto
+    import transfer_job
+    checking = rows is not None
+    code = remote_source(examine if checking else walk_files) + "\n" + remote_source(inventory_peer)
+    code += f"\nimport sys\ninventory_peer(sys.argv[1], {checking})"
+    cmd = f"python3 -c {shlex.quote(code)} {core().q(top)}"
+    pending = {}
+    slots = threading.Semaphore(OUTSTANDING)
+    done = threading.Event()
+
+    def feed():
+        with proc.stdin:
+            if checking:
+                for i, row in enumerate(rows):
+                    while not slots.acquire(timeout=.1):
+                        if done.is_set() or stop.is_set():
+                            return
+                    pending[i] = row
+                    proc.stdin.write((json.dumps([i, row[0]]) + "\n").encode())
+                    proc.stdin.flush()
+
+    def watch():
+        deadline = time.monotonic() + proto.MOVE_TIMEOUT
+        while not done.wait(.2):
+            if stop.is_set() or time.monotonic() >= deadline:
+                proc.terminate()
+                return
+
+    with transfer_job.scope(name), tempfile.TemporaryFile() as err:
+        argv = transfer_job.argv_on(name, cmd, proto.MOVE_TIMEOUT)
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err) as proc, ThreadPoolExecutor(2) as pool:
+            sender = pool.submit(feed)
+            pool.submit(watch)
+            try:
+                complete, received = False, 0
+                for line in proc.stdout:
+                    if not line.startswith(b"@@FILE "):
+                        continue
+                    key, value = json.loads(line[7:])
+                    if complete:
+                        raise RuntimeError(f"{name}: inventory data after end")
+                    if key is None:
+                        if not checking and received != value:
+                            raise RuntimeError(f"{name}: incomplete source listing")
+                        complete = True
+                        continue
+                    received += 1
+                    if checking:
+                        if key not in pending:
+                            raise RuntimeError(f"{name}: unexpected file receipt")
+                        row = pending.pop(key)
+                        slots.release()
+                        yield (*row, value)
+                    else:
+                        yield key, value
+                if proc.wait():
+                    err.seek(max(0, err.tell() - 500))
+                    raise RuntimeError(f"{name}: inventory failed: {err.read().decode(errors='replace')}")
+                done.set()
+                sender.result()
+                if pending or not complete:
+                    raise RuntimeError(f"{name}: incomplete inventory ({len(pending)} missing receipts, end={complete})")
+            finally:
+                done.set()
+                if proc.poll() is None:
+                    proc.terminate()
+
+
+def scan(top, rels=None, links=False, regular=False):
+    """Stat a specified file list or tree for listing and comparison commands."""
+    import os
+    import re
+    import stat
     entries = {}
     staging = re.compile(r"\.tq-[0-9a-f]{40}\.tunnelpart")
 
@@ -1440,72 +1709,18 @@ def scan(top, rels=None, links=False, pending=None, limit=0, regular=False, prog
                     if os.path.islink(os.path.join(top, ancestor)):
                         return
                     ancestor = os.path.dirname(ancestor)
-            st = os.stat(path, follow_symlinks=not (links or page or regular))
+            st = os.stat(path, follow_symlinks=not (links or regular))
             if stat.S_ISREG(st.st_mode):
-                row = [st.st_size, st.st_mtime_ns]
-                entries[rel] = row + [st.st_ctime_ns, st.st_mode & 0o777] if page else row
-            elif (links or page) and stat.S_ISLNK(st.st_mode):
+                entries[rel] = [st.st_size, st.st_mtime_ns]
+            elif links and stat.S_ISLNK(st.st_mode):
                 entries[rel] = os.readlink(path)
-            elif page and stat.S_ISDIR(st.st_mode):
-                if rels is not None:
-                    raise RuntimeError(f"backup source became a directory: {rel}")
-                pending.append(rel)
         except FileNotFoundError:
             if required:
                 raise
 
-    if progress:
-        import threading
-        import time
-        lock = threading.Lock()
-        counted, last = 0, time.monotonic()
-
-    def inspect_paths(paths):
-        nonlocal counted, last
-        checked = set()
-        for rel in paths:
-            if links and not page:  # A former backup link must not redirect writes.
-                parent = os.path.dirname(rel)
-                while parent not in checked:
-                    if os.path.islink(os.path.join(top, parent) if parent else top):
-                        raise RuntimeError(f"backup parent is a symlink: {top}/{parent}")
-                    checked.add(parent)
-                    parent = os.path.dirname(parent)
-            entry(rel)
-            if progress:
-                # Missing paths also count. Only completed stats advance the display.
-                with lock:
-                    counted += 1
-                    if time.monotonic() - last >= 1:
-                        last = time.monotonic()
-                        progress(counted)
-
     if rels is not None:
-        if links and not page and len(rels) >= 512:
-            # Hide network filesystem latency. Keep siblings together so that
-            # each thread can safely reuse its own parent checks.
-            from concurrent.futures import ThreadPoolExecutor
-            width = (len(rels) + 7) // 8
-            with ThreadPoolExecutor(8) as pool:
-                list(pool.map(inspect_paths, (rels[i:i + width] for i in range(0, len(rels), width))))
-        else:
-            inspect_paths(rels)
-    elif page:
-        # Resume by name: directory iteration order can change between calls.
-        # Count directories too, so a wide tree cannot inflate the returned stack.
-        while pending and limit > 0:
-            cursor = pending.pop()
-            d, after = cursor if isinstance(cursor, list) else (cursor, "")
-            if d and os.path.islink(os.path.join(top, d)):
-                raise RuntimeError(f"backup source directory changed: {d}")
-            with os.scandir(os.path.join(top, d)) as it:
-                names = heapq.nsmallest(limit + 1, (e.name for e in it if e.name > after))
-            if len(names) > limit:
-                names.pop()
-                pending.append([d, names[-1]])
-            for name in names:
-                entry(os.path.join(d, name))
-            limit -= len(names)
+        for rel in rels:
+            entry(rel)
     elif not os.path.isdir(top):
         entry("")
         return ("file" if entries else "none"), entries
@@ -1517,7 +1732,7 @@ def scan(top, rels=None, links=False, pending=None, limit=0, regular=False, prog
             top_rel = os.path.relpath(d, top)
             for name in names:
                 entry(name if top_rel == "." else os.path.join(top_rel, name), required=True)
-    return (pending if page else "dir"), entries
+    return "dir", entries
 
 
 def remote_source(fn):
@@ -1553,28 +1768,17 @@ def unpack(payload):
         raise RuntimeError("invalid inventory payload") from exc
 
 
-def remote(name, fn, top, *args, timeout=300, force_remote=False, progress=None):
+def remote(name, fn, top, *args, timeout=300, force_remote=False):
     """Use the same inventory operations locally and on remote peers."""
-    options = {}
     if not force_remote and local(name):
-        return fn(home_path(top), *args, **({"progress": progress} if progress else {}))
-    extra = ""
-    if progress:
-        import proto
-        def sample(line):
-            if line.startswith(proto.XFER_MARK):
-                count = line[len(proto.XFER_MARK):]
-                if count.isdecimal() and 0 < int(count) <= len(args[0]):
-                    progress(int(count))
-        options["say"] = sample
-        extra = f", progress=lambda n: print({proto.XFER_MARK!r}+str(n), file=sys.stderr, flush=True)"
+        return fn(home_path(top), *args)
     code = "\n".join(map(remote_source, (fn, pack, unpack))) + (
         f"import json, sys\nprint({CONTROL_MARK!r} + "
-        f"json.dumps(pack({fn.__name__}(sys.argv[1], *unpack(sys.stdin.read()){extra}))))\n")
+        f"json.dumps(pack({fn.__name__}(sys.argv[1], *unpack(sys.stdin.read())))))\n")
     import transfer_job
     with transfer_job.scope(name):
         try:
-            text = peer(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=pack(args), timeout=timeout, **options)
+            text = peer(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=pack(args), timeout=timeout)
             return unpack(control_reply(text))
         except RuntimeError as e:
             raise RuntimeError(f"{fn.__name__} on {name}: {e}") from e
@@ -1586,7 +1790,7 @@ def listing(name, path, rels=None, *, regular=False):
     if rels is not None:
         rels = list(rels)
         transfer_names(rels)
-    kind, got = remote(name, scan, path or ".", rels, False, None, 0, regular)
+    kind, got = remote(name, scan, path or ".", rels, False, regular)
     return kind, {r: tuple(v) for r, v in got.items()}
 
 
@@ -1641,18 +1845,18 @@ def relink(target, rel, dst, moved):
 
 class Stream:
     """A growing manifest with one worker per peer. Only outstanding files are addressable."""
-    def __init__(self, name, src, dst, sending, total=None, resolution=None):
-        self.total, self.resolution, self.serial = total, resolution, 0
+    def __init__(self, name, src, dst, sending, *, background=True):
+        self.background, self.serial = background, 0
         self.name, self.src, self.dst, self.sending = name, src, dst, sending
-        self.pending, self.queued, self.used = {}, [], 0
+        self.pending, self.used = {}, 0
         self.serve = None
 
     def start(self):
         gate = os.path.abspath(lock_path(self.name) + ".foreground")
         os.makedirs(os.path.dirname(gate), exist_ok=True)
-        background = self.total is None
+        background = self.background
         s = self.serve = Session({}, src=self.src if self.sending else None, dst=None if self.sending else self.dst, gate=gate if background else None)
-        s.progress = Progress(self.name, not self.sending, self.total)
+        s.progress = Progress(self.name, not self.sending, None)
         try:
             # Small task inputs on shared filesystems spend most of their time
             # waiting for each durable rename. Spread them across more writers.
@@ -1660,10 +1864,14 @@ class Stream:
             workers = int(os.environ.get("TUNNEL_NPAR", 16 if foreground_push else 8))
             plan = dict(base=s.open(), token=s.token, root=self.dst if self.sending else self.src,
                         npar=workers, members=16 if foreground_push else MEMBERS,
-                        resolution=self.resolution, chunk=CHUNK, background=background)
+                        chunk=CHUNK, background=background)
             if background:
                 log(f"continuous tunnel transfer {'to' if self.sending else 'from'} {self.name}:{plan['root']}")
             self.db = work_db(s.base + ".db")
+            # This is a live session, discarded when the owner exits. Make every
+            # file visible immediately without a disk barrier for its metadata.
+            self.db.execute("PRAGMA journal_mode=MEMORY")
+            self.db.execute("PRAGMA synchronous=OFF")
             self.pool = ThreadPoolExecutor(1)
             self.worker = self.pool.submit(contextvars.copy_context().run, run_remote, self.name,
                                            "_fetch" if self.sending else "_send", plan, s)
@@ -1678,21 +1886,13 @@ class Stream:
         if not self.pending:
             self.serve.last, self.serve.idle = time.time(), False
         self.serial += 1
-        self.queued.append((self.serial, rel, json.dumps(row)))
+        with self.db:
+            self.db.execute("INSERT INTO work VALUES(?,?,?)", (self.serial, rel, json.dumps(row)))
         self.pending[rel] = row, retries, self.serial
         self.used += row[0]
-        if len(self.queued) >= MEMBERS:
-            self.flush()
-
-    def flush(self):
-        if self.queued:
-            with self.db:
-                self.db.executemany("INSERT INTO work VALUES(?,?,?)", self.queued)
-            self.queued.clear()
 
     def drain(self, wait=False):
         """Only the producer retires work, after matching both sides' receipts."""
-        self.flush()
         s = self.serve
         while self.pending and not s.acks and wait:
             if self.worker.done():
@@ -1711,12 +1911,10 @@ class Stream:
                 clear_owned_part(self.dst, r, s.token)
             if self.sending:
                 expected = s.sent.pop(r, None)
-                ok = digest == expected or (digest == "=" and self.resolution is not None)
+                ok = expected is not None and digest == expected
             else:
                 ok = bool(s.done.pop(r, False))
-            if ok and digest == "=" and s.progress.total is not None:
-                s.progress.total -= row[0]
-            elif ok:
+            if ok:
                 s.progress.confirmed += row[0]
             if not ok and retries < ROUNDS and (not self.sending or os.path.isfile(source_file(self.src, r))):
                 retrying.append((r, row, retries + 1))
@@ -1731,7 +1929,6 @@ class Stream:
                 log(f"retry {len(retrying)} missing (round {number})")
                 for item in retrying:
                     self.put(*item)
-                self.flush()
         if s and not self.pending:
             s.idle = True
         return results
@@ -1797,14 +1994,11 @@ class Inventory:
         self.buffer = []
 
     @staticmethod
-    def lookup(db, names):
-        rows = {}
+    def lookup(db, path):
         if db:
-            paths = iter(names)
-            while keys := list(islice(paths, 512)):
-                query = "SELECT path,signature FROM files WHERE path IN (" + ",".join("?" for _ in keys) + ")"
-                rows.update((r, json.loads(v)) for r, v in db.execute(query, keys))
-        return rows
+            row = db.execute("SELECT signature FROM files WHERE path=?", (path,)).fetchone()
+            if row:
+                return json.loads(row[0])
 
     def confirm(self, path, signature):
         self.buffer.append((path, json.dumps(signature, separators=(",", ":")), self.run))
@@ -1850,11 +2044,27 @@ def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, c
             raise RuntimeError(f"backup of {src}: {e}") from e
 
 
+def equivalent(row, had, resolution):
+    resolution = resolution or 1
+    return isinstance(had, list) and had[0] == row[0] and had[1] // resolution == row[1] // resolution
+
+
+def compare_files(name, dst, rows, stop, shared):
+    previous = None
+    for row in rows:
+        r = row[0]
+        if shared:
+            yield (*row, examine(home_path(dst), r, previous))
+            previous = os.path.dirname(r)
+        else:
+            yield from peer_files(name, dst, stop, chain((row,), rows))
+            return
+
+
 def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
     import proto
     out = dict(files=0, bytes=0, links=0, same=0, cached=0, bad=[])
     agent = bool(machines().MACHINES.get(name, {}).get("agent") and name != machines().whoami())
-    pending = [""]
     staging = proto.path("tmp", "backup") if source else None
     if staging:
         os.makedirs(staging, exist_ok=True)
@@ -1862,16 +2072,6 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
     def confirm(r, row):
         if cache:
             cache.confirm(r, row)
-
-    def read():
-        n = proto.INVENTORY_LIMIT
-        if not source:
-            return scan(src, pending=pending, limit=n)[1]
-        dirs = pending[-n:]
-        del pending[-n:]
-        rest, page = remote(source, scan, src, None, False, dirs, n, timeout=1800, force_remote=True)
-        pending.extend(rest)
-        return page
 
     def finish(r, ok):
         row = inflight.pop(r)
@@ -1905,10 +2105,11 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
             writer.put(r, planned)
 
     def advance(wait=False):
+        nonlocal last_commit
         if reader:
             for r, ok in reader.drain(wait and not writer.pending):
                 if not ok:
-                    _, found = remote(source, scan, src, [r], False, [], 1, force_remote=True)
+                    _, found = remote(source, scan, src, [r], True, force_remote=True)
                     if r not in found:
                         inflight.pop(r)
                         continue
@@ -1916,56 +2117,87 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
                 send(r)
         for r, ok in writer.drain(wait and bool(writer.pending)):
             finish(r, ok)
-        if cache:
+        report()
+        if cache and time.monotonic() - last_commit >= 1:
             cache.flush()
+            last_commit = time.monotonic()
 
     if counts is None:
         counts = {}
     for key in ("scanned", "checked", "reused"):
         counts.setdefault(key, 0)
 
-    def report(phase="scanning", done=0):
-        transfer_event(channel=name, phase=phase, last=time.time(), scanned=counts["scanned"],
-                       checked=counts["checked"] + done, reused=counts["reused"],
-                       check_total=counts["scanned"] - counts["reused"])
+    last_report = last_commit = 0
 
-    def compare(changed, old):
-        report("checking")
-        _, there = remote(name, scan, dst, list(changed), True, timeout=1800, force_remote=agent,
-                          progress=lambda done: report("checking", done))
-        counts["checked"] += len(changed)
-        report("checking")
-        links = {}
-        for r, v in changed.items():
-            had = there.get(r)
-            if isinstance(v, str):
-                if had != v:
-                    links[r] = v
+    def report(*, force=False):
+        nonlocal last_report
+        now = time.monotonic()
+        if force or now - last_report >= 1:
+            last_report = now
+            total = counts["scanned"] - counts["reused"]
+            phase = "checking" if counts["checked"] < total else "scanning"
+            transfer_event(channel=name, phase=phase, last=time.time(), check_total=total, **counts)
+
+    def discover(emit, stop):
+        entries = peer_files(source, src, stop) if source else walk_files(src)
+        with closing(entries), ExitStack() as readers:
+            def connect(path):
+                return readers.enter_context(closing(work_db(path)))
+            old = connect(cache.path) if cache and cache.old else None
+            resumed = connect(cache.pending) if cache and cache.resume else None
+            for r, v in entries:
+                if any(c in r for c in "\t\r\n"):
+                    raise RuntimeError(f"unsafe backup path: {r!r}")
+                transfer_names([r])
+                if isinstance(v, str):
+                    v = relink(v, r, dst, moved)
+                previous = Inventory.lookup(old, r)
+                state = "changed" if old and previous != v else "check"
+                if (cache and not cache.full and previous == v) or Inventory.lookup(resumed, r) == v:
+                    state = "cached"
+                    counts["reused"] += 1
+                counts["scanned"] += 1
+                emit((r, v, state))
+
+    def check(rows, stop, emit):
+        def requests():
+            for row in rows:
+                if row[2] == "cached":
+                    emit((*row, None))
                 else:
-                    confirm(r, v)
-            elif ((old is None or old.get(r) == v) and isinstance(had, list)
-                  and had[0] == v[0] and had[1] // MTIME_RES == v[1] // MTIME_RES):
-                out["same"] += 1
-                confirm(r, v)
-            else:
-                while len(inflight) >= OUTSTANDING:
+                    yield row
+
+        for result in compare_files(name, dst, requests(), stop, shared):
+            counts["checked"] += 1
+            emit(result)
+
+    def consume(r, v, state, had):
+        if state == "cached":
+            out["cached"] += 1
+            out["same"] += int(not isinstance(v, str))
+        elif isinstance(v, str):
+            if had != v:
+                out["links"] += 1
+                if remote(name, put_links, dst, {r: v}, timeout=1800, force_remote=agent):
+                    out["bad"].append(r)
+                    return
+        elif state != "changed" and equivalent(v, had, MTIME_RES):
+            out["same"] += 1
+        else:
+            while len(inflight) >= OUTSTANDING:
+                advance(True)
+            if reader:
+                while v[0] + reader.used > shutil.disk_usage(staging).free:
+                    if not inflight:
+                        raise RuntimeError(f"not enough free space at {staging} to relay {r} ({v[0]} bytes)")
                     advance(True)
-                if reader:
-                    while v[0] + reader.used > shutil.disk_usage(staging).free:
-                        if not inflight:
-                            raise RuntimeError(f"not enough free space at {staging} to relay {r} ({v[0]} bytes)")
-                        advance(True)
-                inflight[r] = v
-                if reader:
-                    reader.put(r, (v[0], v[1], v[3], v[2]))
-                else:
-                    send(r)
-        if links:
-            failed = remote(name, put_links, dst, links, timeout=1800, force_remote=agent)
-            out["bad"] += failed
-            for r in links.keys() - set(failed):
-                confirm(r, links[r])
-            out["links"] += len(links)
+            inflight[r] = v
+            if reader:
+                reader.put(r, (v[0], v[1], v[3], v[2]))
+            else:
+                send(r)
+            return
+        confirm(r, v)
 
     shared = not agent and local(name)
     inflight = {}
@@ -1975,34 +2207,19 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
         stack.callback(writer.close)
         if reader:
             stack.callback(reader.close)
-        report()
-        while pending:
-            changed = {}
-            page = read()
-            counts["scanned"] += len(page)
-            old = Inventory.lookup(cache.old, page) if cache and cache.old else None
-            completed = Inventory.lookup(cache.db, page) if cache and cache.resume else {}
-            for r, v in page.items():
-                if not r or os.path.isabs(r) or ".." in r.split("/") or any(c in r for c in "\t\r\n"):
-                    raise RuntimeError(f"unsafe backup path: {r!r}")
-                if isinstance(v, str):
-                    v = relink(v, r, dst, moved)
-                if (cache and not cache.full and v == old.get(r)) or v == completed.get(r):
-                    confirm(r, v)
-                    counts["reused"] += 1
-                    out["cached"] += 1
-                    out["same"] += int(not isinstance(v, str))
-                    continue
-                changed[r] = v
-            if changed:
-                transfer_names(changed)
-                compare(changed, old)
-            advance()
-            report()
+        report(force=True)
+        try:
+            pipeline(discover, check, consume, idle=advance)
+        finally:
+            if cache:
+                cache.flush()
+        report(force=True)
         if final and not source and writer.serve:
             writer.serve.progress.total = out["bytes"] + sum(row[0] for row in inflight.values())
         while inflight:
             advance(True)
+        if cache:
+            cache.flush()
     return out
 
 
@@ -2117,24 +2334,8 @@ def remote_copy(plan, fetching):
     bad = os.environ.get("TUNNEL_TEST_BADMD5")
 
     def download(rows, receipts):
-        todo = []
-        for row in rows:
-            rel, size, mtime, mode, *_ = row
-            resolution = plan.get("resolution", MTIME_RES)
-            if resolution is not None:
-                try:
-                    with owned_parent(root, rel) as (fd, leaf):
-                        if matches_at(fd, leaf, size, mtime, resolution):
-                            receipts[rel] = "="
-                            continue
-                except FileNotFoundError:
-                    pass
-            todo.append(row)
-        if not todo:
-            return
-
         def receive(response):
-            for rel, size, mtime, mode, *_ in todo:
+            for rel, size, mtime, mode, *_ in rows:
                 try:
                     receipts[rel] = receive_file(root, rel, size, mtime, mode, response, RUN, corrupt=rel == bad)
                 except OSError as e:
@@ -2142,7 +2343,7 @@ def remote_copy(plan, fetching):
             if response.read(1):
                 raise IOError("excess transfer bytes")
 
-        wire.request("?read", json.dumps([r[0] for r in todo]).encode() + b"\n", consume=receive)
+        wire.request("?read", json.dumps([r[0] for r in rows]).encode() + b"\n", consume=receive)
 
     def upload(rows):
         if len(rows) == 1 and rows[0][1] + 16 > limit:

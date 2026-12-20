@@ -617,13 +617,10 @@ def op_send(A):
         if r in paths:
             raise Bad(f"duplicate file: {r}")
         paths[r] = os.path.realpath(path)
-    def check_versions():
-        for rel, path in A["files"]:
-            if rel in versions and os.stat(path).st_ctime_ns != versions[rel]:
-                raise Bad(f"read-only source changed during staging: {path}")
-    check_versions()
-    failed = T.push(A["to"], paths, f"{troot}/{proto.ROOT[A['into']]}", sorted(paths), link=A["into"] == "pkgs")
-    check_versions()
+    failed = T.push(A["to"], paths, f"{troot}/{proto.ROOT[A['into']]}", paths, link=A["into"] == "pkgs", versions=versions)
+    for rel, path in A["files"]:
+        if rel in versions and os.stat(path).st_ctime_ns != versions[rel]:
+            raise Bad(f"read-only source changed during staging: {path}")
     return failed
 
 
@@ -640,15 +637,21 @@ def check_inbox(inbox):
         raise Bad(f"refusing a linked inbox: {inbox}")
 
 
-def fetch(T, frm, src, inbox, want):
+def fetch(T, frm, src, inbox, want, select):
     """The inbox is fresh. Verify content before changing anything in the Store."""
-    if not want:
-        return
     check_inbox(inbox)
-    bad = T.pull(frm, src, inbox, [(r, *v[:2]) for r, v in want.items()])
+    selected = {}
+
+    def discover(emit):
+        def include(r):
+            selected[r] = want[r]
+            emit(r)
+        select(include)
+
+    bad = T.pull(frm, src, inbox, [(r, *v[:2]) for r, v in want.items()], select=discover)
     if bad:
         raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
-    missing = absent(inbox, [(r, *v) for r, v in want.items()])
+    missing = absent(inbox, [(r, *v) for r, v in selected.items()])
     if missing:
         raise Bad(f"{len(missing)} files missing or changed after transfer ({missing[:3]})")
 

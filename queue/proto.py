@@ -857,7 +857,6 @@ def switch_live(name, row, now):
 TASK_TRANSFER_STEPS = frozenset(("relay_stage", "relay_fetch"))
 ENV_BUILD = "env_build"    # step of the hub job taskq site env MACHINE --build starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
 BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)
-INVENTORY_LIMIT = 20000        # files and links per listing of the backup machine during a backup
 # One complete store sample on stderr. The Hub job keeps only the latest sample, separately from its human log.
 XFER_OWNER = "transfer.owner"  # held by the process owning a temporary compute mailbox
 XFER_MARK = "@@taskq-transfer "

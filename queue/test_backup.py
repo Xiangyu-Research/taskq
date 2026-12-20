@@ -259,10 +259,12 @@ def simulate_relay_space(caps, files):
         nonlocal cap
         cap = next(caps, cap)
         return SimpleNamespace(free=cap)
-    def inventory(name, fun, top, rels, *args, **kwargs):
-        if name != source_site:
-            return [], {}
-        return [], {k: v for k, v in files.items() if rels is None or k in rels}
+    def inventory(name, top, stop, rows=None):
+        if name == source_site:
+            yield from files.items()
+        else:
+            for row in rows:
+                yield (*row, None)
     class SpaceStream(LocalStream):
         def drain(self, wait=False):
             if not self.sending and self.pending:
@@ -275,7 +277,7 @@ def simulate_relay_space(caps, files):
             self.used = 0
             return done
 
-    with patch.object(tunnel, "remote", side_effect=inventory), patch.object(tunnel, "Stream", SpaceStream), \
+    with patch.object(tunnel, "peer_files", side_effect=inventory), patch.object(tunnel, "Stream", SpaceStream), \
             patch.object(tunnel.shutil, "disk_usage", side_effect=usage):
         result = tunnel._mirror(BK, "/fixture/source", "/fixture/backup", {}, source_site, None)
     return result, pulled
@@ -315,8 +317,17 @@ def remote(name, fn, top, *args, force_remote=False, **kw):
     return fn(top, *args)
 
 
+def inventory_peer(name, top, stop, rows=None):
+    if rows is None:
+        assert name == "site-res"
+        yield from tunnel.walk_files(top)
+    else:
+        assert name == BK
+        yield from tunnel.compare_files(name, top, rows, stop, True)
+
+
 def copy(items, full=False):
-    with patch.object(tunnel, "remote", remote), patch.object(tunnel, "Stream", LocalStream), \
+    with patch.object(tunnel, "remote", remote), patch.object(tunnel, "Stream", LocalStream), patch.object(tunnel, "peer_files", inventory_peer), \
             patch.dict(os.environ, TASKQ_STATE=str(account)), redirect_stderr(io.StringIO()):
         return site_ops.op_backup(dict(paths=items, to=BK, into=str(dest), full=full))
 
