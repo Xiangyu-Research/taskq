@@ -210,7 +210,7 @@ ok("--apply: the absolute link points under NEW, the relative one is untouched",
    and open(os.path.join(W2, "sub", "abs.txt")).read().startswith('name = "demo"'))
 ok("moved: step 1 reads as done, advance queues nothing again",
    q[N1]["state"] == "done" and advance.run(snap()) == ([], {}) and sorted(queue()) == [N1, N2])
-r = subprocess.run([TQ, "show", N1], capture_output=True, text=True, env=CLI)
+r = subprocess.run([TQ, "show", N1, "--details"], capture_output=True, text=True, env=CLI)
 ok(f"taskq show: the moved step ({(r.stdout + r.stderr).strip()[-300:]})", r.returncode == 0 and f"workspace {W2}" in r.stdout)
 rc, out = run(OLD, NEW, "--apply")
 ok(f"run again: nothing to change ({rc} {out.strip()})", rc == 0 and "nothing to change" in out)

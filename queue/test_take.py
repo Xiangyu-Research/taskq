@@ -48,7 +48,7 @@ ok("cancelling a restart invalidates the old destination even when that site is 
 assert not intents.main(["move", key, "--to", other])
 ok("changing only restart authorization also invalidates that plan", rejected(key, moved, other))
 drop(key)
-assert not taskq.run(["nice", "--nice", "8", key])[0]
+assert not taskq.run(["nice", "8", key])[0]
 ok("a replacement that lost priority cannot displace a Ready task", rejected(key, original))
 before = select(key)
 assert not taskq.run(["rm", key])[0]

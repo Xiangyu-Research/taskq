@@ -559,7 +559,7 @@ def step_env_gate():
          [(t["key"], t["state"], t["assigned"]) for t in bt.values()])
     p = ENV_PROBLEMS.get(NAME) or {}
     step("no .ok: one problem for the machine lists toy as not built and names taskq site env; the pass starts no build",
-         "toy (not built)" in p.get("msg", "") and p["msg"].endswith(f"taskq site env {NAME}") and p["data"]["envs"] == {"toy": "not built"}
+         "toy (not built)" in p.get("msg", "") and p["msg"].endswith(f"taskq site env {NAME} --build") and p["data"]["envs"] == {"toy": "not built"}
          and not any("env_build" in x for x in LOG), p)
     rc, out = build_toy(NAME, run=run_local)
     okf = os.path.join(RROOT, "state/envs/toy.ok")
@@ -793,7 +793,7 @@ def step_ws_links():
     import pipeline
     for w in (wa, wbs):
         with contextlib.redirect_stdout(io.StringIO()):
-            assert pipeline.main([w]) == 0, w
+            assert pipeline.execute(pipeline.parse([w])) == 0, w
     n0 = len(LOG)
     check()
     show = SH.show(SH.gather(kb))
@@ -1512,7 +1512,7 @@ def main_store():
     import ws
     import pipeline
     root = os.path.join(SD, "e2e/work")
-    assert pipeline.main([root]) == 0
+    assert pipeline.execute(pipeline.parse([root])) == 0
     n0 = len(LOG)
 
     def finished():

@@ -72,7 +72,7 @@ def refused(path, data=DATA):
 
 
 def submit(*argv):
-    rc, out, err = fixture.capture(pipeline.main, list(map(str, argv)))
+    rc, out, err = fixture.capture(pipeline.execute, pipeline.parse(list(map(str, argv))))
     return rc, out + err
 
 
@@ -230,8 +230,8 @@ r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "show", K1],
 ok(f"taskq show --spec: the step and its commands decoded ({(r.stdout + r.stderr).strip()[-300:]})",
    r.returncode == 0 and "demo, step 1/3 of the workspace " + W1 in r.stdout and "python train.py {x}" in r.stdout
    )
-r = subprocess.run([os.path.join(os.path.dirname(HERE), "bin", "taskq"), "show", K2], capture_output=True, text=True, env=CLI)
-ok(f"taskq show: the workspace, its step and commands ({(r.stdout + r.stderr).strip()[-300:]})",
+r = subprocess.run([os.path.join(os.path.dirname(HERE), "bin", "taskq"), "show", K2, "--details"], capture_output=True, text=True, env=CLI)
+ok(f"taskq show --details: the workspace, its step and commands ({(r.stdout + r.stderr).strip()[-300:]})",
    r.returncode == 0 and f"workspace {W1}: demo, step 2/3 (infer)" in r.stdout and "1. python infer.py" in r.stdout)
 q = taskq.local_status(())
 q["tasks"] = [dict(t, state="queued") for t in q["tasks"]]

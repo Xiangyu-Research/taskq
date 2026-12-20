@@ -96,7 +96,7 @@ again, so a pushed change applies from the next pass.
 
 Command variables belong in the step's `vars` table. Remove legacy `task_vars` and `task_unset` from site settings.
 `taskq machines show` returns configuration JSON version 2. `manual_envs` lists hand-managed environments.
-Use `taskq site env MACHINE -n` for actual managed environment readiness. The former `ready_envs` and `task_sh`
+Use `taskq site env MACHINE` for actual managed environment readiness. The former `ready_envs` and `task_sh`
 fields are gone. The worker status and collection protocols are unchanged.
 
 Push settings belong to the hub's deployment, not the project: the channel name is in `~/.taskq/config/ntfy_topic` and an access token
@@ -341,7 +341,7 @@ A failure has one record: `release --failed` writes `failtail/<key>` (`proto.FAI
 lines of the run's part log (each cut to 300 characters, about 8 KB at most; for progress bars only the text after the last carriage
 return). While it is there the task is failed and nobody claims it; the worker keeps no other count of failures. The hub's check copies
 it into the hub queue (with the machine), so it stays after the executor drops the task and its logs. `taskq show <key>` prints it, and
-`--spec` with the failure and skip records; `taskq status` on an executor and `taskq site status` add its last meaningful line (`; last failure: ...`) to
+`--spec` with the failure and skip records; `taskq status` on an executor adds its last meaningful line (`; last failure: ...`) to
 the task's line, and the hub's event and alert for the failure name it too.
 
 `taskq retry <key>...` clears the skips and the failure record in the hub queue, and logs an `EV_RETRY_CLEAR` event from which
@@ -391,8 +391,8 @@ worker as a job in `R/state/jobs`, named by its worker id. At most one job of a 
 pid record is published; an earlier stop request cancels startup. A job ends done, failed or
 stopped; one whose processes are gone without an exit code (a reboot) is lost, and its owner starts it again (a worker once there is
 work for it) without counting a failure. Ended jobs are pruned `JOB_KEEP` after they end, except a name's newest failed one, which
-stays until that name runs again or `taskq retry <key>` removes it. `taskq jobs [<machine>] [--all]` lists them, `taskq jobs log <id> [<machine>]` prints one's output. `taskq jobs stop <id>`
-stops one of the hub's jobs with every process it started: TERM to the process group its command leads, KILL to what is left
+stays until that name runs again or `taskq retry <key>` removes it. `taskq jobs [<machine>]` lists active jobs and the latest unresolved failures. Add `--all` to include history. `taskq jobs log <id> [<machine>]` prints one's output. `taskq jobs stop <id>`
+verifies Hub ownership, directory and job identity before stopping the job and its children. TERM to the process group its command leads, KILL to what is left
 after `jobs.STOP_WAIT` seconds (a job that ended leaving processes behind has those stopped); an executor's workers stop with
 `taskq drain`, which lets each worker stop its own trainings.
 
@@ -820,8 +820,9 @@ executor's own queue), or for `--help`, which runs here. Outside a project the i
 `--no-project`. A previous project's location is never used as a default. A core checkout run by its path (not the installed
 taskq, `TASKQ_HOME`) refuses such a command on that host: run the installed taskq, or the checkout inside the container.
 
-The command runs in the hub's clone of origin/main, not in the checkout it was typed in. A command that changes something (one
-`HUB_COMMANDS` calls `change`, or a read one with a modifying option or subcommand in `HUB_RAISES` or `HUB_ACTIONS`, including `jobs stop`) typed in a git checkout is refused unless
+The command runs in the hub's clone of origin/main, not in the checkout it was typed in. Commands in `HUB_COMMANDS` use `read` for queries, `change` for mutations that request a scheduling pass,
+and `write` for commands that need matching code without a scheduling wakeup. Options and subcommands such as
+`site env MACHINE --build` and `jobs stop ID` can raise the required access. For `change` and `write`, taskq refuses to proceed unless
 the checkout's HEAD is on origin/main (`push it first`); otherwise it carries the checkout's origin and commit (`TASKQ_AT`), and
 in the container it first waits until the hub's clone has that commit: when it does not yet, it asks `taskq hub run` for its git
 step now (wake kind `git`), which runs at once or when the running pass ends, and waits for it, at most `GIT_WAIT`; it stops
@@ -838,41 +839,35 @@ its own:
 - **Documents** (`monitor/hubapi.py`): `taskq hub get <document> [<parameter>=<value> ...]` prints one document of the hub API
   as a line of JSON, on the hub, from what the last pass left on disk (it connects to no machine). When the store is separate, the hub combines its current queue with
   the last successful store observations. The summary flags missing or stale observations after `SITE_FRESH`.
-  Scheduling still checks the store directly. `index` lists the
-  documents; `summary` is what `taskq status` prints, `tasks` what `taskq status --all` prints, `task key=<key>` what `taskq show`
-  prints, each as data. `transfers` lists running transfers with progress, speed and recent log output. Its `history` lists
-  retained transfer jobs in reverse finish order. Both lists exclude environment builds. `transfer_log job=<id>` reads one
-  transfer's recent output. Log previews contain up to 50 lines from the last 16 KiB.
+  Scheduling still checks the store directly. `index` lists the available documents and parameters.
+  `summary` and `tasks` feed the main views. Use `summary machine=NAME` for detailed machine readings and
+  `task key=KEY` for a task. Add `detail=1` for execution, related jobs and diagnostics.
+  `activity` returns ten events per page. Pass the response's `next` value as `cursor` with the same filters.
+  `transfers` carries only active transfers and backup status. `jobs` lists retained Hub operations and
+  `job job=ID record=RECORD` reads the matching job and its bounded log preview. Always pass the exact record
+  from the listing. Task display names are matched by key and full-precision submission timestamp.
   Transfers sample local byte counts every second, independently of remote process checks. Each Hub job keeps its
   latest sample in an atomic `.xfer` file. Missing samples leave the counters unknown. Logs remain available for diagnostics.
   Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`), 4 (`not_found`), or 5 (`failed`: the queue could not be read to confirm whether the task exists).
-- **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v7/` reports the API
-  version and who is signed in. `GET /ui/api/v7/<document>?<parameter>=<value>` returns a document. When the console is enabled,
+- **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v8/` reports the API
+  version and who is signed in. `GET /ui/api/v8/<document>?<parameter>=<value>` returns a document. When the console is enabled,
   each scheduling and progress pass publishes `summary` and `tasks` together in `tunnel_srv/serve.queue`. Both use the same
-  queue, executor readings and store observations. The gateway checks the live project, API version and snapshot age before
+  queue, executor readings and store observations. The gateway checks the live project, grant epoch, API version, window boundaries and snapshot age before
   serving either one. Conditional requests with a matching ETag return 304.
   Missing or expired snapshots, task details and transfer logs use `taskq hub get` in a child process in the hub's
   live project. The gateway shares these answers for `API_CACHE` seconds (`API_LIVE` for live transfers), with up to `API_BUILDS` concurrent builds.
   A previous success up to `API_STALE` seconds old can stand in after `API_WAIT` seconds. `Age` reports the age of the
   answer in seconds. For live transfers the wait is `API_LIVE` and the maximum fallback age is `API_CACHE`.
   `X-Taskq-Stale: 1` flags a stale response, including a conditional 304. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`).
-- **Page** (`sync/ui/`) shows alerts, running, waiting and unfinished task counts, estimated time remaining, running
-  tasks in stage ETA order, machines and transfers. The task alert links to currently blocked tasks. The 24-hour
-  panel counts distinct tasks that failed during that period, including tasks that have since been retried.
-  Selecting a machine shows its latest reading and a link to its tasks.
-  Resident executors report host CPU and memory, load and individual GPU readings. Slurm executors report the configured
-  account's jobs and the resource allocations on each visible node. After Slurm denies node access, the hub remembers
-  the restriction in that executor's saved report. Subsequent checks skip the node query and read personal allocations
-  with the same account-scoped `squeue` call that lists jobs. The executor status check gathers these readings.
-  Opening the page never probes a machine. Use `/` to search tasks. Search, filters and sort order are in the URL.
-  Task details include scheduling decisions and a timeline of recent events. Both transfer views estimate the finish of
-  the current batch using its last progress sample. Later batches have no known total. The Transfers tab displays recent
-  output for each running job. Expand a row in Transfer history to read its log while the hub retains the job (`JOB_KEEP`).
-  The visible page checks for updates every five seconds and checks again on returning to the tab. The header also has
-  a manual refresh control. A failed refresh keeps the last successful reading with a warning.
-  Run `node sync/test_ui.cjs` with Playwright and Chromium installed for browser tests using local fixtures only.
+- **Page** (`sync/ui/`) opens on current work and issues. Tasks, machines and transfers show their status first.
+  Open the corresponding details to inspect logs, allocations, environment builds or events. The browser
+  reads Hub observations only. Restricted Slurm accounts show personal allocations when node data is unavailable.
+  Leave the page open for automatic refresh. A failed refresh keeps the last successful reading with a warning.
+  Run `taskq self test test_ui.sh` to exercise the local fixtures. Set `TQTEST_NODE` to the Node executable
+  if it is outside the test PATH. Set `TQTEST_NODE_PATH` and `TQTEST_BROWSERS` to the Playwright module directory
+  and browser cache for the Chromium and WebKit checks. Use `TQTEST_WEBKIT` to specify a local WebKit launcher.
 - **Finish estimate** (`monitor/summary.py`) uses stage progress, historical step runtimes, worker slots
   and transfer times for queued work. The page shows how
   many tasks the forecast covers when some are blocked or lack an estimate.
@@ -922,7 +917,7 @@ The description is `<config>/specs/<env>.yml`, one of three kinds: a Python env 
 Python build from python-build-standalone plus `torch: {variant: {index_url, packages}}`, `pip`, `pip_no_deps`), a venv on another spec env
 (`base`, plus `pip` / `pip_no_deps`), or an env of conda packages (`conda` and `channels`, which alone are searched; no pip or torch), made by
 micromamba. The check is the same-named `.check.py`. A machine needs the envs written as `'spec'` in its `envs` and their base
-envs (`envs.wanted`). Builds run only on demand: `taskq site env <machine> [<env>...]` starts one hub job (`env_build:<machine>`, one per
+envs (`envs.wanted`). Builds run only on demand: `taskq site env <machine> --build [<env>...]` starts one hub job (`env_build:<machine>`, one per
 machine at a time) that builds the named envs, or with none named every needed env that is not ready, base envs first (an env whose base
 is not ok is skipped), and returns; `--wait` builds in the foreground (what the job runs). An env without a lock is not built. Each build first checks the free
 space under `env_root` against what the lock needs (not enough writes `.failed` with `nospace`), then generates a bash snippet and runs it on
@@ -930,7 +925,7 @@ that machine's CPU (Slurm uses `env_job`'s srun). A new version is built in `<na
 `<name>` symlink switch and `.ok` get written; running tasks are unaffected. A failed build fails the job (`taskq jobs log <id>` says why)
 and is not retried. Executors whose env is not ready are not chosen when assigning tasks, and each pass reads the marker files with the
 executor's status and reports one problem `site:<machine>:env` listing every needed env that is not ok with its state (not built, spec
-changed, check failed, no space, building) and the command `taskq site env <machine>` (recorded, not pushed, while every one of them is building).
+changed, check failed, no space, building) and the command `taskq site env <machine> --build` (recorded, not pushed, while every one of them is building).
 `taskq env lock` names that command for each machine using the env it locked.
 
 A managed environment has a version only when the YAML and the full chain of locks match. Manual and workspace
@@ -965,7 +960,7 @@ name a project env). `taskq submit` (and the pass that queues a later step) copi
 variant its base uses on an executor); same content, same env and no new lock. A file that is missing, outside the workspace, not a valid
 description or does not lock makes submit fail with that reason. Such an env needs no machine table entry: it counts as `'spec'` on every
 executor (variant as for the project's envs). When a step's env is not built on the executor chosen for it, the pass starts
-`taskq site env <machine> <env>` there (the same hub job, one per machine at a time) and the step waits; `taskq show` says it is being
+`taskq site env <machine> --build <env>` there (the same hub job, one per machine at a time) and the step waits; `taskq show` says it is being
 built. Only a failure marker for the requested version blocks its automatic retry. Other members of the same batch
 remain eligible after a delay of at least one regular pass interval. A missing or invalid lock needs attention,
 and an unreachable executor must be observed again before a build is scheduled.
@@ -1003,7 +998,7 @@ again it changes nothing.
 
 Order: stop `taskq hub run` (in the hub container: start it with `HUB_IDLE=1`, deploy/hub/README.md), move the tree, update the machine
 table and the container's mounts, run `taskq self repath OLD NEW --apply`, then start the loop again and check `taskq plan`. An executor
-root under `OLD` keeps paths in its envs (activate scripts, venvs) and launchers: rebuild its envs (`taskq site env <site>`, after removing
+root under `OLD` keeps paths in its envs (activate scripts, venvs) and launchers: rebuild its envs (`taskq site env <site> --build`, after removing
 `envs/` and `state/envs/`) and its bundle (`taskq site bundle <site>`).
 
 ## File layout

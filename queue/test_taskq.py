@@ -1185,11 +1185,11 @@ def nices():
 
 with (patch.multiple(taskq, TQ=TQN, here=lambda: "hub", queue_host=lambda: "hub"),
       patch.dict(sys.modules, relay_remote=None)):
-    rc, out = hub_main("nice", "-n", "--nice", "-3", "D1_a/V_s/0", "D1_a/V_s/1", "D1_a/V_s/2")
+    rc, out = hub_main("nice", "-n", "-3", "D1_a/V_s/0", "D1_a/V_s/1", "D1_a/V_s/2")
     check("set-nice -n on the hub: prints the hub change and that the next pass would set it on the assigned executor; changes nothing",
           rc == 0 and nices() == {"D1_a/V_s/0": 5, "D1_a/V_s/1": 5, "D1_a/V_s/2": 5}
           and "would set D1_a/V_s/1: 5 -> -3" in out and "D1_a/V_s/0: assigned to site-slurm2; the hub would set it there at its next pass" in out)
-    rc, out = hub_main("nice", "--nice", "-3", "D1_a/V_s/0", "D1_a/V_s/1")
+    rc, out = hub_main("nice", "-3", "D1_a/V_s/0", "D1_a/V_s/1")
     check("set-nice on the hub: hub nice changed, no executor contacted; the line about the next pass only for the key assigned to an executor",
           rc == 0 and nices() == {"D1_a/V_s/0": -3, "D1_a/V_s/1": -3, "D1_a/V_s/2": 5}
           and "D1_a/V_s/0: assigned to site-slurm2; the hub sets it there at its next pass" in out and out.count("assigned to") == 1)
@@ -1200,7 +1200,7 @@ with (patch.multiple(taskq, TQ=TQN, here=lambda: "hub", queue_host=lambda: "hub"
           and "D1_a/V_s/0: assigned to site-slurm2; if it failed there, the hub clears that failure at its next pass" in out
           and out.count("assigned to") == 1)
     taskq.here = lambda: "site-slurm2"
-    rc, out = hub_main("nice", "--nice", "4", "D1_a/V_s/0")
+    rc, out = hub_main("nice", "4", "D1_a/V_s/0")
     check("set-nice in an executor queue (not the hub): only the local queue", rc == 0 and nices()["D1_a/V_s/0"] == 4 and "assigned to" not in out)
 
 now = time.time()
@@ -1274,7 +1274,7 @@ def keys_in(q):
 XQ = os.path.join(XR, proto.ROOT["queue"])
 in_task = dict(TASKQ_ROOT=XR, TASKQ_TASK="j2/job", TASKQ_MACHINE="site-slurm2")
 rc, out = tqh("add", "--nice", "0", "--frozen-stdin", stdin=json.dumps(cspec("x/h1")), env=in_task)
-rcs = [tqh(*c, env=in_task)[0] for c in (("rm", "x/h1"), ("stop", "x/h1"), ("resume", "x/h1"), ("nice", "--nice", "1", "x/h1"),
+rcs = [tqh(*c, env=in_task)[0] for c in (("rm", "x/h1"), ("stop", "x/h1"), ("resume", "x/h1"), ("nice", "1", "x/h1"),
                                      ("retry", "x/h1"), ("take", "--worker", "w", "x/h1"))]
 check("inside a task's command on an executor: add and the other hub queue edits are refused (exit 2), the executor queue is unchanged",
       rc == X_NOQ and set(rcs) == {X_NOQ} and "edits the hub" in out and "j2/job" in out and "without TASKQ_ROOT" in out

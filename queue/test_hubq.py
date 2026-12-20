@@ -87,7 +87,7 @@ def script(where):
              ("release", "--worker", "siteB", "--token", "second", "--skip", "no such env here", k2),
              ("take", "--worker", "siteA", "--token", "third", k3),
              ("missing", "--worker", "siteA", "--token", "third", "--why", "input x not found", k3),
-             ("nice", "--nice", "7", k0),
+             ("nice", "7", k0),
              ("resume", k0),
              ("stop", "--why", "again", k0),
              ("take", "--worker", "siteC", k2),
@@ -207,8 +207,8 @@ for world in (H, HD):
     before = ordered_priorities(world)
     for value in (str(-(1 << 63) - 1), str(1 << 63)):
         added = tq(world, "add", "--nice", value, "--recipe", "toy", "ds=D141_delta", "variant=V_save", "frag=0")
-        preview = tq(world, "nice", "-n", "--nice", value, key)
-        edited = tq(world, "nice", "--nice", value, key)
+        preview = tq(world, "nice", "-n", value, key)
+        edited = tq(world, "nice", value, key)
         ok("add, preview, and edit reject an out-of-range priority before changing either backend",
            all(r[0] for r in (added, preview, edited)) and ordered_priorities(world) == before)
 
@@ -410,9 +410,9 @@ bad["spec"]["out"] = "../outside"
 ok("a damaged frozen definition cannot escape the data directory", taskq.spec_of(bad) is None and "out" in bad["bad"])
 with patch.object(store, "read_tasks", side_effect=AssertionError("loaded unrelated definitions")):
     before = db.total_changes
-    assert taskq.run("nice -n --nice 5 cmd/0")[0] == 0 and db.total_changes == before
+    assert taskq.run("nice -n 5 cmd/0")[0] == 0 and db.total_changes == before
     ok("partial and repeated nice keys update only the selected priority once",
-       taskq.run("nice --nice 4 cmd/0 cmd/0 absent")[0] == taskq.GONE and db.total_changes == before + 1)
+       taskq.run("nice 4 cmd/0 cmd/0 absent")[0] == taskq.GONE and db.total_changes == before + 1)
 
 
 def edit_during_scan(tasks):

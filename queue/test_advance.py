@@ -41,7 +41,7 @@ def snap(queue=(), jobs=()):
 
 root = os.path.join(DATA, "work", "chain")
 touch("work/chain/" + proto.WS_FILE, '[[step]]\ncommand = "a"\n[[step]]\ncommand = "b"\n')
-assert pipeline.main(["--nice", "42", root]) == 0
+assert pipeline.execute(pipeline.parse(["--nice", "42", root])) == 0
 task, = TQ.read_tasks()
 for state in ("claimed", "free", "stopped", "failed"):
     ok(state+" never advances", A.plan(snap([dict(task, state=state)])) == ([], {}))

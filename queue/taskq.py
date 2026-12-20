@@ -1118,9 +1118,16 @@ def _retry_workers(targets):
     if not targets:
         return _err("usage: taskq retry worker <machine>/<worker> ...", 2)
     import events
+    import machine_name
     M, bad = cfg.mtab(), 0
     for t in targets:
         m, _, wn = t.partition("/")
+        try:
+            m = machine_name.user_key(m)
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            bad = 1
+            continue
         w = next((w for w in M.workers(m) if w["name"] == wn), None) if m in M.MACHINES else None
         if w is None:
             print(f"no worker {t} (as <machine>/<worker>: taskq machines names, workers in machines.py)", file=sys.stderr)
@@ -1864,7 +1871,7 @@ def _parser(alias):
 
     def route(name, handler, *, short=None, hub=False, **opts):
         shown, other = (short, name) if short and alias == short else (name, short)
-        p = sub.add_parser(shown, aliases=[other] if other else [], **opts)
+        p = sub.add_parser(shown, allow_abbrev=False, aliases=[other] if other else [], **opts)
         p.set_defaults(invoke=handler, canonical=name, forwards=hub)
         return p
 
@@ -1905,8 +1912,12 @@ def _parser(alias):
     p.add_argument("--nice", type=int, required=True)
     p.add_argument("--frozen-stdin", action="store_true", required=True)
     p.add_argument("--verify-only", action="store_true", help="confirm matching definitions without adding missing tasks")
-    p = route("set-nice", cmd_set_nice, short="nice", hub=True)
-    p.add_argument("--nice", type=int, required=True)
+    p = route("set-nice", cmd_set_nice, short="nice", hub=True,
+              description="Change priority. Lower values run first.")
+    if alias == "nice":
+        p.add_argument("nice", type=int)
+    else:
+        p.add_argument("--nice", type=int, required=True)
     p.add_argument("-n", "--dry-run", action="store_true", help="only print what would change")
     p.add_argument("keys", nargs="+")
     p = route("remove", cmd_remove, short="rm", hub=True)

@@ -25,6 +25,7 @@ for transfer retries and the newest failure of other jobs.
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import secrets
@@ -115,10 +116,15 @@ def ticks(pid, *, strict=False):
     return None if not st or st[0] == "Z" else int(st[19])
 
 
-def alive(pt, *, strict=False):
-    if strict and pt is not None and (not isinstance(pt, list) or len(pt) != 2 or not isinstance(pt[0], int) or pt[0] <= 1
-                                     or not isinstance(pt[1], int) or pt[1] < 0):
+def _validate_pid(pt):
+    if (not isinstance(pt, list) or len(pt) != 2 or type(pt[0]) is not int or pt[0] <= 1
+            or type(pt[1]) is not int or pt[1] < 0):
         raise ValueError("unreadable job process identity")
+
+
+def alive(pt, *, strict=False):
+    if strict and pt is not None:
+        _validate_pid(pt)
     if not pt or pt[1] is None:
         return False
     return (ticks(pt[0], strict=True) if strict else ticks(pt[0])) == pt[1]
@@ -152,8 +158,9 @@ def get(d, jid, now=None, *, strict=False, name=None):
     meta = read_json(path(d, jid, "meta"), strict=strict)
     if not isinstance(meta, dict):
         return None
-    if strict and not isinstance(meta.get("name"), str):
-        raise ValueError(f"job {jid} has no readable name")
+    if strict and (type(meta.get("id")) is not int or meta["id"] != jid or not isinstance(meta.get("name"), str)
+                   or type(meta.get("started")) not in (int, float) or not 0 <= meta["started"] < 1e11):
+        raise ValueError(f"incomplete or mismatched record for job {jid}")
     if name is not None and meta["name"] != name:
         return None
 
@@ -191,6 +198,41 @@ def get(d, jid, now=None, *, strict=False, name=None):
         if strict:
             raise
         return dict(j, state="running", unconfirmed=True)
+
+
+def record(d, jid):
+    """Bind a displayed job or stop request to one published metadata file, even across ID reuse."""
+    def fingerprint():
+        st = os.stat(path(d, jid, "meta"))
+        return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size
+
+    try:
+        before = fingerprint()
+        j = get(d, jid, strict=True)
+        after = fingerprint()
+    except FileNotFoundError:
+        return None, None  # pruned
+    if before != after or j is None:
+        raise ValueError(f"job {jid} changed while reading")
+    source = json.dumps([os.path.realpath(d), jid, j["name"], j["started"], *after], separators=(",", ":")).encode()
+    return j, hashlib.sha256(source).hexdigest()[:24]
+
+
+def current(rows, *, claim=None):
+    """Keep active jobs and the latest unresolved outcomes for the current assignment."""
+    latest = {j["name"]: j for j in rows}
+
+    def unresolved(j):
+        if latest[j["name"]] is not j or j["state"] == "done":
+            return False
+        if j.get("step") not in P.TASK_TRANSFER_STEPS:
+            return j["state"] in ("failed", "lost")
+        if not j.get("claim_token") or not j.get("key") or claim is None:
+            return False
+        lease = claim(j["key"]) or {}
+        return lease.get("token") == j["claim_token"] and lease.get("assigned") == j.get("to")
+
+    return [j for j in rows if j["state"] == "running" or unresolved(j)]
 
 
 def jobs(d, now=None, *, strict=False):
@@ -263,7 +305,11 @@ def start(d, name, cmd, cwd=None, env=None, **meta):
         if ended and read_json(path(d, jid, "stop")):
             break  # stopped before launch; an intentional cancellation, not a startup failure
         if ended:
-            raise RuntimeError(f"job {jid} ({name}) did not start: {tail(d, jid, 3).strip()}")
+            try:
+                reason = (tail(d, jid, 3) or "").strip()
+            except (OSError, ValueError) as e:
+                reason = str(e)
+            raise RuntimeError(f"job {jid} ({name}) did not start: {reason}")
         if time.monotonic() >= deadline:
             # The detached wrapper might still start. Leave the reservation for a confirmed outcome.
             raise RuntimeError(f"job {jid} ({name}): timed out waiting for the wrapper to report startup")
@@ -358,44 +404,69 @@ def group(pgid):
     return sorted(p for p, st in C.proc_scan() if st[0] != "Z" and int(st[2]) == pgid)
 
 
-def stop_all(d, which):
-    """Stop job which (id or name) and every process its command started: TERM to its process group (the session the command
-    leads; what starts a session of its own, as the file service does, is not in it), KILL to what is left after STOP_WAIT
-    seconds. A job that ended with processes of its group still there has those stopped (its state stays). → (the job, the pids
-    signalled, the pids killed), or None when nothing of it runs (or its pid is another process's now)."""
+def _members(d, jid, main, previous=None):
+    """Only signal the original session. If its leader exited, require a surviving member or an inherited job log."""
+    pgid, started = main
+    members = {}
+    for pid, st in C.proc_scan(strict=True):
+        if int(st[2]) != pgid or st[0] == "Z":
+            continue
+        if int(st[3]) != pgid or pid == pgid and int(st[19]) != started:
+            return {}
+        members[pid] = int(st[19])
+    if not members or pgid in members or previous and previous.items() & members.items():
+        return members
+    for pid in members:
+        for fd in (1, 2):
+            try:
+                if os.path.samefile(f"/proc/{pid}/fd/{fd}", path(d, jid, "log")):
+                    return members
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+    return {}
+
+
+def stop_all(d, jid, *, expected=None):
+    """Stop the recorded process group, rechecking its identity before escalating a signal."""
     if not os.path.isdir(d):
         return None
+    jid = int(jid)
     with Lock(d):
-        j = find(d, which)
-        if not j or j.get("unconfirmed"):
+        j, ref = record(d, jid)
+        if not j or expected is not None and expected != ref:
             return None
-        main = (read_json(path(d, j["id"], "pid")) or {}).get("main")
-        if not main and j["state"] == "running":
-            write_json(path(d, j["id"], "stop"), dict(t=time.time(), signal="TERM"))
+        pids = read_json(path(d, jid, "pid"), strict=True)
+        if pids is None and j["state"] == "running":
+            write_json(path(d, jid, "stop"), dict(t=time.time(), signal="TERM"))
             return j, [], []
-    if not main or not isinstance(main[0], int) or main[0] <= 1:
-        return None
-    if ticks(main[0]) is not None and not alive(main):
-        return None
-    pids = group(main[0])
-    if not pids:
-        return None
-    if j["state"] == "running":
-        write_json(path(d, j["id"], "stop"), dict(t=time.time(), signal="TERM"))
-    try:
-        os.killpg(main[0], signal.SIGTERM)
-    except ProcessLookupError:
-        return j, pids, []
-    t0 = time.time()
-    while group(main[0]) and time.time() - t0 < STOP_WAIT:
-        time.sleep(0.1)
-    left = group(main[0])
-    if left:
+        if pids is None:
+            return None
+        main = pids.get("main")
+        _validate_pid(main)
+        if os.stat(path(d, jid, "pid")).st_mtime_ns < os.stat(path(d, jid, "meta")).st_mtime_ns:
+            raise ValueError(f"job {jid} has a stale process record")
+        members = _members(d, jid, main)
+        if not members or record(d, jid)[1] != ref:
+            return None
+        if j["state"] == "running":
+            write_json(path(d, jid, "stop"), dict(t=time.time(), signal="TERM"))
         try:
-            os.killpg(main[0], signal.SIGKILL)
+            os.killpg(main[0], signal.SIGTERM)
         except ProcessLookupError:
-            left = []
-    return j, pids, left
+            return j, sorted(members), []
+    deadline = time.monotonic() + STOP_WAIT
+    while time.monotonic() < deadline and group(main[0]):
+        time.sleep(0.1)
+    with Lock(d):
+        left = _members(d, jid, main, members)
+        if left:
+            if record(d, jid)[1] != ref:
+                raise ValueError(f"job {jid} changed before KILL")
+            try:
+                os.killpg(main[0], signal.SIGKILL)
+            except ProcessLookupError:
+                left = {}
+    return j, sorted(members), sorted(left)
 
 
 def remove(d, jid, *, expected=None, now=None):
@@ -427,13 +498,19 @@ def prune(d, now=None):
 
 
 def tail(d, jid, n=50):
-    try:
-        with open(path(d, jid, "log"), "rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - 200 * n))
-            return b"\n".join(f.read().split(b"\n")[-n - 1:]).decode("utf-8", "replace")
-    except OSError:
-        return ""
+    """An empty log is valid. A missing job, unreadable log or replaced record is not."""
+    if n < 1:
+        raise ValueError("-n must be positive")
+    _, ref = record(d, jid)
+    if ref is None:
+        return None
+    with open(path(d, jid, "log"), "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 200 * n))
+        content = b"\n".join(f.read().split(b"\n")[-n - 1:]).decode("utf-8", "replace")
+    if record(d, jid)[1] != ref:
+        raise ValueError(f"job {jid} changed while reading the log")
+    return content
 
 
 def main(argv):
@@ -475,7 +552,10 @@ def main(argv):
             print(f"jobs.py: {e}", file=sys.stderr)
             return P.EXIT["job_failed"]
     elif a.cmd == "list":
-        js = jobs(d)
+        try:
+            js = jobs(d, strict=True)
+        except (OSError, ValueError, TypeError) as e:
+            ap.error(f"cannot read jobs: {e}")
         if a.json:
             print(json.dumps(js, ensure_ascii=False))
         for j in js if not a.json else ():
@@ -486,7 +566,14 @@ def main(argv):
             print(f"jobs.py: nothing running for {a.which}", file=sys.stderr)
             return P.EXIT["job_none"]
     elif a.cmd == "log":
-        sys.stdout.write(tail(d, a.id, a.n))
+        try:
+            content = tail(d, a.id, a.n)
+            if content is None:
+                print(f"jobs.py: no job {a.id}", file=sys.stderr)
+                return P.EXIT["job_none"]
+            sys.stdout.write(content)
+        except (OSError, ValueError, TypeError) as e:
+            ap.error(f"cannot read job log: {e}")
     elif a.cmd == "rm":
         if not remove(d, a.id):
             print(f"jobs.py: job {a.id} is running or gone", file=sys.stderr)

@@ -251,12 +251,21 @@ def _select(db, source, terms, order):
     return db.execute(source + where + " ORDER BY " + order, [v for _, args in active for v in args])
 
 
-def query(db, since=None, until=None, key=None, site=None, source=None, kind=None, level=None, grep=None, limit=None, after_id=None):
+def timeline(rows):
+    """A single redacted event representation for both activity and task history."""
+    return [dict(id=r["id"], at=int(r["t"]), source=r["source"], site=r.get("site"), key=r.get("key"),
+                 kind=r.get("kind"), level=r.get("level"),
+                 message="\n".join(map(proto.log_line, r["msg"].splitlines()))[:1500]) for r in rows]
+
+
+def query(db, since=None, until=None, key=None, site=None, source=None, kind=None, level=None, grep=None, limit=None, after_id=None, before=None):
     """-> [row dicts with id], oldest first. key matches the key column; rows without a key match the text."""
     if db is None:
         return []
     terms = [(f"{k}=?", (v,)) for k, v in (("site", site), ("source", source), ("kind", kind), ("level", level)) if v]
     terms += [(k, (v,)) for k, v in (("t>=?", since), ("t<?", until), ("id>?", after_id)) if v is not None]
+    if before is not None:
+        terms.append(("(t,id)<(?,?)", before))
     if key:
         terms.append(("(key=? OR (key IS NULL AND instr(msg, ?)>0))", (key, key)))
     pat = re.compile(grep) if grep else None

@@ -114,6 +114,12 @@ ok("resident workers: slots; a scheduler: jobs running and queued, no slots; whe
 ok("a machine not read for long is stale; one never read has no read time and is stale too",
    M["site-slurm2"]["read"] == int(NOW.timestamp()) - 5 * 3600 and M["site-slurm2"]["stale"] is True
    and [(m["read"], m["stale"]) for m in HA.summary(NOW, dict(d, relay={}))["machines"]] == [(None, True)] * len(M))
+detail_machines = {m["name"]: m for m in HA.summary(NOW, d, machine="site-slurm")["machines"]}
+ok("only expanded machine details include nodes and workers",
+   sl["squeue"] is None and detail_machines["site-slurm"]["squeue"] == relay["site-slurm"]["squeue"]
+   and detail_machines["site-res"]["workers"] is None and pu["free_slots"] == 2)
+ok("an unreadable queue cannot advertise free slots",
+   all(m["free_slots"] is None for m in HA.summary(NOW, dict(d, queue=None))["machines"]))
 env_snap = dict(environments={"ws-fixture": dict(state="ok", variant="cu128"), "legacy": "ok"})
 for stale in (False, True):
     envs = {e["name"]: e for e in HA.machine_info("site-res", env_snap, stale)["environments"]}
@@ -136,9 +142,16 @@ ok("steps: most tasks first, counts by word name without zeros that add up to th
    [tuple(x) for x in st] == [P.API_STEP] * len(st) and [x["total"] for x in st] == sorted((x["total"] for x in st), reverse=True)
    and all(sum(x["count"].values()) == x["total"] and 0 not in x["count"].values() and set(x["count"]) <= set(P.TASK_WORDS) for x in st), st)
 ok("done and failed in the window", (s["done"], s["failed"]) == (1, 1))
+ends = [dict(t=NOW.timestamp() - dt, key=DONE, added=10, state="done") for dt in (500, 360)]
+again = HA.summary(NOW, dict(d, changes=ends))
+ok("multiple transitions of one submission agree on the last completion across count, chart and list",
+   sum(again["completions"]) == again["done"] == len(again["recent"]) == 1 and again["recent"][0]["finished"] == int(ends[-1]["t"]))
+expires = NOW.timestamp() + 3
+boundary = HA.summary(NOW, dict(d, changes=[dict(ends[-1], t=expires-P.SUMMARY_WINDOW)]))
+ok("a 24-hour cutoff expires the summary even without a queue change", boundary["expires"] == expires)
 old = HA.summary(NOW, dict(d, changes=[dict(t=since, key=DONE, added=9, state="done")]))
-ok("a previous submission counts in the window without supplying the current task's finish time",
-   old["done"] == 1 and not old["recent"] and s["recent"][0]["finished"] == int(since))
+ok("only current completed submissions count",
+   old["done"] == 0 and not old["recent"] and s["recent"][0]["finished"] == int(since))
 ok("an unreadable hub queue: queue_ok false, the documents are still made",
    HA.summary(NOW, dict(d, queue=None))["queue_ok"] is False and HA.tasks(NOW, dict(d, queue=None))["queue_ok"] is False)
 _ls = taskq.local_status
@@ -180,6 +193,10 @@ with patch("cfg.config_dir", return_value=fixture.tmpdir()) as config:
         json.dump({RUN: dict(added=10, title="验证"), LATE: dict(added=9, title="old"), WAIT: []}, f)
     names = {x["key"]: x["stage_title"] for x in HA.tasks(NOW, d)["tasks"]}
     ok("only the specified queue generation is renamed", names[RUN] == "验证" and not names[LATE])
+    override = dict(queue, tasks=[dict(queue["tasks"][1], added=10.25)])
+    same_second = HA.tasks(NOW, dict(d, queue=override))["tasks"][0]
+    ok("a replacement in the same second does not inherit the title",
+       same_second["added"] == 10.25 and same_second["stage_title"] != "验证")
     ok("overview uses the same display names", any(x["stage_title"] == "验证" for x in HA.summary(NOW, d)["running"]))
 
 # ---- 3 ----
@@ -196,16 +213,20 @@ ok("taskq hub get summary on a hub without a pass yet: checked is null", rc == 0
 submitted = taskq.read_tasks()[0]["added"]
 events.add("relay", "previous submission", key=K[0], site="site-res", t=submitted - 1)
 events.add("relay", "example task event\nsecond line", key=K[0], site="site-res", t=submitted + 1)
-rc, out, err = hub("task", f"key={K[0]}")
+with patch("task_detail.execution", side_effect=AssertionError("unexpected log read")):
+    basic = HA.task(NOW, K[0])
+ok("task overview omits logs, execution and history", basic["execution"] is None and basic["jobs"] is None
+   and not basic["why"]["timeline"] and "page" not in basic and "events" not in basic["why"])
+rc, out, err = hub("task", f"key={K[0]}", "detail=1")
 o = json.loads(out)
 g = W.gather(K[0])
 ok("the current submission's scheduling events preserve line breaks, origin and time",
    any(e["at"] == int(submitted + 1) and e["source"] == "relay" and e["site"] == "site-res"
        and e["message"] == "example task event\nsecond line" for e in o["why"]["timeline"])
    and all(e["message"] != "previous submission" for e in o["why"]["timeline"]))
-ok("taskq hub get task key=<key>: the task row, the object of taskq show --json and the page taskq show prints",
+ok("taskq hub get task key=<key>: the task row, the object of taskq show --json and its execution details",
    rc == 0 and tuple(o) == P.API_TASK_PAGE and o["key"] == K[0] and o["task"]["word"] == "pending" and o["why"] == json.loads(json.dumps(g))
-   and o["page"] == W.show(g), (rc, err))
+   and o["execution"]["added"] == submitted, (rc, err))
 reads, real_ls = [], taskq.local_status
 taskq.local_status = lambda full=None: (reads.append(full), real_ls(full))[1]
 try:
@@ -231,7 +252,11 @@ def refused(*a):
     return rc, o["error"]["kind"] if tuple(o) == P.API_ERROR and o["version"] == P.API_VERSION and o["error"]["text"] else None, out + err
 
 
-for what, args, want in (("no such document", ("nope",), (4, "not_found")),
+for what, args, want in (("bad cursor", ("activity", "cursor=oops"), (2, "bad_request")),
+                         ("bad detail", ("task", "key=demo", "detail=2"), (2, "bad_request")),
+                         ("obsolete transfer log route", ("transfer_log", "job=1"), (4, "not_found")),
+                         ("non-printable query", ("task", "key=demo\n"), (2, "bad_request")),
+                         ("no such document", ("nope",), (4, "not_found")),
                          ("no task under that key", ("task", "key=nope/x/0"), (4, "not_found")),
                          ("a parameter it needs is missing", ("task",), (2, "bad_request")),
                          ("a parameter it needs is empty", ("task", "key="), (2, "bad_request")),
@@ -338,7 +363,9 @@ ok("sent: the batches finished plus what the one under way moved; batches: how m
 ok("a batch with no progress line yet: nothing moved, its size, no speed",
    (X[3]["moved"], X[3]["total"], X[3]["speed"], X[3]["average"], X[3]["sent"]) == (0, 1_500_000_000, None, None, 0), X[3])
 ok("a job with no log yet: nothing known", all(X[5][k] is None for k in ("moved", "total", "speed", "average", "last")) and X[5]["sent"] is None, X[5])
-ok("active transfers include recent output even before a progress line is available", b["log"] == LOG.rstrip() and X[5]["log"] == "")
+ok("transfer polling never includes logs or past transfers", "history" not in x and "log" not in b
+   and HA.job_page(NOW, "1", b["record"], JD)["log"] == LOG.rstrip()
+   and HA.job_page(NOW, "5", X[5]["record"], JD)["log"] == "")
 fake_job(6, "relay_stage", "site-slurm", "another tunnel transfer to site-slurm is running, waiting for it")
 ok("old logs remain readable but cannot invent a wait state or transfer data",
    HA.transfers(NOW, JD)["transfers"][-1]["waiting"] is None)
@@ -351,20 +378,24 @@ fake_job(8, P.ENV_BUILD, "site-res", "building\n", rc=0)
 fake_job(9, P.BACKUP, "site-res", "stopped\n", rc=143)
 J.write_json(J.path(JD, 9, "stop"), dict(t=1_800_000_090))
 J.write_json(J.path(JD, 4, "rc"), dict(rc=0, ended=1_800_000_200))
-history = HA.transfers(NOW, JD)["history"]
-ok("retained transfers sorted by finish time then job number, no env builds or log bodies",
-   all(tuple(r) == P.API_TRANSFER_HISTORY for r in history) and [(r["id"], r["state"], r["rc"]) for r in history]
-   == [(4, "done", 0), (9, "stopped", 143), (7, "failed", 1)], history)
-log = HA.transfer_log(NOW, "7", JD)
-ok("the selected job's recent log", tuple(log) == P.API_TRANSFER_LOG and log["id"] == 7 and log["log"] == "failed <file>")
-ok("log previews are bounded in bytes and lines", HA.recent_log(b"abc\n" * 100) == "\n".join(["abc"] * 50)
-   and HA.recent_log(b"x" * 100000) == "x" * HA.LOG_PREVIEW)
-empty = HA.transfers(NOW, os.path.join(JD, "nope"))
-ok("no jobs dir: no transfers or history", empty["transfers"] == empty["history"] == [])
+def retained():
+    return sorted((j for j in HA.jobs_page(NOW, JD)["jobs"] if j["step"] != P.ENV_BUILD and j["state"] != "running"),
+                  key=lambda j: (j["ended"] or j["started"], j["id"]), reverse=True)
 
+
+history = retained()
+ok("retained jobs supply transfer history without log bodies",
+   all("log" not in r for r in history) and [(r["id"], r["state"], r["rc"]) for r in history]
+   == [(4, "done", 0), (9, "stopped", 143), (7, "failed", 1)], history)
 valid_id = next(r["record"] for r in history if r["id"] == 7)
+log = HA.job_page(NOW, "7", valid_id, JD)
+ok("the selected job's recent log", tuple(log) == P.API_JOB_PAGE and log["job"]["id"] == 7 and log["log"] == "failed <file>")
+ok("log previews are bounded and exclude partial lines", HA.recent_log(b"abc\n" * 100) == "\n".join(["abc"] * 50)
+   and HA.recent_log(b"password=" + b"x" * 100000 + b"\nsafe") == "safe")
+empty = HA.transfers(NOW, os.path.join(JD, "nope"))
+ok("no jobs dir: no transfers", empty["transfers"] == [])
 ok("history and log carry the same opaque generation and an actually empty log succeeds",
-   log["record"] == valid_id and len(valid_id) == 24 and HA.transfer_log(NOW, "4", JD)["log"] == "")
+   log["job"]["record"] == valid_id and len(valid_id) == 24 and HA.job_page(NOW, "4", history[0]["record"], JD)["log"] == "")
 
 
 def refused(call, kind, clue):
@@ -390,16 +421,16 @@ def blocked_log(p,*a,**kw):
     return real_open(p,*a,**kw)
 with patch("builtins.open", blocked_log):
     ok("a temporary log read error is retryable and does not become a fake empty log",
-       refused(lambda:HA.transfer_log(NOW,"7",JD,record=valid_id), "failed", "could not read"))
+       refused(lambda:HA.job_page(NOW,"7",valid_id,JD), "failed", "could not read"))
 ok("the same retained record can read the log successfully after storage recovers",
-   HA.transfer_log(NOW,"7",JD,record=valid_id)["log"] == "failed <file>")
+   HA.job_page(NOW,"7",valid_id,JD)["log"] == "failed <file>")
 fake_job(7, "relay_stage", "replacement-fixture", "other log", rc=1)
 ok("reused numeric IDs cannot return another generation's log",
-   refused(lambda:HA.transfer_log(NOW,"7",JD,record=valid_id), "not_found", "no current transfer")
-   and HA.transfer_log(NOW,"7",JD)["record"] != valid_id)
+   refused(lambda:HA.job_page(NOW,"7",valid_id,JD), "not_found", "no longer retained")
+   and HA.displayed_job(JD, 7)[1] != valid_id)
 os.unlink(J.path(JD,7,"log"))
 ok("a pruned log differs from both missing history and an empty captured log",
-   refused(lambda:HA.transfer_log(NOW,"7",JD), "not_found", "no longer available"))
+   HA.job_page(NOW, "7", HA.displayed_job(JD, 7)[1], JD)["log"] is None)
 
 old_backup = next(row for row in HA.transfers(NOW,JD)["backups"] if row["machine"] == "site-slurm")
 fake_job(11, P.BACKUP, "site-slurm", "former incomplete run", pid=[me[0],me[1]+1])
@@ -408,11 +439,11 @@ new["started"] += 30000
 J.write_json(J.path(JD,11,"meta"),new)
 ok("a lost backup remains visible in history but does not establish the next backup due date",
    next(row for row in HA.transfers(NOW,JD)["backups"] if row["machine"] == "site-slurm") == old_backup
-   and any(r["id"] == 11 and r["state"] == "lost" for r in HA.transfers(NOW,JD)["history"]))
+   and any(r["id"] == 11 and r["state"] == "lost" for r in retained()))
 with patch.object(backup, "targets", return_value=[]):
     now_archived = HA.transfers(NOW, JD)
     ok("a removed backup target may appear in retained history but has no scheduled card",
-       not now_archived["backups"] and any(row["step"] == P.BACKUP for row in now_archived["history"]))
+       not now_archived["backups"] and any(row["step"] == P.BACKUP for row in retained()))
 
 # Actual Hub launcher + unbuffered interpreter: the first line must be visible
 # while a separate local gate still keeps the process running.
@@ -448,7 +479,7 @@ try:
     seen = False
     while time.monotonic() < end:
         running = HA.transfers(NOW,stream_dir)["transfers"]
-        if any(x["id"] == live and x["log"] == "first live fixture line" and x["sent"] == 123
+        if any(x["id"] == live and HA.job_page(NOW, str(live), x["record"], stream_dir)["log"] == "first live fixture line" and x["sent"] == 123
                and x["phase"] == "verifying" and x["total"] == 1000 for x in running):
             seen = True
             break
@@ -500,12 +531,20 @@ c.close()
 # Console documents. These use the same fixture and queue transaction as the CLI.
 import task_detail as WF  # noqa: E402
 
-page = HA.task(NOW, K[0])
+page = HA.task(NOW, K[0], detail="1")
 group = page["pipeline"]
 origin = next(n for n in group["nodes"] if n["key"] == K[0])
 ok("the task recovers its submitter from this queue generation", origin["origin"] == "submitted" and origin["actor"])
 ok("task includes its next step without creating a queue row",
    [n["word"] for n in group["nodes"] if n["own"]] == ["pending", "planned"], group)
+for n in range(13):
+    events.add("demo", str(n), key=K[0], site="site-res", t=submitted + 2)
+events.add("demo", "old", key=K[0], site="site-res", t=submitted - 0.01)
+first = HA.activity(NOW, source="demo", key=K[0])
+second = HA.activity(NOW, source="demo", key=K[0], cursor=first["next"])
+ok("scoped cursor preserves same-time events and excludes previous submissions and global data",
+   len(first["events"]) == 10 and not second["next"] and first["automatic"] is None
+   and [x["message"] for x in first["events"] + second["events"]] == list(map(str, reversed(range(13)))))
 ok("activity events filter on task and source", any(e["key"] == K[0] and e["kind"] == "submitted"
                                                   for e in HA.activity(NOW, source="taskq", key=K[0])["events"]))
 c = D.connect(create=True)
@@ -518,9 +557,10 @@ with D.tx(c):
     D.set_meta(c, "ws:/work/demo", dict(steps=[dict(key="work/demo@1", params={"name":"Run"}),
                                                dict(key="work/demo@2", params={"name":"Report"})],
                                         needs={"/work/parent": "abc"}))
+times = HA.task_times(c, {k: dict(added=1, word="done") for k in ("recent", "repeat")})
 ok("completion time ignores repeated done, first observation and superseded results",
-   HA.task_times(c, "recent", 1) == (15, "site-res") and HA.task_times(c, "recent", 2) == (None, None)
-   and HA.task_times(c, "repeat", 1) == (21, "site-res"))
+   times == {"recent": (15, "site-res"), "repeat": (21, "site-res")}
+   and HA.task_times(c, {"recent": dict(added=2, word="done")})["recent"] == (None, None))
 
 
 def snapshot(at, added, word):
@@ -542,7 +582,7 @@ ok("raw progress retains older submissions while the task page reports only its 
 finished = next(row for row in HA.tasks(NOW, d)["tasks"] if row["key"] == DONE)
 ok("the task list reads the same submission's finish time and last executor",
    (finished["finished"], finished["last_site"]) == (54, "site-res"))
-nodes = dict(WF.workspace_nodes(c))
+nodes = {n["key"]: n for n in WF.pipeline(c, "work/demo@1", True)[0]}
 ok("workspace dependencies include the required final step and the previous step",
    nodes["work/demo@1"]["deps"] == ["work/parent@3"] and nodes["work/demo@2"]["deps"] == ["work/demo@1"])
 c.close()
@@ -559,9 +599,8 @@ with patch.object(SU.TS, "claim_site", return_value="site-res"):
        == {"run.log":["[redacted]"]})
 
 fake_job(80, P.ENV_BUILD, "site-res", "password=hidden\nready\n", rc=0)
-with patch("hubstate.view_sites", return_value=(relay, {"site-res": "partial log index"})):
-    ok("job and task pages agree on freshness even with an incomplete log index",
-       all(e["stale"] == M[e["name"]]["stale"] for e in HA.jobs_page(NOW, JD)["executors"]))
+with patch("hubstate.view_sites", side_effect=AssertionError("jobs should not read executor state")):
+    ok("the jobs index no longer duplicates machine details", "executors" not in HA.jobs_page(NOW, JD))
 build = next(j for j in HA.jobs_page(NOW, JD)["jobs"] if j["id"] == 80)
 ok("environment jobs omit commands and are not misidentified as tasks",
    build["step"] == P.ENV_BUILD and "cmd" not in build and build["key"] is None)

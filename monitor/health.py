@@ -741,8 +741,11 @@ def web_snapshot(s):
         now = s["now"]
         data = summary.read_local(now, queue=s["taskq"][M.hub()], hub_jobs=s["jobs"].get(M.hub()))
         built = summary.build(data, now)
+        policy = web.desired_web_policy()
         repo = None if cfg.standalone() else os.path.realpath(cfg.project_dir())
-        web.publish(tunnel.srv_dir(), repo, hubapi.summary(now, data, built), hubapi.tasks(now, data, built["tasks"]))
+        if not policy or policy[0] != repo:
+            return
+        web.publish(tunnel.srv_dir(), policy, hubapi.summary(now, data, built), hubapi.tasks(now, data, built["tasks"]))
     except Exception as e:  # noqa: BLE001
         print(f"web snapshot not recorded: {type(e).__name__}: {e}", file=sys.stderr)
 

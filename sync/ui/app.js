@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const API = "api/v7/", SPEAKS = 7, LIVE = 1500, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
+  const API = "api/v8/", SPEAKS = 8, LIVE = 1500, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
   const $ = id => document.getElementById(id);
   const legend = {words: {}, order: [], labels: {}};
   const S = {view: null, docs: {}, error: null, timer: null, seq: 0, pending: null, noRetry: false, scroll: {},
@@ -78,7 +78,7 @@
     S.signedOut = true;
     S.seq++;
     clearTimeout(S.timer);
-    S.timer = S.pending = S.detail = S.previous = null;
+    S.timer = S.pending = S.detail = null;
     S.docs = {};
     $("reading").textContent = "";
     S.scroll = {};
@@ -127,11 +127,11 @@
     if (o?.error?.kind === "signed_out") throw endSession();
     if (o?.error) {
       const {kind,text} = o.error;
-      const missing = {task:"未找到该任务",job:"作业记录已变更或已移除，请刷新作业列表",transfer_log:"传输日志已失效，请刷新传输历史"};
+      const missing = {task:"未找到该任务",job:"作业记录已变更或已移除，请刷新作业列表"};
       const errors = {not_found:missing[name] || "未找到记录", bad_request:"链接参数无效", timeout:"请求调度中心超时",
         not_allowed:"不支持此请求方式", version:"调度中心接口版本不匹配"};
       const failed = {summary:"无法读取队列概览",task:"无法读取任务详情",tasks:"无法读取任务列表",
-        transfers:"无法读取传输记录",transfer_log:"无法读取传输日志",jobs:"无法读取作业列表",job:"无法读取作业记录",activity:"无法读取调度历史"};
+        transfers:"无法读取传输记录",jobs:"无法读取作业列表",job:"无法读取作业记录",activity:"无法读取调度历史"};
       if (kind === "failed" && /^hub queue unavailable/i.test(text))
         throw new Refused(kind, "调度中心队列不可用，无法确认任务信息");
       throw new Refused(kind, errors[kind] || failed[name] || "调度中心暂时无法提供数据");
@@ -211,7 +211,7 @@
   }
   function identity(t) {
     const name = taskName(t);
-    const sub = [t.phase || (!t.title && !t.stage_title && stepName(t.step)), t.exp, t.experiment_title]
+    const sub = [t.phase || (!t.title && !t.stage_title && stepName(t.step)), !t.stage_title && t.group]
       .filter(v => v && v !== name);
     return h("a", {class:"identity", href:taskLink(t.key), title:t.key, "aria-label":name},
       h("strong", null, keyText(name)), sub.length ? h("small", null, sub.join(" · ")) : null);
@@ -353,22 +353,33 @@
     return issues;
   }
 
+  function drains(m) {
+    return (m.drains || []).map(x=>[x.target,x.scheduled ? "当前不在运行时段" :
+      x.value==="soft" ? "完成当前任务后停止" : "停止接收新任务",
+      x.scheduled ? null : x.why,x.until ? "至 "+full(x.until) : null].filter(Boolean).join(" · "));
+  }
+
+  function capacity(m) {
+    if (m.scheduler === "slurm") return m.jobs && !m.stale ?
+      `我的 Slurm 作业 · ${m.jobs.running} 个运行，${m.jobs.queued} 个排队` : "无法获取作业信息";
+    return m.free_slots == null ? "空闲槽位未知" : `空闲槽位 ${m.free_slots} / ${m.slots}`;
+  }
+
   function machines(d, directory=false) {
     return h("section", {class:"panel machines"},
       directory ? null : h("div", {class:"section-title"}, h("h2", null, "机器"), count(d.machines.length), jump("#machines","查看全部")),
       d.machines.length ? d.machines.map(m => {
-        const run = m.running.length, known = d.queue_ok && !m.stale;
-        const status = m.paused ? "已暂停" : m.stale ? "数据已过期" : !known ? "运行状态未知" : run ? run + " 个运行中" : "空闲";
-        const detail = m.jobs && !m.stale ? `${m.jobs.running} 个作业运行中 · ${m.jobs.queued} 个排队中` :
-          m.scheduler === "slurm" ? "无法获取作业信息" : !known || m.count.unobserved || m.count.stopping ? "空闲槽位未知" :
-          m.slots != null ? `空闲槽位 ${Math.max(0, m.slots-run)} / ${m.slots}` : "槽位总数未知";
-        const extras = known ? ["ready","sending","back","stopping","unobserved"].filter(w => m.count[w]).map(w => `${m.count[w]} 个${said(w)}`) : [];
+        const run = m.running.length, known = d.queue_ok && !m.stale && !m.count.unobserved && !m.count.stopping;
+        const status = m.paused ? "已暂停" : m.stale ? "数据已过期" : !known ? "运行状态未知" : run ? run + " 个运行中" : "暂无运行任务";
+        const detail = capacity(m);
+        const extras = d.queue_ok && !m.stale ? ["ready","sending","back","stopping","unobserved"].filter(w => m.count[w]).map(w => `${m.count[w]} 个${said(w)}`) : [];
         return h("article", {class:"machine"},
           h("a", {href:link("machine",{name:m.name}), title:m.read ? "上次读取时间 " + full(m.read) : "暂无报告"},
             h("div", null, h("strong", null, m.label), h("small", null, detail)),
             h("span", {class:"activity"}, h("span", {class:"signal"}, status),
               h("small", null, extras.join(" · ")))),
           m.paused ? h("p", {class:"caution"}, m.paused) : null,
+          drains(m).map(text=>h("p",{class:"caution"},text)),
           m.stale ? h("p", {class:"caution"}, m.read ? ["上次在线时间 ", time(m.read, d.now)] : "暂无报告") : null,
           m.held.map(t => h("p", {class:"caution"}, "暂缓执行 · ", h("a", {href:taskLink(t.key)}, t.key), " · ", alertText(t.why))));
       }) : empty("尚未配置机器"));
@@ -388,62 +399,113 @@
       h("tbody",null,rows.map(row => h("tr",null,row.map(x => h("td",null,x ?? "—")))))));
   }
 
+  function remember(changes) {
+    history.replaceState({...history.state, ...changes}, "");
+  }
+
+  function backLink(fallback) {
+    const previous = history.state?.from;
+    const href = previous || fallback;
+    const label = {tasks:"任务", machines:"机器", machine:"机器详情",task:"任务详情",
+      jobs:"作业",job:"作业详情",activity:"事件",transfers:"传输"}[href.slice(1).split("?")[0]] || "概览";
+    return h("a",{class:"jump back",href,onclick:e=>{
+      if (previous && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        history.back();
+      }
+    }},"← ",label);
+  }
+
+  // Keep one question open per entity. Re-read using exactly the scope requested.
+  function disclosure(key, groups, links=[]) {
+    const current = history.state?.entity === key && history.state?.panel;
+    const tabs = h("div",{class:"tools"},Object.keys(groups).map(name =>
+      h("button",{type:"button","aria-expanded":String(current===name),"aria-label":name,
+        onclick:()=>{
+          const id=docId(S.view.need()), cached=S.docs[id];
+          remember({entity:key,panel:current===name ? null : name});
+          if (id===docId(S.view.need()) && cached) {
+            paint(S.view,{...cached,age:cached.age+(performance.now()-cached.received)/1000});
+            return;
+          }
+          S.view.redraw=true;
+          if (S.pending?.view !== S.view || S.pending.id !== docId(S.view.need())) reload();
+        }},name)),links);
+    return h("div",{class:"disclosure"},tabs,
+      Object.hasOwn(groups,current) ? h("div",{class:"answer stack"},groups[current]()) : null);
+  }
+
   function Machine(params) {
-    const name = params.get("name"), root = h("div",{class:"machine-detail stack"});
-    const back = h("a",{class:"jump",href:S.machineBack || "#machines"},"← ",S.machineBack === "#" ? "概览" : "机器");
+    const name = params.get("name"), root = h("div",{class:"machine-detail stack narrow"});
+    const back = backLink("#machines");
     return {
-      root, need:() => ["summary"],
+      root, need:() => ["资源与排队","设备资源","工作进程"].includes(history.state?.panel) ?
+        ["summary",{machine:name}] : ["summary"],
       paint(d) {
         const m = d.machines.find(m => m.name === name);
         document.title = "机器 · " + (m?.label || name);
         if (!m) return root.replaceChildren(back,empty("该机器已从配置中移除"));
-        const r = m.resources || {}, cluster = m.scheduler === "slurm" || m.jobs;
-        const info = [["上次读取时间",m.read ? full(m.read) : "暂无报告"],["运行中的任务",d.queue_ok ? m.running.length : null],["可用磁盘空间",m.free != null ? size(m.free) : null]];
-        if (cluster) {
-          info.push(["Slurm 用户",r.user],["运行中的作业",m.jobs?.running],["排队中的作业",m.jobs?.queued]);
-        } else {
-          const ram = r.memory && r.available != null ? [gib((r.memory-r.available)/2**20)," / ",gib(r.memory/2**20)," GiB"] : null;
-          info.push(["CPU 使用率",r.cpu != null ? r.cpu + "%" : null],["逻辑 CPU 数",r.cpus],["已用内存",ram],
-            ["负载（1 / 5 / 15 分钟）",r.load?.map(x => x.toFixed(2)).join(" / ")],["工作进程槽位",m.slots]);
-        }
-        const panels = [];
-        if (cluster) {
-          panels.push(section("我的作业", slurmTable(m.squeue)));
-          if (r.nodes_restricted) {
-            panels.push(section("我在各节点运行的作业", [
-              empty("Slurm 限制了对集群全部节点详情的访问。"),
-              r.allocations?.length ? resourceTable(["节点","作业","CPU 数量","最小内存","申请资源"],r.allocations) :
-                empty(r.allocations ? "没有运行中的作业" : "无法获取资源分配信息"),
-            ]));
-          } else panels.push(section("节点资源分配",r.nodes?.length ?
-            resourceTable(["节点","状态","GPU","CPU 数量","内存（GiB）","CPU 负载","分区","GPU 配置"],
-              r.nodes.map(n => [n.name,slurmState(n.state),ratio(n.gpu_alloc,n.gpus),ratio(n.cpu_alloc,n.cpus),
-                ratio(gib(n.mem_alloc),gib(n.memory)),n.load,n.partitions,n.gres])) : empty("暂无节点信息"),
-            h("small",null,"已分配 / 总量")));
-        } else {
-          panels.push(section("GPU", r.gpus?.length ?
-            resourceTable(["设备","型号","使用率","显存占用（GiB）","温度"],r.gpus.map(g => [
-              "GPU " + g.index,g.name,g.util != null ? [meter(g.util / 100),g.util + "%"] : null,
-              ratio(gib(g.used),gib(g.total)),g.temperature != null ? g.temperature + " °C" : null])) :
-            empty(r.gpus ? "未检测到 GPU" : "暂无 GPU 信息")));
-        }
-        root.replaceChildren(back, ...(m.paused ? [notice(m.paused)] : []), ...(m.stale ? [notice("机器数据可能已过期。")] : []),
-          section(m.label,facts(info),jump(taskList([],{machine:name}),"查看任务")), ...panels,
-          d.queue_ok ? runningList(m.running,d.now,taskList(active,{machine:name})) : empty("无法获取运行中的任务"),
-          workerPanel(m),section("运行环境",environments(m),jump(link("jobs",{type:"env_build",machine:name}),"构建历史 →")),
-          section("机器动态",[jump(link("jobs",{machine:name}),"调度中心作业 →")," · ",jump(link("activity",{site:name}),"事件 →")]));
+        const cluster=m.scheduler==="slurm";
+        const groups = {
+          [cluster ? "资源与排队" : "设备资源"]: () => resources(m),
+          "运行环境": () => [environments(m),jump(link("jobs",{type:"env_build",machine:name}),"构建历史 →")],
+          "工作进程": () => workerPanel(m)
+        };
+        const warnings = (m.environments || []).filter(e=>!["ok","not spec-built","building"].includes(e.state));
+        root.replaceChildren(back,heading(m.label,capacity(m),
+          m.paused ? "已暂停" : m.stale ? "数据已过期" : !d.queue_ok ? "状态未知" : m.read ? ["上次读取 ",time(m.read,d.now)] : "暂无报告"),
+          ...[m.paused,...drains(m), m.stale && "机器数据可能已过期，以下为上次读数。",
+            m.count.unobserved && "部分任务状态待确认",m.count.stopping && "有任务正在停止",
+            ...warnings.map(e=>e.name+" · "+said(e.state))].filter(Boolean).map(t=>notice(t)),
+          ...m.held.map(t=>notice(["暂缓执行 · ",taskRef(t.key)," · ",alertText(t.why)])),
+          d.queue_ok ? runningList(m.running,d.now,taskList([],{machine:name})) : notice("无法获取运行中的任务"),
+          disclosure(name,groups,[jump(link("jobs",{machine:name}),"相关作业"),jump(link("activity",{site:name}),"机器事件")]));
       },
     };
+  }
+
+  function resources(m) {
+    const r = m.resources || {}, cluster = m.scheduler === "slurm";
+    const info = [["可用磁盘空间",m.free != null ? size(m.free) : null]];
+    if (cluster) {
+      info.push(["Slurm 用户",r.user],["运行中的作业",m.jobs?.running],["排队中的作业",m.jobs?.queued]);
+    } else {
+      const ram = r.memory && r.available != null ? [gib((r.memory-r.available)/2**20)," / ",gib(r.memory/2**20)," GiB"] : null;
+      info.push(["CPU 使用率",r.cpu != null ? r.cpu + "%" : null],["逻辑 CPU 数",r.cpus],["已用内存",ram],
+        ["负载（1 / 5 / 15 分钟）",r.load?.map(x => x.toFixed(2)).join(" / ")],["工作进程槽位",m.slots]);
+    }
+    const panels = [];
+    if (cluster) {
+      panels.push(section("我的作业", slurmTable(m.squeue)));
+      if (r.nodes_restricted) {
+        panels.push(section("我在各节点运行的作业", [
+          empty("Slurm 限制了对集群全部节点详情的访问。"),
+          r.allocations?.length ? resourceTable(["节点","作业","CPU 数量","最小内存","申请资源"],r.allocations) :
+            empty(r.allocations ? "没有运行中的作业" : "无法获取资源分配信息"),
+        ]));
+      } else panels.push(section("节点资源分配",r.nodes?.length ?
+        resourceTable(["节点","状态","GPU","CPU 数量","内存（GiB）","CPU 负载","分区","GPU 配置"],
+          r.nodes.map(n => [n.name,slurmState(n.state),ratio(n.gpu_alloc,n.gpus),ratio(n.cpu_alloc,n.cpus),
+            ratio(gib(n.mem_alloc),gib(n.memory)),n.load,n.partitions,n.gres])) : empty("暂无节点信息"),
+        h("small",null,"已分配 / 总量")));
+    } else {
+      panels.push(section("GPU", r.gpus?.length ?
+        resourceTable(["设备","型号","使用率","显存占用（GiB）","温度"],r.gpus.map(g => [
+          "GPU " + g.index,g.name,g.util != null ? [meter(g.util / 100),g.util + "%"] : null,
+          ratio(gib(g.used),gib(g.total)),g.temperature != null ? g.temperature + " °C" : null])) :
+        empty(r.gpus ? "未检测到 GPU" : "暂无 GPU 信息")));
+    }
+    return [facts(info),...panels];
   }
 
   const empty = text => h("p", {class:"empty muted"}, text);
   function runningList(tasks, now, href) {
     const rows = [...tasks].sort((a,b) => compare(a.eta,b.eta));
     return h("section", {class:"panel running"},
-      h("div", {class:"section-title"}, h("h2", null, "运行中的任务"), count(rows.length),jump(href,"查看全部")),
+      h("div", {class:"section-title"}, h("h2", null, "运行中的任务"), count(rows.length),jump(href,"查看机器全部任务")),
       rows.length ? h("div", {class:"run-list"},
-        h("div", {class:"run-row headings"}, ["任务","机器","进度","阶段预计完成 ↓"].map(text => h("span", null,text))),
-        rows.slice(0,12).map(t => h("div", {class:"run-row"}, identity(t), h("span", {class:"where"}, label(t.where) || "—"),
+        h("div", {class:"run-row headings"}, ["任务","进度","阶段预计完成 ↓"].map(text => h("span", null,text))),
+        rows.slice(0,12).map(t => h("div", {class:"run-row"}, identity(t),
           progress(t, now), eta(t, now))),
         rows.length > 12 ? jump(href, "全部运行中的任务") : null) : empty("暂无运行中的任务"));
   }
@@ -469,12 +531,12 @@
       jump(recentLink(hours),fmt(d.done || 0)+" 个已完成 →"));
   }
 
-  function upNext(d, running) {
-    const soon = [...running].filter(t=>t.eta>d.now).sort((a,b)=>a.eta-b.eta);
+  function upNext(d) {
+    const soon = d.soon.filter(t=>t.eta>d.now);
     return h("section",{class:"panel detail running"},
       h("div",{class:"section-title"},h("h2",null,"即将完成"),jump(taskList(active,{sort:"eta"}),"全部运行中任务 →")),
       soon.length ? soon.slice(0,3).map(t=>h("div",{class:"digest"},identity(t),eta(t,d.now))) :
-      empty(running.length ? "暂无预计完成时间" : "暂无运行中的任务"));
+      empty(d.running.length ? "未来 24 小时暂无预计完成的任务" : "暂无运行中的任务"));
   }
 
   function queueMix(d) {
@@ -492,16 +554,19 @@
     return {
       root, need: () => ["summary"],
       paint(d) {
-        const n = totals(d), issues = attention(d,n), running = d.running || d.machines.flatMap(m => m.running);
+        const n = totals(d), issues = attention(d,n), running = d.running;
         document.title = d.queue_ok ? "概览 · " + ((n.running || 0) + (n.overdue || 0)) + " 个任务运行中" : "队列不可用";
-        const pulse = d.queue_ok ? [activityWindow(d,n),upNext(d,running)] : [empty("无法获取运行中的任务")];
+        const pulse = d.queue_ok ? [upNext(d)] : [empty("无法获取运行中的任务")];
         root.replaceChildren(...issues.slice(0, 2),
           issues.length > 2 ? h("details", {class:"alerts",open:root.querySelector(".alerts")?.open},
             h("summary",null,`另有 ${issues.length-2} 条提醒`), issues.slice(2)) : "",
           metrics(d,n,running),
           h("div", {class:"columns dashboard"},
             h("div", {class:"stack"},pulse,transfers),
-            h("div", {class:"stack"},machines(d),d.queue_ok ? queueMix(d) : null)));
+            h("div", {class:"stack"},machines(d))),
+          disclosure("overview",d.queue_ok ? {"完成趋势":()=>activityWindow(d,n),
+            ...(sumWords(n,waiting) ? {"等待分布":()=>queueMix(d)} : {})} : {},
+            [jump("#jobs","查作业"),jump("#activity","看事件")]));
       },
       async secondary() {
         if (fetching || performance.now() < next) return;
@@ -513,7 +578,7 @@
           const d = {...read, now:read.now + read.age};
           transfers.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "传输"), count(d.transfers.length), jump("#transfers","查看全部")),
             d.stale ? notice("传输状态刷新延迟，显示上次读数") : "",
-            ...(d.transfers.length ? d.transfers.slice(0,3).map(x => transfer(x, d, true)) : [empty("暂无正在进行的传输")]), ...backupStatus(d));
+            ...(d.transfers.length ? d.transfers.slice(0,3).map(x => transfer(x, d, true)) : [empty("暂无正在进行的传输")]));
           S.docs.transfers = read;
           next = d.transfers.length ? 0 : performance.now() + EVERY;
         } catch {
@@ -531,7 +596,7 @@
   // ---------------- task browser ----------------
   const collator = new Intl.Collator("zh-CN", {numeric:true});
   const COLS = [
-    ["key", "任务"], ["exp", "实验"], ["word", "状态"],
+    ["key", "任务"], ["group", "组"], ["word", "状态"],
     ["finished","完成时间"], ["added","添加时间"], ["since","开始时间"], ["where", "机器"], ["frac", "进度"], ["eta", "阶段预计完成"], ["rank", "队列"], ["nice", "优先级"], ["note", "备注"],
   ];
 
@@ -552,6 +617,12 @@
     return words.size !== prior;
   }
 
+  function moreFilters(filters) {
+    return h("details",{class:"filter-options",open:history.state?.filters,
+      ontoggle:e=>{if(e.target.isConnected) remember({filters:e.target.open});}},
+      h("summary",null,"更多筛选"),filters);
+  }
+
   function Tasks(params) {
     const f = Object.fromEntries(["q","machine","stage","sort","dir","period"].map(k => [k,params.get(k) || ""]));
     f.q ||= params.get("step") || "";
@@ -562,7 +633,7 @@
     const w = params.get("word");
     const words = new Set(w && w !== "all" ? w.split(",").filter(Boolean) : []);
     let doc, limit = history.state?.limit || PAGE;
-    const search = h("input", {type:"search", id:"search", placeholder:"搜索任务、实验或备注…", "aria-label":"筛选任务",
+    const search = h("input", {type:"search", id:"search", placeholder:"搜索任务、组或阶段…", "aria-label":"筛选任务",
       autocomplete:"off", spellcheck:"false", value:f.q, oninput:() => { f.q = search.value; change(); }});
     const filters = h("div", {class:"filters"});
     const presets = h("div",{class:"presets",role:"group","aria-label":"快捷视图"});
@@ -580,7 +651,7 @@
     }
     const total = h("span", {class:"muted", "aria-live":"polite"});
     const body = h("div", {class:"results"});
-    const more = btn("more", "", () => { limit += PAGE; history.replaceState({limit}, ""); draw(); });
+    const more = btn("more", "", () => { limit += PAGE; remember({limit}); draw(); });
     const warning = h("div");
     const reset = btn("jump", "清除筛选", () => {
       f.q = f.machine = f.stage = f.period = f.sort = f.dir = search.value = "";
@@ -588,14 +659,14 @@
       change();
     });
     const root = h("div", {class:"tasks"},warning, h("section", {class:"panel"},
-      h("div", {class:"controls"}, presets,h("div", {class:"toolbar"}, h("label", {class:"search"}, icon("search"), search), filters),
+      h("div", {class:"controls"}, presets,h("div", {class:"toolbar"}, h("label", {class:"search"}, icon("search"), search), moreFilters(filters)),
         h("div", {class:"matches"},total,reset)), body, more));
 
     function change() {
       limit = PAGE;
       if (!["added","finished","since"].includes(f.sort)) f.period="";
       const hash = link("tasks", {...f, word:[...words].join(",") || "all"});
-      history.replaceState(null, "", hash);
+      history.replaceState({...history.state,limit}, "", hash);
       draw();
     }
 
@@ -646,7 +717,7 @@
         if ((f.machine && place(t) !== f.machine) || (f.stage && t.step !== f.stage)) return false;
         if (timeline && f.period && !(t[dateField] >= doc.now-Number(f.period)*3600)) return false;
         if (terms.length) {
-          const hay = [t.key,t.exp,t.experiment_title,taskName(t),t.phase,t.step,stepName(t.step),t.title,label(place(t)),place(t),t.note,t.word,said(t.word)].join(" ").toLowerCase();
+          const hay = [t.key,t.title,t.stage_title,t.step,t.group,t.phase].join(" ").toLowerCase();
           if (!terms.every(q => hay.includes(q))) return false;
         }
         return true;
@@ -660,13 +731,17 @@
       const dateCell = t => h("span",{class:"task-time"},h("small",null,dateName),
         t[dateField] ? h("time",{title:tinyTime(t[dateField])},full(t[dateField])) : "—");
       const headers = h("div", {class:layout+" headings"},heading("key","任务"),heading("word","状态"),heading("where","机器"),
-        dateField ? [heading(dateField,dateName),heading("nice","优先级")] :
-          [heading("frac","进度"),heading("eta","阶段预计完成"),heading("rank","队列"),heading("nice","优先级")]);
+        dateField ? heading(dateField,dateName) : heading("frac","进度"));
+      const update = t => {
+        if (dateField) return dateCell(t);
+        if (active.includes(t.word)) return [progress(t,doc.now),t.eta>doc.now ? eta(t,doc.now) : null];
+        if (t.finished) return time(t.finished,doc.now);
+        if (t.rank) return "排队第 "+fmt(t.rank)+" 位";
+        return t.frac!=null ? progress(t,doc.now) : t.note || "";
+      };
       body.replaceChildren(headers,...rows.slice(0,limit).map(t=>h("div",{class:layout},
-        h("div",{class:"info"},identity(t),t.note ? h("small",{class:"note",title:t.note},t.note) : null),
-        state(t.word),h("span",{class:"where"},label(place(t)) || "—"),
-        dateField ? dateCell(t) : [progress(t,doc.now),active.includes(t.word) ? eta(t,doc.now) : h("span",{class:"muted"},"—"),
-          h("span",{class:"rank"},t.rank ? "#"+fmt(t.rank) : "—")],h("span",{class:"nice"},t.nice ?? "—"))));
+        identity(t),state(t.word),h("span",{class:"where"},label(place(t))),
+        h("div",{class:"update"},update(t)))));
       if (!rows.length) body.replaceChildren(empty(!doc.queue_ok ? "调度中心队列不可用，无法确认任务。" :
         doc.tasks.length ? "没有匹配的任务，请尝试清除筛选条件。" : "队列为空。"));
       more.hidden = rows.length <= limit;
@@ -676,7 +751,7 @@
 
     return {
       root, need: () => ["tasks"], focus: () => search.focus(),
-      advance(now) { doc.now = now; },
+      advance(now) { doc.now = now; if (f.period) draw(); },
       paint(d) {
         doc = d;
         if (cleanTaskWords(words, legend.order) || normalize) {
@@ -739,16 +814,17 @@
         .replace(/^planned for (.+)$/, (_,site) => "计划分配至 " + label(site)));
     }).join("；");
   }
-  function guidance(text,key) {
-    if (text.startsWith("nothing: it runs again")) return `任务会自动重试。要立即重试，请运行 taskq retry ${key}`;
-    if (text.startsWith("fix the cause shown above")) return `修复上述问题后运行 taskq retry ${key}` +
-      (text.includes("(or taskq move ") ? `，或运行 taskq move ${key} --to <executor>` : "");
-    if (text.startsWith("its inputs are not there yet")) return `输入文件就绪后将自动启动。运行 taskq show ${key} --spec 查看所需文件。`;
-    if (text.startsWith("the hub is not dispatching")) return "调度中心已暂停分发任务。运行 taskq queue 查看维护开关。";
-    if (text.startsWith("every executor it can go to")) return `所有候选机器都无法执行此任务。运行 taskq show ${key} --spec 查看原因，修复后运行 taskq retry ${key}`;
-    if (text.startsWith("taskq nice --nice <N>")) return `运行 taskq nice --nice <N> ${key}，调低 N 可提高任务优先级。`;
-    if (text.startsWith("free disk space")) return "请在候选机器上释放磁盘空间。";
-    return text;
+  function guidance(action,key) {
+    return ({
+      resume:`运行 taskq resume ${key} 恢复任务。`,
+      wait_retry:"任务会自动重试。",
+      retry:`修复问题后运行 taskq retry ${key}。`,
+      check_inputs:`输入文件就绪后将自动启动。运行 taskq show ${key} --spec 查看所需文件。`,
+      switches:"调度中心已暂停分发任务。运行 taskq switches 查看维护开关。",
+      check_skips:`所有候选机器都无法执行此任务。运行 taskq show ${key} --spec 查看原因，修复后运行 taskq retry ${key}。`,
+      nice:`运行 taskq nice <N> ${key}，调低 N 可提高任务优先级。`,
+      space:"请在候选机器上释放磁盘空间。"
+    })[action];
   }
 
   function scheduling(why, t) {
@@ -770,8 +846,6 @@
     for (const s of why.switches || []) rows.push([[said(s.name),s.target,said(s.value)].filter(Boolean).join(" · "),s.why]);
     for (const i of why.intents || []) rows.push(["进行中 · " + said(i.kind) + " #" + i.id,i.note || i.key]);
     const parts = [section("调度详情",facts(rows))];
-    if (why.ws) parts.push(section(stepTitle(why.ws.title) || "工作区",[facts([["工作区",why.ws.path]]),
-      ...why.ws.cmds.map(cmd => h("pre",null,cmd))]));
     if (t?.word === "pending") {
       const reasons = p?.by_site || [];
       const summary = p ? p.why : "本次提交尚无分配记录";
@@ -781,54 +855,76 @@
     }
     if (failure) parts.push(section("上次失败",[facts([["时间",failure.time],["机器",label(failure.machine)],["原因",failure.why || said(why.failure_class)]]),
       failure.lines?.length ? h("pre",null,failure.lines.slice(-8).join("\n")) : null]));
-    const events = why.timeline || (why.events || []).map(message => ({message}));
-    if (events.length) parts.push(section("近期事件",eventList([...events].reverse()),
-      why.key ? jump(link("activity",{key:why.key}),"更多事件 →") : null));
     return parts;
   }
 
+  function taskRecord(d,key) {
+    const changes=d.execution?.changes, events=d.why.timeline;
+    return [changes?.length ? resourceTable(["记录时间","状态","机器"],
+      changes.map(x=>[tinyTime(x.at),said(x.word),machineLink(x.site) || "—"])) : null,
+      events?.length ? eventList([...events].reverse(),d.now) : null,
+      d.jobs===null ? empty("无法获取相关作业记录") :
+        d.jobs?.length ? section("相关作业",[...d.jobs].reverse().map(j=>jobCard(j,d))) : null,
+      jump(link("activity",{key}),"查看全部事件 →")];
+  }
+
+  function taskOutput(d) {
+    const e=d.execution;
+    if (!Object.keys(e?.logs || {}).length) return empty("暂无工作进程输出");
+    return [e.clipped ? h("small",null,"仅显示部分内容") : null,
+      Object.entries(e.logs).map(([name,lines])=>h("div",null,h("small",null,name),h("pre",null,lines.join("\n"))))];
+  }
+
   function Task(params) {
-    const key = params.get("key");
-    const root = h("div", {class:"task"});
-    const back = h("a", {class:"jump", href:S.previous || "#tasks", onclick:e => {
-      if (S.previous && !e.metaKey && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); history.back(); }
-    }}, "← ", S.previous === "#" ? "概览" : S.previous?.startsWith("#machine") ? "机器" :
-      S.previous?.startsWith("#job") ? "作业" :
-      S.previous?.startsWith("#activity") ? "动态" : S.previous?.startsWith("#task?") ? "上一个任务" : "任务");
+    const key = params.get("key"), root = h("div", {class:"task stack narrow"}), back=backLink("#tasks");
     return {
-      root, need:() => ["task",{key}],
+      root, need:() => ["task",history.state?.panel ? {key,detail:1} : {key}],
       paint(d) {
-        const t = d.task, why = d.why || {};
-        const planned=d.pipeline?.nodes.find(n=>n.key===key);
-        const name = taskName(t || planned || {key});
-        document.title = "任务 · " + name;
-        const rows = name === key ? [] : [["任务标识", keyText(key)]];
-        if (t) {
-          if (t.where) rows.push(["机器", machineLink(t.where)]);
-          if (t.exp) rows.push(["实验", h("a", {href:taskList([],{q:t.exp})},t.exp)]);
-          const stage = t.phase || stepTitle(t.title) || stepName(t.step);
-          if (stage && stage !== name) rows.push(["阶段", stage]);
-          if (t.frac != null) rows.push(["进度",progress(t,d.now)]);
-          if (t.total) rows.push(["已完成", `${t.epochs} / ${t.total}`]);
-          if (t.eta > d.now) rows.push(["阶段预计完成时间",clock(h("span"),d.now,at => t.eta > at ? full(t.eta) : "—")]);
-          if (t.since) rows.push(["开始运行时间", [time(t.since,d.now)," · ",elapsed(t.since,d.now)]]);
-          if (t.last) rows.push(["最近进展", [time(t.last,d.now)," · ",elapsed(t.last,d.now,"前")]]);
-          if (t.rank) rows.push(["排队位置","#" + fmt(t.rank)]);
-          if (t.nice != null) rows.push(["优先级", t.nice]);
-          if (t.note) rows.push(["备注",t.note]);
+        const t=d.task, why=d.why, planned=d.pipeline?.nodes.find(n=>n.key===key);
+        const word=t?.word || why.word || planned?.word;
+        const name=taskName(t || planned || {key}), entity=JSON.stringify([key,t?.added]);
+        if (history.state?.panel && history.state.entity!==entity) {
+          remember({entity,panel:null});
+          clearCopyFeedback();
         }
-        if (!t && planned) rows.push(["阶段",planned.title || stepName(planned.step)],["队列","未入队"]);
-        if (!t?.where && planned?.last_site) rows.push(["上次执行机器",machineLink(planned.last_site)]);
-        const hint=why.next && !(d.execution && /^taskq show .* --log$/.test(why.next)) ? guidance(why.next,key) : null;
-        const expanded=root.querySelector("details[open]");
-        if (t?.finished) rows.push(["完成时间",tinyTime(t.finished)]);
-        root.replaceChildren(back,
-          h("section", {class:"panel detail"}, h("div", {class:"section-title"}, h("h2", null, keyText(name)),state(planned?.word || t?.word || why.word),copyButton(key,"复制标识")),
-            !d.queue_ok ? notice("调度中心队列不可用，详情可能不完整。") : null,
+        document.title = "任务 · " + name;
+        const machine=t?.where || t?.last_site || planned?.last_site;
+        const rows=[];
+        if (machine) rows.push([t?.where ? "机器" : "上次执行机器",machineLink(machine)]);
+        if (t && active.includes(word)) {
+          if (t.frac!=null) rows.push(["进度",progress(t,d.now)]);
+          if (t.eta>d.now) rows.push(["阶段预计完成时间",clock(h("span"),d.now,at=>t.eta>at?full(t.eta):"—")]);
+          if (t.since) rows.push(["开始运行时间",[time(t.since,d.now)," · ",elapsed(t.since,d.now)]]);
+          if (t.last) rows.push(["最近进展",[time(t.last,d.now)," · ",elapsed(t.last,d.now,"前")]]);
+        }
+        if (word==="done" && t?.finished) rows.push(["完成时间",tinyTime(t.finished)]);
+        if (waiting.includes(word) && t?.rank) rows.push(["排队位置","#"+fmt(t.rank)]);
+        const failure=why.fail_tail;
+        const pending=word==="pending", p=why.placement;
+        const reason=p?.kind==="workspace" && p.op==="wait" && d.pipeline?.has_links ? "等待上游任务完成，查看流水线了解进度。" :
+          p?.by_site?.length>1 ? "暂无可用机器，查看调度原因了解各机器的限制。" :
+          placementReason(p?.why || why.places_reason) || "本次提交尚无分配记录";
+        const explanation=pending ? reason : word==="ready" ? "已就绪，等待工作进程领取。" :
+          word==="unobserved" ? "暂时无法确认执行状态。" :
+          problemWords.includes(word) ? why.stopped || failure?.why || said(why.failure_class) : null;
+        const hint=guidance(why.action,/^[\w./-]+$/.test(key) ? key : "'"+key.replaceAll("'","'\\''")+"'");
+        const step=t?.phase || (t?.stage_title ? null : stepTitle(t?.title) || stepName(t?.step || planned?.step));
+        const groups={};
+        if (pending || problemWords.includes(word)) groups["调度原因"]=()=>scheduling(why,t);
+        if (t && !["ready","pending"].includes(word)) groups["查看日志"]=()=>taskOutput(d);
+        if (d.pipeline?.nodes.length>1 || d.pipeline?.has_links) groups["流水线"]=()=>contextPanel(d,key);
+        groups["任务记录"]=()=>taskRecord(d,key);
+        groups["执行配置"]=()=>[executionPanels(d,key),why.ws ? section("工作区",[facts([["工作区",why.ws.path]]),
+          ...why.ws.cmds.map(cmd=>h("pre",null,cmd))]) : null];
+        if (!pending && !problemWords.includes(word) && word!=="done") groups["调度详情"]=()=>scheduling(why,t);
+        root.replaceChildren(back,heading(name,step!==name ? step : "",state(word)),
+          h("div",{class:"detail"},checkQueue(d),
             rows.length ? facts(rows) : null,
-            hint ? h("p",{class:"hint"},h("strong",null,"操作建议"),hint) : null),
-          ...(d.pipeline ? [contextPanel(d,key)] : []),...executionPanels(d,key),...scheduling(why,t));
-        if (expanded) root.querySelector("details")?.setAttribute("open","");
+            d.transfer ? transfer(d.transfer,{...d,transfers:[d.transfer]},true) : null,
+            explanation ? h("p",{class:"explanation"},explanation) : null,
+            t?.note ? h("p",{class:"muted"},t.note) : null,
+            hint ? h("p",{class:"hint"},hint) : null),
+          disclosure(entity,groups,[copyButton(key,"复制标识")]));
       },
       refused(e) {
         if (e.kind !== "not_found") return false;
@@ -852,58 +948,34 @@
         b.state !== "running" && b.next > d.now ? clock(h("span"),d.now,at => b.next > at ? [" · 下次最早运行时间 ",time(b.next,at)] : "") : null)));
   }
 
-  function route(x, d, right) {
-    const name = jobType(x);
-    const site = x.to || x.channel;
-    const direction = x.step === "relay_fetch" ? "来自 " : "→ ";
-    return h("span", {class:"route"}, h("strong",null,name), site ? [" ",direction,d.labels[site] || site] : null,
-      h("small",null,right));
-  }
-
-  function jobLog(id, log, active, record = id) {
+  function jobLog(id, log, active, record) {
     return h("div", {class:"job-log"},
       h("div", {class:"section-title"}, h("strong",null,"近期日志"), log ? copyButton(log,"复制日志","job-log:" + record) : null),
       log ? h("pre", {tabindex:0, "aria-label":"作业日志 #" + id}, log) :
         h("small",null,active ? "正在等待日志输出…" : "暂无日志输出"));
   }
 
-  const transferColumns = ["来源 → 目标", "任务", "已传输 / 总量", "速度", "开始时间", "已用时间", "剩余时间"];
+  const transferColumns = ["来源 → 目标","任务","本批进度","预计剩余"];
   const durationText = seconds => seconds < 60 ? Math.ceil(Math.max(0,seconds)) + " 秒" : span(seconds);
 
-  function transferSummary(x, d, {wait, fraction, rate, finish, phase}) {
-    const incoming = x.step === "relay_fetch";
-    const site = x.channel || x.to;
-    const machine = id => d.labels[id] || id || "—";
-    const from = machine(x.source || (incoming ? site : d.hub));
-    const to = machine(x.destination || (incoming ? d.hub : site));
-    const key = x.key || (x.step === "backup" ? jobType(x) : x.name.replace(/^relay_(stage|fetch):/, ""));
-    const parts = key.split("/");
-    const short = parts.length > 2 ? parts.slice(-2).join("/") : key;
-    const bytes = fraction == null ? null : x.total >= 1e9 ?
-      (x.moved && x.moved < 1e7 ? "<0.01" : (x.moved/1e9).toFixed(2)) + " / " + (x.total/1e9).toFixed(2) + " GB" :
-      size(x.moved) + " / " + size(x.total);
-    const prefix = x.batches || x.step === "backup" ? `第 ${(x.batches || 0)+1} 批 · ` : "";
-    const progress = wait ? (x.waiting === "foreground" ? "已暂停" : "等待中") :
-      fraction != null ? [h("span", {class:"x-count"}, h("span",null,prefix + bytes), h("b",null,pct(fraction))),
-        meter(fraction),phase ? h("span", {class:"muted"}, phase) : ""] : phase || "正在等待进度";
-    const started = !wait && (x.phase === "finished" ? x.started : x.batch_started);
-    const cells = [
-      h("strong",null,from," → ",to),
-      h("span",{class:"x-task", title:key},short),
-      progress,
-      rate != null ? size(rate) + "/s" : "—",
-      started ? time(started,d.now) : "—",
-      started ? clock(h("span"),d.now,at => durationText(at-started)) : "—",
-      finish ? clock(h("span"),d.now,at => finish > at ? durationText(finish-at) : "—") : "—",
+  function transferSummary(x,d,{wait,fraction,finish,phase}) {
+    const key=x.key || (x.step==="backup" ? jobType(x) : x.name);
+    const short=key.split("/").slice(-2).join("/");
+    const cells=[
+      h("strong",null,label(x.source)," → ",label(x.destination)),
+      h("span",{class:"x-task",title:key},short),
+      wait || (fraction!=null ? [pct(fraction),meter(fraction)] : phase),
+      finish ? clock(h("span"),d.now,at=>finish>at ? durationText(finish-at) : "等待更新") :
+        wait ? "" : fraction!=null ? phase || "测速中…" : ""
     ];
-    return h("summary",{class:wait ? "x-grid x-wait" : "x-grid"},
-      cells.map((value,i) => h("span",{class:"x-cell"},h("small",null,transferColumns[i]),value)),
+    return h("summary",{class:"x-grid"},
+      cells.map(value=>h("span",{class:"x-cell"},value)),
       h("span",{class:"x-toggle","aria-hidden":"true"}));
   }
 
   const currentSample = (x, now) => x.clocked && Number.isFinite(x.last) && now - x.last <= 8 && x.last <= now + 2;
 
-  function transfer(x, d, mini, expanded = false) {
+  function transfer(x, d, mini) {
     const fraction = x.phase !== "finished" && x.total > 0 && Number.isFinite(x.moved) && x.moved >= 0
       ? Math.min(1,x.moved/x.total) : null;
     const copying = x.phase === "copying";
@@ -929,65 +1001,21 @@
         h("b",null,pct(fraction))), meter(fraction)] : h("p",{class:"muted"},phase || "正在等待批次进度"),
       !wait && fraction != null ? h("small",{class:"batch-eta"},clock(h("span"),d.now,batchEta), queued ? " · " + queued + " 个等待中" : "") : null,
     ];
-    const identity = {"data-job":x.id,"data-generation":generation(x,d)};
-    if (mini) return h("a", {class:"transfer mini", href:"#transfers", ...identity},
-      route(x,d,speed), reading, h("small",null,"累计传输 " + size(x.sent)));
+    if (mini) return h("a",{class:"transfer mini",href:"#transfers"},
+      h("div",{class:"route"},h("strong",null,x.key || jobType(x)),h("small",null,d.labels[x.source] || x.source," → ",d.labels[x.destination] || x.destination)),
+      wait || (fraction==null ? phase : [
+        h("div",{class:"line"},meter(fraction),pct(fraction)),clock(h("small"),d.now,batchEta)]));
 
-    const details = [["累计传输",size(x.sent)],["已完成批次",x.batches],["当前速度",speed],
-      ["本批平均速度",x.clocked && x.average != null ? size(x.average) + "/s" : "—"],
+    const details = [["当前速度",speed],["累计传输",size(x.sent)],
+      ["批次开始时间",x.batch_started ? time(x.batch_started,d.now) : "—"],
       ["作业开始时间",x.started ? time(x.started,d.now) : "—"],["上次读取时间",x.last ? x.clocked ? time(x.last,d.now) : "源端时间未验证" : "—"]];
-    const row = h("details", {class:"transfer panel",open:expanded,...identity},
-      transferSummary(x,d,{wait,fraction,rate,finish,phase}),
-      h("div", {class:"x-detail"},
-        route(x,d,x.record ? jump(jobLink(x),"作业 #"+x.id) : "作业 #" + x.id),
-        h("p", {class:"muted"}, jobLabel(x)),
-        x.key ? jump(taskLink(x.key),"查看任务 →") : null,
-        reading, facts(details), jobLog(x.id, x.log, true, generation(x,d))));
-    row.ontoggle = () => {
-      const log = row.querySelector("pre");
-      if (row.open && log && !expanded) log.scrollTop = log.scrollHeight;
-      expanded = false;
-    };
-    return row;
+    return h("details",{class:"transfer panel","data-job":x.id,"data-generation":x.record},
+      transferSummary(x,d,{wait,fraction,finish,phase}),
+      h("div",{class:"x-detail"},h("strong",null,jobLabel(x)),reading,facts(details),
+        h("div",{class:"tools"},x.key ? jump(taskLink(x.key),"查看任务") : null,jump(jobLink(x,1),"作业 #"+x.id+" 日志"))));
   }
 
-  const generation = (x,d) => x.record || JSON.stringify([d.hub || "",x.id,x.started,x.name]);
-  const jobDisplay = (x,d) => JSON.stringify([x.state,x.rc,x.ended,x.step,x.to,x.label,x.name,d.labels[x.to]]);
-  const historyResult = x => x.state === "done" ? "已完成" : said(x.state) + (x.rc ? "（退出码 " + x.rc + "）" : "");
-  const retainedHistory = (jobs, limit, open, d) => jobs.filter((x,i) => i < limit || open.has(generation(x,d)));
-
-  function historyRow(x, d, expanded = false) {
-    const duration = x.ended && x.started ? x.ended - x.started : null;
-    const result = historyResult(x);
-    const row = h("details", {open:expanded, "data-job":x.id,"data-generation":generation(x,d),"data-display":jobDisplay(x,d)},
-      h("summary",null,
-        h("span", {class:"info"}, route(x,d,"作业 #" + x.id), h("small",null,jobLabel(x))),
-        h("span", {class:"result"}, h("strong",null,result),
-          h("small",null,x.ended ? full(x.ended) : x.started ? "开始于 " + full(x.started) : "",
-            duration != null ? " · " + durationText(duration) : "")),
-        h("span", {class:"log-link"}, "日志")));
-    const output = h("div");
-    if (x.record) row.append(jump(jobLink(x),"查看作业 →"));
-    row.append(output);
-    async function load() {
-      output.replaceChildren(h("small",null,"正在读取日志…"));
-      try {
-        const doc = await get("transfer_log", {job:x.id, ...(x.record ? {record:x.record} : {})});
-        if (S.signedOut || !row.isConnected) return;
-        if (doc.id !== x.id || x.record && doc.record !== x.record) {
-          throw new Refused("not_found", "作业记录已更改，请刷新传输历史后再查看日志。");
-        }
-        output.replaceChildren(jobLog(x.id, doc.log, false, generation(x,d)));
-        const log = output.querySelector("pre");
-        if (log) log.scrollTop = log.scrollHeight;
-      } catch (e) {
-        if (!S.signedOut && row.isConnected) output.replaceChildren(notice(e.message,btn("secondary","重试",load)));
-      }
-    }
-    row.ontoggle = () => { if (row.open && !output.hasChildNodes()) load(); };
-    if (expanded) queueMicrotask(row.ontoggle);
-    return row;
-  }
+  const historyResult = x => x.state==="done" ? "已完成" : said(x.state) + (x.rc ? "（退出码 "+x.rc+"）" : "");
 
   function lineTop(node, lines, index) {
     const unit = parseFloat(getComputedStyle(node).lineHeight) || 18;
@@ -1012,68 +1040,27 @@
   }
 
   function Transfers() {
-    const live = h("div"), history = h("section", {class:"history"});
-    const backups = h("details", {class:"x-backups"});
-    const root = h("div", {class:"transfers"},live,backups,history);
-    let limit = 50, previous;
-    function showHistory(d) {
-      const jobs = d.history || [];
-      const open = new Map(Array.from(history.querySelectorAll("details[open]"), el => [el.dataset.generation,el]));
-      const visible = retainedHistory(jobs, limit, open, d);
-      const key = JSON.stringify([d.hub,d.labels,jobs.length,visible]);
-      if (key === previous) return;
-      previous = key;
-      history.replaceChildren(h("div", {class:"section-title"}, h("h2",null,"传输历史"), count(jobs.length)),
-        ...(jobs.length ? visible.map(x => {
-          const was = open.get(generation(x,d));
-          return was?.dataset.display === jobDisplay(x,d) ? was : historyRow(x,d,Boolean(was));
-        }) : [empty("暂无传输历史")]));
-      if (visible.length < jobs.length) history.append(btn("more","加载更多",() => { limit += 50; showHistory(d); }));
-    }
-    return {
-      root, need:() => ["transfers"],
-      paint(d) {
-        document.title = "传输";
-        // Follow new output unless the reader scrolled back to an earlier line.
-        const opened = new Set(Array.from(live.querySelectorAll("details[open]"), el => el.dataset.generation));
-        const focused = live.contains(document.activeElement) && document.activeElement.closest("summary")?.parentElement.dataset.generation;
-        const positions = new Map();
-        for (const log of live.querySelectorAll("details[open] pre")) {
-          if (log.scrollTop + log.clientHeight >= log.scrollHeight - 1) continue;
-          const lines = log.textContent.split("\n");
-          let i = 0;
-          while (i + 1 < lines.length && lineTop(log,lines,i+1) <= log.scrollTop) i++;
-          positions.set(log.closest("details").dataset.generation,
-            {anchor:scrollAnchor(lines,i),offset:Math.max(0,log.scrollTop-lineTop(log,lines,i))});
-        }
-        const heading = h("div",{class:"x-grid x-head","aria-hidden":"true"},transferColumns.map(name=>h("span",null,name)));
-        const activeFirst = [...d.transfers].sort((a,b) => Number(!!a.waiting) - Number(!!b.waiting));
-        const rows = activeFirst.map(x => transfer(x,d,false,opened.has(generation(x,d))));
-        live.replaceChildren(...(rows.length ? [heading, ...rows] : [empty("暂无正在进行的传输")]));
-        backups.hidden = !d.backups?.length;
-        backups.replaceChildren(h("summary",null,"备份计划"), ...backupStatus(d));
-        if (focused) rows.find(r => r.dataset.generation === focused)?.querySelector("summary").focus({preventScroll:true});
-        for (const log of live.querySelectorAll("details[open] pre")) {
-          const position = positions.get(log.closest("details").dataset.generation);
-          if (!position) {
-            log.scrollTop = log.scrollHeight;
-            continue;
-          }
-          const lines = log.textContent.split("\n"), index = locateAnchor(lines,position.anchor);
-          log.scrollTop = index < 0 ? 0 : lineTop(log,lines,index) + position.offset;
-          if (index < 0) log.closest(".job-log").prepend(h("small",{class:"muted"},"较早的日志已超出预览范围。"));
-        }
-        showHistory(d);
-      },
-    };
+    const live=h("div"), backups=h("details",{class:"x-backups"});
+    const root=h("div",{class:"transfers narrow"},live,backups,
+      h("div",{class:"tools"},jump("#jobs?scope=transfers","传输历史")));
+    return {root,need:()=>["transfers"],paint(d){
+      document.title="传输";
+      const heading=h("div",{class:"x-grid x-head","aria-hidden":"true"},transferColumns.map(name=>h("span",null,name)));
+      const activeFirst=[...d.transfers].sort((a,b)=>Number(!!a.waiting)-Number(!!b.waiting));
+      const rows=activeFirst.map(x=>transfer(x,d,false));
+      live.replaceChildren(...(rows.length ? [heading,...rows] : [empty("暂无正在进行的传输")]));
+      backups.hidden=!d.backups?.length;
+      backups.replaceChildren(h("summary",null,"备份计划"),...backupStatus(d));
+    }};
   }
+
 
   const heading = (title, subtitle, action) => h("div",{class:"page-heading"},
     h("div",null,h("h1",null,title),subtitle ? h("p",{class:"muted"},subtitle) : null),action);
   const machineLink = name => name ? name===legend.hub ? label(name) : jump(link("machine",{name}),label(name)) : null;
-  const jobLink = j => link("job",{job:j.id,record:j.record});
+  const jobLink = (j,log) => link("job",{job:j.id,record:j.record,log});
   const jobTypes = {relay_stage:"输入文件分发",relay_fetch:"结果回传",env_build:"环境构建",
-    backup:"备份",relay_archive:"归档",relay_clean:"清理"};
+    backup:"备份"};
   function jobLabel(j) {
     if (!j.label) return j.name;
     return j.label.replace(/^fetch of (.+) from (.+)$/, "从 $2 回传 $1")
@@ -1109,56 +1096,55 @@
   const checkQueue = d => !d.queue_ok ? notice("调度中心队列不可用，阶段状态和统计可能不完整。") : null;
   const tinyTime = t => t ? full(t) + ":" + pad(new Date(t * 1000).getSeconds()) : "—";
 
-  function listing(name, params, title, filters, items, matches, build, quickViews) {
-    const values = Object.fromEntries(["q",...filters.map(x => x[0])].map(k => [k,params.get(k) || ""]));
-    let doc, limit = 60;
-    const search = h("input",{type:"search",placeholder:"搜索" + title + "…","aria-label":"筛选" + title,
-      autocomplete:"off",value:values.q,oninput:() => change("q",search.value)});
-    const selects = h("div",{class:"selects"});
-    const summary = h("span",{class:"muted","aria-live":"polite"});
-    const reset = btn("jump","清除筛选",() => {
-      for (const k in values) values[k] = "";
-      search.value = "";
+  function Jobs(params) {
+    const scope=params.get("scope")==="transfers" ? "transfers" : "";
+    const title=scope ? "传输历史" : "调度中心作业";
+    const values=Object.fromEntries(["q","type","state","machine"].map(k=>[k,params.get(k)||""]));
+    let doc,limit=history.state?.limit || 10;
+    const search=h("input",{type:"search",placeholder:"搜索作业编号、名称或任务…","aria-label":"筛选作业",
+      autocomplete:"off",value:values.q,oninput:()=>change("q",search.value)});
+    const selects=h("div",{class:"selects"});
+    const reset=btn("jump","清除筛选",()=>{
+      values.type=values.machine=values.state=search.value="";
       change("q","");
     });
-    const rows = h("div"), warning = h("div");
-    const more = btn("more","加载更多",()=>{ limit += 60; draw(); });
-    const root = h("div",{class:"stack collection"},warning,
-      h("section",{class:"panel"},quickViews,h("div",{class:"toolbar"},h("label",{class:"search"},icon("search"),search),selects),
-        h("div",{class:"matches"},summary,reset),rows,more));
+    const rows=h("div");
+    const more=btn("more","加载更多",()=>{limit+=20; remember({limit}); draw();});
+    const root=h("div",{class:"stack narrow collection"},backLink(scope ? "#transfers" : "#"),heading(title),
+      h("div",{class:"toolbar"},h("label",{class:"search"},icon("search"),search),moreFilters(selects),reset),rows,more);
     function change(key,value) {
-      values[key] = value;
-      history.replaceState(null,"",link(name,values));
-      limit = 60;
+      values[key]=value;
+      limit=10;
+      history.replaceState({...history.state,limit},"",link("jobs",{scope,...values}));
       draw();
     }
     function draw() {
-      if (!doc) return;
-      const list = items(doc);
-      if (quickViews) markJobView(quickViews,values.type==="env_build" ? 1 : 0);
-      const terms = values.q.toLowerCase().trim().split(/\s+/);
-      const selected = list.filter(x => matches(x,values,terms));
-      const focus = selects.contains(document.activeElement) && document.activeElement.getAttribute("aria-label");
-      selects.replaceChildren(...filters.map(([k,text,options]) => {
-        const opts = options(list,doc);
-        if (values[k] && !opts.some(([id]) => values[k] === id)) opts.push([values[k],values[k]]);
-        return choice(text,[["",text],...opts],values[k],v => change(k,v));
+      const list=scope ? doc.jobs.filter(j=>j.step!=="env_build" && j.state!=="running")
+        .sort((a,b)=>(b.ended||b.started)-(a.ended||a.started)||b.id-a.id) : doc.jobs;
+      const terms=values.q.toLowerCase().trim().split(/\s+/);
+      const selected=list.filter(j=>(!values.state || j.state===values.state) && (!values.type || j.step===values.type) &&
+        (!values.machine || j.to===values.machine) &&
+        includesAll(terms,"#"+j.id,j.name,j.label,j.key,j.envs,j.step,jobType(j),j.state,said(j.state),label(j.to)));
+      const focused=selects.contains(document.activeElement) && document.activeElement.getAttribute("aria-label");
+      selects.replaceChildren(...[["type","全部类型",j=>j.step,k=>jobType({step:k})],
+        ["state","全部状态",j=>j.state,said],["machine","全部机器",j=>j.to,label]].map(([k,text,field,display])=>{
+        const opts=optionsFor(list,field,display);
+        if (values[k] && !opts.some(([id])=>values[k]===id)) opts.push([values[k],values[k]]);
+        return choice(text,[["",text],...opts],values[k],v=>change(k,v));
       }));
-      if (focus) Array.from(selects.children).find(y => y.getAttribute("aria-label") === focus)?.focus({preventScroll:true});
-      reset.hidden = !Object.values(values).some(Boolean);
-      summary.textContent = `匹配 ${fmt(selected.length)} / ${fmt(list.length)} 个${title}`;
-      rows.replaceChildren(...(selected.length ? selected.slice(0,limit).map(x => build(x,doc)) :
-        [empty(list.length ? "没有符合筛选条件的记录。" : "暂无" + title + "记录。")]));
-      more.hidden = selected.length <= limit;
-      more.textContent = `再显示 ${Math.min(60,selected.length-limit)} 条`;
+      if(focused) Array.from(selects.children).find(y=>y.getAttribute("aria-label")===focused)?.focus({preventScroll:true});
+      reset.hidden=!Object.values(values).some(Boolean);
+      const historyOnly=scope || !reset.hidden;
+      const current=historyOnly ? [] : selected.filter(j=>j.current);
+      const past=historyOnly ? selected : selected.filter(j=>!j.current);
+      const cards=js=>js.map(j=>jobCard(j,doc));
+      const open=historyOnly || history.state?.past;
+      rows.replaceChildren(...(historyOnly ? [] : current.length ? cards(current) : [empty("暂无进行中或异常的作业")]),
+        ...(!historyOnly && past.length ? [btn("jump",open?"收起历史":"查看历史 ("+past.length+")",()=>{remember({past:!open});draw();})] : []),
+        ...(open ? past.length ? cards(past.slice(0,limit)) : [empty("暂无符合条件的记录")] : []));
+      more.hidden=!open || past.length<=limit;
     }
-    return {root,need:() => [name],focus:()=>search.focus(),advance(now){ doc.now=now; },
-      paint(d) {
-        doc=d;
-        document.title = title;
-        warning.replaceChildren(...(d.queue_ok === false ? [checkQueue(d)] : []));
-        draw();
-      }};
+    return {root,need:()=>["jobs"],focus:()=>search.focus(),paint(d){doc=d;document.title=title;draw();}};
   }
   const optionsFor = (items,field,display = v => v) =>
     [...new Set(items.map(field).filter(Boolean))].sort(compare).map(v => [v,display(v)]);
@@ -1194,32 +1180,22 @@
   const resourceNames = {cpus:"CPU 数量",mem:"内存",gpu_mem:"显存（GB）"};
   function executionPanels(d,key) {
     const e=d.execution;
-    if (!e) return [];
+    if (!e) return facts([["任务标识",keyText(key)]]);
     const info=[["入队时间",tinyTime(e.added)],["设备",e.device?.toUpperCase()],["工作进程",e.worker],
       ["运行环境",e.environments?.join(", ") || "未指定"],["只读挂载",e.mounts?.ro?.length],["读写挂载",e.mounts?.rw?.length],
       ["资源",Object.entries(e.resources || {}).map(([k,v])=>(resourceNames[k] || k)+" "+v).join(" · ") || "默认"]];
-    const panels=[];
-    if (Object.keys(e.logs || {}).length) panels.push(section("工作进程最新输出",[
-      e.clipped ? h("small",null,"仅显示部分内容") : null,
-      Object.entries(e.logs).map(([name,lines])=>[h("small",null,name),h("pre",null,lines.join("\n"))])]));
-    panels.push(section("执行详情",[facts(info),h("div",{class:"paths"},
-      ["ro","rw"].flatMap(mode=>(e.mounts?.[mode] || []).map(m=>h("code",null,mode+"  "+m.source+" → "+m.target))),
-      h("small",null,"只回传读写挂载中的改动。工作区内其他文件为临时文件。"),
-      e.done?.length ? h("small",null,"完成标记 · "+[e.done].flat().join(", ")) : null)],
-      e.environments?.length && d.task?.where ? jump(link("machine",{name:d.task.where}),"机器详情 →") : null));
-    if (e.changes?.length) panels.push(section("任务历史",
-      resourceTable(["记录时间","状态","机器"],e.changes.map(x=>[tinyTime(x.at),said(x.word),machineLink(x.site) || "—"])),
-      h("small",null,"最近 32 次状态或机器变更")));
-    panels.push(section("相关调度中心作业",d.jobs===null ? empty("无法获取作业记录") :
-      d.jobs?.length ? [...d.jobs].reverse().map(j=>jobCard(j,d)) : empty("没有保留该任务的传输作业记录。"),
-      jump(link("jobs",{q:key}),"搜索作业 →")));
-    return panels;
+    return [facts([["任务标识",keyText(key)],...info,["优先级",d.task?.nice]]),
+      h("div",{class:"paths"},["ro","rw"].flatMap(mode=>(e.mounts?.[mode] || []).map(m=>
+        h("code",null,mode+"  "+m.source+" → "+m.target))),
+        h("small",null,"只回传读写挂载中的改动。工作区内其他文件为临时文件。"),
+        e.done?.length ? h("small",null,"完成标记 · "+[e.done].flat().join(", ")) : null)];
   }
 
   function jobCard(j,d) {
     const duration = j.ended && j.started ? j.ended-j.started : null;
     return h("a",{href:jobLink(j),class:"catalog-row job-row"},
-      h("div",null,h("strong",null,"#"+j.id+" · "+jobType(j)), h("small",null,keyText(j.key || j.envs?.join(", ") || jobLabel(j)))),
+      h("div",null,h("strong",null,"#"+j.id+" · "+jobType(j)),
+        h("small",{title:j.key},keyText(j.key?.split("/").slice(-2).join("/") || j.envs?.join(", ") || jobLabel(j)))),
       h("span",null,label(j.to) || "调度中心"),h("span",{"data-state":j.state,class:"state"},j.state==="running" ? "运行中" : historyResult(j)),
       h("div",null,time(j.started,d.now),h("small",null,j.state==="running" ? ["已运行 ",elapsed(j.started,d.now)] :
         duration != null ? durationText(duration) : "")));
@@ -1241,52 +1217,34 @@
   const slurmTable = rows => rows?.length ? resourceTable(["作业","名称","状态","已用时间","服务质量","节点或等待原因"],
     rows.map(([id,name,status,elapsed,qos,reason]) => [id,name,slurmState(status),elapsed,qos,slurmReasons[reason] || reason])) :
     empty(rows ? "当前账户没有作业" : "无法获取作业信息");
-  function markJobView(nav, index) {
-    Array.from(nav.children).forEach((a,i) => {
-      if (i===index) a.setAttribute("aria-current","page");
-      else a.removeAttribute("aria-current");
-    });
-  }
-  function Jobs(params) {
-    const executors = params.get("scope")==="executors";
-    const quickViews = h("nav",{class:"presets","aria-label":"作业视图"},
-      jump("#jobs","调度中心作业"),jump("#jobs?type=env_build","环境构建"),jump("#jobs?scope=executors","执行端作业"));
-    if (executors) {
-      const root=h("section",{class:"panel"}),rows=h("div");
-      markJobView(quickViews,2);
-      root.append(quickViews,rows);
-      return {root,need:()=>["jobs"],paint(d){
-        document.title="执行端作业";
-        rows.replaceChildren(...(d.executors.length ? d.executors.map(x=>h("div",{class:"executor"},
-          h("div",{class:"section-title"},machineLink(x.name),
-            h("small",null,x.stale ? "数据已过期" : "上次读取时间 "+tinyTime(x.read))),
-          x.scheduler==="slurm" || x.slurm ? slurmTable(x.slurm) : workerTable(x.workers))) : [empty("尚未配置执行端")]));
-      }};
-    }
-    return listing("jobs",params,"调度中心作业",
-      [["type","全部作业类型",xs=>optionsFor(xs,j=>j.step,k=>jobType({step:k}))],
-       ["state","全部状态",xs=>optionsFor(xs,x=>x.state,said)],["machine","全部机器",xs=>optionsFor(xs,x=>x.to,label)]],
-      d=>d.jobs,(j,f,q)=>(!f.state || j.state===f.state) && (!f.type || j.step===f.type) && (!f.machine || j.to===f.machine) &&
-        includesAll(q,"#"+j.id,j.name,j.label,j.key,j.envs,j.step,jobType(j),j.state,said(j.state),label(j.to)),jobCard,quickViews);
-  }
   function Job(params) {
     const root=h("div",{class:"stack narrow"}),job=params.get("job"),record=params.get("record");
-    const back=jump("#jobs","← 作业");
+    const back=backLink("#jobs");
+    if (params.get("log")==="1" && history.state?.entity!==record) remember({entity:record,panel:"查看日志"});
     return {root,need:()=>["job",{job,record}],paint(d){
       const j=d.job;
       document.title="作业 #"+j.id;
+      if (String(j.id)!==job || j.record!==record) throw new Refused("not_found","作业已更换");
       const was=root.querySelector("pre");
-      const top=was && was.scrollTop + was.clientHeight < was.scrollHeight-1 ? was.scrollTop : null;
-      const rows=[["状态",j.state==="running" ? "运行中" : historyResult(j)],["机器",machineLink(j.to)],["退出码",j.rc],
-        ["开始时间",tinyTime(j.started)],["结束时间",tinyTime(j.ended)],["耗时",j.ended ? (j.ended-j.started)+" 秒" :
-          j.state==="running" ? elapsed(j.started,d.now) : null]];
-      if (j.key) rows.push(["任务",taskRef(j.key)]);
-      if (j.step==="env_build") rows.push(["构建请求",j.envs.join(", ") || "所有待构建的环境"]);
-      root.replaceChildren(back,heading("作业 #"+j.id+" · "+jobType(j),jobLabel(j)),
-        section("调度中心作业",facts(rows),j.step==="env_build" ? jump(link("machine",{name:j.to}),"机器详情 →") : jump("#transfers","传输 →")),
-        section("输出",jobLog(j.id,d.log,j.state==="running" && d.log!==null,record),h("small",null,"最近 50 行，最多 16 KiB")));
+      let position;
+      if (was && was.scrollTop+was.clientHeight<was.scrollHeight-1) {
+        const lines=was.textContent.split("\n");
+        let i=0;
+        while(i+1<lines.length && lineTop(was,lines,i+1)<=was.scrollTop) i++;
+        position={anchor:scrollAnchor(lines,i),offset:was.scrollTop-lineTop(was,lines,i)};
+      }
+      const rows=[["机器",machineLink(j.to)],["开始时间",tinyTime(j.started)]];
+      if(j.ended) rows.push(["结束时间",tinyTime(j.ended)]);
+      if(j.key) rows.push(["任务",taskRef(j.key)]);
+      if(j.step==="env_build") rows.push(["构建请求",j.envs.join(", ")||"所有待构建的环境"]);
+      root.replaceChildren(back,heading("作业 #"+j.id+" · "+jobType(j),jobLabel(j),historyResult(j)),
+        facts(rows),disclosure(record,{"查看日志":()=>jobLog(j.id,d.log,j.state==="running" && d.log!==null,record)}));
       const log=root.querySelector("pre");
-      if (log) log.scrollTop=top ?? log.scrollHeight;
+      if (log && position) {
+        const lines=log.textContent.split("\n"), index=locateAnchor(lines,position.anchor);
+        log.scrollTop=index<0 ? 0 : lineTop(log,lines,index)+position.offset;
+        if(index<0)log.closest(".job-log").prepend(h("small",{class:"muted"},"较早的日志已超出预览范围。"));
+      } else if(log) log.scrollTop=log.scrollHeight;
     },refused(e){
       if (e.kind!=="not_found") return false;
       root.replaceChildren(back,empty(e.message));
@@ -1319,27 +1277,29 @@
 
   function Activity(params) {
     const root=h("div",{class:"stack"});
-    const query=Object.fromEntries([...params].filter(([k,v])=>["source","site","key"].includes(k) && v));
-    const set = k => v => { location.hash=link("activity",{...query,[k]:v}); };
+    const query=Object.fromEntries([...params].filter(([k,v])=>["source","site","key","cursor"].includes(k) && v));
+    const set = k => v => { location.hash=link("activity",{...query,cursor:null,[k]:v}); };
     return {root,need:()=>["activity",query],paint(d){
-      document.title="动态";
-      const issues=d.problems.map(p=>h("div",{class:"issue"},h("strong",null,p.id),h("small",null,
+      document.title="事件";
+      const issues=(d.problems||[]).map(p=>h("div",{class:"issue"},h("strong",null,p.id),h("small",null,
         [p.active ? "未解决" : "已记录",said(p.level),p.since ? "开始于 "+full(p.since) : ""].filter(Boolean).join(" · ")),h("p",null,alertText(p.text))));
-      const ops=d.intents.map(i=>h("div",{class:"issue"},h("strong",null,said(i.kind)+" #"+i.id+" "),taskRef(i.key),
+      const ops=(d.intents||[]).map(i=>h("div",{class:"issue"},h("strong",null,said(i.kind)+" #"+i.id+" "),taskRef(i.key),
         h("p",null,i.note),h("small",null,tinyTime(i.t)," · ",i.by,i.deadline ? " · 截止时间 "+full(i.deadline) : "")));
-      const controls=d.switches.map(x=>h("div",{class:"issue"},h("strong",null,[said(x.name),x.target,said(x.value)].filter(Boolean).join(" · ")),
+      const controls=(d.switches||[]).map(x=>h("div",{class:"issue"},h("strong",null,[said(x.name),x.target,said(x.value)].filter(Boolean).join(" · ")),
         h("p",null,x.why),h("small",null,"开始于 "+tinyTime(x.t),x.until ? " · 结束于 "+full(x.until) : " · 长期有效",x.by ? " · "+x.by : "")));
       const select=(k,text,opts)=>choice(text,[["",text],...opts],query[k] || "",set(k));
       const filters=h("div",{class:"selects"},select("source","全部来源",d.sources.map(x=>[x,said(x)])),
         select("site","全部机器",Object.keys(d.labels).map(k=>[k,label(k)])),Object.keys(query).length ? jump("#activity","清除筛选") : null);
-      root.replaceChildren(
-        h("div",{class:"split"},section("调度",[
-          h("p",null,"阶段自动调度 · ",h("strong",null,d.automatic ? "开启" : "关闭")),
-          controls.length ? controls : empty("当前未设置队列、暂停或停止接收新任务的开关"),
-          h("h3",null,"待处理操作"),ops.length ? ops : empty("没有待处理的迁移或移除操作")]),
-          section("问题",issues.length ? issues : empty("暂无问题记录"),count(issues.length))),
-        section("近期事件",[query.key ? taskRef(query.key) : null,
-          d.events.length ? eventList(d.events) : empty("没有匹配的事件")],filters));
+      const scoped=query.key || query.site || query.source || query.cursor;
+      const groups={};
+      if(!scoped){
+        groups["调度状态"]=()=>[h("p",null,"阶段自动调度 · ",d.automatic ? "开启" : "关闭"),controls,ops];
+        if(issues.length)groups["问题记录"]=()=>issues;
+      }
+      const scope=[query.key?.split("/").slice(-2).join("/"), label(query.site),query.source && said(query.source)].filter(Boolean);
+      root.replaceChildren(backLink("#"),heading("事件",scope.join(" · ") || (query.cursor ? "更早的事件" : "最近 10 条"),moreFilters(filters)),
+        d.events.length ? eventList(d.events,d.now) : empty("没有匹配的事件"),
+        disclosure("activity",groups,[d.next ? jump(link("activity",{...query,cursor:d.next}),"更早的事件 →") : null]));
     }};
   }
   function eventText({source,kind,message}) {
@@ -1360,11 +1320,21 @@
       .replace(/^dropped the task and results for (.+) on (.+)$/, "已从 $2 移除任务 $1 及其结果")
       .replace(/^(.+): (waiting for .+); not sent$/, (_,key,reason) => `${key} 尚未分发，${placementReason(reason)}`);
   }
-  function eventList(events) {
-    return h("ol",{class:"timeline"},events.map(e=>h("li",null,
-      h("div",null,h("strong",null,[said(e.source),said(e.kind),label(e.site)].filter(Boolean).join(" · ")),
-        e.at ? h("small",null,tinyTime(e.at)) : null),
-      h("div",null,e.key ? taskRef(e.key) : null,h("p",null,eventText(e))))));
+  function eventList(events,now) {
+    return h("ol",{class:"timeline"},events.map(e=>{
+      const text=eventText(e) || "";
+      const title=e.key?.split("/").slice(-2).join("/");
+      const line=e.key ? text.replaceAll(e.key,title) : text;
+      const id=e.id;
+      const message=line.length>100 ? h("details",{open:id!=null && history.state?.event===id,
+        ontoggle:ev=>{if(ev.target.isConnected && (ev.target.open || history.state?.event===id))
+          remember({event:ev.target.open ? id : null});}},
+        h("summary",null,line.slice(0,72)+"…"),h("p",null,text)) : h("p",null,line);
+      return h("li",null,
+        h("div",null,h("strong",null,[said(e.source),said(e.kind),label(e.site)].filter(Boolean).join(" · ")),
+          e.at ? h("small",null,time(e.at,now)) : null),
+        h("div",null,e.key ? h("a",{href:taskLink(e.key),title:e.key},title) : null,message));
+    }));
   }
 
   // ---------------- views, refreshing, errors ----------------
@@ -1387,9 +1357,9 @@
 
   function paint(view, d) {
     const arrays = {
-      overview: ["machines", "steps", "attention"], machine: ["machines"],
+      overview: ["machines", "steps", "attention","running","soon"], machine: ["machines"],
       tasks: ["tasks"], transfers: ["transfers"], machines:["machines"],
-      jobs:["jobs","executors"], activity:["events","problems","intents","switches"],
+      jobs:["jobs"], activity:["events"],
     };
     if (!Number.isFinite(d.now) || !(arrays[view.name] || []).every(k => Array.isArray(d[k]))
         || (view.name === "task" && !(d.task?.key || (d.task === null && d.why && typeof d.why === "object")))) {
@@ -1398,8 +1368,21 @@
     // Only advance the reading and global legend after a successful draw.
     const now = d.now + d.age, before = {...legend}, title = document.title;
     try {
+      const focus=document.activeElement;
+      const ref=view.root.contains?.(focus) && focusTarget(focus);
+      const opened=view.root.querySelectorAll("details.transfer[open]");
+      const generations=new Set(Array.from(opened,x=>x.dataset.generation));
       learn(d);
       view.paint({...d, now});
+      for (const row of view.root.querySelectorAll("details.transfer")) {
+        if (generations.has(row.dataset.generation) || view.returning && history.state?.transfers?.includes(row.dataset.generation)) row.open=true;
+      }
+      if (ref && !focus.isConnected) restoreFocus(view.root,ref);
+      if (view.returning) {
+        window.scrollTo(0,S.scroll[location.hash]||0);
+        if (history.state?.focus) restoreFocus(view.root,history.state.focus);
+        view.returning=false;
+      }
     } catch (e) {
       Object.assign(legend, before);
       document.title = title;
@@ -1410,6 +1393,16 @@
     view.minute = Math.floor(now / 60);
   }
 
+  function focusTarget(el) {
+    if(!el) return null;
+    return el.getAttribute("href") || el.getAttribute("aria-label") ||
+      el.closest(".transfer")?.dataset.generation || el.textContent;
+  }
+
+  function restoreFocus(root,target) {
+    Array.from(root.querySelectorAll("a,button,select,summary,pre")).find(el=>focusTarget(el)===target)?.focus({preventScroll:true});
+  }
+
   function go() {
     if (S.signedOut) return;
     for (const {controller,view} of S.requests) if (view === S.view) controller.abort();
@@ -1417,10 +1410,11 @@
     const [name, params] = where();
     S.view = VIEWS[name](params);
     S.view.name = name;
+    S.view.returning=Boolean(history.state?.focus || S.scroll[location.hash]);
     S.error = null;
     S.noRetry = false;
     for (const a of document.querySelectorAll(".tabs a")) {
-      const on = a.dataset.view === ({machine:"machines",task:"tasks",job:"jobs"}[name] || name);
+      const on = a.dataset.view === ({machine:"machines",task:"tasks",job:"overview",jobs:"overview",activity:"overview"}[name] || name);
       on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
     }
     const view = $("view");
@@ -1429,7 +1423,7 @@
     const id = docId(S.view.need());
     let had = S.docs[id];
     document.title = {overview:"概览",tasks:"任务",task:"任务详情",jobs:"作业",job:"作业详情",
-      machines:"机器",machine:"机器详情",transfers:"传输",activity:"动态"}[name];
+      machines:"机器",machine:"机器详情",transfers:"传输",activity:"事件"}[name];
     view.setAttribute("aria-label", document.title);
     $("reading").textContent = "";
     if (had) {
@@ -1465,9 +1459,10 @@
       const d = await get(...need);
       if (seq !== S.seq) return;
       const now = d.now + d.age;
-      const changed = !d[VALIDATED] || view.stale !== d.stale ||
+      const changed = view.redraw || !d[VALIDATED] || view.stale !== d.stale ||
         (view.name === "transfers" && !d.stale && d.transfers.some(x =>
           x.phase === "copying" && currentSample(x,now) !== currentSample(x,d.now + S.docs[id].age)));
+      view.redraw = false;
       delete d[VALIDATED];
       if (changed || (view.name === "overview" && view.minute !== Math.floor(now / 60))) paint(view, d);
       else {
@@ -1557,12 +1552,17 @@
   });
 
   history.scrollRestoration = "manual";
+  document.addEventListener("click",e=>{
+    const a=e.target.closest("a[href^='#']");
+    if(!a || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || S.signedOut) return;
+    remember({focus:a.getAttribute("href"),
+      transfers:Array.from(document.querySelectorAll("details.transfer[open]"),row=>row.dataset.generation)});
+  });
   window.addEventListener("hashchange", e => {
     if (S.signedOut) return;
     const old = new URL(e.oldURL).hash;
     S.scroll[old] = window.scrollY;
-    if (where()[0] === "task") S.previous = old || "#";
-    if (where()[0] === "machine") S.machineBack = old === "" || old === "#" ? "#" : "#machines";
+    if (!history.state) remember({from:old||"#"});
     go();
   });
   go();

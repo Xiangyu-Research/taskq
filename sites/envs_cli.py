@@ -1,17 +1,5 @@
 #!/usr/bin/env python3
-"""Executor envs: the command line of envs.py. Runs on the hub.
-
-    taskq site env <machine> [<env>...] [--variant V] [--wait] [-n]
-                                      build envs on that machine: <env>.yml in the envs directory on its CPU, offline from its
-                                      lock <env>.<variant>.lock.json, run its check, then write <env>.ok. No env
-                                      named: every spec env the machine needs that is not ready, base envs first. Starts one hub
-                                      job (taskq jobs; one per machine at a time) and returns; --wait builds here instead (what
-                                      the job runs). Also builds a spec for an entry still listed as a venv in the machine table
-                                      (before switching it). The variant comes from the table entry, default when the entry is not
-                                      "spec" (--variant: one env only). -n / --dry-run: print the commands and script only
-    taskq site env <machine> -n       each env's state there (ok / spec changed / not built / check failed / no space /
-                                      building); builds nothing
-"""
+"""Read environment readiness on the Hub. Only --build starts a build."""
 import os
 import shlex
 import sys
@@ -33,7 +21,7 @@ def submit(name, envs, variant=None, *, add=None, previous=()):
     if last and last["state"] in ("failed", "stopped", "lost") and set(envs).intersection(last.get("envs") or ()):
         if time.time() - (last.get("ended") or last.get("started") or 0) < proto.PASS_EVERY:
             return None
-    cmd = shlex.join(["python3", cfg.local("sites", "envs_cli.py"), "env", f"key:{name}", *envs,
+    cmd = shlex.join(["python3", cfg.local("sites", "envs_cli.py"), "env", f"key:{name}", "--build", *envs,
                       *(["--variant", variant] if variant else []), "--wait"])
     what = f"{', '.join(envs) if envs else 'the envs not ready'} on {E.M.machine(name)['label']}"
     return (add or jobs.add)(proto.ENV_BUILD, name, cmd, name, f"build of {what}", envs=list(envs))
@@ -46,7 +34,7 @@ def start(name, envs, variant, say):
         say(f"an env build for {name} is running already ({e}); see taskq jobs")
         return proto.EXIT["job_busy"]
     print(f"started the build on {name}: {E.M.hub()} job {jid}. Follow it with taskq jobs (output: taskq jobs log {jid}); "
-          f"states: taskq site env {name} -n")
+          f"states: taskq site env {name}")
     return 0
 
 
@@ -87,14 +75,17 @@ def main(argv):
     import argparse
     ap = argparse.ArgumentParser(description="executor envs (runs on the hub)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("env", help="build envs on that machine as a hub job (none named: those not ready); -n without an env: each env's state")
+    p = sub.add_parser("env", allow_abbrev=False, description="Show each environment's state on the machine.")
     p.add_argument("machine")
-    p.add_argument("env", nargs="*", help="<env>.yml under 'taskq path envs' (also for a venv entry of the machine table); none: every "
-                   "spec env that is not ready (with -n: each env's state)")
-    p.add_argument("--variant", help="variant of the one env named (default from the table entry, or default when the entry is not \"spec\")")
-    p.add_argument("--wait", action="store_true", help="build here and now instead of starting a hub job")
-    p.add_argument("-n", "--dry-run", action="store_true", help="print the commands and script only (without an env: each env's state)")
+    p.add_argument("--build", dest="env", nargs="*", metavar="ENV",
+                   help="build named specs in one Hub job (no names: all missing specs, base environments first)")
+    p.add_argument("--variant", help="override the configured variant for one named environment")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--wait", action="store_true", help="build here and now instead of starting a Hub job")
+    mode.add_argument("-n", "--dry-run", action="store_true", help="preview a build (name one environment to see its script)")
     a = ap.parse_args(argv)
+    if a.env is None and (a.variant is not None or a.wait or a.dry_run):
+        p.error("--variant, --wait and -n require --build")
     if a.variant is not None and not E.M.base_label(a.variant):
         p.error("invalid variant name")
     if a.variant and len(a.env) != 1:
@@ -112,11 +103,24 @@ def main(argv):
     except KeyError:
         say(f"no {a.machine} in the machine table")
         return EXIT["gone"]
+    if a.env is None or (a.dry_run and not a.env):
+        st = E.states(a.machine)
+        if st is None:
+            say(f"cannot reach {a.machine}")
+            return 1
+        if a.dry_run:
+            for name, variant in E.todo(a.machine, st):
+                if st.get(name) != ES["unobserved"]:
+                    print(f"would build {name} ({variant})")
+        else:
+            for name, state in st.items():
+                print(f"{name}\t{state}")
+        return 0
     for env in a.env:
         if not E.M.base_label(env) or not os.path.isfile(E.M.spec_path(env)):
             say(f"no environment spec for {env!r} on {a.machine}")
             return EXIT["gone"]
-    if a.dry_run and a.env:
+    if a.dry_run:
         try:
             rc, out = E.build(a.machine, a.env[0], dry=True, v=a.variant)
         except (E.EnvError, KeyError, OSError) as e:
@@ -124,14 +128,6 @@ def main(argv):
             return 2
         print(out)
         return rc
-    if a.dry_run:
-        st = E.states(a.machine)
-        if st is None:
-            say(f"cannot reach {a.machine}")
-            return 1
-        for k, v in st.items():
-            print(f"{k}\t{v}")
-        return 0
     if a.wait:
         return wait(a.machine, a.env, a.variant, say)
     return start(a.machine, a.env, a.variant, say)

@@ -700,7 +700,7 @@ spec("orphan", "base: absent\n")
 ok("--all reports a missing base even without pip placeholders", "absent is missing" in (raises(L.targets) or ""))
 unspec("orphan")
 ok("taskq env lock names the next step: the machines using what was locked, with taskq site env per machine",
-   L.next_step([("base", "cu128"), ("layer", "cu128")]) == "next: build it where it is used: taskq site env tl base layer"
+   L.next_step([("base", "cu128"), ("layer", "cu128")]) == "next: build it where it is used: taskq site env tl --build base layer"
    and L.next_step([("base", "zz")]) == "next: no machine uses base (zz), nothing to build", L.next_step([("base", "cu128"), ("layer", "cu128")]))
 del M.MACHINES["tl"]
 

@@ -23,7 +23,7 @@ m.MACHINES[m.hub()]["data"] = str(data)
 
 
 def submit(*args, success=True):
-    rc, out, err = fixture.capture(pipeline.main, list(map(str, args)))
+    rc, out, err = fixture.capture(pipeline.execute, pipeline.parse(list(map(str, args))))
     assert (rc == 0) == success, (args, rc, out, err)
     return out + err
 
@@ -119,7 +119,7 @@ submit("--cmd", "cat a", "--mount", f"{one}:a:ro", "--after", key)
 row = taskq.read_tasks()[-1]
 assert row["params"]["mounted"]["virtual"] and not Path(row["params"]["ws"]).exists()
 assert ws.saved(row["params"]["ws"])["needs"] == {str(two): ws.version(ws.saved(str(two)))}
-assert pipeline.pin_options(["--mount", "file:input:ro"], ["--mount"])[1] == os.path.abspath("file") + ":input:ro"
+assert pipeline.parse(["--mount", "file:input:ro"]).mount[0] == os.path.abspath("file") + ":input:ro"
 fixture.ok("directory-free command queues only metadata, accepts submitted IDs and pins relative mount paths", True)
 submit("--cmd", "true", "--env", "base,other", success=False)
 submit("--cmd", "bad\x00cmd", success=False)
@@ -169,7 +169,7 @@ with patch.object(envs, "pin_workspace") as pin:
         assert "shadow" in submit(shadow, *flags, success=False)
         assert "broken.yml" in submit(invalid, *flags, success=False)
     pin.assert_not_called()
-assert pipeline.pin_options(["--env=x.yml"], []) == ["--env=" + os.path.abspath("x.yml")]
+assert pipeline.parse(["--env=x.yml"]).env == [os.path.abspath("x.yml")]
 fixture.ok("preview and commit reject collisions and bad environment files before locking", True)
 
 marker = local / ws.done_rel(1)

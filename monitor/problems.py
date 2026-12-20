@@ -138,17 +138,26 @@ def cmd_problems(argv):
     ap.add_argument("--all", action="store_true", help="also list info problems and those not reported yet (waiting for after or --at)")
     ap.add_argument("--json", action="store_true", help="saved problem records only; taskq hub get summary includes full attention and queue availability")
     a = ap.parse_args(argv)
-    db = open_db(write=False)
-    probs, checked = problems(db) if db else ({}, None)
-    rows = problem_rows(probs, a.all)
     if a.json:
+        db = open_db(write=False)
+        try:
+            probs, checked = problems(db)
+            rows = problem_rows(probs, a.all)
+        finally:
+            if db is not None:
+                db.close()
         print(json.dumps(dict(version=proto.VERSION, checked=checked, problems=rows), ensure_ascii=False))
         return 0
     sys.path.insert(0, HERE)
     import hubapi  # the same "Needs you" list as taskq status (problems, overdue tasks, executors with no news)
     import views
     from datetime import datetime
-    doc = hubapi.summary(datetime.now())
+    import summary
+    now = datetime.now()
+    data = summary.read_local(now)
+    doc = hubapi.summary(now, data)
+    if a.all:
+        rows = problem_rows(data["saved_problems"], True)
     out = views.problems(doc, details={r["id"]: r for r in rows} if a.all else None)
     if a.all:
         seen = {i for x in doc["attention"] for i in [x["id"], *x["more"]]}

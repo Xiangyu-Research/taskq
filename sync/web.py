@@ -59,7 +59,7 @@ HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-
 NAME_RE = re.compile(P.API_NAME)
 READS = ("GET", "HEAD")  # HEAD: what GET would answer, without the body
 WAIT_SLACK = 5  # seconds a request with no stand-in waits beyond API_TIMEOUT, for a build that first waited its turn
-Answer = namedtuple("Answer", "status raw gz etag stale", defaults=(None, False))
+Answer = namedtuple("Answer", "status raw gz etag stale expires", defaults=(None, False, None))
 
 
 def dump(o):
@@ -110,22 +110,13 @@ def accepts_gzip(header):
 
 def parameters(query):
     """A query string -> [(name, value)] in the order given; raises ValueError saying what is wrong with it."""
-    most, longest = P.API_PARAMS
+    most, _ = P.API_PARAMS
     try:
         pairs = urllib.parse.parse_qsl(query, keep_blank_values=True, strict_parsing=True, encoding="utf-8", errors="strict",
                                        max_num_fields=most) if query else []
     except ValueError as e:
         raise ValueError(f"the query cannot be read ({e})") from None
-    seen = set()
-    for k, v in pairs:
-        if not NAME_RE.fullmatch(k):
-            raise ValueError(f"{k!r} is not a parameter name")
-        if k in seen:
-            raise ValueError(f"{k} is given twice")
-        if len(v) > longest or not v.isprintable():
-            raise ValueError(f"the value of {k} is longer than {longest} characters or has characters that cannot be printed")
-        seen.add(k)
-    return pairs
+    return list(P.api_parameters(pairs).items())
 
 
 class Slot:
@@ -164,19 +155,9 @@ def desired_web_policy(live=None):
     return repo, stamp, frozenset(proxies)
 
 
-def live_project(live=None):
-    """Current project directory, or None for an explicit standalone record. Missing or corrupt records cannot select a mode."""
-    o = read_live(live)
-    if isinstance(o, dict) and "repo" in o and o["repo"] is None:
-        return None
-    repo = o.get("repo") if isinstance(o, dict) else None
-    if not isinstance(repo, str) or not os.path.isfile(os.path.join(repo, project.NAME)):
-        raise LookupError("the hub has no live project yet (each pass records it)")
-    return repo
-
-
-def publish(d, repo, summary, tasks):
-    C.atomic_write(os.path.join(d, P.UI_SNAPSHOT), dump(dict(repo=repo, summary=summary, tasks=tasks)), mode=0o600)
+def publish(d, policy, summary, tasks):
+    repo, epoch, _ = policy
+    C.atomic_write(os.path.join(d, P.UI_SNAPSHOT), dump(dict(repo=repo, epoch=epoch, summary=summary, tasks=tasks)), mode=0o600)
 
 
 class Documents:
@@ -186,41 +167,43 @@ class Documents:
     API_WAIT and then gets that one instead, while the new one is still made for the requests after it. A refusal the command
     printed (4xx) is kept like a document; a failure (5xx: timeout, crash) is not kept and goes only to the requests that waited
     for it. A request gets (Answer, seconds since its making started). cmd: taskq (tests give their own), run as <cmd>
-    [--project DIR | --no-project] hub get <document> <name>=<value>...; live: the hub's active mode (default proto.LIVE)."""
+    [--project DIR | --no-project] hub get <document> <name>=<value>...."""
 
-    def __init__(self, d, cmd=None, log=None, live=None):
+    def __init__(self, d, cmd=None, log=None):
         self.d = d
         self.cmd = cmd or [sys.executable, os.path.join(CORE, "bin", "taskq")]
-        self.live = live
-        self.repo = None
         self.log = log or (lambda msg: None)
         self.cond = threading.Condition()
-        self.slots = {}  # (document, parameters) -> Slot
+        self.slots = {}  # (policy, document, parameters) -> Slot
         self.room = threading.BoundedSemaphore(P.API_BUILDS)
         self.snapshot_lock = threading.Lock()
         self.snapshot = None
         self.published = {}
 
-    def reading(self, repo, name):
+    def reading(self, policy, name):
         """Under snapshot_lock, independently of document cache readers and builders."""
         path = os.path.join(self.d, P.UI_SNAPSHOT)
         try:
             with open(path, "rb") as f:
                 st = os.fstat(f.fileno())
-                stamp = repo, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
+                stamp = policy, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
                 if self.snapshot != stamp:
                     data = json.load(f)
                     docs = (data["summary"], data["tasks"])
-                    if data["repo"] != repo or any(x["version"] != P.API_VERSION for x in docs):
+                    if (data["repo"], data["epoch"]) != policy[:2] or any(x["version"] != P.API_VERSION for x in docs):
                         return None
                     at = docs[0]["now"]
                     if type(at) is not int or at != docs[1]["now"]:
                         return None
                     self.published = {k: answer(200, data[k]) for k in ("summary", "tasks")}
+                    self.expires = docs[0].get("expires")
                     self.at = at
                     self.cadence = P.PROGRESS_EVERY if data["summary"].get("running") else P.PASS_EVERY
                     self.snapshot = stamp
-            age = time.time() - self.at
+            now = time.time()
+            if name == "summary" and self.expires is not None and now >= self.expires:
+                return None
+            age = now - self.at
             if 0 <= age < min(P.API_STALE, P.PASS_EVERY + 2 * P.PROGRESS_EVERY):
                 a = self.published[name]
                 return (a if age < self.cadence + P.PROGRESS_EVERY else a._replace(stale=True)), age
@@ -229,54 +212,43 @@ class Documents:
         return None
 
     def fresh(self, s, now):
-        return s.answer is not None and now - s.made < (P.API_LIVE if s.live else P.API_CACHE)
+        return (s.answer is not None and now - s.made < (P.API_LIVE if s.live else P.API_CACHE)
+                and (s.answer.expires is None or time.time() < s.answer.expires))
 
     def stand_in(self, s, now):
         limit = min(P.API_CACHE, P.API_STALE) if s.live else P.API_STALE
-        ok = s.answer is not None and s.answer.status == 200 and now - s.made < limit
-        return (s.answer, s.made, s.made + limit) if ok else None
+        if s.answer is None or s.answer.status != 200:
+            return None
+        until = s.made + limit
+        if s.answer.expires is not None:
+            until = min(until, now + (s.answer.expires - time.time()))
+        return (s.answer, s.made, until) if now < until else None
 
-    def get(self, name, params):
-        key = (name, tuple(sorted(params)))
-        try:
-            repo = live_project(self.live)
-        except LookupError as e:
-            return refusal("failed", str(e)), 0
-        with self.cond:
-            if self.repo != repo:
-                self.slots.clear()  # never serve a cached answer from another project or mode
-                self.repo = repo
-        result = None
+    def get(self, name, params, policy):
+        """Reuse only data read for this exact grant. Gateway rechecks it before delivery."""
         if not params and name in ("summary", "tasks"):
             with self.snapshot_lock:
-                result = self.reading(repo, name)
-        with self.cond:
-            if self.repo != repo:
-                return refusal("failed", "the hub project changed during this read"), 0
+                result = self.reading(policy, name)
             if result:
                 return result
+        key = policy, name, tuple(sorted(params))
+        with self.cond:
             now = time.monotonic()
-            s = self.slots.get(key) or self.place(key, now)
-            if s is not None:
-                return self.wait(s, name, params, now)
-        a, made = self.safe_make(repo, name, params, now + P.API_TIMEOUT)  # no cache slot: same deadline
-        return a, time.monotonic() - made
+            if key not in self.slots:
+                if len(self.slots) >= P.API_KEPT:
+                    # In-flight slots are never evicted. Even a cold miss must join an existing build.
+                    idle = (k for k, s in self.slots.items() if not s.users and not s.building)
+                    def rank(k):
+                        s = self.slots[k]
+                        return k[0] == policy, self.fresh(s, now), bool(self.stand_in(s, now)), s.made
+                    victim = min(idle, key=rank, default=None)
+                    if victim is None:
+                        return refusal("timeout", "the Hub is busy, please retry"), 0
+                    del self.slots[victim]
+                self.slots[key] = Slot(live=name == "transfers")
+            return self.wait(self.slots[key], name, params, now, policy[0])
 
-    def place(self, key, now):
-        """A new slot for key, dropping the idle ones that no longer serve, and then the oldest idle one that is not fresh while
-        API_KEPT are kept -> it, or None when every place is in use or fresh."""
-        idle = [k for k, s in self.slots.items() if not s.users and not s.building and not self.fresh(s, now)]
-        for k in [k for k in idle if not self.stand_in(self.slots[k], now)]:
-            del self.slots[k]
-            idle.remove(k)
-        if len(self.slots) >= P.API_KEPT:
-            if not idle:
-                return None
-            del self.slots[min(idle, key=lambda k: self.slots[k].made)]
-        s = self.slots[key] = Slot(live=key[0] == "transfers")
-        return s
-
-    def wait(self, s, name, params, now):
+    def wait(self, s, name, params, now, repo):
         """For one request, holding self.cond -> (Answer, age): the fresh one, or the one made for it, or its stand-in."""
         if self.fresh(s, now):
             return s.answer, now - s.made
@@ -284,7 +256,7 @@ class Documents:
         if not s.building:
             s.building = True
             try:
-                threading.Thread(target=self.build, args=(s, self.repo, name, params, now + P.API_TIMEOUT), daemon=True).start()
+                threading.Thread(target=self.build, args=(s, repo, name, params, now + P.API_TIMEOUT), daemon=True).start()
             except RuntimeError as e:
                 self.finish(s, self.build_error(name, e), now)
         wait = min(P.API_LIVE, P.API_WAIT) if s.live else P.API_WAIT
@@ -370,7 +342,7 @@ def outcome(r, name, log):
             f"received {actual if type(actual) is int else 'an invalid version field'}")
         return refusal("failed", f"{name} was returned by an incompatible hub API version")
     if r.returncode == 0 and isinstance(o, dict) and "error" not in o:
-        return answer(200, line)
+        return answer(200, line)._replace(expires=o.get("expires") if name == "summary" else None)
     e = o.get("error") if isinstance(o, dict) else None
     if r.returncode and isinstance(e, dict) and isinstance(e.get("kind"), str) and e["kind"] in P.API_ERRORS:
         code = P.API_ERRORS[e["kind"]]
@@ -420,8 +392,13 @@ class Front:
     def __init__(self, d, log=None):
         self.d, self.log, self.stamp, self.proxies = d, log or (lambda msg: None), (), frozenset()
         self.epoch = None
+        self.lock = threading.Lock()
 
     def __call__(self):
+        with self.lock:
+            return self.read()
+
+    def read(self):
         try:
             st = os.stat(os.path.join(self.d, P.UI_FRONT))
             stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
@@ -442,13 +419,15 @@ class Gateway:
         """cmd: taskq, for documents (tests give their own); live: the file naming the hub's live project (default proto.LIVE)."""
         self.log = log or (lambda msg: None)
         self.proxies = Front(d, log)
-        self.docs = Documents(d, cmd, log, live)
+        self.live = live
+        self.docs = Documents(d, cmd, log)
 
     def policy(self):
-        desired = desired_web_policy(self.docs.live)
-        found = self.proxies()
-        if desired and desired[1:] == (self.proxies.epoch, found):
-            return desired
+        desired = desired_web_policy(self.live)
+        with self.proxies.lock:
+            found = self.proxies.read()
+            if desired and desired[1:] == (self.proxies.epoch, found):
+                return desired
         return None
 
     def wanted(self):
@@ -512,7 +491,7 @@ class Gateway:
             params = parameters(query)
         except ValueError as e:
             return self.send(h, refusal("bad_request", str(e)), JSON)
-        a, age = self.docs.get(name, params)
+        a, age = self.docs.get(name, params, policy)
         if self.policy() != policy:
             return h.reply(404)  # includes cached and in-flight docs, before a body or validator can leave
         headers = {"Age": str(int(age))}

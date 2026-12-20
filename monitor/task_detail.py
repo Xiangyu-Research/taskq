@@ -1,5 +1,6 @@
 """Read-only projections of the Hub's submitted plans. No table expansion, live probes or dispatch."""
 import json
+import db as D
 import frozen
 import proto as P
 import spec
@@ -17,20 +18,39 @@ def stage_title(sp):
     return " · ".join(str(p) for p in parts if p)
 
 
-def workspace_nodes(db):
-    """Edges point to the last required step of each linked pipeline, then to the previous step."""
-    if db is None:
-        return
-    plans = {name[len(frozen.WS_PREFIX):]: frozen.unpack_plan(json.loads(raw))
-             for name, raw in db.execute("SELECT k,v FROM meta WHERE substr(k,1,?)=?", (len(frozen.WS_PREFIX), frozen.WS_PREFIX))}
-    for path, plan in plans.items():
-        deps = [ws.step_key(p, len(plans[p]["steps"])) for p, version in plan["needs"].items()
-                if p in plans and ws.version(plans[p]) == version]
-        for i, sp in enumerate(plan["steps"], 1):
-            key = sp["key"]
-            yield key, dict(id=key, rule=sp["params"].get("name") or f"Step {i}", scope="workspace",
-                            deps=deps, spec=sp, path=path, number=i)
-            deps = [key]
+def node(sp, deps):
+    return dict(key=sp["key"], rule=sp["params"].get("name"), deps=deps, spec=sp)
+
+
+def pipeline(db, key, detail):
+    """Decode only this frozen plan. Adjacent plans are needed only on expansion."""
+    parsed = ws.parse_key(key)
+    if not parsed or not (plan := D.get_meta(db, frozen.WS_PREFIX + parsed[0])):
+        return [], False
+    path, _ = parsed
+    downstream = db.execute("""
+        SELECT m.v FROM meta m JOIN json_each(m.v,'$.needs') dep
+        WHERE substr(m.k,1,?)=? AND dep.key=? AND dep.value=?""",
+        (len(frozen.WS_PREFIX), frozen.WS_PREFIX, path, plan["steps"][0].get("plan_id")))
+    needs = plan["needs"]
+    result, deps = [], []
+    if detail:
+        for parent, version in needs.items():
+            parent_plan = D.get_meta(db, frozen.WS_PREFIX + parent)
+            if parent_plan and ws.version(parent_plan) == version:
+                step = parent_plan["steps"][-1]
+                deps.append(step["key"])
+                result.append(dict(node(step, []), own=False))
+    for i, sp in enumerate(plan["steps"], 1):
+        step = node(sp, deps)
+        result.append(dict(step, own=True, rule=step["rule"] or f"Step {i}"))
+        deps = [sp["key"]]
+    if not detail:
+        return result, bool(needs or downstream.fetchone())
+    for raw, in downstream:
+        child = frozen.unpack_plan(json.loads(raw))["steps"][0]
+        result.append(dict(node(child, deps), own=False))
+    return result, bool(needs or not result[-1]["own"])
 
 
 def actors(db):
@@ -54,32 +74,25 @@ def progress(db, key, added):
     return [dict(at=int(t), site=site, word=word) for t, site, word in rows if word]
 
 
-def detail(db, key, queue, row_for):
-    """Only the selected pipeline and its direct workspace boundaries. Never read mutable TOML."""
-    nodes = {}
-    for k, node in workspace_nodes(db):
+def detail(db, key, queue, row_for, *, full):
+    nodes, linked = pipeline(db, key, full)
+    origins = actors(db) if full and nodes else {}
+    result, selected = [], None
+    for n in nodes:
+        k = n["key"]
         current = (queue.get(k, {}).get("spec") or {}).get("plan_id")
-        if not current or current == node["spec"].get("plan_id"):
-            nodes[k] = node
-    if key not in nodes:
-        return None, {}
-    path = nodes[key]["path"]
-    steps = [k for k, n in nodes.items() if n["path"] == path]
-    upstream = nodes[steps[0]]["deps"]
-    downstream = [k for k,n in nodes.items() if steps[-1] in n["deps"]]
-    origins = actors(db)
-    result = []
-    for k in dict.fromkeys(upstream + steps + downstream):
-        node = nodes.get(k, {})
+        if current and current != n["spec"].get("plan_id"):
+            continue
+        if k == key and n["own"]:
+            selected = n
         row = row_for(k) or {}
         added = queue.get(k, {}).get("added")
         origin, actor = origins.get((k, added), (None, None))
-        word = row.get("word") or ("planned" if node else "unknown")
-        result.append(dict(key=k, own=k in steps, known=k in nodes or k in queue, step=node.get("rule"),
-                           title=row.get("stage_title") or stage_title(node.get("spec")),
-                           word=word, where=row.get("where"), frac=row.get("frac"), last_site=row.get("last_site"),
-                           device=node.get("spec", {}).get("device"), origin=origin, actor=actor, deps=node.get("deps", [])))
-    return dict(nodes=result), nodes[key]
+        result.append(dict(key=k, own=n["own"], known=True, step=n["rule"],
+                           title=row.get("stage_title") or stage_title(n["spec"]),
+                           word=row.get("word") or "planned", where=row.get("where"), frac=row.get("frac"),
+                           device=n["spec"].get("device"), origin=origin, actor=actor, deps=n["deps"]))
+    return (dict(nodes=result, has_links=linked), selected) if selected else (None, {})
 
 
 def execution(t, node, d, now):
@@ -97,6 +110,6 @@ def execution(t, node, d, now):
     return dict(mounts=mounts, device=sp.get("device"), environments=environments, resources=sp.get("res"),
                 outputs=[m["source"] for m in mounts["rw"]],
                 done=sp.get("done"), inputs=len(mounts["ro"]), worker=(snapshot or {}).get("worker"),
-                added=int(t["added"]) if t.get("added") else None,
+                added=t.get("added"),
                 logs={name: [P.log_line(line) for line in lines] for name, lines in tails.items()},
                 clipped=t.get("key") in (site.get("tail_clipped") or []))

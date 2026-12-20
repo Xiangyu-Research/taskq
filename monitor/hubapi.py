@@ -60,16 +60,28 @@ def head(now):
                 words=[list(x) for x in P.TASK_WORDS.items()])
 
 
-def task_times(db, key, added):
-    """The last transition into done and the last claimed executor for this submission."""
+def task_times(db, tasks):
+    """Batch the last completion and executor lookup for current done submissions."""
     import cfg
-    # With no earlier non-done observation, MAX is NULL and no finish time is inferred.
-    return db.execute("""
-        SELECT (SELECT MIN(t) FROM progress WHERE key=:key AND added=:added AND state=:done AND t>(
-                    SELECT MAX(t) FROM progress WHERE key=:key AND added=:added AND state IS NOT :done)),
-               (SELECT site FROM progress WHERE key=:key AND added=:added AND site!=:hub AND state=:claimed
-                    ORDER BY t DESC LIMIT 1)""",
-        dict(key=key, added=added, hub=cfg.mtab().hub(), done=P.S_DONE, claimed=P.S_CLAIMED)).fetchone()
+    done = [(k, t["added"]) for k, t in tasks.items() if t["word"] == "done" and t["added"] is not None]
+    if not db or not done:
+        return {}
+    results = {}
+    # Bind REAL values directly. A decimal JSON conversion can round an instance timestamp.
+    for i in range(0, len(done), 400):
+        batch = done[i:i+400]
+        marks = ",".join(["(?,?)"] * len(batch))
+        rows = db.execute(f"""
+            WITH selected(key,added) AS (VALUES {marks})
+            SELECT s.key,
+                (SELECT MIN(t) FROM progress WHERE key=s.key AND added=s.added AND state=? AND t>(
+                     SELECT MAX(t) FROM progress WHERE key=s.key AND added=s.added AND state IS NOT ?)),
+                (SELECT site FROM progress WHERE key=s.key AND added=s.added AND site!=? AND state=?
+                     ORDER BY t DESC LIMIT 1)
+            FROM selected s""",
+            [v for item in batch for v in item] + [P.S_DONE, P.S_DONE, cfg.mtab().hub(), P.S_CLAIMED])
+        results.update((k, (t, site)) for k, t, site in rows)
+    return results
 
 
 def task_titles():
@@ -83,28 +95,24 @@ def task_titles():
     if not isinstance(entries, dict):
         return {}
     return {(key, item["added"]): item["title"].strip() for key, item in entries.items()
-            if isinstance(item, dict) and type(item.get("added")) is int and isinstance(item.get("title"), str)}
+            if isinstance(item, dict) and type(item.get("added")) in (float, int) and isinstance(item.get("title"), str)}
 
 
-def rower(d, db=None):
+def rower(d, times):
     """What summary.read_local read -> a function turning one taskstate.compute row into API_TASK."""
-    import taskstate as TS
     import task_detail
     titles = task_titles()
     qt = {t["key"]: t for t in (d["queue"] or {}).get("tasks") or []}
-    done = {(c["key"], c["added"]): c["t"] for c in d.get("changes", ()) if c["state"] == P.S_DONE}
 
     def row(t):
         x = qt.get(t["key"]) or {}
         exp = t["exp"]
-        finished, last_site = None, None
+        finished, last_site = times.get(t["key"], (None, None))
         added = t["added"]
-        name = titles.get((t["key"], epoch(added))) or task_detail.stage_title(x.get("spec") or x)
-        if t["word"] == TS.DONE and added is not None:
-            finished, last_site = task_times(db, t["key"], added) if db is not None else (done.get((t["key"], added)), None)
+        name = titles.get((t["key"], added)) or task_detail.stage_title(x.get("spec") or x)
         return cut(P.API_TASK, dict(key=t["key"], exp=exp, step=t["step"],
-                                    finished=epoch(finished), added=epoch(added), last_site=last_site,
-                                    experiment_title=None, stage_title=name, phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
+                                    finished=epoch(finished), added=added, last_site=last_site,
+                                    stage_title=name, phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
                                     word=t["word"], where=t["where"],
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
@@ -122,7 +130,7 @@ def index(now):
     return cut(P.API_INDEX, dict(version=P.API_VERSION, documents=docs))
 
 
-def machine_info(name, snapshot, stale):
+def machine_info(name, snapshot, stale, *, detail=False):
     import cfg
     M = cfg.mtab()
     env = (M.machine(name).get("envs") or {})
@@ -140,41 +148,54 @@ def machine_info(name, snapshot, stale):
         else:
             state = observation["state"]
         environments.append(dict(name=k, state=state, variant=variant if isinstance(variant, str) else None))
+    if not detail:
+        return dict(environments=environments, workers=None, worker_jobs=None, bundle=None, squeue=None, resources=None)
     workers = [{k: w.get(k) for k in ("id", "kind", "slots", "cpus", "gpu")} for w in M.workers(name)]
     return dict(workers=workers, environments=environments, worker_jobs=snapshot.get("worker_jobs"), bundle=snapshot.get("bundle"))
 
 
-def summary(now, d=None, built=None):
+def summary(now, d=None, built=None, *, machine=None):
     """d: what summary.read_local read (tests pass their own)."""
     import summary as SU
     d = SU.read_local(now) if d is None else d
     o = built if built is not None else SU.build(d, now)
-    row = rower(d)
-    machines = [cut(P.API_MACHINE, dict(
-        m, **machine_info(m["name"], d["relay"].get(m["name"]) or {}, m["stale"]), read=epoch(m["read"]), count=count(m["count"]),
-        jobs=dict(running=m["jobs"][0], queued=m["jobs"][1]) if m["jobs"] is not None else None,
-        held=[cut(P.API_HELD, dict(h, since=epoch(h["since"]))) for h in m["held"]],
-        running=[row(t) for t in sorted(m["running"], key=lambda t: t["key"])])) for m in o["machines"]]
+    if machine is not None and not any(m["name"] == machine for m in o["machines"]):
+        raise Refused("not_found", "unknown executor")
+    row = rower(d, {k: (t, None) for k, t in o["completed"].items()})
+    machines = []
+    for m in o["machines"]:
+        info = machine_info(m["name"], d["relay"].get(m["name"]), m["stale"], detail=m["name"] == machine)
+        machines.append(cut(P.API_MACHINE, dict(
+            m, **info, read=epoch(m["read"]), count=count(m["count"]),
+            jobs=dict(running=m["jobs"][0], queued=m["jobs"][1]) if m["jobs"] is not None else None,
+            held=[cut(P.API_HELD, dict(h, since=epoch(h["since"]))) for h in m["held"]],
+            running=[row(t) for t in sorted(m["running"], key=lambda t: t["key"])])))
     steps = [dict(step=s, total=c["total"], count=count(c)) for s, c in sorted(o["steps"].items(), key=lambda x: (-x[1]["total"], x[0]))]
-    completions = [c for c in d.get("changes", ()) if c["state"] == P.S_DONE]
+    current, window = now.timestamp(), P.SUMMARY_WINDOW
     bins = [0] * 12
-    for c in completions:
-        age = (now.timestamp() - c["t"]) / P.SUMMARY_WINDOW
-        bins[max(0, min(11, int((1-age)*12)))] += 1
-    recent = []
-    for k, added in dict.fromkeys((c["key"], c["added"]) for c in reversed(completions)):
-        t = o["tasks"].get(k)
-        if t and t["added"] == added and (item := row(t))["finished"] is not None:
-            recent.append(item)
-            if len(recent) == 5:
-                break
+    width = window / len(bins)
+    boundaries = [c["t"] + window for c in d.get("failed") or ()]
+    if o["controls_until"]:
+        boundaries.append(o["controls_until"])
+    boundaries.extend(m["read"] + P.SITE_FRESH for m in machines if m["read"])
+    for t in o["completed"].values():
+        bucket = int((current - t) // width)
+        bins[-1 - bucket] += 1
+        boundaries.append(t + (bucket + 1) * width)
+    for t in o["tasks"].values():
+        if t["eta"]:
+            due = t["eta"].timestamp()
+            boundaries.extend((due - window, due, due + P.SUMMARY_OVERDUE))
+    expires = min((t for t in boundaries if t > current), default=None)
+    latest = sorted(o["completed"], key=o["completed"].get, reverse=True)[:5]
+    recent = [row(o["tasks"][k]) for k in latest]
     return cut(P.API_SUMMARY, dict(
         head(now), checked=epoch(o["checked"]), queue_ok=o["queue_ok"],
         attention=[cut(P.API_ATTENTION, dict(id=a["id"], text=a["text"], since=epoch(a.get("since")), more=list(a.get("more") or [])))
                    for a in o["attention"]],
         running=[row(t) for t in o["tasks"].values() if t["word"] in (SU.RUNNING, SU.OVERDUE)],
         machines=machines, steps=steps, soon=[row(t) for t in o["soon"]], window=P.SUMMARY_WINDOW, done=o["done"], failed=o["failed"],
-        recent=recent, completions=bins, finish=cut(P.API_FINISH, dict(o["finish"], eta=epoch(o["finish"]["eta"])))))
+        recent=recent, completions=bins, expires=expires, finish=cut(P.API_FINISH, dict(o["finish"], eta=epoch(o["finish"]["eta"])))))
 
 
 def tasks(now, d=None, rows=None):
@@ -185,59 +206,73 @@ def tasks(now, d=None, rows=None):
         rows = SU.task_rows(d, now)
     db = problems.open_db(write=False)
     try:
-        row = rower(d, db)
+        row = rower(d, task_times(db, rows))
         return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=SU.TS.queue_readable(d["queue"]), tasks=[row(t) for t in rows.values()]))
     finally:
         if db is not None:
             db.close()
 
 
-def task(now, key, d=None):
+def task(now, key, d=None, *, detail=None):
     import cfg
     import problems
     import summary as SU
     import show
     import task_detail
     from relay_flow import task_transfer_job
+    if detail not in (None, "1"):
+        raise Refused("bad_request", "use detail=1 to include diagnostics")
     d = SU.read_local(now, (key,), history=False) if d is None else d
     queue_ok = SU.TS.queue_readable(d["queue"])
-    q = (d["queue"] or {}).get("tasks") or []
-    queue = {t["key"]: t for t in q}
+    queue = {t["key"]: t for t in (d["queue"] or {}).get("tasks") or []}
     current = queue.get(key, {})
-    try:
-        jobs = list(displayed_jobs(cfg.state(P.JOBS))) if current else []
-        if current:
-            d = dict(d, hub_jobs=[j for j, _ in jobs])
-        related = [job_row(j, ref) for j, ref in jobs if task_transfer_job(j, key)
-                   and current.get("added") is not None and j["started"] >= current["added"]]
-    except Refused:
-        related = None
+    related = [] if detail else None
+    transfer = execution = None
+    # Most detail requests concern running or waiting tasks and need no job directory at all.
+    site = d["relay"].get(current.get("assigned")) or {}
+    observed = (site.get("tasks") or {}).get(key)
+    transferring = current.get("assigned") and (not observed or observed.get("state") == P.S_DONE)
+    if current and (detail or transferring):
+        directory = cfg.state(P.JOBS)
+        try:
+            records = list(displayed_jobs(directory))
+        except Refused:
+            related = None
+            d = dict(d, jobs_unavailable=True)
+        else:
+            d = dict(d, hub_jobs=[j for j, _ in records])
+            for j, ref in records:
+                if not task_transfer_job(j, key) or current.get("added") is None or j["started"] < current["added"]:
+                    continue
+                if detail:
+                    related.append(job_row(j, ref))
+                if (j["state"] == "running" and j.get("to") == current.get("assigned")
+                        and j.get("claim_token") == current.get("claim_token") and j.get("claim_token")):
+                    transfer = transfer_row(directory, j, ref)
     rows = SU.task_rows(d, now)
     db = problems.open_db(write=False)
     try:
-        row = rower(d, db)
+        if db is not None:
+            db.execute("BEGIN")
+        row = rower(d, task_times(db, {key: rows[key]} if key in rows else {}))
         selected = row(rows[key]) if key in rows else None
-
-        def row_for(k):
-            if k == key:
-                return selected
-            return row(rows[k]) if k in rows else None
-
-        pipeline, node = task_detail.detail(db, key, queue, row_for)
-        changes = task_detail.progress(db, key, current.get("added"))
+        pipeline, node = task_detail.detail(db, key, queue, lambda k: row(rows[k]) if k in rows else None, full=bool(detail))
+        if detail:
+            execution = task_detail.execution(current, node, d, now)
+            execution["changes"] = task_detail.progress(db, key, current.get("added"))
     finally:
         if db is not None:
             db.close()
-    o = show.gather(key, q, rows)
+    o = show.gather(key, queue.values(), rows, detail=bool(detail))
     if not o and pipeline:
-        o = dict(key=key, word=next(n["word"] for n in pipeline["nodes"] if n["key"] == key), text="No queue record", queued=False)
+        word = next(n["word"] for n in pipeline["nodes"] if n["key"] == key)
+        o = dict(key=key, word=word if queue_ok else "unknown", text="No queue record", queued=False)
     if o is None:
         if not queue_ok:
             raise Refused("failed", "hub queue unavailable; cannot confirm whether this task exists, please retry")
         raise Refused("not_found", f"no task {key}: neither in the hub queue nor in a submitted pipeline")
     return cut(P.API_TASK_PAGE, dict(head(now), queue_ok=queue_ok, key=key, task=selected, why=o,
-                                     page=show.show(o) if key in rows else o["text"], pipeline=pipeline, jobs=related,
-                                     execution=dict(task_detail.execution(current, node, d, now), changes=changes)))
+                                     transfer=transfer, pipeline=pipeline, jobs=related, execution=execution))
 
 
 LOG_PREVIEW = 16 * 1024  # bound the response even for a single very long line
@@ -259,30 +294,11 @@ def read_log(d, jid, limit, *, starting=False):
 
 
 def displayed_job(d, jid):
-    """Read one published record and bind it to an opaque job generation."""
-    import hashlib
     import jobs
-    path = jobs.path(d, jid, "meta")
-
-    def fingerprint(st):
-        return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size
-
     try:
-        before = fingerprint(os.stat(path))
-        j = jobs.get(d, jid, strict=True)
-        after = fingerprint(os.stat(path))
-    except FileNotFoundError:
-        return None, None         # completed pruning can legitimately remove a job
+        return jobs.record(d, jid)
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         raise Refused("failed", "could not read the Hub job record; retry shortly") from None
-    if before != after or j is None:
-        raise Refused("failed", "the Hub job record changed while reading; retry shortly")
-    kind = j.get("name")
-    began = j.get("started")
-    if not isinstance(kind, str) or not (type(began) in (int, float) and 0 <= began < 100_000_000_000):
-        raise Refused("failed", "the Hub job record is incomplete; retry shortly")
-    source = json.dumps([os.path.realpath(d), jid, kind, began, *after], separators=(",", ":")).encode()
-    return j, hashlib.sha256(source).hexdigest()[:24]
 
 
 def displayed_jobs(d):
@@ -301,25 +317,11 @@ def displayed_jobs(d):
 
 
 def recent_log(data):
-    lines = data[-LOG_PREVIEW:].decode("utf-8", "replace").splitlines()
+    if len(data) > LOG_PREVIEW:
+        # Never show a fragment of a line whose credential marker may be outside the preview.
+        data = data[-LOG_PREVIEW-1:].partition(b"\n")[2]
+    lines = data.decode("utf-8", "replace").splitlines()
     return "\n".join([P.log_line(ln) for ln in lines if not ln.startswith("@@taskq-transfer-clock ")][-50:])
-
-
-def transfer_log(now, job, d=None, *, record=None):
-    import cfg
-    if not re.fullmatch(r"[1-9][0-9]{0,18}", job):
-        raise Refused("bad_request", "job must be a positive job number")
-    if record is not None and not re.fullmatch(r"[0-9a-f]{24}", record):
-        raise Refused("bad_request", "record must be a valid transfer record identifier")
-    d = d or cfg.state(P.JOBS)
-    jid = int(job)
-    j, ref = displayed_job(d, jid)
-    if not j or j.get("step") == P.ENV_BUILD or record is not None and record != ref:
-        raise Refused("not_found", f"no current transfer record for job {jid}")
-    data = read_log(d, jid, LOG_PREVIEW, starting=j["state"] == "running")
-    if displayed_job(d, jid)[1] != ref:
-        raise Refused("not_found", f"the transfer for job {jid} changed; refresh history")
-    return cut(P.API_TRANSFER_LOG, dict(version=P.API_VERSION, now=epoch(now), id=jid, record=ref, log=recent_log(data)))
 
 
 def transfer_sample(d, job):
@@ -337,37 +339,33 @@ def transfers(now, d=None):
     d = d or cfg.state(P.JOBS)
     machines = cfg.mtab()
     enabled = set(backup.targets(machines))
-    store = machines.store()
-    host = machines.MACHINES[store].get("backup_host") or store
-    rows, backups, history = [], {}, []
+    rows, backups = [], {}
     for j, ref in displayed_jobs(d):
         if j.get("step") == P.BACKUP and j.get("to") in enabled and j["state"] != "lost":
             b = backups.setdefault(j["to"], dict(machine=j["to"], success=None))
             if j["state"] == "done":
                 b["success"] = epoch(j.get("ended"))
             b.update(state=j["state"], next=epoch(j["started"] + P.BACKUP_EVERY))
-        if j.get("step") == P.ENV_BUILD:
-            continue
-        job = dict(id=j["id"], name=j["name"], step=j.get("step"), to=j.get("to"), label=j.get("label"), started=epoch(j.get("started")), record=ref)
-        if j["state"] != "running":
-            history.append(cut(P.API_TRANSFER_HISTORY, dict(job, state=j["state"], ended=epoch(j["ended"]), rc=j["rc"])))
-            continue
-        data = read_log(d, j["id"], LOG_PREVIEW, starting=True)
-        sample = transfer_sample(d, j)
-        channel = sample.get("channel") or job["to"]
-        receiving = sample.get("receiving")
-        if receiving is None:
-            receiving = job["step"] == "relay_fetch"
-        source, destination = (channel, host) if receiving else (host, channel)
-        key = j.get("key") if job["step"] in P.TASK_TRANSFER_STEPS else None
-        fields = {k: sample.get(k) for k in P.XFER_FIELDS if k not in ("traffic", "receiving", "channel")}
-        for k in ("last", "batch_started"):
-            fields[k] = epoch(fields[k])
-        rows.append(cut(P.API_TRANSFER, dict(job, **fields, sent=sample.get("sent"), batches=sample.get("batches", 0),
-                                             clocked=bool(sample), channel=channel, log=recent_log(data), key=key,
-                                             source=source, destination=destination)))
-    history.sort(key=lambda j: (j["ended"] or j["started"] or 0, j["id"]), reverse=True)
-    return cut(P.API_TRANSFERS, dict(head(now), transfers=rows, backups=list(backups.values()), history=history))
+        if j.get("step") != P.ENV_BUILD and j["state"] == "running":
+            rows.append(transfer_row(d, j, ref))
+    return cut(P.API_TRANSFERS, dict(head(now), transfers=rows, backups=list(backups.values())))
+
+
+def transfer_row(d, j, ref):
+    import cfg
+    host = cfg.mtab().backup_host()
+    sample = transfer_sample(d, j)
+    channel = sample.get("channel") or j.get("to")
+    receiving = sample.get("receiving")
+    if receiving is None:
+        receiving = j.get("step") == "relay_fetch"
+    source, destination = (channel, host) if receiving else (host, channel)
+    fields = {k: sample.get(k) for k in P.XFER_FIELDS if k not in ("traffic", "receiving", "channel")}
+    for k in ("last", "batch_started"):
+        fields[k] = epoch(fields[k])
+    return cut(P.API_TRANSFER, dict(job_row(j, ref), **fields, sent=sample.get("sent"), batches=sample.get("batches", 0),
+                                         clocked=bool(sample), channel=channel,
+                                         source=source, destination=destination))
 
 
 def job_row(j, ref):
@@ -379,17 +377,13 @@ def job_row(j, ref):
 
 def jobs_page(now, d=None):
     import cfg
-    import hubstate
-    import taskstate as TS
-    sites, _ = hubstate.view_sites()
-    executors = []
-    for name in cfg.mtab().executors():
-        s = sites.get(name) or {}
-        executors.append(dict(name=name, scheduler=cfg.mtab().machine(name).get("scheduler"), read=epoch(s.get("time")), stale=TS.stale_observation(s, now),
-                              workers=s.get("worker_jobs"), slurm=s.get("squeue")))
-    rows = [job_row(j, ref) for j, ref in displayed_jobs(d or cfg.state(P.JOBS))]
+    import jobs
+    import taskq
+    records = list(displayed_jobs(d or cfg.state(P.JOBS)))
+    active = {j["id"] for j in jobs.current([j for j, _ in records], claim=taskq.claim_info)}
+    rows = [dict(job_row(j, ref), current=j["id"] in active) for j, ref in records]
     rows.sort(key=lambda x: (x["state"] != "running", -x["started"], -x["id"]))
-    return cut(P.API_JOBS, dict(head(now), jobs=rows, executors=executors))
+    return cut(P.API_JOBS, dict(head(now), jobs=rows))
 
 
 def job_page(now, job, record, d=None):
@@ -402,8 +396,6 @@ def job_page(now, job, record, d=None):
         raise Refused("not_found", "This job is no longer retained. Refresh the jobs list.")
     try:
         data = read_log(d, jid, LOG_PREVIEW + 1, starting=j["state"] == "running")
-        if len(data) > LOG_PREVIEW:
-            data = data.partition(b"\n")[2]
         log = recent_log(data)
     except Refused as exc:
         if exc.kind != "not_found":
@@ -414,31 +406,49 @@ def job_page(now, job, record, d=None):
     return cut(P.API_JOB_PAGE, dict(head(now), job=job_row(j, ref), log=log))
 
 
-def activity(now, source=None, site=None, key=None):
+def activity(now, source=None, site=None, key=None, cursor=None):
     import cfg
     import events
     import intents
     import problems
     import switches
+    before = None
+    if cursor is not None:
+        try:
+            at, number = cursor.split(":")
+            before = float(at), int(number)
+            if not (0 <= before[0] < 1e11 and 0 < before[1] < 2**63):
+                raise ValueError
+        except ValueError:
+            raise Refused("bad_request", "invalid event cursor") from None
     db = problems.open_db(write=False)
     if db is None:
         raise Refused("failed", "Scheduler history is unavailable")
     try:
-        probs, checked = problems.problems(db)
-        issues = [dict(id=r["id"], level=r["level"], text=r["plain"] or r["msg"], since=epoch(r["first"]),
-                       active=r["active"]) for r in problems.problem_rows(probs, everything=True)]
-        recent = events.query(db, source=source, site=site, key=key, limit=150)
-        log = [dict(at=epoch(r["t"]), source=r["source"], site=r["site"], key=r["key"], kind=r["kind"],
-                    level=r["level"], message="\n".join(map(P.log_line, r["msg"].splitlines()))[:1500]) for r in reversed(recent)]
+        db.execute("BEGIN")
+        issues, ops, controls, automatic, checked = [], [], [], None, None
+        if not any((source, site, key, cursor)):
+            probs, checked = problems.problems(db)
+            issues = [dict(id=r["id"], level=r["level"], text=r["plain"] or r["msg"], since=epoch(r["first"]),
+                           active=r["active"]) for r in problems.problem_rows(probs, everything=True)]
+            ops = [cut(("id", "key", "kind", "t", "note", "by", "deadline"), r) for r in intents.rows(db)]
+            controls, automatic = switches.rows(), cfg.auto("advance")
+        task_row = db.execute("SELECT added FROM task WHERE key=?", (key,)).fetchone() if key else None
+        recent = events.query(db, source=source, site=site, key=key, limit=11, before=before,
+                              since=task_row[0] if task_row else None)
+        more = None
+        if len(recent) > 10:
+            recent = recent[-10:]
+            more = f"{recent[0]['t']}:{recent[0]['id']}"
+        log = events.timeline(reversed(recent))
         sources = [r[0] for r in db.execute("SELECT DISTINCT source FROM log ORDER BY source")]
-        ops = [cut(("id","key","kind","t","note","by","deadline"), r) for r in intents.rows(db)]
-        return cut(P.API_ACTIVITY, dict(head(now), checked=epoch(checked), switches=switches.rows(), intents=ops,
-                                        problems=issues, events=log, sources=sources, automatic=cfg.auto("advance")))
+        return cut(P.API_ACTIVITY, dict(head(now), checked=epoch(checked), switches=controls, intents=ops,
+                                        problems=issues, events=log, sources=sources, automatic=automatic, next=more))
     finally:
         db.close()
 
 
-DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers, transfer_log=transfer_log,
+DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers,
             jobs=jobs_page, job=job_page, activity=activity)
 
 
@@ -491,16 +501,18 @@ def main(argv):
     import taskq
     if taskq.off_hub("hub get"):
         return P.EXIT["no_queue"]
-    name, params = argv[0], {}
     try:
-        for a in argv[1:]:
-            k, eq, v = a.partition("=")
-            if not eq or not re.fullmatch(P.API_NAME, k):
-                raise Refused("bad_request", f"not <parameter>=<value>: {a}")
-            if k in params:
-                raise Refused("bad_request", f"{k} is given twice")
-            params[k] = v
-        out(get(name, params))
+        pairs = []
+        for arg in argv[1:]:
+            name, sep, value = arg.partition("=")
+            if not sep:
+                raise Refused("bad_request", f"not <parameter>=<value>: {arg}")
+            pairs.append((name, value))
+        try:
+            params = P.api_parameters(pairs)
+        except ValueError as exc:
+            raise Refused("bad_request", str(exc)) from None
+        out(get(argv[0], params))
         return 0
     except Refused as e:
         out(refusal(e.kind, e.text))

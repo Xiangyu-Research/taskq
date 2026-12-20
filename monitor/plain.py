@@ -90,7 +90,7 @@ def problem(pid, p):
                 if {proto.ENV_STATE["invalid"], proto.ENV_STATE["unobserved"]}.intersection((d.get("envs") or {}).values()):
                     return p["msg"]
                 return (f"Envs on {site} are not ready ({', '.join(f'{k}: {v}' for k, v in (d.get('envs') or {}).items())}), so tasks using "
-                        f"them are not sent there; build them with taskq site env {part[1]}")
+                        f"them are not sent there; build them with taskq site env {part[1]} --build")
             if sub == "worker" and key:
                 return f"The {key.upper()} worker on {site} failed and stopped; no one runs {key.upper()} tasks there, check the log and restart it"
             if sub == "worker":

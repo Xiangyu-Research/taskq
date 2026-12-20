@@ -50,6 +50,8 @@ k0, k1, k2 = K[0], K[1], K[2]
 rc, out = why("nope/x/0")
 ok("unknown key: exit 4", rc == taskq.GONE and "not in the hub queue" in out, out)
 rc, out = why(k0)
+ok("the default is a status summary without diagnostic sections", rc == 0 and "pending" in out and "configured matches" not in out)
+rc, out = why(k0, "--details")
 ok("in the queue, no pass recorded yet: pending, where it can go, says nothing is recorded",
    rc == 0 and "pending" in out and "configured matches: " in out and "not recorded" in out, out)
 
@@ -57,10 +59,10 @@ ok("in the queue, no pass recorded yet: pending, where it can go, says nothing i
 added = taskq.read_tasks(keys={k0})[0]["added"]
 decision = dict(added=added, op="wait", kind="full", why="site-res: full; site-slurm: full", by_site=[["site-res", "full"], ["site-slurm", "full"]])
 HS.put_placement(dict(t=1.8e9, tasks={k0: decision}, sites={"site-slurm2": "unreachable"}))
-rc, out = why(k0)
+rc, out = why(k0, "--details")
 ok("show only this task's reasons, once per executor",
    out.count("site-res: full") == 1 and "    site-slurm: full" in out and "unreachable" not in out, out)
-ok("every executor full: suggests a lower nice", f"next: taskq nice --nice <N> {k0}" in out, out)
+ok("every executor full: suggests a lower nice", f"next: taskq nice <N> {k0}" in out, out)
 rc, out = why(k0, "--json")
 d = json.loads(out.split(proto.JSON_MARK, 1)[1])["why"]
 ok("--json: word, placement and next", d["word"] == "pending" and d["placement"]["by_site"][0] == ["site-res", "full"]
@@ -83,7 +85,7 @@ ok("stopped: the stop and taskq resume", "stopped" in out and "testing" in out a
 taskq.run(["take", "--worker", "site-res", k2])
 I.main(["move", k2, "--to", "site-slurm"])
 switches.put("drain", "site-slurm", "on", why_="maintenance")
-rc, out = why(k2)
+rc, out = why(k2, "--details")
 ok("claimed: who holds it; the move under way; the drain of a machine it can go to",
    "claimed by site-res" in out and "under way: move" in out and "switch drain site-slurm" in out and "maintenance" in out, out)
 ok("stopping while a move is in progress does not suggest resuming the task",
@@ -151,8 +153,9 @@ ok("a long task path cannot crowd out the human reason or event category",
    len(preview) == 240 and preview.endswith("…") and "relay/failed" in preview and
    "transfer failed because the file is unavailable" in preview and long_key not in preview)
 sample = W.gather(k0)
-sample["events"] = [preview]
-ok("a truncated event preview points to the full history command", "full events: taskq events --key" in W.show(sample))
+sample["key"] = long_key
+sample["timeline"] = [dict(event, at=1, message=event["msg"])]
+ok("a truncated event preview points to the full history command", "full events: taskq events --key" in W.show(sample, detail=True))
 
 # ---- 5 ----
 rc, out = why(k0, "--spec")

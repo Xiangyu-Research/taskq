@@ -74,8 +74,7 @@ RUNS = os.path.join(T, "runs")
 LP, LIVEF = os.path.join(T, "liveproj"), os.path.join(T, "live.json")
 os.makedirs(LP)
 open(os.path.join(LP, web.project.NAME), "w").close()
-with open(LIVEF, "w") as f:
-    json.dump(dict(repo=LP, origin=None, t=0), f)
+POLICY = LP, "a" * 32, frozenset({"127.0.0.1"})
 with open(FAKE, "w") as f:
     f.write('''import json, os, sys, time
 version = int(os.environ.get("FAKE_API_VERSION", %r))
@@ -147,10 +146,15 @@ os.mkdir(D, 0o700)
 logs = []
 _project_was = os.environ.get("TASKQ_PROJECT")
 os.environ["TASKQ_PROJECT"] = "/somewhere/else"
-nolive = web.Documents(D, CMD, logs.append, os.path.join(T, "nolive.json")).get("echo", [])[0]
-ok("no live project recorded yet: failed, saying so, and nothing made", kind(nolive) == (500, "failed")
-   and "no live project yet" in body(nolive)["error"]["text"] and runs() == "", body(nolive))
-docs = web.Documents(D, CMD, logs.append, LIVEF)
+ok("no live project recorded yet: no policy", web.desired_web_policy(os.path.join(T, "nolive.json")) is None)
+
+
+class Documents(web.Documents):
+    def get(self, name, params, policy=POLICY):
+        return super().get(name, params, policy)
+
+
+docs = Documents(D, CMD, logs.append)
 a, age = docs.get("echo", [("key", "a/b/1"), ("n", "中")])
 ok("a document: the command's last output line as it is, made in the file service's dir by taskq hub get in the hub's live "
    "project (proto.LIVE) with the document and its parameters as arguments and without this process's project variables; its "
@@ -162,21 +166,18 @@ ok("kept: the same document and parameters again within API_CACHE come from memo
    docs.get("echo", [("n", "中"), ("key", "a/b/1")])[0] is a and runs() == "se")
 b = docs.get("echo", [("key", "a/b/2"), ("n", "中")])[0]
 ok("kept by parameters: another value is another document", b is not a and body(b)["argv"][1] == "key=a/b/2" and runs() == "se")
-docs.slots[("echo", (("key", "a/b/1"), ("n", "中")))].made -= P.API_CACHE
+docs.slots[(POLICY, "echo", (("key", "a/b/1"), ("n", "中")))].made -= P.API_CACHE
 ok("made again once it is API_CACHE old", docs.get("echo", [("key", "a/b/1"), ("n", "中")])[0] is not a and runs() == "se")
-with open(LIVEF, "w") as f:
-    json.dump(dict(repo=None, origin=None, t=1), f)
-solo = docs.get("echo", [("key", "a/b/1"), ("n", "中")])[0]
+standalone = None, "b" * 32, POLICY[2]
+solo = docs.get("echo", [("key", "a/b/1"), ("n", "中")], standalone)[0]
 ok("switching to standalone drops cached project answers and old project variables",
    body(solo)["live"] is None and body(solo)["project"] == [] and runs() == "se", body(solo))
 with patch.dict(os.environ, TASKQ_STANDALONE="1", TASKQ_CONFIG=D):
-    solo = docs.get("echo", [("key", "b")])[0]
+    solo = docs.get("echo", [("key", "b")], standalone)[0]
     ok("a standalone service keeps its explicit site config", body(solo)["project"] == ["TASKQ_CONFIG"] and runs() == "se", body(solo))
 with open(LIVEF, "w") as f:
     json.dump({}, f)
-ok("a missing repo field cannot enable standalone mode", kind(docs.get("echo", [])[0]) == (500, "failed") and runs() == "")
-with open(LIVEF, "w") as f:
-    json.dump(dict(repo=LP, origin=None, t=2), f)
+ok("a missing repo field cannot enable standalone mode", web.desired_web_policy(LIVEF) is None and runs() == "")
 big = docs.get("big", [])[0]
 ok("an answer over 1 KB is also kept compressed", big.gz is not None and gzip.decompress(big.gz) == big.raw and len(big.raw) > 5000)
 runs()
@@ -213,7 +214,7 @@ def log_unavailable(_):
     raise OSError("fixture log unavailable")
 
 
-recover = web.Documents(D, CMD, log_unavailable, LIVEF)
+recover = Documents(D, CMD, log_unavailable)
 with patch.object(web.threading.Thread, "start", side_effect=RuntimeError("fixture thread unavailable")):
     ok("a thread start failure finishes the slot without relying on logging", kind(recover.get("echo", [])[0]) == (500, "failed"))
 with patch.object(recover, "make", side_effect=ValueError("fixture unexpected build failure")):
@@ -223,7 +224,7 @@ runs()
 
 for kept in (0, 1):
     with patch.object(web.P, "API_KEPT", kept), patch.object(web.P, "API_BUILDS", 1), patch.object(web.P, "API_TIMEOUT", 0.05):
-        busy = web.Documents(D, CMD, live=LIVEF)
+        busy = Documents(D, CMD)
         busy.room.acquire()
         start = time.monotonic()
         try:
@@ -245,11 +246,11 @@ with ThreadPoolExecutor(6) as pool:
     got = list(pool.map(lambda _: docs.get("slow", [("t", "0.5")])[0], range(6)))
     ok("requests for a document being made wait for it: made once, the same answer for all", runs() == "se" and all(x is got[0] for x in got))
     with patch.object(web.P, "API_BUILDS", 1):
-        one = web.Documents(D, CMD, live=LIVEF)
+        one = Documents(D, CMD)
         list(pool.map(lambda i: one.get("slow", [("t", "0.2"), ("i", str(i))]), range(3)))
 ok("at most API_BUILDS documents are made at once; the others wait their turn", runs() == "sesese")
 gate_entered, gate_release = web.threading.Event(), web.threading.Event()
-cache = web.Documents(D, CMD, live=LIVEF)
+cache = Documents(D, CMD)
 ready = cache.get("echo", [("key", "independent")])[0]
 snapshot = web.answer(200, {"version": P.API_VERSION})
 def loading(*_):
@@ -268,21 +269,28 @@ with patch.object(cache, "reading", side_effect=loading), ThreadPoolExecutor(2) 
     ok("the snapshot is still available to its own requester", blocked.result(timeout=2)[0] is snapshot)
 runs()
 
-web.P.API_KEPT = 2
-few = web.Documents(D, CMD, live=LIVEF)
-k1, k2, k3 = (few.get("echo", [("i", str(i))])[0] for i in range(3))
-ok("at most API_KEPT answers are kept: with every place fresh, a further document is made each time it is asked for",
-   len(few.slots) == 2 and few.get("echo", [("i", "0")])[0] is k1 and few.get("echo", [("i", "1")])[0] is k2 and runs() == "sesese"
-   and few.get("echo", [("i", "2")])[0] is not k3 and runs() == "se")
-for s in few.slots.values():
-    s.made -= P.API_CACHE
-k3 = few.get("echo", [("i", "2")])[0]
-ok("past API_KEPT, the oldest answer that is not fresh makes way (the others may still stand in)",
-   few.get("echo", [("i", "2")])[0] is k3 and sorted(few.slots) == [("echo", (("i", "1"),)), ("echo", (("i", "2"),))])
-few.slots[("echo", (("i", "1"),))].made -= P.API_STALE
-few.get("echo", [("i", "3")])
-ok("one that can no longer stand in (API_STALE old) makes way first", sorted(few.slots) == [("echo", (("i", "2"),)), ("echo", (("i", "3"),))])
-web.P.API_KEPT = 64
+with patch.object(P, "API_KEPT", 2):
+    few = Documents(D, CMD)
+    def lookup(i):
+        return few.get("echo", [("i", str(i))])[0]
+    first, second = lookup(0), lookup(1)
+    runs()
+    with ThreadPoolExecutor(4) as pool:
+        cold = list(pool.map(lookup, [2] * 4))
+    ok("even with all slots fresh the next key is built once, shared and bounded",
+       len(few.slots) == 2 and lookup(1) is second and all(x is cold[0] for x in cold) and runs() == "se")
+    for slot in few.slots.values():
+        slot.made -= P.API_CACHE
+    third = lookup(3)
+    ok("the oldest stale answer makes way first", lookup(3) is third and (POLICY, "echo", (("i", "2"),)) in few.slots)
+    for slot in few.slots.values():
+        slot.building = True
+    ok("saturated queue does not start an uncached process", kind(lookup(4)) == (503, "timeout") and runs() == "se")
+    for slot in few.slots.values():
+        slot.building = False
+    few.slots[(POLICY, "echo", (("i", "3"),))].made -= P.API_STALE
+    lookup(4)
+    ok("an expired reading makes way before a possible stand-in", (POLICY, "echo", (("i", "2"),)) in few.slots)
 runs()
 
 
@@ -299,8 +307,8 @@ def timed(d, name, params):
 
 
 web.P.API_WAIT = 0.3
-st = web.Documents(D, CMD, live=LIVEF)
-K, KK = [("i", "s")], ("echo", (("i", "s"),))
+st = Documents(D, CMD)
+K, KK = [("i", "s")], (POLICY, "echo", (("i", "s"),))
 first = st.get("echo", K)[0]
 st.slots[KK].made -= P.API_CACHE
 os.environ["FAKE_DELAY"] = "1.5"
@@ -316,7 +324,7 @@ third, age, took = timed(st, "echo", K)
 ok("one older than API_STALE does not stand in: the request waits for the new answer", third is not second and took > 1.3 and age < 3, took)
 runs()
 os.environ["FAKE_DELAY"] = ""
-FK = ("flaky", ())
+FK = (POLICY, "flaky", ())
 good = st.get("flaky", [])[0]
 st.slots[FK].made -= P.API_CACHE
 os.environ["FAKE_FAIL"] = "1"
@@ -326,7 +334,7 @@ ok("a failure with a document to stand in: the stand-in at once, and the failure
    got.stale and got.raw is good.raw and took < 1.2 and st.slots[FK].answer is good and st.slots[FK].last[0].status == 500, took)
 del os.environ["FAKE_FAIL"]
 for reply, code in ((None, 503), (web.refusal("failed", "fixture"), 500), (web.answer(200, {"version": P.API_VERSION}), 200)):
-    simulated = web.Documents(D, CMD, live=LIVEF)
+    simulated = Documents(D, CMD)
     slot = web.Slot()
     now = float(P.API_STALE) - 0.1
     slot.made, slot.answer, slot.building = 0, good, True
@@ -336,15 +344,15 @@ for reply, code in ((None, 503), (web.refusal("failed", "fixture"), 500), (web.a
         if reply:
             simulated.finish(slot, reply, clock[0])
     with simulated.cond, patch.object(simulated.cond, "wait", side_effect=after_expiry), patch.object(time, "monotonic", side_effect=lambda: clock[0]):
-        value, age = simulated.wait(slot, "fixture-stale", [], now)
+        value, age = simulated.wait(slot, "fixture-stale", [], now, LP)
     ok("a value expiring while the request waits cannot be returned, with failed, pending or valid refresh",
        value.status == code and value is not good and age >= 0)
 gone = st.get("gone", [])[0]
-st.slots[("gone", ())].made -= P.API_CACHE
+st.slots[(POLICY, "gone", ())].made -= P.API_CACHE
 os.environ["FAKE_DELAY"] = "1.0"
 again, age, took = timed(st, "gone", [])
 ok("a refusal does not stand in: the request waits for the new answer", again is not gone and took > 0.9, took)
-settle(st, ("gone", ()))
+settle(st, (POLICY, "gone", ()))
 os.environ["FAKE_DELAY"] = ""
 web.P.API_WAIT = 10
 runs()
@@ -443,21 +451,21 @@ ok("a query that cannot be taken: bad_request with the reason, and no document i
 ok("the command's refusals and failures arrive with their status and the same object",
    [err(ask(port, API + n, **USER)) for n in ("gone", "bad", "crash")] == [(404, "not_found"), (400, "bad_request"), (500, "failed")])
 snap = dict(version=P.API_VERSION, now=int(time.time()), tasks=["a"])
-web.publish(D, LP, dict(snap, done=2), snap)
+web.publish(D, gw.policy(), dict(snap, done=2), snap)
 runs()
 s, b_, h = ask(port, API + "tasks", **USER)
 conditional = {**USER, "If-None-Match": h["ETag"]}
 ok("published documents need no subprocess and an unchanged reading needs no response body",
    json.loads(b_) == snap and json.loads(ask(port, API + "summary", **USER)[1])["done"] == 2
    and ask(port, API + "tasks", **conditional)[:2] == (304, b"") and runs() == "")
-web.publish(D, LP, snap, dict(snap, tasks=["b"]))
+web.publish(D, gw.policy(), snap, dict(snap, tasks=["b"]))
 ok("a new snapshot replaces a fresh reading immediately", json.loads(ask(port, API + "tasks", **conditional)[1])["tasks"] == ["b"])
 ok("requests with parameters still go to the command", ask(port, API + "summary?x=1", **USER)[0] != 200)
 for repo, doc in ((None, snap), (LP, dict(snap, now=snap["now"]-P.API_STALE)), (LP, dict(snap, version=-1))):
-    web.publish(D, repo, doc, doc)
-    ok("a different mode, expired or incompatible snapshot never serves", gw.docs.reading(LP, "summary") is None)
+    web.publish(D, (repo, *gw.policy()[1:]), doc, doc)
+    ok("a different mode, expired or incompatible snapshot never serves", gw.docs.reading(gw.policy(), "summary") is None)
 s, data, heads = ask(port, API + "transfers", **USER)
-slot = gw.docs.slots[("transfers", ())]
+slot = gw.docs.slots[(gw.policy(), "transfers", ())]
 runs()
 opts = {**USER, "If-None-Match": '"old", ' + heads["ETag"][2:]}
 ok("transfer polls share one live build and accept a matching strong validator",
@@ -472,15 +480,24 @@ with patch.object(gw.docs, "make", side_effect=RuntimeError("simulated failure")
        status == 304 and old_headers["X-Taskq-Stale"] == "1" and int(old_headers["Age"]) >= P.API_LIVE)
     slot.made -= P.API_CACHE
     ok("expired live data cannot stand in for unavailable progress", ask(port, API + "transfers", **opts)[0] == 500)
-web.publish(D, LP, snap, dict(snap, now=snap["now"]-1))
-ok("summary and tasks must be from one publication", gw.docs.reading(LP, "summary") is None)
+web.publish(D, gw.policy(), snap, dict(snap, now=snap["now"]-1))
+ok("summary and tasks must be from one publication", gw.docs.reading(gw.policy(), "summary") is None)
 late = dict(snap, now=snap["now"] - 2 * P.PROGRESS_EVERY)
-web.publish(D, LP, dict(late, running=["work"]), late)
+web.publish(D, gw.policy(), dict(late, running=["work"]), late)
 ok("a late active snapshot is labelled without rebuilding in a subprocess",
    ask(port, API + "tasks", **USER)[2].get("X-Taskq-Stale") == "1" and runs() == "")
-web.publish(D, LP, snap, snap)
+web.publish(D, gw.policy(), snap, snap)
 ok("a newly published pair clears the stale flag even when its ETag is already known",
    "X-Taskq-Stale" not in ask(port, API + "tasks", **conditional)[2])
+web.publish(D, gw.policy(), dict(snap, expires=time.time()-1), snap)
+ok("a window boundary expires summary without discarding the matching task snapshot",
+   gw.docs.reading(gw.policy(), "summary") is None and gw.docs.reading(gw.policy(), "tasks") is not None)
+runs()
+ask(port, API + "echo?generation=1", **USER)
+bind_policy(D, LIVEF, LP, ("127.0.0.1",))
+ask(port, API + "echo?generation=1", **USER)
+ok("a new grant at the same project cannot reuse earlier documents or snapshots",
+   runs() == "sese" and gw.docs.reading(gw.policy(), "tasks") is None)
 plain = ask(port, API + "big", **USER)
 s, z, h = ask(port, API + "big", **USER, **{"Accept-Encoding": "gzip, br"})
 ok("compressed for a caller that takes gzip", s == 200 and h.get("Content-Encoding") == "gzip" and gzip.decompress(z) == plain[1] and h["Vary"] == "Accept-Encoding"
@@ -627,7 +644,7 @@ s, o = doc("tasks")
 ok("tasks", s == 200 and tuple(o) == P.API_TASKS and len(o["tasks"]) > 0 and all(tuple(t) == P.API_TASK for t in o["tasks"]), (s, str(o)[:300]))
 key = o["tasks"][0]["key"] if s == 200 else "none"
 s, o = doc("task?" + urllib.parse.urlencode(dict(key=key)))
-ok("task: one task by its key", s == 200 and tuple(o) == P.API_TASK_PAGE and o["key"] == key and o["task"]["key"] == key and key in o["page"], (s, o))
+ok("task: one task by its key", s == 200 and tuple(o) == P.API_TASK_PAGE and o["key"] == key and o["task"]["key"] == key and o["execution"] is None and o["jobs"] is None, (s, o))
 import jobs  # noqa: E402
 jd = os.path.join(env["TASKQ_STATE"], P.JOBS)
 os.makedirs(jd, exist_ok=True)
@@ -637,12 +654,15 @@ for jid, step in ((1, "relay_fetch"), (2, P.ENV_BUILD)):
     with open(jobs.path(jd, jid, "log"), "w") as f:
         f.write("line one\nline two\n")
 s, o = doc("transfers")
-ok("transfers include retained history", s == 200 and tuple(o) == P.API_TRANSFERS and o["transfers"] == []
-   and [j["id"] for j in o["history"]] == [1], (s, o))
-s, o = doc("transfer_log?job=1")
-ok("transfer logs over HTTP", s == 200 and tuple(o) == P.API_TRANSFER_LOG and o["log"] == "line one\nline two", (s, o))
-ok("transfer logs reject invalid ids, env builds and missing jobs",
-   [doc("transfer_log?job=" + job)[0] for job in ("..%2F1", "2", "3")] == [400, 404, 404])
+ok("transfer poll omits logs and history", s == 200 and tuple(o) == P.API_TRANSFERS and o["transfers"] == [], (s, o))
+s, o = doc("jobs")
+ok("one history with environment builds and transfers", s == 200 and tuple(o) == P.API_JOBS and {j["id"] for j in o["jobs"]} == {1,2}, (s,o))
+ref = next(j["record"] for j in o["jobs"] if j["id"] == 1)
+s, o = doc("job?job=1&record=" + ref)
+ok("transfer log by job record only", s == 200 and tuple(o) == P.API_JOB_PAGE and o["log"] == "line one\nline two", (s, o))
+ok("logs reject invalid ids, mismatched records, missing jobs and missing generation",
+   [doc("job?job=" + job + "&record=" + ref)[0] for job in ("..%2F1", "2", "3")] == [400, 404, 404]
+   and doc("job?job=1")[0] == 400 and doc("transfer_log?job=1")[0] == 404)
 ok("refusals from the command: a task that is not there, a missing parameter, one it does not take, a document that is not one",
    [(s, o["error"]["kind"]) for s, o in (doc("task?key=no%2Fsuch%2F0"), doc("task"), doc("summary?x=1"), doc("nosuch"))]
    == [(404, "not_found"), (400, "bad_request"), (400, "bad_request"), (404, "not_found")])

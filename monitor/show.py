@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-"""taskq show: one task on one page, everything that decides where it is and why it is or is not running; reads only.
+"""taskq show: task status, its current blocker and what to do next.
 
-    taskq show <key> [--json]                       the page (on the hub)
-    taskq show <key> --spec [--json]                its spec and state in the queue here (--json: the resolved spec)
-    taskq show <key> --log [--data DIR] [--json]    its history: training parts, event log rows, its hub jobs (queue/tasklog.py)
-
-The page: its word (as taskq status shows it), a workspace step's workspace, step and commands, where it is claimed and since
-when, stop and missing-input marks, failures that count toward the retry limit and when an executor may take it again, why the
-last pass selected an executor or left it pending, switches that touch it (hub
-queue off, pause or drain of the executors it can go to), operations under way on it (taskq intents), its last 10
-events, the last failure's log tail, and one suggested next command. Exit code 4 when the key is absent from the hub queue.
+    taskq show KEY [--details] [--json]           include diagnostics with --details, or all fields with --json
+    taskq show KEY --spec [--json]                local spec and state
+    taskq show KEY --log [--data DIR] [--json]    training parts, events and related jobs
 """
 import argparse
 from contextlib import nullcontext
@@ -55,7 +49,7 @@ def event_preview(event, key, limit=240):
     return line if len(line) <= limit else line[:limit - 1] + "…"
 
 
-def gather(key, q=None, rows=None):
+def gather(key, q=None, rows=None, *, detail=True):
     """The selected queue task or None. The Hub API supplies an already projected snapshot."""
     import events
     import hubstate as HS
@@ -97,7 +91,7 @@ def gather(key, q=None, rows=None):
             out["places_reason"] = "configured targets could not be resolved"
     ci = {k: x.get(k) for k in ("worker", "host", "assigned", "since", "beat")}
     import ws
-    w = ws.of_task(x)
+    w = ws.of_task(x) if detail else None
     if w:
         import mounted
         out["ws"] = dict(mounts=mounted.summary(sp or x), path=w["ws"], title=ws.title(x), cmds=[sp["cmd"]] if sp and sp.get("cmd") else [])
@@ -118,50 +112,76 @@ def gather(key, q=None, rows=None):
     machines = set(places) | {(out.get("claim") or {}).get("assigned")} - {None}
     out["switches"] = [dict(name=r["name"], target=r["target"], value=r.get("value"), why=switches.why(r)) for r in switches.rows()
                        if r["name"] == "queue" or (r["name"] in ("pause", "drain") and r["target"].split("/")[0] in machines)]
-    if out.get("fail_tail"):
-        out["failure_class"] = P.fail_class(out["fail_tail"])
-    db = PR.open_db(write=False)
-    try:
-        recent = events.query(db, key=key, since=x.get("added"), limit=10)
-    finally:
-        if db is not None:
-            db.close()
-    out["events"] = [event_preview(d, key) for d in recent]
-    out["timeline"] = [dict(at=int(d["t"]), source=d["source"], kind=d.get("kind"), level=d.get("level"),
-                            site=d.get("site"), message=d["msg"][:4096]) for d in recent]
+    if ft := out.get("fail_tail"):
+        out["failure_class"] = P.fail_class(ft)
+        out["fail_tail"] = dict(ft, lines=[P.log_line(line) for line in ft.get("lines") or []] if detail else [],
+                                why=P.log_line(ft["why"]) if ft.get("why") else None)
+    recent = []
+    if detail:
+        db = PR.open_db(write=False)
+        try:
+            recent = events.query(db, key=key, since=x.get("added"), limit=10)
+        finally:
+            if db is not None:
+                db.close()
+    out["timeline"] = events.timeline(recent)
+    out["action"] = action(out)
     out["next"] = suggest(out)
     return out
 
 
-def suggest(o):
-    k, w = o["key"], o["word"]
+def action(o):
+    """State determines the operation. Both clients can label it without parsing prose."""
+    w = o["word"]
     if w == "stopped":
-        if any(it["owns_stop"] for it in o.get("intents", ())):
-            return None
-        return f"taskq resume {k}"
+        return None if any(it["owns_stop"] for it in o.get("intents", ())) else "resume"
     if w == "failed" and o.get("retry_at"):
-        return f"nothing: it runs again by itself (taskq retry {k} runs it now)"
+        return "wait_retry"
     if w in ("failed", "bad"):
-        return f"fix the cause shown above, then taskq retry {k}" + (f" (or taskq move {k} --to <executor>)" if o.get("claim") else "")
+        return "retry"
     if w == "missing":
-        return f"its inputs are not there yet (taskq show {k} --spec lists them); it starts once they appear"
+        return "check_inputs"
     if w in ("running", "overdue"):
-        return f"taskq show {k} --log"
+        return "log"
     if w == "pending":
         if any(s["name"] == "queue" for s in o["switches"]):
-            return "the hub is not dispatching pending tasks; taskq queue shows the maintenance switch"
-        p = o.get("placement") or {}
-        if p.get("kind") == "skipped":
-            return f"every executor it can go to released it as unable to run it: inspect the per-executor reasons with taskq show {k} --spec, fix them, then taskq retry {k}"
-        if p.get("kind") == "full":
-            return f"taskq nice --nice <N> {k} with a lower N raises its priority"
-        return "free disk space on an eligible executor" if p.get("kind") == "noroom" else None
+            return "switches"
+        return {"skipped": "check_skips", "full": "nice", "noroom": "space"}.get((o.get("placement") or {}).get("kind"))
     return None
 
 
-def show(o):
+def suggest(o):
+    k = shlex.quote(o["key"])
+    return {
+        "resume": f"taskq resume {k}",
+        "wait_retry": f"nothing: it runs again by itself (taskq retry {k} runs it now)",
+        "retry": f"fix the cause shown above, then taskq retry {k}" + (f" (or taskq move {k} --to <executor>)" if o.get("claim") else ""),
+        "check_inputs": f"its inputs are not there yet (taskq show {k} --spec lists them); it starts once they appear",
+        "log": f"taskq show {k} --log",
+        "switches": "the hub is not dispatching pending tasks; taskq switches shows the maintenance switch",
+        "check_skips": f"inspect each executor's skip reason with taskq show {k} --spec, fix it, then taskq retry {k}",
+        "nice": f"taskq nice <N> {k} with a lower N raises its priority",
+        "space": "free disk space on an eligible executor",
+    }.get(action(o))
+
+
+def show(o, *, detail=False):
     lines = [f"{o['key']}: {o['text']}" + (f" on {o['where']}" if o.get("where") else "")
              + (f", {round(o['frac'] * 100)}%" if o.get("frac") is not None else "") + (f", expected {o['eta']}" if o.get("eta") else "")]
+    if not detail:
+        ft = o.get("fail_tail") or {}
+        why = (o.get("placement") or {}).get("why") or o.get("places_reason") if o["word"] == "pending" else None
+        if o["word"] == "pending" and not why:
+            why = "last assignment: not recorded for this task"
+        if o["word"] in ("failed", "bad"):
+            why = ft.get("why") or o.get("failure_class")
+        if reason := o.get("stopped") or why or o.get("note"):
+            lines.append("  " + reason.strip())
+        for it in o.get("intents", ()):
+            lines.append(f"  under way: {it['kind']} ({it['note']})")
+        if o.get("next"):
+            lines.append(f"  next: {o['next']}")
+        return "\n".join(lines)
     lines.append(f"  hub queue: {o['state']}, nice {o['nice']}"
                  + (f"; {o['note']}" if o.get("note") else ""))
     w = o.get("ws")
@@ -208,10 +228,11 @@ def show(o):
     if ft and ft.get("lines"):
         lines.append("  the end of its log:")
         lines += [f"    | {ln}" for ln in ft["lines"][-8:]]
-    if o["events"]:
+    if o["timeline"]:
+        previews = [event_preview(dict(e, t=e["at"], msg=e["message"]), o["key"]) for e in o["timeline"]]
         lines.append("  recent events:")
-        lines += [f"    {e}" for e in o["events"]]
-        if any(e.endswith("…") for e in o["events"]):
+        lines += [f"    {e}" for e in previews]
+        if any(e.endswith("…") for e in previews):
             lines.append(f"    full events: taskq events --key {shlex.quote(o['key'])}")
     if o.get("next"):
         lines.append(f"  next: {o['next']}")
@@ -222,6 +243,7 @@ def main(argv):
     ap = argparse.ArgumentParser(prog="taskq show", description=__doc__.split("\n\n")[0])
     ap.add_argument("key")
     g = ap.add_mutually_exclusive_group()
+    g.add_argument("--details", action="store_true", help="scheduling, execution and recent event details")
     g.add_argument("--spec", action="store_true", help="its spec and state in the queue here: run_task.sh line, env, cmd, mounts, done, "
                    "failure and skip records, the end of the last failed run's log (--json: the resolved spec)")
     g.add_argument("--log", action="store_true", help="its history: each training part (part logs), event log rows about it, its hub "
@@ -240,7 +262,7 @@ def main(argv):
     if taskq.off_hub("show"):
         return P.EXIT["no_queue"]
     try:
-        o = gather(a.key)
+        o = gather(a.key, detail=a.details or a.json)
     except taskq.DiskError:
         print(f"{a.key}: cannot read the local Hub queue; check storage availability and try again", file=sys.stderr)
         return P.EXIT["api_read"]
@@ -250,7 +272,7 @@ def main(argv):
     if a.json:
         print(P.JSON_MARK + json.dumps(dict(version=P.VERSION, why=o), ensure_ascii=False, default=str))
     else:
-        print(show(o))
+        print(show(o, detail=a.details))
     return 0
 
 

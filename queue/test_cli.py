@@ -116,10 +116,24 @@ class Help(unittest.TestCase):
 
     def test_top_page_hides_plumbing(self):
         out = taskq("--help").stdout
-        for name in ("submit", "status", "plan", "site", "self"):
+        self.assertLess(len(out.splitlines()), 24)
+        for name in ("submit", "status", "show", "jobs"):
             self.assertIn(f"  {name} ", out)
+        full = taskq("--help", "--all").stdout
+        for name in ("plan", "site", "self"):
+            self.assertNotIn(f"  {name} ", out)
+            self.assertIn(f"  {name} ", full)
         for name in ("worker", "spec", "internal"):
             self.assertNotIn(f"  {name} ", out)
+
+    def test_nested_help(self):
+        for args in (("machines", "run", "hub"), ("machines", "get"), ("machines", "names"),
+                     ("site", "env", "site-res", "--build"), ("jobs", "stop", "1")):
+            result = taskq(*args, "--help")
+            self.assertEqual(result.returncode, 0, (args, result.stderr))
+            self.assertIn("usage:", result.stdout)
+        self.assertNotIn("--housekeep", taskq("plan", "--help").stdout)
+        self.assertIn("--push", taskq("problems", "post", "--help").stdout)
 
     def test_old_scripts_help_does_not_act(self):
         before = tree(T)
@@ -148,7 +162,7 @@ class Routing(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, old("queue/taskq.py", "status").stdout))
 
     def test_nice_and_rm(self):
-        r = taskq("nice", "--nice", "3", "D1/V/1")
+        r = taskq("nice", "3", "D1/V/1")
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = [json.loads(x) for x in open(os.path.join(TQ, "tasks.jsonl"))]
         self.assertEqual({t["key"]: t["nice"] for t in rows}["D1/V/1"], 3)
@@ -166,13 +180,19 @@ class Routing(unittest.TestCase):
             self.assertIn(r.returncode, (0, 4), r.stderr)
             return sorted(os.listdir(wake)) if os.path.isdir(wake) else []
 
-        got = files("nice", "--nice", "3", "D1/V/1")
+        got = files("nice", "3", "D1/V/1")
         self.assertEqual(len(got), 1, got)
         self.assertTrue(got[0].startswith("cmd.nice."), got)
         self.assertEqual(files("status"), [])
-        self.assertEqual(files("nice", "-n", "--nice", "4", "D1/V/1"), [])
-        self.assertEqual(files("nice", "--nice", "4", "D1/V/1", TASKQ_PASS="1"), [])
-        self.assertEqual(files("nice", "--nice", "5", "D1/V/1", TASKQ_MACHINE="site-res"), [])
+        self.assertEqual(files("nice", "-n", "4", "D1/V/1"), [])
+        self.assertEqual(files("nice", "4", "D1/V/1", TASKQ_PASS="1"), [])
+        self.assertEqual(files("nice", "5", "D1/V/1", TASKQ_MACHINE="site-res"), [])
+
+    def test_retry_worker_by_label(self):
+        env = dict(ENV, TASKQ_DB=os.path.join(T, "retry-worker.db"))
+        for machine in ("RES", "key:site-res"):
+            result = taskq("retry", "worker", machine + "/gpu1", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_wait(self):
         """taskq wait: exit codes from proto.WAIT_EXIT; reads only."""
@@ -287,16 +307,16 @@ class Errors(unittest.TestCase):
         self.check(("show", "nokey"), GONE, "nokey")
         for args in (("show", "--spec", "nokey"), ("show", "--spec", "--json", "nokey")):
             self.check(args, GONE, "nokey")
-        for args in (("nice", "--nice", "1", "nokey"), ("stop", "nokey"), ("rm", "nokey")):
+        for args in (("nice", "1", "nokey"), ("stop", "nokey"), ("rm", "nokey")):
             self.check(args, GONE, "not in queue: nokey")
         r = self.check(("status", "--bogus"), 2, "usage: taskq status")
         self.assertNotIn("next", r.stderr, "usage lists only this subcommand's arguments")
 
     def test_sites(self):
-        self.check(("site", "env", "NOPE", "base"), GONE, "taskq site env", "NOPE")
-        self.check(("site", "env", "site-res", "nosuch"), GONE, "site-res", "nosuch")
-        self.check(("site", "env", "NOPE", "-n"), GONE, "taskq site env", "NOPE")
-        self.check(("site", "env", "site-res", "base", "alt", "--variant", "x"), 2, "--variant needs exactly one env")
+        self.check(("site", "env", "NOPE", "--build", "base"), GONE, "taskq site env", "NOPE")
+        self.check(("site", "env", "site-res", "--build", "nosuch"), GONE, "site-res", "nosuch")
+        self.check(("site", "env", "NOPE"), GONE, "taskq site env", "NOPE")
+        self.check(("site", "env", "site-res", "--build", "base", "alt", "--variant", "x"), 2, "--variant needs exactly one env")
         r = self.check(("site", "setup", "NOPE"), GONE, "taskq site setup", "NOPE")
         self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         self.check(("site", "setup", "--bogus"), 2, "taskq site setup")
@@ -317,6 +337,9 @@ class Errors(unittest.TestCase):
             time.sleep(0.05)
         env = dict(ENV, TASKQ_STATE=sd)
         r = taskq("jobs", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+        self.assertIn("no active or unresolved jobs", r.stdout)  # no active assignment in this Hub
+        r = taskq("jobs", "--all", env=env)
         self.assertEqual(r.returncode, 0, r.stderr[-300:])
         self.assertRegex(r.stdout, rf"^\s*{jid}  failed 3 .* min  relay_fetch:D1/V/0  \(fetch\)$")
         r = taskq("jobs", "log", str(jid), env=env)
@@ -374,7 +397,9 @@ class HubCommands(unittest.TestCase):
                          ["read", "read", "change", None])
         self.assertEqual([hc("status", []), hc("submit", ["x"]), hc("intents", []), hc("intents", ["--drop", "i1"]), hc("exp", []),
                           hc("submit", ["--help"]), hc("note", ["--", "-h"]), hc("site setup", []), hc("site setup", ["res"])],
-                         ["read", "change", "read", "change", None, None, "change", None, "change"])
+                         ["read", "change", "read", "change", None, None, "write", None, "change"])
+        self.assertEqual([hc("site env", ["m", *args]) for args in ([], ["--build"], ["--build", "-n"])],
+                         ["read", "change", "read"])
         m = cli()
         for words in proto.HUB_COMMANDS:
             node = m.TREE
@@ -385,8 +410,9 @@ class HubCommands(unittest.TestCase):
     def test_post_parse_routing_reserves_usage_and_never_wakes(self):
         import proto
         wake = Path(HOME, ".taskq", "hub", "state", proto.WAKE)
-        for args in (("nice", "D1/V/1"), ("nice", "--nice", "2", "--unknown", "D1/V/1"),
-                     ("submit", "--exp", ""), ("submit", "--exp=")):
+        for args in (("nice", "D1/V/1"), ("nice", "2", "--unknown", "D1/V/1"),
+                     ("submit", "--exp", ""), ("submit", "--exp="), ("submit", "--cm", "queue"),
+                     ("submit", "--mou=test:data:ro"), ("submit", "--dry"), ("nice", "--nice", "3", "D1/V/1")):
             before = set(wake.glob("cmd.*"))
             r = taskq(*args)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
@@ -395,7 +421,7 @@ class HubCommands(unittest.TestCase):
     def test_mutation_switches_are_exact_and_respect_delimiter(self):
         import proto
         for name, flag in (("intents", "--drop"), ("self repath", "--apply")):
-            self.assertEqual(proto.hub_command(name, [flag]), "change")
+            self.assertEqual(proto.hub_command(name, [flag]), "write" if name == "self repath" else "change")
             self.assertEqual(proto.hub_command(name, ["--", flag]), "read")
         self.assertEqual(proto.hub_command("intents", ["--drop=fixture"]), "change")
         # Misspelled options are ordinary parser errors, not implicit aliases.
@@ -462,6 +488,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     self.assertIsNone(m.in_hub(*args), why)
                 with mock.patch.dict(os.environ, TASKQ_ROOT="/q"):
                     self.assertIsNone(m.in_hub("status", [], "read", False, repo), "in a task on its executor's queue")
+                with mock.patch.dict(os.environ, TASKQ_TASK="job-in-task"):
+                    self.assertIsNone(m.in_hub("jobs", ["stop", "1"], "change", False, repo))
                 with mock.patch.object(tq, "here", lambda: "hub"):
                     self.assertIsNone(m.in_hub("status", [], "read", False, repo), "on the hub")
                 for t in (dict(table, hub=dict(ssh=None)), dict(table, near=dict(ssh="near-host"))):
@@ -489,10 +517,29 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         cwd = os.getcwd()
         os.chdir(d)
         try:
-            rest, seen = m.real_paths(m.TREE["submit"], ["link", "--env", "link", "--cmd", "real", "-n"])
+            args, seen = m.parse_submit(["--", "link"])
+            self.assertEqual(args.dir, real)
+            Path("a b.yml").touch()
+            script = "queue --dry-run"
+            sub, pinned = m.parse_submit(["--env=a b.yml", "--cmd", script, "--mount", "link:input:ro",
+                                          "--after=link", "-n", "--name=--help"])
+            self.assertEqual(sub.cmd, [script])
+            self.assertEqual(sub.mount, [real + ":input:ro"])
+            self.assertEqual(sub.after, [real])
+            self.assertEqual(set(pinned), {real, os.path.realpath("a b.yml")})
+            self.assertEqual(m.parse_submit(m.load("pipeline").forward(sub)), (sub, pinned))
+            self.assertEqual(m.parse_submit(["--", "-n"])[0].dir, os.path.realpath("-n"))
+            self.assertFalse(m.parse_submit(["--cmd=-n"])[0].dry_run)
+            _, output = m.parse_submit(["--mount", "out/parts:data:rw"])
+            self.assertIn(os.path.realpath("."), output)
+            self.assertIsNone(m.unseen(json.dumps(output)))
+            Path("out").mkdir()
+            self.assertTrue(m.unseen(json.dumps(output)))
+            self.assertTrue(m.unseen("[]"))
+            self.assertTrue(m.unseen("incomplete"))
         finally:
             os.chdir(cwd)
-        self.assertEqual((rest, seen), ([real, "--env", "link", "--cmd", "real", "-n"], {real: m.ident(real)}))
+        self.assertEqual(seen, {real: m.ident(real)})
         self.assertIsNone(m.unseen(json.dumps(seen)))
         self.assertIn(f"the hub does not see {real}: in its container that path is another dir", m.unseen(json.dumps({real: "0:0"})))
         self.assertIn(f"the hub does not see {real}x: in its container that path does not exist", m.unseen(json.dumps({real + "x": "0:0"})))
@@ -567,9 +614,10 @@ class Project(unittest.TestCase):
             self.assertEqual(v(), D.VERSION - 1, (args, r.stderr[-800:]))
 
     def test_status_help_fields(self):
-        """taskq status --help lists the --json fields (proto.STATUS_DOC)."""
+        """taskq status --json --help lists the --json fields (proto.STATUS_DOC)."""
         from proto import STATUS_DOC
-        out = taskq("status", "--help").stdout
+        self.assertLess(len(taskq("status", "--help").stdout.splitlines()), 15)
+        out = taskq("status", "--json", "--help").stdout
         self.assertTrue(all(f in out for title, fields in STATUS_DOC for f in [title, *fields]), out)
 
 

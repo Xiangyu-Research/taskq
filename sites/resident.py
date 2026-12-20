@@ -44,7 +44,10 @@ def workers(name, m):
 def read_status(A):
     """The jobs in this root's jobs dir (site_ops status runs with TASKQ_ROOT, so cfg.state gives it)."""
     import jobs
-    return jobs.jobs(cfg.state(proto.JOBS))
+    try:
+        return jobs.jobs(cfg.state(proto.JOBS), strict=True)
+    except (OSError, TypeError, ValueError):
+        return None  # keep task observations, but plan must not infer idle workers
 
 
 def parse_status(name, raw):

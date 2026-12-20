@@ -355,7 +355,7 @@ assert site_ops.executing_bundle() == sys.argv[1]
     ok("bundled executor status and states, store collect and mounted export")
 
 
-HUB_ONLY = ("check", "db", "envs", "events", "hubstate", "intents", "problems", "refill", "relay", "relay_bundle", "relay_remote", "relay_store", "relay_transfer",
+HUB_ONLY = ("check", "machine_name", "db", "envs", "events", "hubstate", "intents", "problems", "refill", "relay", "relay_bundle", "relay_remote", "relay_store", "relay_transfer",
             "summary", "switches", "taskstate", "web")
 
 

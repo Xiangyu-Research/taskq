@@ -64,13 +64,13 @@ def task_line(doc, t, where=False):
     """One API_TASK. where=True (listings grouped by state): a machine column instead of the state word."""
     now = doc["now"]
     bits = [] if where else [word(doc, t["word"])]
-    if t.get("title"):
-        bits.append(t["title"])
-    if t["frac"]:
+    if name := t.get("stage_title") or t.get("title"):
+        bits.append(name)
+    if t["frac"] is not None:
         bits.append(f"{100 * t['frac']:.0f}%")
     if t["eta"] and t["word"] == "running":
         bits.append(f"done ~{when(t['eta'], now)}")
-    elif t["since"] and t["word"] in ACTIVE and not t["frac"]:
+    elif t["since"] and t["word"] in ACTIVE and t["frac"] is None:
         bits.append(f"for {ago(now - t['since'])}")
     w = f"{label(doc, t['where']):<6} " if where and t["where"] else (" " * 7 if where else "")
     return f"    {w}{t['key']:<58} {'  '.join(bits)}".rstrip()
@@ -80,14 +80,21 @@ def machine_head(doc, m):
     """One API_MACHINE on a line."""
     c = m["count"].get
     run = sum(c(w, 0) for w in ACTIVE)
-    bits = [f"running {run}"]
-    if m["slots"] is not None and not (m.get("stale") or c("unobserved") or c("stopping")):
-        bits.append(f"free {max(0, m['slots'] - run)}/{m['slots']}")
-    if m["jobs"] is not None:
+    uncertain = not doc["queue_ok"] or m["stale"] or c("unobserved") or c("stopping")
+    bits = [f"running {run}" if not uncertain else f"running ≥{run}" if run else "running unknown"]
+    if m["free_slots"] is not None:
+        bits.append(f"free {m['free_slots']}/{m['slots']}")
+    elif m["slots"] is not None:
+        bits.append("capacity unknown")
+    if m["jobs"] is not None and not m["stale"]:
         bits.append(f"jobs {m['jobs']['running']} running, {m['jobs']['queued']} queued")
     bits += [f"{word(doc, w)} {c(w)}" for w in ("ready", "sending", "back", "stopping", "unobserved") if c(w)]
     if m["paused"]:
         bits.append(f"paused: {m['paused']}")
+    for r in m["drains"]:
+        reason = f" ({r['why']})" if r["why"] else ""
+        end = f" until {when(r['until'], doc['now'])}" if r["until"] else ""
+        bits.append(f"drain {r['target']}{reason}{end}")
     return f"  {m['label']:<6} " + ", ".join(bits)
 
 
@@ -114,6 +121,8 @@ def summary(doc):
             shown.add(t["key"])
     if other:
         out += ["", "Running outside the listed executors", *other]
+    if not doc["queue_ok"]:
+        return "\n".join(out)
     hours = doc["window"] // 3600
     if doc["soon"]:
         out += ["", f"Due in the next {hours} hours ({len(doc['soon'])})"]
@@ -217,9 +226,11 @@ def status(get, every=False, words=()):
         return summary(s), 0 if s["queue_ok"] else 1
     d = get("tasks")
     rc = 0 if d.get("queue_ok", True) else 1
-    if every:
+    if every and not words:
         return listing(d, d["tasks"], "every task"), rc
-    hit = [t for t in d["tasks"] if all(w in t["key"] or w in (t.get("title") or "") for w in words)]
+    fields = ("key", "title", "stage_title", "step", "group", "phase")
+    terms = [w.lower() for w in words]
+    hit = [t for t in d["tasks"] if all(any(w in (t.get(k) or "").lower() for k in fields) for w in terms)]
     return listing(d, hit, "tasks matching " + " ".join(words), counted=True), rc
 
 

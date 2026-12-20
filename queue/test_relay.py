@@ -1193,6 +1193,8 @@ def test_hub_jobs():
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out):
         assert relay.main(["jobs"]) == 0
+        assert "failed 1" not in out.getvalue() and "lost" not in out.getvalue() and "stopped 143" not in out.getvalue(), out.getvalue()
+        assert relay.main(["jobs", "--all"]) == 0
         assert relay.main(["jobs", "log", str(j1["id"])]) == 0
     lines = out.getvalue().splitlines()
     assert any(f"relay_fetch:{K}" in x and f"fetch of {K}" in x and "failed 1" in x and x.split()[0] == str(j1["id"]) for x in lines), lines
@@ -1202,6 +1204,36 @@ def test_hub_jobs():
         assert relay.main(["jobs", NAME]) == proto.EXIT["gone"]
     ok("taskq jobs: the hub's jobs with state, exit code, name and what they do; jobs log <id> shows its output; "
        "an unknown id or a machine without jobs exits with its code")
+
+
+def test_jobs_boundary():
+    """The Hub and executor can share a host and numeric IDs, but never a stop target."""
+    tmp = Path(T, "jobs-boundary")
+    hub, executor = tmp / "hub", tmp / "executor"
+    local = executor / proto.ROOT["state"]
+    for state, fields in [(hub, dict(name="backup:site-res", key="site-res", step="backup")), (local, dict(name="test-worker"))]:
+        d = state / proto.JOBS
+        d.mkdir(parents=True)
+        relay.jobs.write_json(d / "1.json", dict(id=1, started=time.time(), **fields))
+    alias = tmp / "alias"
+    alias.mkdir()
+    (alias / proto.JOBS).symlink_to(hub / proto.JOBS)
+    with patch.dict(os.environ, TASKQ_MACHINE=M.hub(), TASKQ_STATE=str(hub)), \
+            patch.object(relay.jobs, "stop_all") as stop, contextlib.redirect_stderr(io.StringIO()):
+        for patch_env in [dict(TASKQ_ROOT=str(executor), TASKQ_STATE=""), dict(TASKQ_TASK="train"), dict(TASKQ_DRY="1"),
+                          dict(TASKQ_ROOT=str(executor)), dict(TASKQ_MACHINE="site-res"),
+                          dict(TASKQ_STATE=str(local)), dict(TASKQ_STATE=str(alias))]:
+            with patch.dict(os.environ, patch_env):
+                assert relay.main(["jobs", "stop", "1"]) != 0
+        stop.assert_not_called()
+        stop.return_value = None
+        assert relay.main(["jobs", "stop", "1"]) == proto.EXIT["job_none"]
+        assert stop.call_args.kwargs["expected"] == relay.jobs.record(str(hub / proto.JOBS), 1)[1]
+        with patch.object(relay.jobs, "ids", side_effect=PermissionError("fixture")):
+            assert relay.main(["jobs"]) != 0
+        assert relay.main(["jobs", "log", "1"]) != 0
+    assert not list(tmp.rglob("*.stop"))
+    ok("jobs stop validates Hub role, directory, job kind and record identity. Missing logs and unreadable lists are errors")
 
 
 def test_refused():
@@ -2190,7 +2222,7 @@ def test_env_problem():
         c = pass_(empty)
         p = c["stuck"].get(pid)
         assert list(c["stuck"]) == [pid] and p["data"]["envs"] == {"base": "not built", "alt": "not built"}, c["stuck"]
-        assert "base (not built), alt (not built)" in p["msg"] and p["msg"].endswith(f"taskq site env {NAME}") and "level" not in p, p
+        assert "base (not built), alt (not built)" in p["msg"] and p["msg"].endswith(f"taskq site env {NAME} --build") and "level" not in p, p
         import plain
         assert f"taskq site env {NAME}" in plain.problem(pid, p) and "base: not built" in plain.problem(pid, p), plain.problem(pid, p)
         assert pass_(empty, dry=True)["stuck"] == c["stuck"]
@@ -2781,8 +2813,7 @@ def test_deploy_safety():
 
 
 def test_site_status_format():
-    """taskq site status prints an executor's queue in the one queue format (taskq.queue_text)."""
-    import taskq
+    """Summarize the snapshot without printing every task or worker record."""
     sp = dict(env="e1")
     rs = dict(taskq=dict(enabled=True, tasks=[dict(key="a/b", nice=3, state="claimed", note="", spec=sp),
                                              dict(key="a/c", nice=0, state="done", note="", spec=sp)]),
@@ -2790,13 +2821,19 @@ def test_site_status_format():
                                              ["3", "c", "PENDING", "0:00", "q", "(Priority)"]])
     buf = io.StringIO()
     with patched(relay, remote_status=lambda name, ws=(), errors=None: rs), contextlib.redirect_stdout(buf):
-        assert relay.main(["status", M.executors()[0]]) == 0
+        assert relay.main(["status", NAME]) == 0
     out = buf.getvalue()
-    assert out.startswith(taskq.queue_text(rs["taskq"]) + "\n"), out
-    lines = taskq.queue_text(rs["taskq"]).splitlines()
-    assert lines[0] == "2 tasks" and len(lines) == 3 and "a/b" in lines[1] and "a/c" not in out, lines
-    assert lines[2] == "claimed 1; done 1", lines
-    assert "5 GB free; code b1; jobs 1 running, 2 queued (Priority 2)" in out, out
+    assert "2 tasks" in out and "running 1" in out and "back 1" in out and "a/b" not in out, out
+    assert "5 GB free" in out and "Slurm jobs 1 running, 2 queued (Priority 2)" in out and "environments unknown" in out, out
+    rs["taskq"]["tasks"][0]["claim_confirmed"] = False
+    rs.update(jobs=[dict(name="private-worker", state="failed")], free=None, envs_st={})
+    buf = io.StringIO()
+    with patched(relay, remote_status=lambda name, errors=None: rs), contextlib.redirect_stdout(buf), \
+            patched(relay.EV, site_states=lambda name, rs: dict(a="ok", b="building")):
+        assert relay.main(["status", "site-res"]) == 0
+    out = buf.getvalue()
+    assert "unobserved 1" in out and "1/2 environments ready" in out and "b (building)" in out, out
+    assert "free space unknown" in out and "taskq jobs site-res" in out and "private-worker" not in out, out
 
 
 if __name__ == "__main__":
@@ -2819,6 +2856,7 @@ if __name__ == "__main__":
     test_plan()
     test_plan_task_error()
     test_hub_jobs()
+    test_jobs_boundary()
     test_refused()
     test_refusal_bundle_evidence()
     test_assign()

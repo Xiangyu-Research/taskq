@@ -91,7 +91,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `sites/envs.py`, `sites/envs_cli.py` | `test_envs.py`, `test_pinned_task_env.py` |
 | `sites/machine_name.py` | `test_adapters.py`, `test_relay.py`, `test_db.py` |
 | `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py`, `test_agent_lifecycle.py`, `test_agent_clock.py`, `test_registry.py` |
-| `sync/web.py`, `sync/ui/` | `test_web.py` |
+| `sync/web.py`, `sync/ui/` | `test_web.py`, `test_ui.sh` |
 | `monitor/health.py`, `monitor/problems.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
 | `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py` |
 | `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py` |

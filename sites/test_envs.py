@@ -247,27 +247,27 @@ def cli(*argv, states=None, build=None, add=None):
 
 
 adds = []
-rc, out = cli("env", "tsite", add=lambda *a, **k: adds.append(a) or 41)
-ok("taskq site env <machine>: starts one hub job (step env_build, key the machine) that runs --wait, prints its id and how to follow it, returns",
+rc, out = cli("env", "tsite", "--build", add=lambda *a, **k: adds.append(a) or 41)
+ok("taskq site env <machine> --build: starts one hub job (step env_build, key the machine) that runs --wait, prints its id and how to follow it, returns",
    rc == 0 and len(adds) == 1 and adds[0][:2] == (proto.ENV_BUILD, "tsite") and adds[0][3] == "tsite"
-   and adds[0][2].endswith("envs_cli.py env key:tsite --wait") and "job 41" in out and "taskq jobs" in out and "taskq site env tsite -n" in out, (adds, out))
+   and adds[0][2].endswith("envs_cli.py env key:tsite --build --wait") and "job 41" in out and "taskq jobs" in out and "taskq site env tsite" in out, (adds, out))
 adds.clear()
-rc, out = cli("env", "tsite", "alt", "base", add=lambda *a, **k: adds.append(a) or 42)
-ok("named envs go into the job's command", rc == 0 and adds[0][2].endswith("env key:tsite alt base --wait"), adds)
+rc, out = cli("env", "tsite", "--build", "alt", "base", add=lambda *a, **k: adds.append(a) or 42)
+ok("named envs go into the job's command", rc == 0 and adds[0][2].endswith("env key:tsite --build alt base --wait"), adds)
 
 
 def busy(*a, **k):
     raise jobs.Busy("env_build:tsite is already running (job 41)")
 
 
-rc, out = cli("env", "tsite", add=busy)
+rc, out = cli("env", "tsite", "--build", add=busy)
 ok("a build of that machine is running: say so, exit non-zero, start nothing", rc == proto.EXIT["job_busy"] and "running already" in out, out)
 ok("--variant with more than one env, or an unknown env: refused before starting anything",
-   cli("env", "tsite", "alt", "base", "--variant", "x")[0] == 2 and cli("env", "tsite", "nosuch")[0] == proto.EXIT["gone"])
+   cli("env", "tsite", "--build", "alt", "base", "--variant", "x")[0] == 2 and cli("env", "tsite", "--build", "nosuch")[0] == proto.EXIT["gone"])
 ok("manual environments without a spec cannot schedule a managed build",
-   cli("env", "tsite", "old")[0] == proto.EXIT["gone"])
+   cli("env", "tsite", "--build", "old")[0] == proto.EXIT["gone"])
 ok("an unobserved environment does not launch a default build",
-   cli("env", "tsite", "--wait", states={"base": "ok", "alt": proto.ENV_STATE["unobserved"]})[0] == 1)
+   cli("env", "tsite", "--build", "--wait", states={"base": "ok", "alt": proto.ENV_STATE["unobserved"]})[0] == 1)
 built = []
 
 
@@ -277,27 +277,31 @@ def fake_build(name, env, v=None, say=print, **kw):
 
 
 fail = set()
-rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "not built", "alt": "spec changed"}, build=fake_build)
+rc, out = cli("env", "tsite", "--build", "--wait", states={"old": "not spec-built", "base": "not built", "alt": "spec changed"}, build=fake_build)
 ok("--wait, no env named: every spec env not ready, base env first, each with its variant", rc == 0 and built == [("base", "cu128"), ("alt", "cu128")], (built, out))
 built.clear()
-rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "check failed"}, build=fake_build)
+rc, out = cli("env", "tsite", "--build", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "check failed"}, build=fake_build)
 ok("--wait: envs already ok are left alone", rc == 0 and built == [("alt", "cu128")], built)
 built.clear()
-rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "ok"}, build=fake_build)
+rc, out = cli("env", "tsite", "--build", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "ok"}, build=fake_build)
 ok("--wait: nothing to build → exit 0, says so", rc == 0 and built == [] and "ready" in out, out)
 fail = {"base"}
-rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "no space", "alt": "not built"}, build=fake_build)
+rc, out = cli("env", "tsite", "--build", "--wait", states={"old": "not spec-built", "base": "no space", "alt": "not built"}, build=fake_build)
 ok("--wait: a failed build fails the run; an env on that base is not built", rc == 1 and built == [("base", "cu128")]
    and "base env base is not ready" in out, (built, out))
 built.clear()
 fail = set()
-rc, out = cli("env", "tsite", "alt", "base", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "ok"}, build=fake_build)
+rc, out = cli("env", "tsite", "--build", "alt", "base", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "ok"}, build=fake_build)
 ok("--wait with named envs: built even when ok, base env first", rc == 0 and built == [("base", "cu128"), ("alt", "cu128")], built)
 built.clear()
-rc, out = cli("env", "tsite", "--wait", states=None, build=fake_build)
+rc, out = cli("env", "tsite", "--build", "--wait", states=None, build=fake_build)
 ok("--wait: machine not reachable → exit 1, nothing built", rc == 1 and built == [] and "cannot reach" in out, out)
-rc, out = cli("env", "tsite", "-n", states={"old": "not spec-built", "base": "ok"})
-ok("-n without an env: each env's state, nothing started", rc == 0 and "base\tok" in out, out)
+ok("a query never accepts implicit builds or abbreviated options",
+   all(cli("env", "tsite", arg)[0] == 2 for arg in ("alt", "--wait", "--buil", "-n")))
+rc, out = cli("env", "tsite", "--build", "-n", states={"base": "not built"})
+ok("preview without a name lists planned builds", rc == 0 and "would build base" in out, out)
+rc, out = cli("env", "tsite", states={"old": "not spec-built", "base": "ok"})
+ok("query: each env's state, nothing started", rc == 0 and "base\tok" in out, out)
 
 M.MACHINES.clear()
 M.MACHINES.update(SAVE_M)

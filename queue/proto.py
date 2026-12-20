@@ -498,7 +498,7 @@ RELEASE_WHY = dict(back="back",        # normal release: stopped, time limit, st
                    failed="failed",    # release --failed
                    skip="skip",        # release --skip: this machine cannot run it
                    missing="missing")  # missing: missing inputs
-# Source of both the frozen status field lists and taskq status --help descriptions.
+# Source of both the frozen status field lists and taskq status --json --help descriptions.
 STATUS_DOC = (
     ("taskq status --json: the hub queue", dict(
         enabled="the hub queue's master switch is on (tasks are sent out); always true for an executor's queue",
@@ -754,7 +754,7 @@ ENV["TASKQ_LAUNCH_FD"] = ("run", "private unlinked file containing the worker le
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
 ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in the switches and intents it makes; bin/taskq sets it to the caller when it runs a command in the hub's container (HUB_EXEC); default <user>@<host>")
 ENV["TASKQ_AT"] = ("run", "JSON with project, origin and commit from bin/taskq for forwarded changes. The Hub verifies the checkout and waits for that revision (GIT_WAIT)")
-ENV["TASKQ_SEEN"] = ("run", "the paths a command names, as {real path: \"<device>:<inode>\"} where it was typed, set by bin/taskq when it runs the command in the hub's container: the container refuses a path that is not the same file or dir there")
+ENV["TASKQ_SEEN"] = ("run", "the paths a command names, as {real path: \"<device>:<inode>\"} where it was typed (null for missing output paths), set by bin/taskq when it runs the command in the hub's container: the container refuses a path that is not the same file or dir there")
 ENV["TASKQ_XFER"] = ("run", "latest transfer sample for one Hub job, assigned by jobs.py")
 ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for the read commands of HUB_COMMANDS and by taskq plan): a missing hub database is made, and one older than this code upgraded, in a private copy, never in place (db.dry_path)")
 # local executor (a machine in machines.py with ssh=None that is also the hub): the hub process's own variables are not passed to it (as when
@@ -842,7 +842,7 @@ def switch_live(name, row, now):
 
 
 TASK_TRANSFER_STEPS = frozenset(("relay_stage", "relay_fetch"))
-ENV_BUILD = "env_build"    # step of the hub job taskq site env starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
+ENV_BUILD = "env_build"    # step of the hub job taskq site env MACHINE --build starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
 BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)
 BACKUP_LIST = 20000        # files and links per listing of the backup machine during a backup
 BACKUP_BATCH = 2 * 10 ** 9  # cap per background push, except an individual larger file
@@ -854,7 +854,7 @@ XFER_SAMPLE = 1  # seconds between local byte samples, independent of remote pro
 XFER_PHASES = ("waiting", "preparing", "copying", "verifying", "finished", "failed")
 XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "last", "batch_started", "traffic")
 
-# ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env -n prints them) ----------------
+# ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env prints them) ----------------
 ENV_STATE = dict(
     ok="ok",
     failed="check failed",
@@ -1036,7 +1036,7 @@ PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each
 # monitor/hubapi.py); the file service passes them on over HTTP to the people the front proxy signed in (sync/web.py), for the
 # console page (sync/ui/). A document depends only on its name and parameters, never on who asks, and is read from what the hub
 # has on disk (as of the last pass); making one connects to no machine. Nothing over HTTP changes the hub.
-API_VERSION = 7               # in the path and in every document; fields are add-only, bump only when one changes or goes
+API_VERSION = 8               # in the path and in every document; fields are add-only, bump only when one changes or goes
 # GET UI_PREFIX + API_PATH -> API_HELLO; GET UI_PREFIX + API_PATH + <document>?<parameter>=<value>&... -> that document
 API_PATH = f"api/v{API_VERSION}/"
 API_LIVE = 1                  # seconds a live transfer document may be reused
@@ -1048,6 +1048,25 @@ API_BUILDS = 4                # documents made at once; further requests wait
 API_KEPT = 64                 # answers kept; past that, the oldest one that is not fresh makes way
 API_PARAMS = (8, 512)         # most parameters in one request, longest value in characters
 API_NAME = r"[a-z][a-z0-9_]*"  # a document's or a parameter's name
+
+
+def api_parameters(pairs):
+    """Validate decoded CLI or HTTP document parameters identically."""
+    most, longest = API_PARAMS
+    values = {}
+    for k, v in pairs:
+        if not re.fullmatch(API_NAME, k):
+            raise ValueError(f"{k!r} is not a parameter name")
+        if k in values:
+            raise ValueError(f"{k} is given twice")
+        if len(v) > longest or not v.isprintable():
+            raise ValueError(f"the value of {k} is longer than {longest} characters or has characters that cannot be printed")
+        if len(values) >= most:
+            raise ValueError(f"at most {most} parameters")
+        values[k] = v
+    return values
+
+
 API_HELLO = ("api", "user")   # api: API_VERSION; user: who the front proxy signed in (UI_USER_HEADER)
 # A refused request: {version, error: {kind, text}}. kind -> HTTP status. taskq hub get prints the same object and exits with
 # EXIT api_bad (bad_request), api_none (not_found), api_read (failed); not_allowed and timeout are file service only. Never
@@ -1062,23 +1081,23 @@ API_ERRORS = dict(bad_request=400,  # unknown, repeated or missing parameter, or
 # epoch (null: none); a task's word is a key of TASK_WORDS; a machine is its name in the machine table
 API_DOCS = dict(
     index=((), (), "the documents there are (API_INDEX)"),
-    summary=((), (), "the hub on one screen: what needs someone, each executor, progress by step, what is due (what taskq status prints; API_SUMMARY)"),
+    summary=((), ("machine",), "the hub on one screen, optionally with one machine's resources (API_SUMMARY)"),
     tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
-    task=(("key",), (), "one task: everything that decides where it is and why (what taskq show prints; API_TASK_PAGE)"),
-    jobs=((), (), "retained Hub jobs and executor job observations (API_JOBS)"),
+    task=(("key",), ("detail",), "one task and its status; detail=1 includes execution, jobs and diagnostics (API_TASK_PAGE)"),
+    jobs=((), (), "retained Hub jobs including transfers (API_JOBS)"),
     job=(("job", "record"), (), "one retained Hub job and its bounded log preview (API_JOB_PAGE)"),
-    activity=((), ("source", "site", "key"), "scheduler controls, open operations, problems and recent events (API_ACTIVITY)"),
-    transfers=((), (), "running data transfers with progress and recent output, and the hub's transfer history (API_TRANSFERS)"),
-    transfer_log=(("job",), ("record",), "recent output of one transfer by job number and optional record identifier (API_TRANSFER_LOG)"),
+    activity=((), ("source", "site", "key", "cursor"), "ten events, with scheduler controls and problems only on the global first page (API_ACTIVITY)"),
+    transfers=((), (), "active transfer progress and backup status (API_TRANSFERS)"),
 )
 API_INDEX = ("version", "documents")  # documents: [API_DOC]
 API_DOC = ("name", "needs", "takes", "text")
 # now: when it was made; checked: the last pass; hub: the hub's machine; labels: {machine: label}; queue_ok: the hub queue
 # could be read; words: [[word, text]] in display order; window: seconds that soon looks ahead and done / failed look back;
 # soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it;
+# expires: next time-based change to the current summary. done counts current submissions by their last finish.
 # finish: API_FINISH; running: [API_TASK] including work running on the hub without an executor
 API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "machines", "steps", "soon",
-               "window", "done", "failed", "finish", "running", "recent", "completions")
+               "window", "done", "failed", "finish", "running", "recent", "completions", "expires")
 # Queue forecast (monitor/summary.py finish). eta schedules tasks on compatible worker slots with serial transfers.
 # tasks counts the steps in that schedule and work sums their remaining runtime in seconds.
 # pace reports historical running seconds per day within SUMMARY_PACE.
@@ -1092,9 +1111,10 @@ API_ATTENTION = ("id", "text", "since", "more")
 # count: {word: tasks there} without zeros; slots: slots of its resident workers (null: it has none); jobs: {running, queued}
 # at its scheduler (null: it has none); held: [API_HELD] tasks its queue refused (its bundle cannot read their spec), handed back
 # until it switches bundles; running: [API_TASK] running or overdue there
+# free_slots: null when unknown. Detailed observations are available only for the requested machine.
 # resources: optional executor observation (sites/resident.py or sites/slurm.py resources), free: disk bytes;
 # squeue: this account's [id, name, state, elapsed, QOS, nodes or pending reason] rows, null when unavailable
-API_MACHINE = ("name", "label", "paused", "read", "stale", "count", "slots", "jobs", "held", "running",
+API_MACHINE = ("name", "label", "paused", "drains", "read", "stale", "count", "slots", "free_slots", "jobs", "held", "running",
                "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle")
 API_HELD = ("key", "why", "since")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
@@ -1103,38 +1123,29 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
 # unfinished) and note are the hub queue's, null for a task not in it; note is null too for a claimed task (it would only say where)
 API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
-            "title", "group", "experiment_title", "stage_title", "added", "finished", "last_site")
-# added: queue entry time. finished: observed change into done, never inferred from first sight or an older entry.
+            "title", "group", "stage_title", "added", "finished", "last_site")
+# added: precise queue entry time without rounding. finished: observed change into done, never inferred from first sight or an older entry.
 # last_site: last claimed executor for a finished task in the task list, distinct from a current assignment.
 # stage_title: short display name for this queue entry, or null when unavailable.
 # title: a workspace step's "<label>, step i/n" (queue/ws.py), else null; group: the dir holding
 # its workspace (queue/taskstate.py dir_rows), else null
-# hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK]: experiment table order, then tasks only in the queue
-API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "tasks")
-# hub, labels, queue_ok, words: as in API_SUMMARY (queue_ok false: why and page say only what the experiment table and executors
-# show); task: API_TASK (null for a task the listings leave out); why: the object of taskq show --json (its own times are text);
-# page: the text taskq show prints
-API_TASK_PAGE = ("version", "now", "hub", "labels", "queue_ok", "words", "key", "task", "why", "page", "pipeline", "execution", "jobs")
-# pipeline: one submitted workspace with ordered nodes and adjacent dependencies. execution: bounded live log and
-# declared ro/rw mounts and resources. jobs: related retained transfers (null when job records are unavailable).
 API_BASE = ("version", "now", "hub", "labels", "words")
-API_JOBS = API_BASE + ("jobs", "executors")
+API_TASKS = API_BASE + ("checked", "queue_ok", "tasks")
+# detail=1 includes execution (bounded log and resources), related jobs and why.timeline.
+API_TASK_PAGE = API_BASE + ("queue_ok", "key", "task", "why", "pipeline", "transfer", "execution", "jobs")
+API_JOBS = API_BASE + ("jobs",)
 API_JOB_PAGE = API_BASE + ("job", "log")
-API_ACTIVITY = API_BASE + ("checked", "switches", "intents", "problems", "events", "sources", "automatic")
-# hub, labels: as in API_SUMMARY; transfers: [API_TRANSFER] the hub jobs running that move data (all but env builds), oldest first
-# history: [API_TRANSFER_HISTORY] retained jobs, newest finish first (start time for lost jobs). Fetch their logs on demand.
-API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups", "history")
+API_ACTIVITY = API_BASE + ("checked", "switches", "intents", "problems", "events", "sources", "automatic", "next")
+API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups")
 # id, name, step, to (the machine it is for), label (what it does, in words): its hub job's; started: when the job started;
 # moved / total: actual and planned bytes of the current round; speed and average: bytes/s since the previous sample
 # and the round start. last: absolute sample time. sent: observed job traffic including retries, null before sampling.
-# batches: number of verified batches. log: up to 50 recent lines. phase describes this batch only; round starts at 0.
+# batches: number of verified batches. phase describes this batch only; round starts at 0.
 API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started", "record")
 # key: associated task, if any. source and destination: machine IDs for the current leg.
 # batch_started: verified start of this transfer batch, excluding time waiting for a channel (null when unknown).
-API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "batches", "waiting", "channel", "clocked", "log",
+API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "batches", "waiting", "channel", "clocked",
                                    "key", "source", "destination", "batch_started", "phase", "round")
-API_TRANSFER_HISTORY = API_TRANSFER_JOB + ("state", "ended", "rc")
-API_TRANSFER_LOG = ("version", "now", "id", "record", "log")
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
 UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each pass
@@ -1151,10 +1162,11 @@ def ui_addresses(values):
         return []
     return sorted({a.strip() for a in values if isinstance(a, str) and a.strip()})
 
-UI_SNAPSHOT = "serve.queue"  # atomic {repo, summary, tasks} from the last scheduling or progress pass
+UI_SNAPSHOT = "serve.queue"  # atomic {repo, epoch, summary, tasks} from the last scheduling or progress pass
 
 # ---------------- commands that run on the hub ----------------
-# command words -> "read" (it only reads: bin/taskq sets TASKQ_DRY) or "change". Typed on another machine on the hub's host
+# read sets TASKQ_DRY. change and write require the caller's revision. Only change wakes the scheduler.
+# Typed on another machine on the hub's host
 # (both ssh None in the machine table, the hub's container set), bin/taskq runs the command line in the hub's container
 # instead: HUB_EXEC [-t when stdin and stdout are terminals] -e TASKQ_BY=<user>@<host> [-e TASKQ_AT=<revision JSON>] [-e TASKQ_SEEN=<paths>] <container>
 # taskq --project <the hub's repo> <words> <arguments>; elsewhere the commands that need the hub refuse (taskq.off_hub).
@@ -1163,14 +1175,14 @@ UI_SNAPSHOT = "serve.queue"  # atomic {repo, summary, tasks} from the last sched
 # waits for it (hub-run.json git), up to GIT_WAIT
 HUB_EXEC = ("docker", "exec", "-i")
 HUB_COMMANDS = {
-    **{w: "read" for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "site agent", "switches", "hub get",
+    **{w: "read" for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "site agent", "site env", "switches", "hub get",
                            "events", "intents", "wait", "self repath")},
     **{w: "change" for w in ("nice", "stop", "resume", "retry", "rm", "move", "drain", "pause",
-                             "submit", "note", "notify", "plan", "hub poke", "queue", "site bundle",
-                             "site resend", "site env", "site eta", "site setup", "self migrate",
-                             "internal stage", "internal fetch", "internal backup", "internal pass")},
+                             "submit", "queue", "site bundle", "site resend", "site setup")},
+    **{w: "write" for w in ("note", "notify", "plan", "hub poke", "site eta", "self migrate",
+                            "internal stage", "internal fetch", "internal backup", "internal pass")},
 }
-HUB_RAISES = {"intents": ("--drop",), "self repath": ("--apply",)}
+HUB_RAISES = {"site env": ("--build",), "intents": ("--drop",), "self repath": ("--apply",)}
 HUB_ACTIONS = {"site agent": ("install", "start"), "jobs": ("stop",), "problems": ("post", "clear")}  # only the first argument selects a subcommand
 HUB_BARE = ("site setup",)  # commands of HUB_COMMANDS that run where they are typed when given no arguments
 GIT_WAIT = 600  # seconds a command waits for the hub's clone to have the caller's commit (TASKQ_AT)
@@ -1183,15 +1195,17 @@ def given(rest, opts):
 
 
 def hub_command(words, rest):
-    """None when the command line runs where it is typed (its help does too), else "read" or "change" (HUB_COMMANDS)."""
+    """None when the command line runs where it is typed (its help does too), otherwise its HUB_COMMANDS mode."""
     kind = HUB_COMMANDS.get(words)
     if kind is None or (words in HUB_BARE and not rest) or given(rest, ("-h", "--help")):
         return None
-    if words == "submit" and given(rest, ("-n", "--dry-run")):
+    if words in ("submit", "nice", "rm", "site env") and given(rest, ("-n", "--dry-run")):
         return "read"
     if rest and rest[0] in HUB_ACTIONS.get(words, ()):
         return "change"
-    return "change" if given(rest, HUB_RAISES.get(words, ())) else kind
+    if given(rest, HUB_RAISES.get(words, ())):
+        return "write" if words == "self repath" else "change"
+    return kind
 
 # ---------------- for bash ----------------
 def sh_vars():

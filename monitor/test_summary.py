@@ -61,9 +61,13 @@ for rec in relay.values():
 probs = [dict(id="site:x", msg="m", plain="something broke", level="normal", kind="site", first=1, active=True, notified=None),
          dict(id="posted:board", msg="n", plain="a note", level="normal", kind="state", first=1, active=True, notified=None)]  # taskq problems post
 d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35",
-         changes=[dict(t=0, key=DONE, added=None, state="done")],
+         changes=[dict(t=NOW.timestamp() - 1, key=DONE, added=None, state="done")],
          failed=[dict(t=0, key=FAIL, site=None), dict(t=1, key=FAIL, site="site-slurm")])
 o = SU.build(d, NOW)
+boot = dict(id="boot:hub:fixture", kind="event", type="boot", plain="Hub reboot", notified=True)
+ok("a delivered boot event leaves the attention list without hiding a current problem",
+   SU.build(dict(d, problems=[boot, *d["problems"]]), NOW)["attention"] == o["attention"]
+   and SU.build(dict(d, problems=[dict(boot, notified=False)]), NOW)["attention"][0]["id"] == boot["id"])
 T = o["tasks"]
 AT = [a["text"] for a in o["attention"]]
 ok("words: running / being sent / ready / done, coming back / failed / pending / done",
@@ -92,6 +96,14 @@ import switches as _SW  # noqa: E402
 _SW.put("pause", "site-slurm2", "on", why_="test")
 ok("a paused machine (taskq pause) is not read, so no news from it is not listed", not any(a["id"] == "stale:site-slurm2" for a in SU.build(d, NOW)["attention"]))
 _SW.drop("pause", "site-slurm2")
+for target, mode in (("site-res/gpu0", "soft"), ("site-res", "on")):
+    _SW.put("drain", target, mode, why_="maintenance")
+    draining = HA.summary(NOW, d)
+    machine = next(m for m in draining["machines"] if m["name"] == "site-res")
+    ok("draining even one worker makes remaining capacity uncertain without hiding running work",
+       machine["free_slots"] is None and len(machine["running"]) == 1 and machine["drains"][0]["value"] == mode
+       and f"drain {target} (maintenance)" in V.summary(draining))
+    _SW.drop("drain", target)
 S = HA.summary(NOW, d)
 _ids = V.attention_lines(S, ids=True)
 ok("attention_lines: the same items for taskq status and taskq problems; with ids",
@@ -248,6 +260,10 @@ ok("status <word> that is a machine label: matched against keys like any word, n
    and "tasks on" not in _st[0] and _st[2] == ["tasks"], _st[0])
 _st = status(d, words=(RUN.split("/")[-1], RUN.split("/")[0]))
 ok("status <words>: the tasks whose key or label holds every word", "tasks matching" in _st[0] and RUN in _st[0] and _st[2] == ["tasks"], _st[0])
+ok("--all does not swallow search terms", RUN in status(d, True, (RUN.upper(),))[0] and LATE not in status(d, True, (RUN.upper(),))[0])
+lost = status(dict(d, queue=None))[0]
+ok("unreadable does not imply idle or finished", "running 0" not in lost and "free " not in lost and "nothing left" not in lost)
+ok("a real zero progress is displayed", "0%" in V.task_line(S, dict(S["running"][0], frac=0)))
 _st = status(d, every=True)
 ok("status --all: every task", _st[0] == lst and _st[2] == ["tasks"])
 ok("status of an unreadable hub queue: exit 1", status(dict(d, queue=None))[1] == 1 and status(dict(d, queue=None), every=True)[1] == 1)

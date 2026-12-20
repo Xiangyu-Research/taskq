@@ -31,7 +31,7 @@ mode="rw"
 [[step]]
 command="true"
 """)
-assert not pipeline.main([str(project)])
+assert not pipeline.execute(pipeline.parse([str(project)]))
 task, = taskq.read_tasks()
 key, site = task["key"], "site-res"
 executor = Path(fixture.tmpdir())

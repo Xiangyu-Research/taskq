@@ -24,7 +24,7 @@ fixture.write(data / "cache" / "source", "shared")
 for subdir, definition in (("chain", job * 2), ("dep", 'after=["../chain"]\n' + job),
                            ("left", shared + job), ("right", shared + job)):
     fixture.write(root / subdir / proto.WS_FILE, definition)
-assert not pipeline.main([str(root)])
+assert not pipeline.execute(pipeline.parse([str(root)]))
 tasks = {Path(t["params"]["ws"]).name: t for t in taskq.read_tasks()}
 first, dep = tasks["chain"], tasks["dep"]
 step = first["key"]

@@ -114,22 +114,22 @@ Set the pipeline `name` and optional step `name` to describe the work. The conso
 Search by name or key. Hover over a task to see its key or open the task to copy it.
 
 To label an existing submission, put a JSON object in `task_titles.json` in the hub config directory.
-Use the exact key and integer `added` from `taskq hub get tasks`, for example
-`{"work/demo@1":{"added":1780000000,"title":"Validate sample predictions"}}`.
+Use the exact key and unrounded `added` from `taskq hub get tasks`, for example
+`{"work/demo@1":{"added":1780000000.12345,"title":"Validate sample predictions"}}`.
 Names apply only to that submission and leave the queue and submitted files unchanged.
 
-- **概览** shows the last 24 hours of completions, upcoming finishes and machine capacity.
-- **任务** shows each task’s pipeline, dependencies, current step and execution details.
-- **任务 → 最近完成** orders tasks by the last observed transition to done. If the first reading already showed done, the finish time is unknown.
-- **作业** lists Hub operations, environment builds and executor jobs. **机器** lists machines. Open a machine to see its environments and build history.
-- **传输** shows live output and history. **动态** shows switches, pending operations, problems and events.
+- **概览** highlights issues and current work. Use **查作业** for Hub job records and **看事件** for the event log.
+- **任务** shows progress, waiting reasons or failures. Open a task for its next step and expand logs or configuration as needed.
+- **机器** shows current work and capacity. Expand a machine to inspect GPU or Slurm resources, workers and environments.
+- **传输** shows active batches. Open one for details or use the history to inspect a retained job.
 
 New submissions record `TASKQ_BY` (defaults to `user@host`). Set it to a distinct name for each agent that shares an account.
 Automatic stages are attributed to TaskQ. Historical submissions without a recorded caller have no submitter label.
 
 ## Commands
 
-`taskq --help` lists everything; `taskq <command> --help` shows one command.
+Start with `taskq --help` for everyday commands. Use `taskq --help --all` for the full directory,
+`taskq <command> --help` for one command and `taskq status --json --help` for the machine-readable fields.
 Commands that read or change the hub queue run on the hub; on another machine on its host they run in its container, and read-only
 ones never change the hub database (queue/README.md "Commands on the hub"). Commands with `--json` print one JSON line (fields in `queue/proto.py`).
 
@@ -140,9 +140,9 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | command | what it does |
 |---|---|
 | `taskq submit` | queue a pipeline file, a directory of pipelines, or one command with explicit mounts. Preview with `-n` |
-| `taskq nice` | change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show) |
-| `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: training history, events and jobs. Text output on the Hub includes a recent executor log snapshot unless you specify `--data` |
-| `taskq status` | on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: the tasks whose key or label holds every word, their counts first) |
+| `taskq nice` | change priority with `taskq nice N KEY`. Lower numbers run first. Preview with `-n` |
+| `taskq show` | current state, progress, blocking reason and next step for one task. Use `--details` for scheduling decisions, `--spec` for its definition or `--log` for history, recent output and jobs |
+| `taskq status` | Hub summary or matching tasks. `--all` groups tasks by state. Add search terms to narrow the list |
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and its failed hub jobs; the hub's next pass clears the failure on the executor (<key>...; worker <machine>/<worker>: restart a failed resident worker) |
@@ -161,7 +161,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | command | what it does |
 |---|---|
 | `taskq plan` | dry run of one scheduling pass: problems it would find, what it would queue downstream, which tasks it would send (changes nothing) |
-| `taskq jobs` | the hub's jobs (transfers, fetches, backups, env builds) or, given a machine, a resident executor's workers: running, failed and lost ones and those ended in the last hour (`--all`: every job kept); `log <id> [<machine>]`: one job's output; `stop <id>`: stop one of the hub's jobs and every process it started |
+| `taskq jobs` | active jobs and unresolved failures. Use `--all` for retained history, `log ID [MACHINE]` for output and `stop ID` for a Hub job. Use `jobs MACHINE` to inspect resident workers |
 | `taskq problems` | what needs you (the same list as taskq status, with ids; [--all]: also info problems and those not reported yet; [--json]); `post <name> [--push] [--at T] [text...]`: post one by hand (reads stdin without text), listed until `clear <name>...` |
 | `taskq events` | event log: what happened (--since --key --site --source --kind --grep, -f, --json; --site takes a machine name or label) |
 | `taskq note` | record a line in the event log (what happened, what was done) |
@@ -181,19 +181,14 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 
 | command | what it does |
 |---|---|
-| `taskq site status` | that machine's queue, disk, code and jobs |
+| `taskq site status` | machine capacity, task counts, environment readiness and issues |
 | `taskq site bundle` | build, push and switch current |
 | `taskq site resend` | verify frozen definitions on an executor and recover missing acknowledgements without changing its queue |
-| `taskq site env` | build envs on that machine as one hub job and return (<machine> [<env>...]; none named: every spec env not ready, base envs first; --wait: build here; -n: the commands only; <machine> -n: each env's state) |
+| `taskq site env` | inspect environments on `MACHINE`. Use `MACHINE --build [ENV ...]` to start a build. Add `--wait` to build in the foreground or `-n` to preview |
 | `taskq site agent` | resident agent on that machine: install, start, status (the hub reaches machines with `agent=True` through it instead of ssh) |
 | `taskq site eta` | Slurm executors: when each gets its next GPU, simulated from one snapshot of the whole partition; keeps snapshots and predictions in the state dir and compares them with the actual starts (`--backtest`, `--replay`) |
 | `taskq site setup` | agent clock (no name: this machine; takes the table name only; another machine's bundle is brought up to date first) |
 | `taskq env lock` | resolve an env description into a lock <name>.<variant>.lock.json and download the files into the wheelhouse (not installed anywhere) |
-
-**Dependencies**
-
-| command | what it does |
-|---|---|
 
 **Other**
 
@@ -206,7 +201,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its clock and file server running and schedule (a pass when woken and every `PASS_EVERY`, queue/README.md "The hub loop"), in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
 | `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--wait`: until it has run, also while another pass holds the lock, then print how it ended) |
 | `taskq path` | show account paths, or print one (`[NAME] [--machine MACHINE]`) |
-| `taskq machines` | machine table (get, names, activate, show, ...) |
+| `taskq machines` | look up machine settings. `names backup` lists backup hosts and `show [NAME ...]` returns JSON |
 | `taskq self update` | preflight the pinned revision, then fast-forward a clean checkout to origin/main (up to 5 fetch attempts) |
 | `taskq self version` | version |
 | `taskq self test` | run every core test (own temp HOME, several at once, result table) |
@@ -266,7 +261,7 @@ Exit codes (`proto.EXIT`):
 | `taskq show`, `stop`, `nice` | 4 not in the queue (several keys: 4 when any is missing) |
 | `taskq submit` | 0 queued or previewed; 2 invalid submission; 3 already queued; 6 every step done |
 | `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log changed within `FRESH_LOG`, or its files could not be read); 4 none of them in the queue. Dependent pipelines wait until their prerequisites finish |
-| `taskq status` | 1 queue unreadable |
+| `taskq status` | Hub summary or matching tasks. `--all` groups tasks by state. Add search terms to narrow the list |
 | `taskq worker next` | 0 claimed; 10 nothing to claim; 11 wait first (leave room for queued, recently stopped tasks); 12 paused (data dir unreadable, or the on-disk format is not this code's: `taskq self migrate`) |
 | `taskq worker beat --strict` | 13 some claims are no longer ours |
 | `taskq worker missing` | 1 not claimed by us |

@@ -112,7 +112,7 @@ AGENT_LITERALS = {"boot id"}
 class ProtoAlone(unittest.TestCase):
     def test_dry_run(self):
         self.assertIsNone(proto.hub_command("add", ["step"]))
-        for command in ("submit",):
+        for command in ("submit", "nice", "rm"):
             for flag in ("-n", "--dry-run"):
                 self.assertEqual(proto.hub_command(command, ["step", flag]), "read")
                 self.assertEqual(proto.hub_command(command, ["step", "--", flag]), "change")
@@ -241,7 +241,7 @@ class NoCopies(unittest.TestCase):
         self.assertEqual({k: f for k, f in seen.items() if k not in proto.ALERTS}, {}, "alert types must be in proto.ALERTS")
 
     def test_status_doc(self):
-        """taskq status --help describes every --json field."""
+        """taskq status --json --help describes every --json field."""
         doc = {k for _, d in proto.STATUS_DOC for k in d}
         want = set(proto.STATUS_TOP + proto.TASK_FIELDS + proto.STATUS_FIELDS + proto.OVERVIEW_TOP + proto.OVERVIEW_TASK + proto.OVERVIEW_TASK_QUEUE)
         self.assertEqual(want - doc, set())

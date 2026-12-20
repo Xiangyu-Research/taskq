@@ -13,32 +13,20 @@ import ws
 import ws_files
 
 
-def pin_options(argv, takes):
-    """Resolve relative command-line sources before the CLI forwards to the Hub."""
-    def pin(flag, x):
-        if flag == "--mount" and x.count(":") >= 2:
-            src, suffix = x.split(":", 1)
-            if src:
-                return os.path.abspath(os.path.expanduser(src)) + ":" + suffix
-        if flag == "--env" and x.endswith(P.WS_ENV_SUFFIXES):
-            return os.path.abspath(os.path.expanduser(x))
-        if flag == "--after" and not ws.parse_key(x):
-            return os.path.abspath(x)
-        return x
-
-    result, value = [], None
-    for i, x in enumerate(argv):
-        if value:
-            x, value = pin(value, x), None
-        elif x == "--":
-            return result + argv[i:]
-        elif x in takes:
-            value = x
-        elif x.startswith(("--mount=", "--after=", "--env=")):
-            flag, arg = x.split("=", 1)
-            x = flag + "=" + pin(flag, arg)
-        result.append(x)
-    return result
+def forward(args):
+    """Re-encode parsed options for the receiving process, including literal option-like values."""
+    argv = []
+    for name, value in vars(args).items():
+        if name == "dir" or value is None or value is False:
+            continue
+        flag = "--" + name.replace("_", "-")
+        if value is True:
+            argv.append(flag)
+        else:
+            argv.extend(f"{flag}={x}" for x in (value if isinstance(value, list) else [value]))
+    if args.dir is not None:
+        argv.extend(("--", args.dir))
+    return argv
 
 
 def validate(entry, fields, where):
@@ -133,10 +121,7 @@ def command(a):
     if a.name is not None:
         doc["name"] = a.name
     for value in a.mount or []:
-        parts = value.split(":")
-        if len(parts) != 3:
-            raise ws.WsError("--mount expects SOURCE:TARGET:ro or SOURCE:TARGET:rw")
-        doc["mounts"].append(dict(zip(("source", "target", "mode"), parts)))
+        doc["mounts"].append(dict(zip(("source", "target", "mode"), value.rsplit(":", 2))))
     path = os.path.realpath(cfg.state(P.WS_COMMANDS, uuid.uuid4().hex))
     return path, doc
 
@@ -350,28 +335,43 @@ def submit(a, path):
     return rc
 
 
-def main(argv):
-    """Queue a directory, a pipeline file, or a directory-free command."""
+def parse(argv, pin=os.path.realpath):
+    """Only path fields are resolved at the caller. Named environments, task keys and commands are literal."""
     import argparse
-    import taskq
-    ap = argparse.ArgumentParser(prog="taskq submit", description="queue a workspace: its first step without a done marker "
+
+    def source(value):
+        if not value.strip():
+            raise argparse.ArgumentTypeError("empty path")
+        return pin(os.path.expanduser(value))
+
+    def mount(value):
+        src, sep, suffix = value.partition(":")
+        if not sep or suffix.count(":") != 1:
+            raise argparse.ArgumentTypeError("expected SOURCE:TARGET:ro or SOURCE:TARGET:rw")
+        return source(src) + ":" + suffix
+
+    ap = argparse.ArgumentParser(prog="taskq submit", allow_abbrev=False, description="queue a workspace: its first step without a done marker "
                                  f"({P.WS_DONE}/<step>); each later step is queued once the one before is back",
                                  epilog="Use --cmd to submit a command without a pipeline file.")
-    ap.add_argument("dir", nargs="?", metavar="DIR|FILE.toml", help=f"workspace dir ({P.WS_FILE} at its top) or a pipeline TOML in that dir")
+    ap.add_argument("dir", type=source, nargs="?", metavar="DIR|FILE.toml", help=f"workspace dir ({P.WS_FILE} at its top) or a pipeline TOML in that dir")
     ap.add_argument("--nice", type=int, default=0, help="nice of its steps (default 0)")
     ap.add_argument("-n", "--dry-run", action="store_true", help="print what would be added, change nothing")
     ap.add_argument("--cmd", action="append", help="one shell command, without DIR")
     ap.add_argument("--gpu", action="store_true", help="with --cmd: require one GPU")
-    ap.add_argument("--env", action="append", help="with --cmd: one environment")
-    ap.add_argument("--mount", action="append", help="with directory-free --cmd: SOURCE:TARGET:ro|rw")
-    ap.add_argument("--after", action="append", help="pipeline directory or submitted workspace key")
+    ap.add_argument("--env", type=lambda x: source(x) if x.endswith(P.WS_ENV_SUFFIXES) else x, action="append", help="with --cmd: one environment")
+    ap.add_argument("--mount", type=mount, action="append", help="with directory-free --cmd: SOURCE:TARGET:ro|rw")
+    ap.add_argument("--after", type=lambda x: x if ws.parse_key(x) else source(x), action="append", help="pipeline directory or submitted workspace key")
     ap.add_argument("--memory-gb", type=int)
     ap.add_argument("--vram-gb", type=int)
     ap.add_argument("--name")
-    a = ap.parse_args(argv)
+    return ap.parse_args(argv)
+
+
+def execute(a):
+    import taskq
     if taskq.off_hub("submit"):
         return P.EXIT["no_queue"]
-    path = ws.source(os.path.realpath(a.dir)) if a.dir else None
+    path = ws.source(a.dir) if a.dir else None
 
     try:
         if path and (a.gpu or any(x is not None for x in (a.cmd, a.env, a.mount, a.after, a.memory_gb, a.vram_gb, a.name))):

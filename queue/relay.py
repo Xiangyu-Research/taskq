@@ -8,13 +8,14 @@ the root layout are in relay_remote.py, hub-side bookkeeping and remote cleanup 
     taskq internal stage <name> <key> --token T (--nice N | --verify-only | --repair ADDED INPUT_SINCE)
     taskq internal fetch <name> <key>              fetch a finished task, verify it and put it in the store data dir
     taskq site bundle <name>                       build a bundle, push it and switch current
-    taskq site status <name>                       remote queue (taskq.queue_text), disk, code and jobs
+    taskq site status <name>                       executor queue, capacity, environment and exceptions
     taskq jobs [<machine>] [--all]                 the hub's jobs (stage, fetch, backup, env build) or an executor's workers
     taskq jobs log <id> [<machine>]                the end of one job's output
     taskq jobs stop <id>                           stop one of the hub's jobs and every process it started
     taskq site resend <name>                       verify frozen steps and recover lost acknowledgements
 """
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache, lru_cache
 import hashlib
@@ -1131,7 +1132,7 @@ def env_problem(name, states, ws=None):
     build = [k for k, v in bad.items() if v not in (es["invalid"], es["unobserved"], es["building"])]
     if build:
         args = " " + " ".join(build) if any(k not in states for k in build) else ""
-        msg += f" Build them: taskq site env {name}{args}"
+        msg += f" Build them: taskq site env {name} --build{args}"
     return {alert_id("site", name, "env"): alert(msg, level="info" if values == {es["building"]} else None,
                                                  machine=name, sub="env", envs=bad)}
 
@@ -1732,7 +1733,7 @@ def main(argv):
         op.arguments(sub.add_parser(op.op, help=op.help))
     for name, text in [
         ("bundle", "push the wanted bundle and switch current (an executor, or a store/hub with a root)"),
-        ("status", "remote queue, disk, code and jobs"),
+        ("status", "executor queue, capacity, environment and exceptions"),
         ("resend", "verify frozen steps and recover lost acknowledgements"),
     ]:
         sub.add_parser(name, help=text).add_argument("name")
@@ -1777,7 +1778,9 @@ def main(argv):
 
 
 def status_cmd(prog, name):
-    """taskq site status: an executor's queue, then its disk, code and jobs (Slurm: running and queued; resident: its workers)."""
+    """Summarize one executor from the same remote reading used by the scheduler."""
+    from datetime import datetime
+    import taskstate as TS
     if not M.is_exec(name):
         print(f"{prog} status: no executor {name} (have: {', '.join(M.executors()) or 'none'})", file=sys.stderr)
         return proto.EXIT["gone"]
@@ -1786,24 +1789,40 @@ def status_cmd(prog, name):
     if rs is None:
         print(f"cannot read {name}: {errors.get(name, 'status unavailable')}", file=sys.stderr)
         return 1
-    print(taskq.queue_text(rs["taskq"]))
-    sq, more = rs.get("squeue"), ""
-    if sq is not None:  # Slurm rows: id, name, state, time, partition, reason (node when running)
-        why = {}
-        for j in sq:
-            if j[2] != "RUNNING":
-                why[j[-1].strip("()")] = why.get(j[-1].strip("()"), 0) + 1
-        n = sum(j[2] == "RUNNING" for j in sq)
-        more = f"; jobs {n} running, {len(sq) - n} queued" + (f" ({', '.join(f'{k} {v}' for k, v in sorted(why.items()))})" if why else "")
-    print(f"{rs['free'] / 1e9:.0f} GB free; code {rs['bundle']}{more}")
-    if rs.get("jobs") is not None:
-        print("\n".join(job_lines(recent(rs["jobs"], time.time()), time.time())) or "no worker jobs")
+    q = rs["taskq"]
+    now = datetime.now()
+    counts = Counter(TS.SITE_WORDS.get(TS.effective_state(t, now), TS.UNOBSERVED) for t in q["tasks"])
+    flags = [text for condition, text in [(not q.get("enabled"), "queue off"), (q.get("paused"), "claiming paused"),
+                                          (M.paused(name), "site paused")] if condition]
+    summary = [f"{k} {n}" for k, n in sorted(counts.items())]
+    print(" · ".join([M.label(name), *flags, f"{len(q['tasks'])} tasks", *summary]))
+    if M.resident(name):
+        slots = sum(w["slots"] for w in M.workers(name))
+        workers = rs.get("jobs")
+        if workers is None:
+            msg = "worker status unknown"
+        else:
+            live = jobs.current(workers)
+            running = sum(j["state"] == "running" for j in live)
+            msg = f"{running} workers running"
+            if running < len(live):
+                msg += f", {len(live)-running} failed or lost (taskq jobs {name})"
+        print(f"{slots} configured slots · {msg}")
+    else:
+        sq = rs.get("squeue")
+        if sq is None:
+            print("Slurm jobs unknown")
+        else:
+            reasons = Counter(j[-1].strip("()") for j in sq if j[2] == "PENDING")
+            why = ", ".join(f"{k} {v}" for k, v in sorted(reasons.items()))
+            print(f"Slurm jobs {sum(j[2] == 'RUNNING' for j in sq)} running, {sum(reasons.values())} queued" + (f" ({why})" if why else ""))
+    if rs.get("envs_st") is None:
+        print("environments unknown")
+    elif envs := EV.site_states(name, rs):
+        bad = [f"{k} ({v})" for k, v in envs.items() if v != proto.ENV_STATE["ok"]]
+        print(" · ".join([f"{len(envs)-len(bad)}/{len(envs)} environments ready", *bad]))
+    print(f"{rs['free'] / 1e9:.0f} GB free" if rs.get("free") is not None else "free space unknown")
     return 0
-
-
-def recent(js, now):
-    """Running, failed and lost jobs, and the others that ended in the last hour."""
-    return [j for j in js if j["state"] in ("running", "failed", "lost") or now - (j["ended"] or j["started"]) < 3600]
 
 
 def job_lines(js, now):
@@ -1820,25 +1839,54 @@ def job_lines(js, now):
 
 
 def jobs_main(prog, argv):
-    """taskq jobs [<machine>] [--all]: the hub's jobs (stage, fetch, backup, env build) or a resident executor's worker
-    jobs, oldest first: running, failed and lost ones and those ended in the last hour (--all: every job kept).
-    taskq jobs log <id> [<machine>] [-n N]: the end of that job's output.
-    taskq jobs stop <id>: stop one of the hub's jobs and every process it started (TERM, then KILL to what is left after
-    jobs.STOP_WAIT seconds); an executor's workers stop with taskq drain."""
-    ap = argparse.ArgumentParser(prog=prog, description=jobs_main.__doc__)
-    log_, stop_ = argv[:1] == ["log"], argv[:1] == ["stop"]
-    if log_ or stop_:
-        ap.add_argument(argv[0])
+    """List active and unresolved jobs. Use --all for history."""
+    action = argv[0] if argv and argv[0] in ("log", "stop") else None
+    help_text = {"log": "Read the end of a job log.", "stop": "Stop a Hub job and its process group. For workers use taskq drain."}
+    ap = argparse.ArgumentParser(prog=f"{prog} {action}" if action else prog, allow_abbrev=False,
+                                 description=help_text.get(action, jobs_main.__doc__),
+                                 epilog=None if action else f"See also: {prog} log ID [MACHINE], {prog} stop ID")
+    if action:
         ap.add_argument("id", type=int)
-    if log_:
+    if action == "log":
         ap.add_argument("-n", type=int, default=50, help="lines (default 50)")
-    elif not stop_:
-        ap.add_argument("--all", action="store_true", help="every job kept, not only recent and unfinished ones")
-    if not stop_:
+    elif not action:
+        ap.add_argument("--all", action="store_true", help="include all retained history")
+    if action != "stop":
         ap.add_argument("machine", nargs="?", help="the hub (default) or an executor with resident workers")
-    a = ap.parse_args(argv)
-    if stop_:
-        got = jobs.stop_all(cfg.state(proto.JOBS), a.id)
+    a = ap.parse_args(argv[1:] if action else argv)
+    if action == "log" and a.n < 1:
+        ap.error("-n must be positive")
+    if action and a.id < 1:
+        ap.error("job id must be positive")
+    if action != "stop" and a.machine:
+        try:
+            a.machine = machine_name.user_key(a.machine)
+        except ValueError as e:
+            ap.error(str(e))
+    try:
+        return _jobs(prog, a, action)
+    except (OSError, LookupError, ValueError, TypeError) as e:
+        print(f"{prog}: {e}", file=sys.stderr)
+        return 1
+
+
+def _jobs(prog, a, action):
+    d = cfg.state(proto.JOBS)
+    if action == "stop":
+        if os.environ.get("TASKQ_DRY"):
+            raise ValueError("jobs stop cannot run during a dry run")
+        if not taskq.at_hub() or os.environ.get("TASKQ_TASK") or cfg.bundle_root():
+            raise ValueError("jobs stop must run on the hub outside a task or executor. Use taskq drain for workers")
+        target = os.path.realpath(d)
+        if target != os.path.join(os.path.realpath(cfg.state()), proto.JOBS) or any(
+                os.path.realpath(os.path.expanduser(os.path.join(M.machine(n)["root"], ROOT["jobs"]))) == target
+                for n in M.executors() if M.resident(n)):
+            raise ValueError("refusing to stop a job outside the hub jobs directory")
+        j, ref = jobs.record(d, a.id)
+        if j and (j.get("step") not in (*proto.TASK_TRANSFER_STEPS, proto.ENV_BUILD, proto.BACKUP) or not j.get("key")
+                  or j["name"] != f"{j['step']}:{j['key']}"):
+            raise ValueError(f"job {a.id} is not a hub job. Use taskq drain for workers")
+        got = jobs.stop_all(d, a.id, expected=ref) if j else None
         if got is None:
             print(f"{prog}: nothing of job {a.id} runs on {M.hub()}", file=sys.stderr)
             return proto.EXIT["job_none"]
@@ -1846,34 +1894,37 @@ def jobs_main(prog, argv):
         print(f"stopped job {j['id']} ({j['name']}): {len(pids)} processes"
               + (f", {len(left)} of them killed after {jobs.STOP_WAIT} s" if left else ""))
         return 0
-    try:
-        name = machine_name.user_key(a.machine) if a.machine else M.hub()
-    except ValueError as e:
-        ap.error(str(e))
+    name = a.machine or M.hub()
     if name != M.hub() and not (name in M.MACHINES and M.resident(name)):
         print(f"{prog}: {name} has no jobs (the hub and executors with resident workers do: "
               f"{', '.join([M.hub()] + [n for n in M.MACHINES if M.resident(n)])})", file=sys.stderr)
         return proto.EXIT["gone"]
-    d = cfg.state(proto.JOBS)
-    if log_ and name == M.hub():
-        if jobs.get(d, a.id) is None:
+    if name == M.hub() and not taskq.at_hub():
+        raise ValueError(f"read hub jobs on {name}, or specify a resident executor")
+    if action == "log" and name == M.hub():
+        content = jobs.tail(d, a.id, a.n)
+        if content is None:
             print(f"{prog}: no job {a.id} on {name}", file=sys.stderr)
             return proto.EXIT["job_none"]
-        sys.stdout.write(jobs.tail(d, a.id, a.n))
+        sys.stdout.write(content)
         return 0
     if name == M.hub():
-        js = jobs.jobs(d)
+        js = jobs.jobs(d, strict=True)
     else:
-        rc, out, err = C.run_on(name, EX.of(name).jobs_cmd(name, *(["log", str(a.id), "-n", str(a.n)] if log_ else ["list", "--json"])))
+        args = ["log", str(a.id), "-n", str(a.n)] if action == "log" else ["list", "--json"]
+        rc, out, err = C.run_on(name, EX.of(name).jobs_cmd(name, *args))
         if rc:
             print(f"{prog}: cannot read {name}'s jobs ({RM.err_tail(out + err, 200)})", file=sys.stderr)
             return 1
-        if log_:
+        if action == "log":
             sys.stdout.write(out)
             return 0
         js = json.loads(out)
+        if not isinstance(js, list):
+            raise ValueError(f"cannot read {name}'s jobs")
     now = time.time()
-    print("\n".join(job_lines(js if a.all else recent(js, now), now)) or f"no jobs{'' if a.all else ' running or recent'} on {name}")
+    visible = js if a.all else jobs.current(js, claim=taskq.claim_info if name == M.hub() else None)
+    print("\n".join(job_lines(visible, now)) or f"no {'' if a.all else 'active or unresolved '}jobs on {name}")
     return 0
 
 

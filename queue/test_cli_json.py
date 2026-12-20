@@ -48,7 +48,7 @@ def js(*args, **kw):
 
 try:
     # ---------------- taskq machines show ----------------
-    d = js("machines", "show", "--json")
+    d = js("machines", "show")
     every = set(M.MACHINES)
     ok("machines show: one line, top-level fields = proto.MSHOW_TOP, each machine = MSHOW_MACHINE, each description = MSHOW_SPEC",
        tuple(d) == proto.MSHOW_TOP and d["version"] == proto.MSHOW_VERSION and set(d["machines"]) == every
@@ -90,7 +90,7 @@ try:
             raise OSError("fixture hash read unavailable")
         return actual_hash(name, *args, **kwargs)
     with patch.object(M, "SPECS", other_specs), patch.object(EV, "spec_hash", side_effect=hash_or_busy) as hashes:
-        rc, out, err = fixture.capture(CJ.main, ["machines-show", "hub"])
+        rc, out, err = fixture.capture(CJ.main, ["hub"])
         obj = json.loads(out)
         ok("environment definition/hash failures are isolated to their own diagnostic records",
            rc == 0 and out.count("\n") == 1 and list(obj["machines"]) == ["hub"] and obj["version"] == proto.MSHOW_VERSION

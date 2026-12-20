@@ -13,11 +13,11 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
 
 ## Utilisation
 
-1. Which jobs run where: `ssh <ssh name> 'squeue --me -o "%.10i %.9P %.20j %.2t %.10M %.10L %R"'`, and `taskq site status <machine>` for what taskq put in each job.
+1. Which jobs run where: `ssh <ssh name> 'squeue --me -o "%.10i %.9P %.20j %.2t %.10M %.10L %R"'`, and `taskq status --all` for current task assignments.
    How an earlier worker job ended (cancelled and by whom, time limit, node failure, and the tasks it held): `taskq events --site <machine> --kind job_end`.
 2. The GPU of a running job, from the login node (a light call only): `ssh <ssh name> 'srun --jobid=<id> --overlap -n1 nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader'`. Use the real job id (`squeue -o %A`); `srun` does not accept array notation. Ask through the account that owns the job.
 3. When utilisation is low, check in this order:
-   - Startup: the first minutes of a worker job copy data and build the env; low use then is normal. `taskq site status` and the worker log show the phase.
+   - Startup: the first minutes of a worker job copy data and build the env; low use then is normal. Inspect the worker log for the current phase.
    - I/O: data read from shared storage instead of node-local scratch; look at the worker log and the job's working dir.
    - The GPU pad: Slurm workers keep a pad on the GPU (`gpu_pad` in the machine table: floor, target, high in MiB) where the cluster requires a minimum use; check it is running and in range. It is a cluster requirement, not waste.
    - CPU: too few CPUs for the data loading (`sstat -j <id>`, `top` through `srun --overlap`).

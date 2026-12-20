@@ -12,6 +12,7 @@ builds (monitor/hubapi.py), and the text is drawn from those documents (monitor/
 """
 import bisect
 import os
+import sqlite3
 import statistics
 import sys
 from collections import defaultdict
@@ -29,6 +30,7 @@ import hubstate as HS  # noqa: E402
 M = cfg.mtab()
 P = proto
 
+import switches  # noqa: E402
 import taskstate as TS  # noqa: E402
 import views  # noqa: E402
 from taskstate import OVERDUE, RUNNING, ORDER  # noqa: E402
@@ -55,7 +57,7 @@ def read_local(now, full=(), *, history=True, queue=None, hub_jobs=None):
         moves = []
         probs, checked = PR.problems(db)
         since = now.timestamp() - P.SUMMARY_WINDOW
-        return dict(data, problems=PR.problem_rows(probs), checked=checked,
+        return dict(data, problems=PR.problem_rows(probs), saved_problems=probs, checked=checked,
                     changes=events.transitions(db, since, (P.S_DONE,)), failed=events.failed_since(db, since),
                     runs=events.runs(db, now.timestamp() - P.SUMMARY_RUNS, moves), moves=moves)
     finally:
@@ -64,7 +66,12 @@ def read_local(now, full=(), *, history=True, queue=None, hub_jobs=None):
 
 
 def task_rows(d, now):
-    return TS.observe((d["queue"] or {}).get("tasks") or [], now, d["relay"], d.get("hub_jobs"))
+    queue = (d["queue"] or {}).get("tasks") or []
+    if d.get("jobs_unavailable"):
+        # Missing evidence is no proof that an assigned result reached the store.
+        pending = {t["key"] for t in queue if t.get("assigned") and t.get("state") == P.S_DONE}
+        return TS.compute(queue, d["relay"], now, pending=pending)
+    return TS.observe(queue, now, d["relay"], d.get("hub_jobs"))
 
 
 # ---------------- building ----------------
@@ -218,6 +225,7 @@ def build(d, now):
     held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
     relay, site_errors = (d["relay"], d["site_errors"]) if "site_errors" in d else HS.site_views(d["relay"])
+    queue_ok = TS.queue_readable(q)
     tasks = task_rows(dict(d, relay=relay), now)
     by_machine = defaultdict(list)
     for t in tasks.values():
@@ -225,8 +233,22 @@ def build(d, now):
             by_machine[t["where"]].append(t)
     machines = []
     attention, by_cause = [], {}
+    # A drain can affect one worker only. With no reliable per-worker occupancy
+    # summary, never present an unschedulable slot as free.
+    try:
+        controls = switches.rows(now.timestamp())
+    except (sqlite3.Error, OSError, ValueError):
+        controls = None
+        attention.append(dict(id="switches", text="Cannot confirm Hub switches", since=None, more=[]))
+    pauses, drains = {}, defaultdict(list)
+    for r in controls or ():
+        if r["name"] == "pause":
+            pauses[r["target"]] = switches.why(r)
+        elif r["name"] == "drain":
+            drains[r["target"].partition("/")[0]].append(dict(
+                target=r["target"], why=r["why"], until=r["until"], value=r["value"], scheduled=r.get("by") == P.WINDOW_BY))
     for n, reason in sorted(site_errors.items()):
-        if n in M.MACHINES and not M.paused(n):
+        if n in M.MACHINES and n not in pauses:
             attention.append(dict(id=f"siteview:{n}", text=f"{M.label(n)}: {reason}", since=None, more=[]))
     if q and "store_at" in q:
         at = q["store_at"]
@@ -234,6 +256,9 @@ def build(d, now):
             when = views.when(at, now.timestamp()) if at else "never"
             attention.append(dict(id="stale:store", text=f"Store results last checked: {when}", since=None, more=[]))
     for p in d["problems"]:
+        # A delivered reboot notice stays in the event log. Ongoing faults still need attention.
+        if p.get("type") == "boot" and p.get("kind") == "event" and p.get("notified"):
+            continue
         by_cause.setdefault(p.get("cause") or p["id"], []).append(p)
     for entries in by_cause.values():
         p, *others = sorted(entries, key=lambda x: proto.alert_order(x["id"], x.get("level"), x.get("first")))
@@ -260,14 +285,18 @@ def build(d, now):
         slots = sum(w["slots"] for w in M.workers(n)) if M.resident(n) else None
         squeue = r.get("squeue")
         jobs = [j[2] for j in squeue or []]
-        machines.append(dict(name=n, label=M.label(n), paused=M.paused(n), read=r.get("time"), age=age if r else None,
-                             stale=TS.stale_observation(r, now),
+        stale = TS.stale_observation(r, now)
+        known = queue_ok and controls is not None and not (
+            stale or n in pauses or drains[n] or count[TS.UNOBSERVED] or count[TS.STOPPING])
+        running = [t for t in mine if t["word"] in (RUNNING, OVERDUE)]
+        machines.append(dict(name=n, label=M.label(n), paused=pauses.get(n), drains=drains[n], read=r.get("time"), age=age if r else None,
+                             stale=stale, free_slots=slots - len(running) if known and slots and slots >= len(running) else None,
                              count=count, slots=slots, scheduler=M.MACHINES[n].get("scheduler"),
                              resources=r.get("resources"), free=r.get("free"), squeue=squeue,
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None,
                              held=[dict(key=k, why=held_why(h, now), since=h.get("since")) for k, h in sorted(held.items())],
-                             running=[t for t in mine if t["word"] in (RUNNING, OVERDUE)]))
-        if r and age >= proto.SITE_FRESH and not M.paused(n):  # a paused machine is not read (taskq pause)
+                             running=running))
+        if r and age >= proto.SITE_FRESH and n not in pauses:  # a paused machine is not read (taskq pause)
             attention.append(dict(id=f"stale:{n}", since=None,
                                   text=f"no news from {M.label(n)} for {views.ago(age)} (last recorded {views.when(r['time'], now.timestamp())})"))
     steps = {}
@@ -275,12 +304,20 @@ def build(d, now):
         s = steps.setdefault(t["step"], dict(total=0, **{w: 0 for w in ORDER}))
         s["total"] += 1
         s[t["word"]] += 1
-    soon = sorted((t for t in tasks.values() if t["eta"] and 0 <= t["eta"].timestamp() - now.timestamp() <= P.SUMMARY_WINDOW),
+    soon = sorted((t for t in tasks.values() if t["eta"] and 0 < t["eta"].timestamp() - now.timestamp() <= P.SUMMARY_WINDOW),
                   key=lambda t: t["eta"])
-    ch = d["changes"]
+    # Keep only the last finish of a still-completed submission. Retry, reuse and a
+    # pending publication must agree across the count, graph and destination list.
+    completed = {}
+    for c in d["changes"]:
+        t = tasks.get(c["key"])
+        if (t and t["added"] == c["added"] and t["word"] == TS.DONE and c["state"] == P.S_DONE
+                and now.timestamp() - P.SUMMARY_WINDOW < c["t"] <= now.timestamp()):
+            completed[c["key"]] = c["t"]
     failed = {c["key"] for c in d.get("failed") or []}
-    return dict(now=now, checked=d["checked"], queue_ok=TS.queue_readable(q), attention=attention, machines=machines,
-                tasks=tasks, steps=steps, soon=soon, done=sum(c["state"] == P.S_DONE for c in ch), failed=len(failed),
+    return dict(now=now, checked=d["checked"], queue_ok=queue_ok, attention=attention, machines=machines,
+                controls_until=min((r["until"] for r in controls or () if r["until"]), default=None),
+                tasks=tasks, steps=steps, soon=soon, completed=completed, done=len(completed), failed=len(failed),
                 finish=finish(tasks, d.get("runs") or [], now, (q or {}).get("tasks") or [], d.get("moves") or []))
 
 

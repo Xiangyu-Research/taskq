@@ -180,6 +180,14 @@ def jobtags():
 def read_status():
     """read_status runs on the executor: Slurm runs squeue -u $USER with the fixed format."""
     d = fixture.tmpdir()
+    from unittest.mock import patch
+    with patch.object(cfg, "state", return_value=d):
+        assert RS.read_status({}) == []
+        with open(os.path.join(d, "1.json"), "w") as broken:
+            broken.write("{")
+        assert RS.read_status({}) is None
+        assert not RS.plan("site-res", RS.parse_status("site-res", None), None)[0]
+    ok("unreadable resident jobs cannot be treated as empty or trigger worker starts")
     fb = os.path.join(d, "bin")
     os.makedirs(fb)
     with open(os.path.join(fb, "squeue"), "w") as f:

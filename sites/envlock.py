@@ -722,13 +722,13 @@ def next_step(done):
             use[m] = ns
     if not use:
         return f"next: no machine uses {', '.join(f'{n} ({v})' for n, v in done)}, nothing to build"
-    return "next: build it where it is used: " + "; ".join(f"taskq site env {m} {' '.join(ns)}" for m, ns in use.items())
+    return "next: build it where it is used: " + "; ".join(f"taskq site env {m} --build {' '.join(ns)}" for m, ns in use.items())
 
 
 def main(argv):
     ap = argparse.ArgumentParser(prog="taskq env", description="env locks: spec → <name>.<variant>.lock.json, files fetched to the wheelhouse")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("lock", help="resolve a spec into a lock (installs nothing)")
+    p = sub.add_parser("lock", allow_abbrev=False, help="resolve a spec into a lock (installs nothing)")
     p.add_argument("name", nargs="?", metavar="name")
     p.add_argument("--variant", default="default", help="variant (default: default); a venv's variant is its base env's")
     p.add_argument("--all", action="store_true", help="every spec x the variants the machine table uses (plus default)")

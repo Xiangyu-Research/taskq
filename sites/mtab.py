@@ -15,8 +15,7 @@ Commands:
                                  the path fields expand ~ (EXPAND); also code (<root>/code/current) and core (the
                                  scheduler code's root).
                                  Exit 4 when the machine is unknown, 1 when the field is unknown
-  mtab.py names [role|scheduler] machine names, one per line (names resident, names exec, names hub)
-  mtab.py backups                machines with the backup role, one per line
+  mtab.py names [role|scheduler] machine names, one per line (names resident, names exec, names hub, names backup)
   mtab.py activate <env> [name|.] shell statements that activate the env (eval "$(...)"); exit 4 when the machine or
                                  env is unknown
   mtab.py worker-activate [name|.] shell statements that activate the env the worker and GPU pad run in (worker_env);
@@ -422,10 +421,15 @@ def main(argv):
         if name in (".", None):
             return err("cannot tell which machine this is", 1)
         return err(f"no {name} in the machine table (have: {', '.join(MACHINES)}; this machine: {me or 'unrecognised'})", EXIT["gone"])
-    usage = {"run": "<name> <command>", "via": "<name>", "get": "<name|.> <field>", "activate": "<env> [name|.]", "pinned-activate": "<env> <versions>", "worker-activate": "[name|.]", "names": "[role|scheduler]"}
-    nargs = {"run": (2, 2), "whoami": (0, 0), "via": (1, 1), "get": (2, 2), "names": (0, 1), "backups": (0, 0), "activate": (1, 2), "pinned-activate": (2, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES))}
+    usage = {"fields": "[table...]", "run": "<name> <command>", "via": "<name>", "get": "<name|.> <field>", "activate": "<env> [name|.]", "pinned-activate": "<env> <versions>", "worker-activate": "[name|.]", "names": "[role|scheduler]"}
+    nargs = {"run": (2, 2), "whoami": (0, 0), "via": (1, 1), "get": (2, 2), "names": (0, 1), "activate": (1, 2), "pinned-activate": (2, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES))}
     if cmd not in nargs:
         return err(f"unknown command ({prog} --help)", 2)
+    if proto.given(args, ("--help", "-h")):
+        print(f"usage: {prog} {cmd} {usage.get(cmd, '')}".rstrip())
+        return 0
+    if "--" in args:
+        args.remove("--")
     lo, hi = nargs[cmd]
     if not lo <= len(args) <= hi:
         print(f"usage: {prog} {cmd} {usage.get(cmd, '')}".rstrip(), file=sys.stderr)
@@ -464,8 +468,6 @@ def main(argv):
             return err(str(e), 1)
     elif cmd == "names":
         print("\n".join(names(args[0] if args else None)))
-    elif cmd == "backups":
-        print("\n".join(backups()))
     elif cmd == "activate":
         name = me if len(args) < 2 or args[1] == "." else args[1]
         if name not in MACHINES:

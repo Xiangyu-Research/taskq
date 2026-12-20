@@ -37,6 +37,18 @@ def wait_state(d, jid, want, t=10):
 
 
 class Jobs(unittest.TestCase):
+    def test_transfer_history_only_blocks_its_original_placement(self):
+        job = dict(name="relay_stage:k", step="relay_stage", key="k", to="one", claim_token="a")
+        leases = {"k": dict(assigned="one", token="a")}
+        for state in ("failed", "lost", "stopped"):
+            rows = [dict(job, state=state)]
+            self.assertEqual(J.current(rows, claim=leases.get), rows)
+            for old in (None, dict(assigned="one", token="b"), dict(assigned="two", token="a")):
+                self.assertEqual(J.current(rows, claim=lambda _: old), [])
+        live = dict(job, state="running")
+        self.assertEqual(J.current([live], claim=lambda _: None), [live])
+        self.assertEqual(J.current([*rows, dict(job, state="done")], claim=leases.get), [])
+
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="test_jobs_")
         self.pids = []
@@ -148,6 +160,29 @@ class Jobs(unittest.TestCase):
         finally:
             p.kill()
             p.wait()
+
+    def test_stop_checks_generation_and_never_escalates_to_a_new_session(self):
+        jid = J.start(self.d, "x", "sleep 30")
+        j, ref = J.record(self.d, jid)
+        meta = J.path(self.d, jid, "meta")
+        J.write_json(meta, J.read_json(meta))
+        self.assertNotEqual(ref, J.record(self.d, jid)[1])
+        with patch.object(J.os, "killpg") as send:
+            self.assertIsNone(J.stop_all(self.d, jid, expected=ref))
+            os.utime(meta, (time.time() + 1, time.time() + 1))
+            with self.assertRaisesRegex(ValueError, "stale process"):
+                J.stop_all(self.d, jid)
+            send.assert_not_called()
+            self.assertFalse(os.path.exists(J.path(self.d, jid, "stop")))
+        os.utime(meta, (j["started"], j["started"]))
+        main = J.read_json(J.path(self.d, jid, "pid"))["main"]
+        row = J.C.proc_stat(main[0])
+        replacement = row[:]
+        replacement[19] = str(main[1] + 1)
+        with patch.object(J, "STOP_WAIT", 0), patch.object(J.os, "killpg") as send, \
+                patch.object(J.C, "proc_scan", side_effect=[[(j["pid"], row)], [(j["pid"], replacement)]]):
+            self.assertEqual(J.stop_all(self.d, jid)[2], [])
+            send.assert_called_once_with(main[0], signal.SIGTERM)
 
     def test_outlives_its_caller(self):
         out = subprocess.run(CLI + ["start", self.d, "--name", "bg", "--set", "to=box", "--", "sleep 1; echo late"],
@@ -277,7 +312,8 @@ class Jobs(unittest.TestCase):
         self.assertTrue(J.get(self.d, 1)["unconfirmed"])
         with self.assertRaises(ValueError):
             J.jobs(self.d, strict=True)
-        self.assertIsNone(J.stop_all(self.d, 1))
+        with self.assertRaises(ValueError):
+            J.stop_all(self.d, 1)
         self.assertFalse(J.remove(self.d, 1))
         with self.assertRaisesRegex(RuntimeError, "cannot confirm existing jobs"):
             J.start(self.d, name, "true")
@@ -382,6 +418,10 @@ class Jobs(unittest.TestCase):
         self.assertEqual([(j["id"], j["state"]) for j in js], [(1, "done"), (2, "running")])
         self.assertIn("running", cli("list", self.d).stdout)
         self.assertEqual(cli("log", self.d, "1").stdout, "hi\n")
+        real = J.record(self.d, 1)
+        with patch.object(J, "record", side_effect=[real, (real[0], "other")]):
+            with self.assertRaisesRegex(ValueError, "changed while reading"):
+                J.tail(self.d, 1)
         self.assertEqual(cli("rm", self.d, "2").returncode, P.EXIT["job_none"])
         self.assertEqual(cli("start", self.d, "--name", "b", "--", "true").returncode, P.EXIT["job_busy"])
         self.assertEqual(cli("stop", self.d, "b").returncode, 0)

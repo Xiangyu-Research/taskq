@@ -356,10 +356,10 @@ def run(dry=False, kinds=None):
 def main(argv):
     ap = argparse.ArgumentParser(prog="taskq", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("rm", help="remove tasks by key; one in use is stopped now and removed once released")
+    p = sub.add_parser("rm", allow_abbrev=False, help="remove tasks by key; one in use is stopped now and removed once released")
     p.add_argument("keys", nargs="*")
     p.add_argument("-n", "--dry-run", action="store_true", help="only show what would be done")
-    p = sub.add_parser("move", help="send a task to one executor (stops it where it is first)")
+    p = sub.add_parser("move", allow_abbrev=False, help="send a task to one executor (stops it where it is first)")
     p.add_argument("key")
     p.add_argument("--to", required=True, metavar="EXECUTOR")
     p.add_argument("--restart", action="store_true", help="start over there even though it is half-done elsewhere")

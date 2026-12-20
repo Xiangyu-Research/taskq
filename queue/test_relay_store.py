@@ -186,6 +186,9 @@ def publications():
     fetch = dict(key="t/1", step="relay_fetch", to="m", claim_token="current", started=11, state="failed")
     rec = dict(claim_token="current", staged=10)
     placed = dict(keys={"m": {"t/1": rec}})
+    with patch.object(jobs, "jobs", side_effect=PermissionError) as scan:
+        assert G.pending_publications([task, dict(task, key="t/2")]) == {"t/1", "t/2"}
+        assert scan.call_args.kwargs["strict"]
     with patch.object(G, "load_state", return_value=placed) as load, patch.object(jobs, "jobs", return_value=[fetch]) as scan:
         assert not G.pending_publications([dict(task, assigned=None, worker="m"), dict(task, state="claimed")])
         assert not scan.called and not load.called

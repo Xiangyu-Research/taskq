@@ -332,12 +332,12 @@ def show(rs):
 
 def parser(cmd):
     if cmd == "switches":
-        p = argparse.ArgumentParser(prog="taskq switches", description="switches in force (drain, pause, queue off), "
+        p = argparse.ArgumentParser(allow_abbrev=False, prog="taskq switches", description="switches in force (drain, pause, queue off), "
                                     "with reason, end time and who set them")
         p.add_argument("--json", action="store_true")
         return p
     switch = proto.SWITCHES[cmd]
-    p = argparse.ArgumentParser(prog=f"taskq {cmd}", description=switch["help"])
+    p = argparse.ArgumentParser(allow_abbrev=False, prog=f"taskq {cmd}", description=switch["help"])
     if switch["scope"]:
         p.add_argument("target", help="machine[/worker]" if switch["scope"] == "worker" else "machine")
     else:
