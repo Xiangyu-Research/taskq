@@ -107,9 +107,13 @@ def task_titles():
             if isinstance(item, dict) and type(item.get("added")) in (float, int) and isinstance(item.get("title"), str)}
 
 
+def stage_name(titles, task):
+    import task_detail
+    return titles.get((task["key"], task.get("added"))) or task_detail.stage_title(task.get("spec") or task)
+
+
 def rower(d, times):
     """What summary.read_local read -> a function turning one taskstate.compute row into API_TASK."""
-    import task_detail
     titles = task_titles()
     qt = {t["key"]: t for t in (d["queue"] or {}).get("tasks") or []}
 
@@ -118,7 +122,7 @@ def rower(d, times):
         exp = t["exp"]
         finished, last_site = times.get(t["key"], (None, None))
         added = t["added"]
-        name = titles.get((t["key"], added)) or task_detail.stage_title(x.get("spec") or x)
+        name = stage_name(titles, x) if x else None
         return cut(P.API_TASK, dict(key=t["key"], exp=exp, step=t["step"],
                                     finished=epoch(finished), added=added, last_site=last_site,
                                     stage_title=name, phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
@@ -269,6 +273,12 @@ def task(now, key, d=None, *, detail=None):
             db.execute("BEGIN")
         row = rower(d, task_times(db, {key: rows[key]} if key in rows else {}))
         selected = row(rows[key]) if key in rows else None
+        if selected:
+            for job in related or ():
+                if job["key"] == key:
+                    job["stage_title"] = selected["stage_title"]
+            if transfer:
+                transfer["stage_title"] = selected["stage_title"]
         pipeline, node = task_detail.detail(db, key, queue, lambda k: row(rows[k]) if k in rows else None, full=bool(detail))
         if detail:
             execution = task_detail.execution(current, node, d, now)
@@ -342,6 +352,24 @@ def transfer_sample(d, job):
     return sample
 
 
+def named_jobs(records):
+    """Use the same queue generation as the task list. Old jobs retain their own label."""
+    import taskq
+    records = list(records)
+    keys = {j["key"] for j, _ in records if j.get("step") in P.TASK_TRANSFER_STEPS and j.get("key")}
+    if keys:
+        try:
+            tasks = {t["key"]: t for t in taskq.read_tasks(keys=keys)}
+        except (OSError, ValueError, sqlite3.Error, taskq.IncompleteQueue):
+            return records
+        titles = task_titles()
+        for j, _ in records:
+            t = tasks.get(j.get("key"))
+            if t and j.get("step") in P.TASK_TRANSFER_STEPS and t.get("added") is not None and t["added"] <= j["started"]:
+                j["stage_title"] = stage_name(titles, t)
+    return records
+
+
 def transfers(now, d=None):
     """d: the hub's jobs dir (tests pass their own)."""
     import cfg
@@ -357,7 +385,8 @@ def transfers(now, d=None):
                 b["success"] = epoch(j.get("ended"))
             b.update(state=j["state"], next=epoch(j["started"] + P.BACKUP_EVERY))
         if j.get("step") != P.ENV_BUILD and j["state"] == "running":
-            rows.append(transfer_row(d, j, ref))
+            rows.append((j, ref))
+    rows = [transfer_row(d, j, ref) for j, ref in named_jobs(rows)]
     return cut(P.API_TRANSFERS, dict(head(now), transfers=rows, backups=list(backups.values())))
 
 
@@ -381,7 +410,7 @@ def transfer_row(d, j, ref):
 def job_row(j, ref):
     return dict(id=j["id"], record=ref, name=j["name"], step=j.get("step"), to=j.get("to"),
                 key=j.get("key") if j.get("step") in P.TASK_TRANSFER_STEPS else None,
-                envs=j.get("envs") or [], label=j.get("label"), state=j["state"],
+                stage_title=j.get("stage_title"), envs=j.get("envs") or [], label=j.get("label"), state=j["state"],
                 started=epoch(j.get("started")), ended=epoch(j.get("ended")), rc=j.get("rc"))
 
 
@@ -389,7 +418,7 @@ def jobs_page(now, d=None):
     import cfg
     import jobs
     import taskq
-    records = list(displayed_jobs(d or cfg.state(P.JOBS)))
+    records = named_jobs(displayed_jobs(d or cfg.state(P.JOBS)))
     active = {j["id"] for j in jobs.current([j for j, _ in records], claim=taskq.claim_info)}
     rows = [dict(job_row(j, ref), current=j["id"] in active) for j, ref in records]
     rows.sort(key=lambda x: (x["state"] != "running", -x["started"], -x["id"]))
@@ -413,6 +442,7 @@ def job_page(now, job, record, d=None):
         log = None
     if displayed_job(d, jid)[1] != ref:
         raise Refused("not_found", "Job record changed. Refresh the jobs list.")
+    named_jobs([(j, ref)])
     return cut(P.API_JOB_PAGE, dict(head(now), job=job_row(j, ref), log=log))
 
 

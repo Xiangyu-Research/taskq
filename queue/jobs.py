@@ -97,6 +97,11 @@ def transfer_update(event):
                 return
             if phase == "checking" and not 0 <= counts["checked"] <= counts["check_total"]:
                 return
+            # Scanning and checking continue while the data channel yields to
+            # a task. Only a new channel event can release that wait.
+            if old.get("waiting") == "foreground":
+                write_json(filename, dict(old, **counts, last=max(old["last"], row["last"])))
+                return
             if old.get("phase") == "copying" and old.get("speed") and row["last"] - old["last"] < 2:
                 write_json(filename, dict(old, **counts))
                 return

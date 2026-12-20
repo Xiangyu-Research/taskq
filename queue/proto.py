@@ -1154,7 +1154,7 @@ API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups")
 API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started", "record")
 # key: associated task, if any. source and destination: machine IDs for the current leg.
 API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "confirmed", *XFER_COUNTS, "waiting", "channel", "clocked",
-                                   "key", "source", "destination", "phase", "round")
+                                   "key", "source", "destination", "phase", "round", "stage_title")
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
 UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each pass

@@ -313,6 +313,16 @@ def frame(channel, began, receiving=False, total=2_000_000_000, **changes):
     return dict(row, **changes)
 
 
+update(13, dict(phase="waiting", channel="site-slurm", last=1_800_000_001, waiting="foreground"))
+for phase in ("scanning", "checking"):
+    update(13, dict(phase=phase, channel="site-slurm", last=1_800_000_010, scanned=800, checked=600, check_total=800))
+    held = J.read_json(J.path(JD, 13, "xfer"))
+    assert held["waiting"] == "foreground" and held["phase"] == "waiting" and held["checked"] == 600
+update(13, frame("site-slurm", 1_800_000_012, speed=100, traffic=100, moved=100))
+resumed = J.read_json(J.path(JD, 13, "xfer"))
+ok("checks preserve foreground priority until file transmission resumes",
+   resumed["phase"] == "copying" and not resumed["waiting"] and resumed["scanned"] == 800)
+
 update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_000,
                 scanned=100, checked=3, reused=90, check_total=10))
 update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_001, checked=11, check_total=10))
@@ -358,6 +368,12 @@ fake_job(3, "relay_fetch", "e1/train/0", "copying results\n")
 update(3, frame("site-res", 1_800_000_005, receiving=True, phase="preparing", total=1_500_000_000))
 fake_job(4, "relay_fetch", "e1/train/1", "", rc=0)
 fake_job(5, "relay_stage", "e1/train/2", None)
+with patch.object(taskq, "read_tasks", return_value=[dict(key="e1/train/0", added=10), dict(key="e1/train/2", added=1_800_000_000.25)]), \
+        patch.object(HA, "task_titles", return_value={("e1/train/0",10):"训练 · 折 3", ("e1/train/2",1_800_000_000.25):"新版"}):
+    labels = {r["id"]: r["stage_title"] for r in HA.transfers(NOW,JD)["transfers"]}
+    ok("only jobs from the displayed queue generation inherit the task title",
+       labels=={1:None,3:"训练 · 折 3",5:None} and
+       HA.job_page(NOW,"3",HA.displayed_job(JD,3)[1],JD)["job"]["stage_title"] == labels[3])
 x = HA.transfers(NOW, JD)
 X = {r["id"]: r for r in x["transfers"]}
 ok("transfers: the fields of API_TRANSFERS and API_TRANSFER, plain JSON", tuple(x) == P.API_TRANSFERS

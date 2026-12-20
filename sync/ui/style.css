@@ -127,7 +127,7 @@ pre { font:13px/1.5 ui-monospace,monospace }
 .x-cell { min-width:0; overflow-wrap:anywhere }
 .x-grid > :nth-child(n+4) { text-align:right }
 .x-cell .meter { margin-top:4px; height:3px }
-.x-task { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+.x-task { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; line-height:1.25 }
 .x-toggle { justify-self:end; width:7px; height:7px; margin-right:3px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(-45deg) }
 [open] .x-toggle { transform:rotate(45deg) }
 .x-detail { padding:14px 10px 18px }

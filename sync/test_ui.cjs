@@ -375,7 +375,7 @@ async function test(browser) {
   assert.equal(await p.locator('option[value="relay"]').innerText(),"任务中转");
   await fits(390);
   transfers = [transfer,
-    {id:8,record:"888888888888888888888888", name:"stage:one", key:"runs/worker/train", step:"relay_stage", source:"store", destination:"one", to:"one", channel:"one", waiting:"transfer",sent:0},
+    {id:8,record:"888888888888888888888888", name:"stage:one", key:"runs/worker/train", stage_title:"训练 · 精调 · 折 3",label:"staging for runs/worker/train to First", step:"relay_stage", source:"store", destination:"one", to:"one", channel:"one", waiting:"transfer",sent:0},
     {id:9,record:"999999999999999999999999", name:"fetch:two", key:"a/very/long/parent/experiment/score", step:"relay_fetch", source:"two", destination:"store",
       to:"two", scanned:500, checked:400, check_total:400, total:12e9, moved:3e9, sent:3e9, confirmed:2e9, speed:30e6, phase:"copying", last:now, clocked:true}];
   await p.click('[data-view="transfers"]');
@@ -393,15 +393,18 @@ async function test(browser) {
   const first = active.nth(0).locator("summary");
   assert.match(await first.innerText(),/store → First[\s\S]*25%[\s\S]*2 分钟/);
   assert.doesNotMatch(await first.innerText(),/1 B\/s/);
-  assert.match(await active.nth(2).innerText(),/worker\/train[\s\S]*等待传输通道/);
-  assert.match(await active.nth(1).innerText(),/Second → store[\s\S]*experiment\/score[\s\S]*25%/);
-  await active.nth(1).locator("summary").click();
-  const sides = active.nth(1).locator(".x-ends > div");
+  assert.match(await active.nth(1).innerText(),/训练 · 精调 · 折 3[\s\S]*等待传输通道/);
+  assert.match(await active.nth(2).innerText(),/Second → store[\s\S]*experiment\/score[\s\S]*25%/);
+  await active.nth(2).locator("summary").click();
+  const sides = active.nth(2).locator(".x-ends > div");
   assert.match(await sides.nth(0).innerText(),/源端 · Second[\s\S]*已扫描 500 项[\s\S]*已传出 3 GB/);
   assert.match(await sides.nth(1).innerText(),/目标端 · store[\s\S]*已核对 400 项[\s\S]*已接收并校验 2 GB/);
-  await active.nth(1).locator("summary").click();
+  await active.nth(2).locator("summary").click();
   await first.click();
-  await active.nth(2).locator("summary").press("Enter");
+  await active.nth(1).locator("summary").press("Enter");
+  assert.match(await active.nth(1).innerText(),/向 First 分发 训练 · 精调 · 折 3 的输入文件/);
+  assert.doesNotMatch(await active.nth(1).innerText(),/runs\/worker/);
+  assert.equal(await active.nth(1).locator('a[href^="#task?"]').getAttribute("title"),"runs/worker/train");
   assert.match(await text(".transfers"),/正在等待传输通道 · First/);
   assert.match(await text(".transfers"),/预计完成时间 .*剩余 2 分钟/);
   assert.equal(await p.locator(".transfers pre").count(),0);

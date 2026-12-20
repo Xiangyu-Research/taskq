@@ -961,16 +961,17 @@
   const transferColumns = ["来源 → 目标","任务","传输进度","预计剩余"];
   const durationText = seconds => seconds < 60 ? Math.ceil(Math.max(0,seconds)) + " 秒" : span(seconds);
 
+  const jobTask = j => j.stage_title || j.key?.split("/").slice(-2).join("/");
+
   function transferSummary(x,d,{wait,fraction,finish,phase}) {
-    const key=x.key || (x.step==="backup" ? jobType(x) : x.name);
-    const short=key.split("/").slice(-2).join("/");
+    const name = jobTask(x) || jobType(x);
     const comparing = !wait && fraction == null && x.scanned != null && x.checked != null && ["checking","scanning"].includes(x.phase);
     const progress = comparing ? h("span",{class:"x-counts"},
       h(x.phase==="scanning" ? "strong" : "small",null,label(x.source)," 扫描 ",fmt(x.scanned)," 项"),
       h(x.phase==="checking" ? "strong" : "small",null,label(x.destination),x.step !== "backup" && x.sent > 0 ? " 复核 " : " 核对 ",fmt(x.checked)," 项")) : phase;
     const cells=[
       h("strong",null,label(x.source)," → ",label(x.destination)),
-      h("span",{class:"x-task",title:key},short),
+      h("span",{class:"x-task",title:name},name),
       wait || (fraction!=null ? [pct(fraction),meter(fraction)] : progress),
       finish ? clock(h("span"),d.now,at=>finish>at ? durationText(finish-at) : "等待更新") :
         wait ? "" : fraction!=null ? phase || "测速中…" : (["copying","scanning","checking"].includes(x.phase)) && x.total==null ? "总量待定" : ""
@@ -1001,7 +1002,7 @@
     // The channel is known for a tunnel wait, but parallel jobs on the same
     // machine do not identify a holder of a different staging/priority lock.
     const wait = x.waiting === "staging" ? "正在等待输入文件就绪" :
-      x.waiting === "foreground" ? "已暂停，优先传输任务数据" : x.waiting === "transfer" ?
+      x.waiting === "foreground" ? "文件传输暂停，优先传输任务数据" : x.waiting === "transfer" ?
       "正在等待传输通道" + (x.channel ? " · " + (d.labels[x.channel] || x.channel) : "") : "";
     const rate = copying && current && !wait ? x.speed ?? x.average : null;
     const speed = rate != null ? size(rate) + "/s" : copying && current ? "测速中…" : "—";
@@ -1017,7 +1018,7 @@
       !wait && fraction != null ? h("small",{class:"transfer-eta"},clock(h("span"),d.now,transferEta), queued ? " · " + queued + " 个等待中" : "") : null,
     ];
     if (mini) return h("a",{class:"transfer mini",href:"#transfers"},
-      h("div",{class:"route"},h("strong",null,x.key || jobType(x)),h("small",null,d.labels[x.source] || x.source," → ",d.labels[x.destination] || x.destination)),
+      h("div",{class:"route"},h("strong",null,jobTask(x) || jobType(x)),h("small",null,d.labels[x.source] || x.source," → ",d.labels[x.destination] || x.destination)),
       wait || (fraction==null ? phase : [
         h("div",{class:"line"},meter(fraction),pct(fraction)),clock(h("small"),d.now,transferEta)]));
 
@@ -1035,7 +1036,8 @@
     return h("details",{class:"transfer panel","data-job":x.id,"data-generation":x.record},
       transferSummary(x,d,{wait,fraction,finish,phase}),
       h("div",{class:"x-detail"},h("strong",null,jobLabel(x)),reading,ends,facts(details),
-        h("div",{class:"tools"},x.key ? jump(taskLink(x.key),"查看任务") : null,jump(jobLink(x,1),"作业 #"+x.id+" 日志"))));
+        h("div",{class:"tools"},x.key ? h("a",{class:"jump",href:taskLink(x.key),title:x.key},"查看任务") : null,
+          jump(jobLink(x,1),"作业 #"+x.id+" 日志"))));
   }
 
   const historyResult = x => x.state==="done" ? "已完成" : said(x.state) + (x.rc ? "（退出码 "+x.rc+"）" : "");
@@ -1069,8 +1071,8 @@
     return {root,need:()=>["transfers"],paint(d){
       document.title="传输";
       const heading=h("div",{class:"x-grid x-head","aria-hidden":"true"},transferColumns.map(name=>h("span",null,name)));
-      const activeFirst=[...d.transfers].sort((a,b)=>Number(!!a.waiting)-Number(!!b.waiting));
-      const rows=activeFirst.map(x=>transfer(x,d,false));
+      // The API keeps jobs in creation order, even when the channel changes hands.
+      const rows=d.transfers.map(x=>transfer(x,d,false));
       live.replaceChildren(...(rows.length ? [heading,...rows] : [empty("暂无正在进行的传输")]));
       backups.hidden=!d.backups?.length;
       backups.replaceChildren(h("summary",null,"备份计划"),...backupStatus(d));
@@ -1085,8 +1087,9 @@
   const jobTypes = {relay_stage:"输入文件分发",relay_fetch:"结果回传",env_build:"环境构建",
     backup:"备份"};
   function jobLabel(j) {
-    if (!j.label) return j.name;
-    return j.label.replace(/^fetch of (.+) from (.+)$/, "从 $2 回传 $1")
+    if (!j.label) return j.stage_title || j.name;
+    const text = j.stage_title && j.key ? j.label.replace(j.key, () => j.stage_title) : j.label;
+    return text.replace(/^fetch of (.+) from (.+)$/, "从 $2 回传 $1")
       .replace(/^fetch of (.+)$/, "回传 $1")
       .replace(/^staging for (.+) to (.+)$/, "向 $2 分发 $1 的输入文件")
       .replace(/^restage of missing inputs for (.+) to (.+)$/, "向 $2 补发 $1 缺少的输入文件")
@@ -1147,7 +1150,7 @@
       const terms=values.q.toLowerCase().trim().split(/\s+/);
       const selected=list.filter(j=>(!values.state || j.state===values.state) && (!values.type || j.step===values.type) &&
         (!values.machine || j.to===values.machine) &&
-        includesAll(terms,"#"+j.id,j.name,j.label,j.key,j.envs,j.step,jobType(j),j.state,said(j.state),label(j.to)));
+        includesAll(terms,"#"+j.id,j.name,j.label,j.key,j.stage_title,j.envs,j.step,jobType(j),j.state,said(j.state),label(j.to)));
       const focused=selects.contains(document.activeElement) && document.activeElement.getAttribute("aria-label");
       selects.replaceChildren(...[["type","全部类型",j=>j.step,k=>jobType({step:k})],
         ["state","全部状态",j=>j.state,said],["machine","全部机器",j=>j.to,label]].map(([k,text,field,display])=>{
@@ -1218,7 +1221,7 @@
     const duration = j.ended && j.started ? j.ended-j.started : null;
     return h("a",{href:jobLink(j),class:"catalog-row job-row"},
       h("div",null,h("strong",null,"#"+j.id+" · "+jobType(j)),
-        h("small",{title:j.key},keyText(j.key?.split("/").slice(-2).join("/") || j.envs?.join(", ") || jobLabel(j)))),
+        h("small",{title:j.key},keyText(jobTask(j) || j.envs?.join(", ") || jobLabel(j)))),
       h("span",null,label(j.to) || "调度中心"),h("span",{"data-state":j.state,class:"state"},j.state==="running" ? "运行中" : historyResult(j)),
       h("div",null,time(j.started,d.now),h("small",null,j.state==="running" ? ["已运行 ",elapsed(j.started,d.now)] :
         duration != null ? durationText(duration) : "")));
@@ -1258,7 +1261,7 @@
       }
       const rows=[["机器",machineLink(j.to)],["开始时间",tinyTime(j.started)]];
       if(j.ended) rows.push(["结束时间",tinyTime(j.ended)]);
-      if(j.key) rows.push(["任务",taskRef(j.key)]);
+      if(j.key) rows.push(["任务",h("a",{class:"ref",href:taskLink(j.key),title:j.key},keyText(taskName(j)))]);
       if(j.step==="env_build") rows.push(["构建请求",j.envs.join(", ")||"所有待构建的环境"]);
       root.replaceChildren(back,heading("作业 #"+j.id+" · "+jobType(j),jobLabel(j),historyResult(j)),
         facts(rows),disclosure(record,{"查看日志":()=>jobLog(j.id,d.log,j.state==="running" && d.log!==null,record)}));
