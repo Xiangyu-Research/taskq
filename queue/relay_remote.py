@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from typing import NamedTuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -168,18 +169,24 @@ def op(name, what, data=None, timeout=600, say=None):
         if line.startswith(proto.XFER_MARK):
             import jobs
             try:
-                jobs.transfer_update(json.loads(line[len(proto.XFER_MARK):]))
+                event = json.loads(line[len(proto.XFER_MARK):])
+                if not isinstance(event, dict):
+                    return
+                if what in ("inventory", "list", "prepare_copy", "publish") and event.get("phase") in ("scanning", "checking"):
+                    channel = data["frm"] if what == "publish" else "" if what == "inventory" else name
+                    event.update(channel=channel, receiving=what in ("list", "publish"), last=time.time())
+                jobs.transfer_update(event)
             except ValueError:
                 pass
-        else:
+        elif say:
             say(line)
 
     import transfer_job
     if what in ("prepare_copy", "list"):
         with transfer_job.scope(name):
-            rc, out, err = transfer_job.run_on(name, cmd, timeout, input=json.dumps(data))
+            rc, out, err = transfer_job.run_on(name, cmd, timeout, input=json.dumps(data), say=forward)
     else:
-        rc, out, err = C.run_on(name, cmd, timeout=timeout, input=json.dumps(data), say=forward if say else None)
+        rc, out, err = C.run_on(name, cmd, timeout=timeout, input=json.dumps(data), say=forward if say or what in ("inventory", "publish") else None)
     if rc == proto.EXIT["old_bundle"]:
         raise OldBundle(out.strip().splitlines()[-1] if out.strip() else None, "site_ops.py", what)
     if rc:

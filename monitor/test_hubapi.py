@@ -313,6 +313,21 @@ def frame(channel, began, receiving=False, total=2_000_000_000, **changes):
     return dict(row, **changes)
 
 
+update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_000,
+                scanned=100, checked=3, reused=90, check_total=10))
+update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_001, checked=11, check_total=10))
+assert J.read_json(J.path(JD, 12, "xfer"))["checked"] == 3
+for ack in (0, 4, 4, 0):
+    update(12, frame("site-slurm", 1_800_000_002, total=None, moved=8, traffic=8, confirmed=ack))
+sample = J.read_json(J.path(JD, 12, "xfer"))
+ok("pending checks stay visible during a quiet stream and only new acknowledgments count",
+   (sample["phase"], sample["scanned"], sample["checked"], sample["reused"], sample["sent"], sample["confirmed"]) ==
+   ("checking", 100, 3, 90, 8, 4), sample)
+update(12, frame("site-slurm", 1_800_000_002, total=None, moved=9, traffic=9, speed=1, confirmed=8))
+update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_003, checked=8, check_total=10))
+sample = J.read_json(J.path(JD, 12, "xfer"))
+ok("inventory updates coexist with active traffic and its own clock",
+   (sample["phase"], sample["checked"], sample["last"], sample["confirmed"]) == ("copying", 8, 1_800_000_002, 8))
 before_rollback = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc).timestamp()
 with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as stream, patch.object(
         tunnel.time, "time", side_effect=[before_rollback - 600, before_rollback - 600, before_rollback - 400,

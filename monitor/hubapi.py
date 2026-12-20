@@ -372,7 +372,8 @@ def transfer_row(d, j, ref):
     source, destination = (channel, host) if receiving else (host, channel)
     fields = {k: sample.get(k) for k in P.XFER_FIELDS if k not in ("traffic", "receiving", "channel", "stream_started")}
     fields["last"] = epoch(fields["last"])
-    return cut(P.API_TRANSFER, dict(job_row(j, ref), **fields, sent=sample.get("sent"), scanned=sample.get("scanned"),
+    fields.update((k, sample.get(k)) for k in ("sent", "confirmed", *P.XFER_COUNTS))
+    return cut(P.API_TRANSFER, dict(job_row(j, ref), **fields,
                                          clocked=bool(sample), channel=channel,
                                          source=source, destination=destination))
 

@@ -88,13 +88,17 @@ def transfer_update(event):
         row = {k: event.get(k) for k in P.XFER_FIELDS}
         if type(row["last"]) not in (int, float) or not 0 < row["last"] < 1e11:
             return
-        scanned = old.get("scanned")
-        if phase == "scanning":
-            scanned = event["scanned"]
-            if type(scanned) is not int or scanned < 0:
+        counts = {k: old.get(k) for k in P.XFER_COUNTS}
+        if phase in ("scanning", "checking"):
+            counts.update((k, event[k]) for k in counts if k in event)
+            if any(v is not None and (type(v) is not int or v < 0) for v in counts.values()):
+                return
+            if phase == "scanning" and counts["scanned"] is None:
+                return
+            if phase == "checking" and not 0 <= counts["checked"] <= counts["check_total"]:
                 return
             if old.get("phase") == "copying" and old.get("speed") and row["last"] - old["last"] < 2:
-                write_json(filename, dict(old, scanned=scanned))
+                write_json(filename, dict(old, **counts))
                 return
         elif phase == "waiting":
             if row["waiting"] not in ("staging", "foreground", "transfer"):
@@ -106,18 +110,27 @@ def transfer_update(event):
                     or row["moved"] > row["traffic"] or type(row["receiving"]) is not bool):
                 return
         streams, sent = old.get("streams", {}), old.get("sent")
+        confirmed = old.get("confirmed")
         if row["stream_started"] is not None:
             key = str(row["stream_started"])
-            previous, number, closed = streams.get(key, (0, 0, False))
+            previous, number, closed, accepted = streams.get(key, (0, 0, False, 0))
             if closed or row["traffic"] < previous or row["round"] < number:
                 return
-            streams[key] = (row["traffic"], row["round"], phase in ("finished", "failed"))
+            done = event.get("confirmed", 0)
+            if type(done) is not int or done < accepted:
+                return
+            streams[key] = (row["traffic"], row["round"], phase in ("finished", "failed"), done)
+            confirmed = (confirmed or 0) + done - accepted
             sent = (sent or 0) + row["traffic"] - previous
-        if scanned is not None and row["total"] is not None:
+        if counts["reused"] is not None and row["total"] is not None:
             prior = sent - row["traffic"]
             row["total"] += prior
             row["moved"] += prior
-        write_json(filename, dict(row, started=started, sent=sent, streams=streams, scanned=scanned))
+        # A transfer worker can be idle while a new destination listing runs.
+        if (phase == "copying" and not row["speed"] and counts["checked"] is not None
+                and counts["checked"] < counts["check_total"]):
+            row["phase"] = "checking"
+        write_json(filename, dict(row, started=started, sent=sent, confirmed=confirmed, streams=streams, **counts))
     except (OSError, TypeError, ValueError, KeyError, AttributeError):
         pass  # progress reporting cannot interrupt the command or its diagnostics
 

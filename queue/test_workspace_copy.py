@@ -33,7 +33,9 @@ mounts = [dict(source=str(source), target="rw", mode="rw"), dict(source=str(cach
 key = "test"
 out = ws.mounted_copy(key)
 spec = dict(ws=str(workspace), key=key, out=out, params=dict(mounted=dict(mounts=mounts, virtual=False)))
-ex = mounted.export(spec, str(data))
+with patch.object(SO.FileCount, "report", autospec=True, side_effect=lambda c: setattr(c, "next", 0)) as emit:
+    ex = SO.op_inventory(dict(spec=spec, data=str(data)))
+    assert emit.call_args.args[0].count == len(ex["files"])
 mounted.check_copy(ex, mounts)
 request = dict(key=key, out=out, dirs=ex["dirs"], shared=ex["shared"], links=ex["links"], rw_links=ex["rw_links"],
                rw_targets=["rw"], files=[[r, n, m, h] for r, n, m, _, h, _ in ex["files"]])

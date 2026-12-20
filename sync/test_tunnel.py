@@ -538,6 +538,10 @@ try:
     raise AssertionError("accepted truncated inventory")
 except RuntimeError as e:
     assert "invalid inventory" in str(e)
+observed = []
+with patch.object(time, "monotonic", side_effect=range(100)):
+    namespace["scan"](wide, ["first", "second", "missing"], True, progress=observed.append)
+ok("destination reports completed checks while scanning, including missing paths", observed == [1, 2, 3])
 ok("parallel destination checks return only existing entries",
    namespace["scan"](wide, names, True) == tunnel.scan(wide, list(user_files), True))
 (wide / "alias").symlink_to("d")
@@ -558,9 +562,13 @@ def backup(**kw):
     return tunnel.mirror("hub", source_tree, dest, {bws: str(dest.parent / "ws")}, index=snap, **kw)
 
 
-first = backup()
+counts = {}
+first = backup(counts=counts)
+assert counts == dict(scanned=3, checked=3, reused=0)
 with patch.object(tunnel, "remote", side_effect=AssertionError("unchanged tree probed destination")):
-    cached = backup()
+    cached = backup(counts=counts)
+ok("scans accumulate across trees and distinguish fresh checks from reused records",
+   counts == dict(scanned=6, checked=3, reused=3))
 ok("incremental scan also caches cross-tree links", first["full"] and cached["cached"] == 3 and cached["same"] == 2
    and os.readlink(dest / "symlink") == "../ws/w.txt")
 (dest / "a").unlink()
@@ -602,6 +610,15 @@ with patch.object(tunnel, "scan", locked):
     ok("incremental and forced scans hold the same inventory lock", backup()["cached"] == 3 and backup(full=True)["cached"] == 0)
 (source_tree / "dir/b").unlink()
 ok("removing source keeps old copy", not backup()["bad"] and (dest / "dir/b").exists())
+saved = (dest / "dir/b").read_bytes()
+(dest / "only-there").mkdir()
+(dest / "only-there/archive").write_bytes(b"keep")
+(dest / "only-link").symlink_to("only-there/archive")
+audit = {}
+ok("forced audit checks all source entries from zero and keeps destination-only files, trees and links",
+   not backup(full=True, counts=audit)["bad"] and audit == dict(scanned=2, checked=2, reused=0)
+   and (dest / "dir/b").read_bytes() == saved and (dest / "only-there/archive").read_bytes() == b"keep"
+   and os.readlink(dest / "only-link") == "only-there/archive")
 make(source_tree, {"dir/b": 7})
 ok("a reintroduced file replaces its old backup even at equal size and mtime",
    backup()["files"] == 1 and same(source_tree, dest, ["dir/b"]))

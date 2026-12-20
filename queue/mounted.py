@@ -95,7 +95,7 @@ def check_links(links):
             raise ValueError(f"cyclic writable link: {rel}")
 
 
-def tree(path, *, hashes=True, retry=False):
+def tree(path, *, hashes=True, retry=False, progress=None):
     """Inventory one writable mount. Missing roots are distinct from empty directories."""
     files, dirs, links = {}, [], {}
     def visit(p, suffix):
@@ -103,6 +103,8 @@ def tree(path, *, hashes=True, retry=False):
         if stat.S_ISREG(st.st_mode):
             meta = [st.st_size, st.st_mtime_ns]
             files[suffix] = meta + [fingerprint(p, meta)] if hashes else meta
+            if progress:
+                progress()
         elif stat.S_ISDIR(st.st_mode):
             dirs.append(suffix)
             for n in sorted(os.listdir(p)):
@@ -149,7 +151,7 @@ def workspace(root, data, mounted, directories=None):
     return files, links
 
 
-def readonly(src):
+def readonly(src, *, progress=None):
     """One immutable cache key per source inventory, including removals."""
     digest = hashlib.sha256(os.fsencode(src))
     members, dirs = [], []
@@ -159,12 +161,14 @@ def readonly(src):
         rel = relative(path)
         digest.update(json.dumps([rel, st.st_size, st.st_mtime_ns, st.st_ctime_ns]).encode())
         members.append([rel, st.st_size, st.st_mtime_ns, os.path.realpath(path), st.st_ctime_ns])
+        if progress:
+            progress()
     dirs = [relative(d) for d in dirs]
     digest.update(json.dumps(dirs).encode())
     return f"{P.WS_COPIES}/input-{digest.hexdigest()}", members, dirs
 
 
-def export(spec, data, *, inputs=readonly, measure=False):
+def export(spec, data, *, inputs=readonly, measure=False, progress=None):
     """One inventory supplies cache keys, transfer metadata, the budget and the writable baseline."""
     import ws
     mounted, out, root = config(spec), spec["out"], spec["ws"]
@@ -173,17 +177,24 @@ def export(spec, data, *, inputs=readonly, measure=False):
     directories = set()
     ordinary, internal = workspace(root, data, mounted, directories)
     private, shared = sum(n for n, _ in ordinary.values()), {}
+    cache_keys = {}
     files, links, writable, rw_links = [], [], {}, []
     dirs = {out} | {join(out, d) for d in directories}
     if not measure:
         for r, meta in sorted(ordinary.items()):
             p = join(root, r)
             files.append([join(out, r), *meta, p, fingerprint(p, meta), None])
+            if progress:
+                progress()
         links = [[join(out, r), join(out, os.path.relpath(t, root))] for r, t in sorted(internal.items())]
     for m in mounted["mounts"]:
         src, target = m["source"], join(out, m["target"])
         if m["mode"] == "ro":
-            cache, members, ds = inputs(src)
+            if src in cache_keys:
+                links.append([target, cache_keys[src]])
+                continue
+            cache, members, ds = inputs(src, progress=progress) if progress else inputs(src)
+            cache_keys[src] = cache
             if cache not in shared:
                 shared[cache] = sum(row[1] for row in members)
                 if not measure:
@@ -191,7 +202,7 @@ def export(spec, data, *, inputs=readonly, measure=False):
                     files.extend([join(cache, r), n, mt, path, None, ct] for r, n, mt, path, ct in members)
             links.append([target, cache])
             continue
-        fs, ds, ls = tree(src, hashes=not measure)
+        fs, ds, ls = tree(src, hashes=not measure, progress=progress)
         private += sum(v[0] for v in fs.values())
         if measure:
             continue
@@ -221,7 +232,7 @@ def check_copy(ex, mounts):
             raise ValueError(f"incomplete writable mount: {target}")
 
 
-def inventory(data, out, targets):
+def inventory(data, out, targets, *, progress=None):
     """Executor listing. Never traverse scratch or a shared input, even after a failure."""
     top = os.path.join(data, out)
     if not os.path.isdir(top) or os.path.islink(top):
@@ -230,7 +241,7 @@ def inventory(data, out, targets):
     for t in targets:
         if not t or C.rel_under(t) != t or W.via_link(top, t):
             raise ValueError(f"invalid writable target {t}")
-        fs, ds, ls = tree(join(top, t))
+        fs, ds, ls = tree(join(top, t), progress=progress)
         base = join(out, t)
         files.extend([join(base, n), *v] for n, v in fs.items())
         dirs.extend(join(base, d) for d in ds)
@@ -470,9 +481,15 @@ def publish(a, data, sp, tunnel, ops):
                 sent["writable"] = confirm()
                 commit(stamp)
                 return dict(files=0, links=0, deleted=[], receipt=proof)
+    count = ops.FileCount(len(want))
     current = {t: tree(src, retry=retry) for t, src in rw.items()}
     existing = flatten(out, current)
-    incoming = {r: row for r, row in want.items() if not matches(existing.get(r), row)}
+    incoming = {}
+    for r, row in want.items():
+        if not matches(existing.get(r), row):
+            incoming[r] = row
+        count.step()
+    count.report()
     with tempfile.TemporaryDirectory(dir=meta) as inbox:
         ops.fetch(tunnel, frm, remote, inbox, {**incoming, **logs})
         with ops.lock(ops.root()):

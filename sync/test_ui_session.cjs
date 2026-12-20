@@ -229,7 +229,13 @@ function seed(f) {
   assert.match(mini(discovery),/已扫描 12,345 项/);
   assert.doesNotMatch(mini(discovery),/%|预计完成时间/);
   assert.match(mini({...discovery,phase:"copying"}),/已传 20 B/);
-  assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/累计传输—/);
+  const checking = {...discovery,step:"backup",source:"box",destination:"one",phase:"checking",checked:222,check_total:345,reused:12000,confirmed:17};
+  assert.match(mini(checking),/First 已核对 222 项/);
+  const report = f.transfer(checking,siteLabels,false).textContent;
+  assert.match(report,/源端 · box已扫描 12,345 项已传出 20 B复用核对记录 12,000 项/);
+  assert.match(report,/目标端 · First已核对 222 项已接收并校验 17 B当前待核对 123 项/);
+  assert.doesNotMatch(report,/%|预计完成时间/);
+  assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/等待扫描.*等待核对/);
   const anchor = f.scrollAnchor(["old a","old b","retain c","retain d","retain e"],2);
   assert.equal(f.locateAnchor(["old b","retain c","retain d","retain e","new f"],anchor),1);
   assert.equal(f.locateAnchor(["new f","new g"],anchor),-1);

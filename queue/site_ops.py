@@ -52,20 +52,44 @@ def lock(R):
 
 
 # ---------------- inputs ----------------
+class FileCount:
+    """Report completed file operations on the existing stderr channel."""
+    def __init__(self, total=None):
+        self.count, self.total = 0, total
+        self.report()
+
+    def step(self):
+        self.count += 1
+        if time.monotonic() >= self.next:
+            self.report()
+
+    def report(self):
+        self.next = time.monotonic() + proto.XFER_SAMPLE
+        if self.total is None:
+            row = dict(phase="scanning", scanned=self.count)
+        else:
+            row = dict(phase="checking", checked=self.count, check_total=self.total)
+        if __name__ == "__main__":
+            print(proto.XFER_MARK + json.dumps(row), file=sys.stderr, flush=True)
+
+
 def absent(data, files):
     """Coarse disk timestamps are sufficient only inside a versioned shared cache."""
+    count = FileCount(len(files))
     missing = []
     for rel, size, mt, *hashes in files:
         path = os.path.join(data, rel_ok(rel))
         try:
             st = os.lstat(path)
-            if (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
-                    and W.same([st.st_size, st.st_mtime_ns], [size, mt])
-                    and (not hashes or not hashes[0] or C.sha256(path) == hashes[0])):
-                continue
+            match = (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                     and W.same([st.st_size, st.st_mtime_ns], [size, mt])
+                     and (not hashes or not hashes[0] or C.sha256(path) == hashes[0]))
         except FileNotFoundError:
-            pass
-        missing.append(rel)
+            match = False
+        if not match:
+            missing.append(rel)
+        count.step()
+    count.report()
     return missing
 
 
@@ -206,7 +230,8 @@ def op_list(A):
     import mounted
     data, out = sub(root(), "data"), rel_ok(A["out"], 2)
     try:
-        items, dirs, links = mounted.inventory(data, out, A["rw_targets"])
+        count = FileCount()
+        items, dirs, links = mounted.inventory(data, out, A["rw_targets"], progress=count.step)
         marker = rel_ok(A["marker"])
         done = W.complete(os.path.join(data, out), marker)
     except (ValueError, OSError) as e:
@@ -220,6 +245,8 @@ def op_list(A):
             raise Bad(f"not a regular file: {p}")
         meta = [st.st_size, st.st_mtime_ns]
         items.append([os.path.relpath(p, data), *meta, mounted.fingerprint(p, meta)])
+        count.step()
+    count.report()
     return dict(done=done, items=items, links=links, mounted_dirs=dirs)
 
 
@@ -568,7 +595,10 @@ def reach(name):
 def op_inventory(A):
     import mounted
     try:
-        return mounted.export(A["spec"], store_dir(A))
+        count = FileCount()
+        result = mounted.export(A["spec"], store_dir(A), progress=count.step)
+        count.report()
+        return result
     except (OSError, ValueError) as e:
         raise Bad(str(e)) from None
 
@@ -724,7 +754,7 @@ def copy_trees(target, into, groups, host, cache, full):
     except (OSError, ValueError, RuntimeError) as e:
         raise Bad(str(e)) from None
     out, errs = [], []
-    scanned, remaining = 0, sum(map(len, groups.values()))
+    counts, remaining = {}, sum(map(len, groups.values()))
     for name, paths in groups.items():
         moved = {p: os.path.join(into, rel) for p, rel in paths.items()}
         for here, there in moved.items():
@@ -735,8 +765,7 @@ def copy_trees(target, into, groups, host, cache, full):
             index = os.path.join(cache, digest + ".sqlite") if cacheable else None
             try:
                 r = T.mirror(target, here, there, moved, source=None if name == host else name,
-                             index=index, full=full or paths[here] in missing, scanned=scanned, final=not remaining)
-                scanned += r["files"] + r["same"] + r["links"]
+                             index=index, full=full or paths[here] in missing, counts=counts, final=not remaining)
             except (OSError, ValueError, RuntimeError) as e:
                 errs.append(f"{label}: {e}")
                 continue

@@ -1085,5 +1085,8 @@ All transfers use one continuous queue per peer and tree. The receiver verifies 
 independently. Small files share bounded HTTP bodies over persistent connections. The store checks the
 foreground lock before releasing more backup work. A task can start while previously issued files finish.
 Interrupted backups reuse confirmed file signatures until the verification interval expires.
-A forced audit checks all entries. During discovery the console shows entries scanned and bytes transferred.
+A forced audit checks every source entry and preserves destination-only paths. The console distinguishes
+source entries scanned, destination paths checked (including missing ones), and checks skipped using the index.
+The current number awaiting checks can grow as more files are discovered. The byte counters distinguish traffic
+including retries from files the receiver has verified. A task may recheck its working copy after transmission.
 It estimates completion only when the remaining volume is known, using a rolling ten-second rate.

@@ -862,7 +862,8 @@ INVENTORY_LIMIT = 20000        # files and links per listing of the backup machi
 XFER_OWNER = "transfer.owner"  # held by the process owning a temporary compute mailbox
 XFER_MARK = "@@taskq-transfer "
 XFER_SAMPLE = 1  # seconds between local byte samples, independent of remote process polling
-XFER_PHASES = ("scanning", "waiting", "preparing", "copying", "verifying", "finished", "failed")
+XFER_COUNTS = ("scanned", "checked", "check_total", "reused")
+XFER_PHASES = ("scanning", "checking", "waiting", "preparing", "copying", "verifying", "finished", "failed")
 XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "last", "stream_started", "traffic")
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env prints them) ----------------
@@ -1153,7 +1154,7 @@ API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups")
 # speed is a rolling rate and sent counts all observed traffic, including retries.
 API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started", "record")
 # key: associated task, if any. source and destination: machine IDs for the current leg.
-API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "scanned", "waiting", "channel", "clocked",
+API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "confirmed", *XFER_COUNTS, "waiting", "channel", "clocked",
                                    "key", "source", "destination", "phase", "round")
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
 UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused

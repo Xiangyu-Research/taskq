@@ -377,7 +377,7 @@ async function test(browser) {
   transfers = [transfer,
     {id:8,record:"888888888888888888888888", name:"stage:one", key:"runs/worker/train", step:"relay_stage", source:"store", destination:"one", to:"one", channel:"one", waiting:"transfer",sent:0},
     {id:9,record:"999999999999999999999999", name:"fetch:two", key:"a/very/long/parent/experiment/score", step:"relay_fetch", source:"two", destination:"store",
-      to:"two", total:12e9, moved:3e9, sent:3e9, speed:30e6, phase:"copying", last:now, clocked:true}];
+      to:"two", scanned:500, checked:400, check_total:400, total:12e9, moved:3e9, sent:3e9, confirmed:2e9, speed:30e6, phase:"copying", last:now, clocked:true}];
   await p.click('[data-view="transfers"]');
   await p.waitForSelector(".transfer.panel");
   await ready();
@@ -395,6 +395,11 @@ async function test(browser) {
   assert.doesNotMatch(await first.innerText(),/1 B\/s/);
   assert.match(await active.nth(2).innerText(),/worker\/train[\s\S]*等待传输通道/);
   assert.match(await active.nth(1).innerText(),/Second → store[\s\S]*experiment\/score[\s\S]*25%/);
+  await active.nth(1).locator("summary").click();
+  const sides = active.nth(1).locator(".x-ends > div");
+  assert.match(await sides.nth(0).innerText(),/源端 · Second[\s\S]*已扫描 500 项[\s\S]*已传出 3 GB/);
+  assert.match(await sides.nth(1).innerText(),/目标端 · store[\s\S]*已核对 400 项[\s\S]*已接收并校验 2 GB/);
+  await active.nth(1).locator("summary").click();
   await first.click();
   await active.nth(2).locator("summary").press("Enter");
   assert.match(await text(".transfers"),/正在等待传输通道 · First/);

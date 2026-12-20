@@ -122,7 +122,7 @@ class Progress:
             moved = min(moved, self.total)
         measuring = phase == "copying" and delta > 0
         transfer_event(channel=self.channel, receiving=self.receiving, phase=phase, round=self.number, waiting=None,
-                       last=time.time(), stream_started=self.stream_started, total=self.total, moved=moved, traffic=traffic,
+                       last=time.time(), stream_started=self.stream_started, total=self.total, moved=moved, traffic=traffic, confirmed=self.confirmed,
                        speed=int((traffic - previous) / (now - then)) if measuring else None,
                        average=int(traffic / (now - self.start)) if measuring else None)
         self.previous = now
@@ -174,10 +174,10 @@ def account_state(*parts):
     return cfg.local_state(*parts)
 
 
-def peer(name, cmd, check=True, input=None, timeout=300):
+def peer(name, cmd, check=True, input=None, timeout=300, say=None):
     """Run on the transfer peer selected for this operation."""
     import transfer_job
-    rc, out, err = transfer_job.run_on(name, cmd, timeout=timeout, input=input)
+    rc, out, err = transfer_job.run_on(name, cmd, timeout=timeout, input=input, say=say)
     if check and rc:
         raise RuntimeError(f"remote command on {name} failed (exit {rc}): {err.strip()[-300:]}")
     return out
@@ -1319,6 +1319,8 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None)
                         if file_at(fd, part).st_size != size or digest_at(fd, part) != expected:
                             raise IOError("the copy's size or MD5 differs from the source's")
                         place_at(fd, part, leaf, st.st_mode, mtime)
+                        if progress:
+                            progress.confirmed += size
                 finally:
                     clear_at(fd, part)
         except OSError as e:
@@ -1416,7 +1418,7 @@ def pull(name, src, dst, items, resolution=MTIME_RES):
     return transfer(name, src, dst, files, sending=False, resolution=resolution)
 
 
-def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
+def scan(top, rels=None, links=False, pending=None, limit=0, regular=False, progress=None):
     """Stat an inventory, or one paged source inventory with ctime and mode. Also run on transfer peers."""
     import heapq
     import os
@@ -1452,7 +1454,14 @@ def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
             if required:
                 raise
 
+    if progress:
+        import threading
+        import time
+        lock = threading.Lock()
+        counted, last = 0, time.monotonic()
+
     def inspect_paths(paths):
+        nonlocal counted, last
         checked = set()
         for rel in paths:
             if links and not page:  # A former backup link must not redirect writes.
@@ -1463,6 +1472,13 @@ def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
                     checked.add(parent)
                     parent = os.path.dirname(parent)
             entry(rel)
+            if progress:
+                # Missing paths also count. Only completed stats advance the display.
+                with lock:
+                    counted += 1
+                    if time.monotonic() - last >= 1:
+                        last = time.monotonic()
+                        progress(counted)
 
     if rels is not None:
         if links and not page and len(rels) >= 512:
@@ -1537,17 +1553,28 @@ def unpack(payload):
         raise RuntimeError("invalid inventory payload") from exc
 
 
-def remote(name, fn, top, *args, timeout=300, force_remote=False):
+def remote(name, fn, top, *args, timeout=300, force_remote=False, progress=None):
     """Use the same inventory operations locally and on remote peers."""
+    options = {}
     if not force_remote and local(name):
-        return fn(home_path(top), *args)
+        return fn(home_path(top), *args, **({"progress": progress} if progress else {}))
+    extra = ""
+    if progress:
+        import proto
+        def sample(line):
+            if line.startswith(proto.XFER_MARK):
+                count = line[len(proto.XFER_MARK):]
+                if count.isdecimal() and 0 < int(count) <= len(args[0]):
+                    progress(int(count))
+        options["say"] = sample
+        extra = f", progress=lambda n: print({proto.XFER_MARK!r}+str(n), file=sys.stderr, flush=True)"
     code = "\n".join(map(remote_source, (fn, pack, unpack))) + (
         f"import json, sys\nprint({CONTROL_MARK!r} + "
-        f"json.dumps(pack({fn.__name__}(sys.argv[1], *unpack(sys.stdin.read())))))\n")
+        f"json.dumps(pack({fn.__name__}(sys.argv[1], *unpack(sys.stdin.read()){extra}))))\n")
     import transfer_job
     with transfer_job.scope(name):
         try:
-            text = peer(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=pack(args), timeout=timeout)
+            text = peer(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=pack(args), timeout=timeout, **options)
             return unpack(control_reply(text))
         except RuntimeError as e:
             raise RuntimeError(f"{fn.__name__} on {name}: {e}") from e
@@ -1798,7 +1825,7 @@ class Inventory:
         core().fsync_paths([os.path.dirname(os.path.abspath(self.path))])
 
 
-def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, scanned=0, final=True):
+def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, counts=None, final=True):
     """Keep the last complete inventory intact until every change is verified."""
     import sqlite3
     src, dst = os.path.normpath(src), os.path.normpath(dst)
@@ -1811,7 +1838,7 @@ def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, s
                     raise RuntimeError("backup index must be outside the source tree")
                 stack.enter_context(core().flock(index + ".lock"))
                 cache = Inventory(index, [source, src, name, dst], full, stack)
-            out = _mirror(name, src, dst, moved or {}, source, cache, scanned, final)
+            out = _mirror(name, src, dst, moved or {}, source, cache, counts, final)
             if cache:
                 out["full"] = cache.full
                 if not out["bad"]:
@@ -1823,7 +1850,7 @@ def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, s
             raise RuntimeError(f"backup of {src}: {e}") from e
 
 
-def _mirror(name, src, dst, moved, source, cache, scanned=0, final=True):
+def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
     import proto
     out = dict(files=0, bytes=0, links=0, same=0, cached=0, bad=[])
     agent = bool(machines().MACHINES.get(name, {}).get("agent") and name != machines().whoami())
@@ -1892,8 +1919,22 @@ def _mirror(name, src, dst, moved, source, cache, scanned=0, final=True):
         if cache:
             cache.flush()
 
+    if counts is None:
+        counts = {}
+    for key in ("scanned", "checked", "reused"):
+        counts.setdefault(key, 0)
+
+    def report(phase="scanning", done=0):
+        transfer_event(channel=name, phase=phase, last=time.time(), scanned=counts["scanned"],
+                       checked=counts["checked"] + done, reused=counts["reused"],
+                       check_total=counts["scanned"] - counts["reused"])
+
     def compare(changed, old):
-        _, there = remote(name, scan, dst, list(changed), True, timeout=1800, force_remote=agent)
+        report("checking")
+        _, there = remote(name, scan, dst, list(changed), True, timeout=1800, force_remote=agent,
+                          progress=lambda done: report("checking", done))
+        counts["checked"] += len(changed)
+        report("checking")
         links = {}
         for r, v in changed.items():
             had = there.get(r)
@@ -1934,11 +1975,11 @@ def _mirror(name, src, dst, moved, source, cache, scanned=0, final=True):
         stack.callback(writer.close)
         if reader:
             stack.callback(reader.close)
-        transfer_event(channel=name, phase="scanning", last=time.time(), scanned=scanned)
+        report()
         while pending:
             changed = {}
             page = read()
-            scanned += len(page)
+            counts["scanned"] += len(page)
             old = Inventory.lookup(cache.old, page) if cache and cache.old else None
             completed = Inventory.lookup(cache.db, page) if cache and cache.resume else {}
             for r, v in page.items():
@@ -1948,6 +1989,7 @@ def _mirror(name, src, dst, moved, source, cache, scanned=0, final=True):
                     v = relink(v, r, dst, moved)
                 if (cache and not cache.full and v == old.get(r)) or v == completed.get(r):
                     confirm(r, v)
+                    counts["reused"] += 1
                     out["cached"] += 1
                     out["same"] += int(not isinstance(v, str))
                     continue
@@ -1956,7 +1998,7 @@ def _mirror(name, src, dst, moved, source, cache, scanned=0, final=True):
                 transfer_names(changed)
                 compare(changed, old)
             advance()
-            transfer_event(channel=name, phase="scanning", last=time.time(), scanned=scanned)
+            report()
         if final and not source and writer.serve:
             writer.serve.progress.total = out["bytes"] + sum(row[0] for row in inflight.values())
         while inflight:
