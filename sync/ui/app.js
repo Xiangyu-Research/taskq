@@ -308,24 +308,18 @@
     return sums;
   }
 
-  function metrics(d, n, running) {
+  function metrics(d, n) {
     const sum = words => words.reduce((a,w) => a + (n[w] || 0), 0);
     const f = d.finish, left = n.all - (n.done || 0);
-    const metric = (title, value, text, words) => h(words ? "a" : "div", {class:"metric", href:words ? taskList(words) : null},
-      h("span", {class:"metric-name"}, title), h("strong", null, d.queue_ok ? value : "—"), d.queue_ok ? h("small", null, text) : null);
-    const eta = f.eta > d.now;
-    const duration = eta ? span(f.eta - d.now) :
+    const metric = (title, value, words) => h(words ? "a" : "div", {class:"metric", href:words ? taskList(words) : null},
+      h("span", {class:"metric-name"}, title), h("strong", null, d.queue_ok ? value : "—"));
+    const duration = f.eta > d.now ? span(f.eta - d.now) :
       f.tasks || f.unknown ? "未知" : f.stuck ? "受阻" : left ? "未知" : "已完成";
-    const blocked = sum(problemWords);
-    const busy = new Set(running.map(t => t.where || d.hub)).size;
-    const forecast = f.tasks + (f.unknown || 0) + (f.stuck || 0);
-    const coverage = f.tasks < forecast ? ` · 已估算 ${fmt(f.tasks)} / ${fmt(forecast)} 个阶段` : "";
     return h("section", {class:"panel metrics", "aria-label":"队列统计"},
-      metric("运行中", fmt(sum(active)), n.overdue ? fmt(n.overdue) + " 个超出预计" : "分布在 " + fmt(busy) + " 台机器上", underway),
-      metric("等待中", fmt(sum(waiting)), fmt(n.ready || 0) + " 个已就绪", null),
-      metric("未完成", fmt(left), fmt(blocked) + " 个受阻", null),
-      metric("预计剩余时间", duration, eta ? ["预计完成时间 ", time(f.eta,d.now),coverage] :
-        f.unknown ? fmt(f.unknown) + " 个尚未估算" : f.stuck ? fmt(f.stuck) + " 个受阻" : "", null));
+      metric("运行中", fmt(sum(active)), underway),
+      metric("等待中", fmt(sum(waiting))),
+      metric("未完成", fmt(left)),
+      metric("预计剩余时间", duration));
   }
 
   function alertText(text) {
@@ -646,41 +640,12 @@
 
   const empty = text => h("p", {class:"empty muted"}, text);
 
-  const recentLink = () => taskList(["done",...problemWords],{sort:"end",dir:"desc"});
-  function activityWindow(d, n) {
-    const bins = d.completions || [], peak = Math.max(1,...bins);
-    const hours = Math.round(d.window/3600);
-    const step = d.window / (bins.length || 12);
-    const bars = bins.map((value,i) => {
-      const start = d.now - d.age - (bins.length-i)*step;
-      const text = when(start,d.now)+" – "+when(start+step,d.now)+" · "+value+" 个已完成";
-      const bar=h("i");
-      bar.style.height=(value/peak*100)+"%";
-      return h("div",{title:text,"aria-label":text},h("b",null,value),h("span",null,bar));
-    });
-    return section("最近 "+hours+" 小时",[
-      h("div",{class:"trend"},bars),
-      bins.length ? h("div",{class:"axis"},time(d.now-d.age-d.window,d.now),h("span",null,"每 "+step/3600+" 小时"),time(d.now-d.age,d.now)) : null,
-      d.failed ? h("p",{class:"failure-history muted"},`最近 ${hours} 小时有 ${d.failed} 个任务失败`,
-        n.failed ? null : " · 当前无失败任务") : null,
-      (d.recent || []).slice(0,4).map(t=>h("div",{class:"digest"},identity(t),time(t.finished,d.now)))],
-      jump(recentLink(),fmt(d.done || 0)+" 个已完成 →"));
-  }
-
   function upNext(d) {
     const soon = d.soon.filter(t=>t.eta>d.now);
-    return h("section",{class:"panel detail running"},
-      h("div",{class:"section-title"},h("h2",null,"即将完成"),jump(taskList(underway,{sort:"eta"}),"全部运行中任务 →")),
+    return h("section",{class:"panel running"},
+      h("div",{class:"section-title"},h("h2",null,"即将完成")),
       soon.length ? soon.slice(0,3).map(t=>h("div",{class:"digest"},identity(t),eta(t,d.now))) :
       empty(d.running.length ? "未来 24 小时暂无预计完成的任务" : "暂无运行中的任务"));
-  }
-
-  function queueMix(d) {
-    const mix = d.steps.map(s=>({step:s.step,n:sumWords(s.count,waiting)})).filter(s=>s.n).sort((a,b)=>b.n-a.n);
-    const total=mix.reduce((n,x)=>n+x.n,0);
-    if (!total) return null;
-    return section("各阶段等待中的任务",mix.slice(0,5).map(x=>h("div",{class:"mix"},
-      h("span",null,stepName(shortGroup(x.step))),meter(x.n/total),fmt(x.n))));
   }
 
   function Overview() {
@@ -690,20 +655,17 @@
     return {
       root, need: () => ["summary"],
       paint(d) {
-        const n = totals(d), issues = attention(d,n), running = d.running;
+        const n = totals(d), issues = attention(d,n);
         document.title = d.queue_ok ? "概览 · " + ((n.running || 0) + (n.overdue || 0)) + " 个任务运行中" : "队列不可用";
         const pulse = d.queue_ok ? [upNext(d)] : [empty("无法获取运行中的任务")];
         root.replaceChildren(...issues.slice(0, 2),
           issues.length > 2 ? h("details", {class:"alerts",open:root.querySelector(".alerts")?.open},
             h("summary",null,`另有 ${issues.length-2} 条提醒`), issues.slice(2)) : "",
-          metrics(d,n,running),
+          metrics(d,n),
           h("div",{class:"stack"},...pulse,
-            h("section",{class:"panel"},h("div",{class:"section-title"},h("h2",null,"机器"),count(d.machines.length),jump("#machines","查看全部")),
+            h("section",{class:"panel"},h("div",{class:"section-title"},h("h2",null,"机器"),count(d.machines.length)),
               machineTable(d)),
-            transfers),
-          disclosure("overview",d.queue_ok ? {"完成趋势":()=>activityWindow(d,n),
-            ...(sumWords(n,waiting) ? {"等待分布":()=>queueMix(d)} : {})} : {},
-            [jump("#activity","看事件")]));
+            transfers));
       },
       async secondary() {
         if (fetching || performance.now() < next) return;
@@ -714,7 +676,7 @@
           if (!Array.isArray(read.transfers) || !Number.isFinite(read.now)) throw new Refused("document", "传输数据无效");
           const d = {...read, now:read.now + read.age};
           const rows = ongoing(d);
-          transfers.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "传输"), count(rows.length), jump("#transfers","查看全部")),
+          transfers.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "传输"), count(rows.length)),
             d.stale ? notice("传输状态刷新延迟，显示上次读数") : "",
             rows.length ? transferTable(rows.slice(0,3).map(x => transfer(x, d, "row"))) : empty("暂无正在进行的传输"));
           refreshTransfer(d.transfers,d);
@@ -1268,7 +1230,6 @@
     backup:"备份"};
   const jobType = j => jobTypes[j.step] || j.step?.replaceAll("_"," ") || j.name;
   const problemWords = ["failed","bad","missing","stopped"];
-  const sumWords = (counts, words) => words.reduce((sum,w) => sum + (counts[w] || 0),0);
   // Keep protocol values intact for URLs, filtering and sorting.
   const glossary = {
     overdue:"超出预计", running:"运行中", sending:"传输中", ready:"就绪", back:"结果回传中",

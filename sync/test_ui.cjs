@@ -175,17 +175,14 @@ async function test(browser) {
   assert.match(await text(".machine-table"), /First/);
   assert.doesNotMatch(await text(".overview"), /Progress by step/);
   assert.match(await text(".running"), /Verification/);
-  assert.equal(await p.locator(".trend i").count(),0);
   assert.doesNotMatch(await text(".running"),/小样本训练/);
-  await p.click('[aria-label="完成趋势"]');
-  await p.waitForSelector(".trend");
-  assert.equal(await p.locator(".trend i").count(),12);
+  assert.equal(await p.locator(".overview .section-title a, .overview .disclosure").count(),0);
   assert.equal(await p.locator(".overview h1").count(),0);
-  assert.match(await text(".overview"),/评分 1/);
   assert.match(await text(".overview .machine-table"), /First[\s\S]*Second[\s\S]*运行 1 · 排队 1/);
   assert.equal(await p.locator(".history,.job-log").count(),0);
-  assert.match(await text(".metrics"), /未完成\s+2/);
-  assert.match(await text(".metrics"), /预计剩余时间\s+3 分钟[\s\S]*已估算 1 \/ 2 个阶段/);
+  assert.deepEqual(await p.locator(".metric").allTextContents(),["运行中2","等待中0","未完成2","预计剩余时间3 分钟"]);
+  assert.equal(await p.locator(".metrics").evaluate(e => getComputedStyle(e).borderBottomWidth),"0px");
+  assert.equal(await p.locator(".running .section-title").evaluate(e => getComputedStyle(e).borderTopWidth),"0px");
   assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
   assert.match(await text(".overview .transfer-table"), /store → First[\s\S]*50 B \/ 200 B[\s\S]*2 分钟/);
   assert.equal(await p.locator(".backup-status").count(),0);
@@ -207,14 +204,13 @@ async function test(browser) {
   overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:3,count:{pending:3}}]};
   await p.locator(".metric").filter({hasText:"未完成"}).locator("strong").filter({hasText:"5"}).waitFor({timeout:9000});
   assert.equal(await p.locator(".overview .notice").count(),0,"historical failures alone need no action");
-  assert.equal(await text(".overview .failure-history"),"最近 24 小时有 2 个任务失败 · 当前无失败任务");
+  assert.doesNotMatch(await text(".overview"),/完成趋势|等待分布|看事件|查看全部|全部运行中任务/);
   overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:1,count:{failed:1}}]};
   await refresh();
   await p.locator(".overview .notice").filter({hasText:"失败 1 个"}).waitFor();
-  assert.equal(await text(".overview .failure-history"),"最近 24 小时有 2 个任务失败");
   overview = summary;
   await refresh();
-  await p.waitForSelector(".overview .failure-history",{state:"detached"});
+  await p.waitForSelector(".overview .notice",{state:"detached"});
   assert.equal(await p.locator(".overview .notice").count(),0);
   for (const w of [320,390,768,1024,1440]) await fits(w);
 
@@ -323,8 +319,7 @@ async function test(browser) {
   assert.match(p.url(),/#machines$/);
   await closeDialog();
 
-  await p.click('[data-view="overview"]');
-  await p.click('[href="#activity"]');
+  await p.evaluate(() => { location.hash = "#activity"; });
   await p.waitForSelector(".timeline");
   assert.doesNotMatch(await p.locator(".timeline").textContent(),/workspace\/jobs\//);
   assert.match(await text(".timeline"),/汇总结果/);

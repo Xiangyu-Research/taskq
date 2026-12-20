@@ -120,7 +120,7 @@ Names apply only to that submission and leave the queue and submitted files unch
 
 Lists are tables; clicking a row opens its details over the page.
 
-- **概览** highlights issues and current work. Use **看事件** for the event log.
+- **概览** highlights issues and current work. Open `/ui/#activity` for the event log.
 - **任务** lists tasks by state (all, running, ready, pending, ended) with priority, machine, progress, start and end. A task's
   details give its waiting reason or failure, its pipeline steps with the machines each ran on and for how long, its events and log.
 - **机器** lists machines with running and transferring tasks, capacity and GPU use. A machine's details show its GPUs, CPU and
