@@ -181,7 +181,7 @@ def notify(**event):
 serve.poll = poll
 with patch.object(proto, "XFER_SAMPLE", 0.02), patch.object(tunnel, "transfer_event", side_effect=notify) as emit:
     progress = tunnel.Progress("fixture", True, 1024)
-    with progress.watch(serve), patch.object(tunnel, "ssh") as ssh:
+    with progress.watch(serve), patch.object(tunnel, "peer") as ssh:
         assert ready.wait(2)
     fixture.ok("receipt samples advance during a blocked control call without new SSH requests",
                not ssh.called and emit.call_args.kwargs["phase"] == "verifying" and emit.call_args.kwargs["traffic"] == serve.moved)

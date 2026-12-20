@@ -4,6 +4,8 @@ queue/worker.sbatch starts worker_start.sh under the root's code/current when th
 cpus, memory (the table's jobs gpu entry), QOS and time limit (its qos), logs, TASKQ_ROOT and TASKQ_MACHINE on the command
 line. run: fn(command) → (exit code, output)."""
 import calendar
+from contextlib import contextmanager
+import json
 import os
 import re
 import secrets
@@ -117,6 +119,13 @@ def check(name, m):
     elif q:
         for key in sorted(q.keys() - usable_limits(q)):
             out.append(f"jobs gpu: QOS {key} needs a valid time limit longer than {proto.MIN_LEFT // 60} minutes")
+    if m.get("transfer_job"):
+        if not m.get("agent"):
+            out.append("transfer_job requires an Agent")
+        try:
+            transfer_args(m["transfer_job"])
+        except ValueError as e:
+            out.append(str(e))
     if m.get("workers"):
         out.append("a slurm executor does not write workers (it submits jobs from jobs)")
     if m.get("job_names") is not None and m["job_names"] not in STYLES:
@@ -400,6 +409,88 @@ def owns_jobtag(name, tag):
 
 def describe(sub):
     return f"submit {sub[2]} {R.wname(sub[3])} to {sub[0]}"
+
+
+def transfer_args(job):
+    """Only CPU resources and queue selection. I/O, lifetime and ownership stay with TaskQ."""
+    if not isinstance(job, str) or not job.strip():
+        raise ValueError("transfer_job needs CPU resources")
+    args = shlex.split(job)
+    keys = {"-p", "--partition", "-q", "--qos", "-c", "--cpus-per-task", "--mem", "-t", "--time", "-A", "--account"}
+    out = []
+    while args:
+        k, _, v = args.pop(0).partition("=")
+        if k not in keys or not (v or args):
+            raise ValueError(f"invalid transfer_job option {k!r}")
+        v = v or args.pop(0)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", v) or "gpu" in v.lower():
+            raise ValueError(f"invalid transfer_job value for {k}")
+        out.extend([k, v])
+    return shlex.join(out)
+
+
+# Run the signed command protocol only for this job, without cron, discovery or self-update.
+_BATCH = """#!/bin/bash
+set -eu
+trap 'unlink config 2>/dev/null || :; unlink log 2>/dev/null || :; rmdir "$PWD" 2>/dev/null || :' EXIT
+python3 -B - <<'PYTHON'
+import json, sys, threading, time, http.client
+from pathlib import Path
+sys.path[:0] = [str(Path.home() / d) for d in ('.taskq/agent', '.local/share/taskq-agent')]
+import agent
+p = Path('config')
+config = json.loads(p.read_text())
+p.unlink()
+a = agent.Agent(config['machine'], config)
+threading.Thread(target=a.alive_loop, daemon=True).start()
+last = time.monotonic()
+while time.monotonic() - last < 120:
+    try:
+        status, _, body = a.http.call('GET', '/next?confirm=1&wait=5', headers={agent.H_INFO: a.info()})
+        if status == 403:
+            sys.exit(0)
+        if status == 200:
+            a.accept(json.loads(body))
+        if status in (200, 204):
+            last = time.monotonic()
+            continue
+    except (OSError, http.client.HTTPException, ValueError):
+        pass
+    time.sleep(2)
+sys.exit('transfer controller disconnected')
+PYTHON
+"""
+
+
+@contextmanager
+def transfer_submit(name, config):
+    """sbatch outlives the login command. The key never appears in argv or the Slurm script."""
+    import common as C
+    m = M.machine(name)
+    tag = config["machine"]
+    base = C.q(os.path.join(m["root"], proto.ROOT["tmp"]))
+    path = f"{base}/{tag}"
+    args = transfer_args(m["transfer_job"])
+    cmd = (f"set -eu; umask 077; mkdir -p {base}; mkdir {path}; cd {path}; cat >config; "
+           f"sbatch --parsable --job-name={tag} -n 1 --no-requeue --output=log {args} <<'SCRIPT'\n{_BATCH}SCRIPT")
+    rc, out, err = C.run_on(name, cmd, input=json.dumps(config), timeout=90)
+    job = out.strip().split(";")[0]
+    confirmed = not rc and re.fullmatch(r"[0-9]+", job)
+
+    def present():
+        rc, out, _ = C.run_on(name, f'squeue -h -u "$USER" -n {tag} -o %i', timeout=30)
+        return bool(rc) or job in out.split()
+
+    try:
+        if not confirmed:
+            raise RuntimeError(f"{name}: transfer submission not confirmed ({rc}): {err[-300:]}")
+        yield job, present
+    finally:
+        # The batch cleans up on exit. An abandoned pending job must not
+        # consume the slot later. Match both the exact submission and name.
+        cancel = f"scancel --state=PENDING --name={tag} {job} || :; " if confirmed else ""
+        C.run_on(name, f"if test -f {path}/config; then {cancel}"
+                 f"unlink {path}/config; rmdir {path}; fi", timeout=30)
 
 
 def env_launch(name, m, minutes):

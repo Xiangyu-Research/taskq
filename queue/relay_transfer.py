@@ -19,6 +19,7 @@ import common as C  # noqa: E402
 import mtab as M  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
+import transfer_job  # noqa: E402
 from frozen import identical  # noqa: E402
 from reasons import text as reason_text  # noqa: E402
 from proto import alert, alert_id  # noqa: E402
@@ -158,7 +159,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                    files=[[r, n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]])
     inventory = inventory_id(ex)
 
-    with target_lock(name, say, who=key, give_up=cancelled) as held:
+    with transfer_job.scope(name), target_lock(name, say, who=key, give_up=cancelled) as held:
         if not held or cancelled() or waiting(key, say):
             return
         staged = ST.keys_of(ST.load_state("keys", site=name), name)
@@ -525,6 +526,11 @@ def pipeline_mounts(real):
 
 def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     """List the frozen executor copy and confirm the Store's receipt before allowing cleanup."""
+    with transfer_job.scope(name):
+        return _fetch(name, key, say, token, placement, partial)
+
+
+def _fetch(name, key, say, token, placement, partial):
     k = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
     if placement and ST.placement_id(name, key, k) != placement:
         raise RelayError(f"{key}: the orphan result's placement is no longer current")

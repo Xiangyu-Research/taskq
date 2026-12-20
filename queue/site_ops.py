@@ -707,7 +707,13 @@ def op_backup(A):
     cache = cfg.state("backup-index")
     # Serialize manual and scheduled runs before either can create the machine namespace.
     with C.flock(os.path.join(cache, hashlib.sha256(target.encode()).hexdigest() + ".lock")):
-        return copy_trees(target, into, groups, host, cache, A.get("full", False))
+        from contextlib import ExitStack
+        import transfer_job
+        with ExitStack() as stack:
+            for n in [target, *groups]:
+                if n != host:
+                    stack.enter_context(transfer_job.scope(n, background=True))
+            return copy_trees(target, into, groups, host, cache, A.get("full", False))
 
 
 def copy_trees(target, into, groups, host, cache, full):
@@ -758,8 +764,15 @@ def main(argv):
         sys.exit("usage: site_ops.py <" + "|".join(sorted(OPS)) + "> (args are JSON on stdin)")
     out, sys.stdout = sys.stdout, sys.stderr  # progress (tunnel, backup) goes to stderr; stdout carries only the result line
     try:
-        res = OPS[argv[0]](json.load(sys.stdin))
-    except Bad as e:
+        args = json.load(sys.stdin)
+        if argv[0] in ("send", "publish"):
+            import transfer_job
+            peer = args["to" if argv[0] == "send" else "frm"]
+            with transfer_job.scope(peer, borrow=args.pop("transfer_session", None)):
+                res = OPS[argv[0]](args)
+        else:
+            res = OPS[argv[0]](args)
+    except (Bad, RuntimeError) as e:
         sys.exit(f"{argv[0]}: {e}")
     finally:
         sys.stdout = out

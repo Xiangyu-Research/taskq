@@ -179,7 +179,7 @@ def main():
                 (wd / "note").write_text("other owner")
             return text
 
-        with (patch.object(T, "ssh", ssh), patch.object(T, "machines", return_value=m),
+        with (patch.object(T, "peer", ssh), patch.object(T, "machines", return_value=m),
               patch.object(T, "_SOURCE", SOURCE), patch.object(T, "POLL", .04),
               patch.object(T, "STALL", 10), patch.object(T, "transfer_event")):
             files = [["report with tab\t and section 分.txt", 10], ["ordinary-file.txt", 3]]

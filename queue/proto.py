@@ -862,6 +862,7 @@ BACKUP_BATCH = 2 * 10 ** 9  # cap per background push, except an individual larg
 BACKUP_FILES = 2000
 BACKUP_SECONDS = 60  # adapt the next batch to measured throughput
 # One complete store sample on stderr. The Hub job keeps only the latest sample, separately from its human log.
+XFER_OWNER = "transfer.owner"  # held by the process owning a temporary compute mailbox
 XFER_MARK = "@@taskq-transfer "
 XFER_SAMPLE = 1  # seconds between local byte samples, independent of remote process polling
 XFER_PHASES = ("waiting", "preparing", "copying", "verifying", "finished", "failed")

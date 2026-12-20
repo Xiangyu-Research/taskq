@@ -83,7 +83,7 @@ RUNTIME = (
     "queue/consumers/gpu_pad.py", "queue/consumers/gpu_share.py", "queue/consumers/gpu_idle.py",
     "queue/consumers/drain.py",
     "queue/taskq.py", "queue/qstore.py", "queue/frozen.py", "queue/spec.py", "queue/common.py", "queue/cfg.py", "queue/taskq_api.py",
-    "queue/site_ops.py", "queue/schema.py", "queue/worker.sbatch",
+    "queue/site_ops.py", "queue/transfer_job.py", "queue/schema.py", "queue/worker.sbatch",
     "queue/setup.sh", "queue/jobs.py", "queue/layout.py", "queue/proto.py", "queue/project.py", "sites/mtab.py",
     "sites/executors.py", "sites/resident.py", "sites/slurm.py", "sites/remote.py",
     "monitor/gpu_log.sh", "monitor/show.py", "queue/tasklog.py", "queue/relay_flow.py", "bin/taskq",

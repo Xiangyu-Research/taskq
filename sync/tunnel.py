@@ -2,7 +2,7 @@
 """Transfer large files between this machine (the store, or the hub when sending env bundles) and other machines over a
 Cloudflare tunnel from here. The other side opens the connection and runs no service; this machine's address is its
 `transfer` entry in the machine table. push: the other side downloads from the file server here; pull: it uploads in 90 MB
-chunks (Cloudflare caps one request at 100 MB). The other side's part runs where its ssh lands (the login node on Slurm).
+chunks (Cloudflare caps one request at 100 MB). A configured compute job handles remote file operations.
 A file already at the target with the source's size and mtime is skipped without reading; any other file is written to
 <name>.tunnelpart, checked by size and MD5, flushed, renamed into place and given the source's mtime. Transfers for one
 machine run one at a time; different machines share one file server process.
@@ -64,7 +64,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 25  # 25: structured scheduling reasons, hub API 9
+SERVER_VERSION = 26  # 26: reclaim temporary transfer mailboxes, hub API 9
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -163,12 +163,12 @@ def account_state(*parts):
     return cfg.local_state(*parts)
 
 
-def ssh(name, cmd, check=True, input=None, timeout=300):
-    """Run one short command on machine name (common.run_on, bounded there too) → its output; it fails → RuntimeError with
-    check, else the output it gave ("" on a timeout)."""
-    rc, out, err = core().run_on(name, cmd, timeout, input=input)
+def peer(name, cmd, check=True, input=None, timeout=300):
+    """Run on the transfer peer selected for this operation."""
+    import transfer_job
+    rc, out, err = transfer_job.run_on(name, cmd, timeout=timeout, input=input)
     if check and rc:
-        raise RuntimeError(f"ssh {name} failed ({rc}): {err.strip()[-300:]}")
+        raise RuntimeError(f"remote command on {name} failed (exit {rc}): {err.strip()[-300:]}")
     return out
 
 
@@ -541,7 +541,10 @@ def handler(reg, key, box=None, web=None):
             if TOKEN_HEADER in self.headers:
                 return False
             if box and method in ("GET", "POST") and self.path.startswith("/agent/"):
-                box.handle(self, method)
+                try:
+                    box.handle(self, method)
+                except FileNotFoundError:  # a transfer mailbox closed during a long poll
+                    self.reply(403)
                 return True
             if web and web.owns(self.path):
                 web.handle(self, method)
@@ -1000,7 +1003,7 @@ except OSError: pass
 
 
 def launch_remote(name, base, mode, plan):
-    """One SSH request stages and starts a detached Python worker. Never replay an uncertain start."""
+    """One command stages and starts a detached Python worker. Never replay an uncertain start."""
     seed = secrets.token_hex(16)
     worker = remote_identity_source() + """
 def publish(name, **data):
@@ -1057,10 +1060,10 @@ print({CONTROL_MARK!r} + json.dumps(allocation))
 
     cmd = f"python3 -c {shlex.quote(launch)} {core().q(base)} {seed}"
     try:
-        return allocation(ssh(name, f"{cmd} {shlex.quote(mode)}", input=json.dumps([_SOURCE, plan, worker])))
+        return allocation(peer(name, f"{cmd} {shlex.quote(mode)}", input=json.dumps([_SOURCE, plan, worker])))
     except RuntimeError as error:
         try:
-            return allocation(ssh(name, cmd))
+            return allocation(peer(name, cmd))
         except RuntimeError:
             raise error from None
 
@@ -1079,7 +1082,7 @@ def run_remote(name, mode, plan, serve):
             time.sleep(min(wait, POLL))
             wait = min(2 * wait, POLL)
             try:
-                state, progress = transfer_state(ssh(name, status))
+                state, progress = transfer_state(peer(name, status))
                 if state not in ("starting", "unknown"):
                     seen = time.time()
             except RuntimeError:
@@ -1096,7 +1099,7 @@ def run_remote(name, mode, plan, serve):
                 raise RuntimeError(f"no data through the tunnel for {STALL // 60} minutes")
     try:
         if state != "done":
-            detail = ssh(name, f"tail -n 5 -- {shlex.quote(os.path.join(wd, 'log'))}", check=False)
+            detail = peer(name, f"tail -n 5 -- {shlex.quote(os.path.join(wd, 'log'))}", check=False)
             raise RuntimeError(f"remote transfer process {state}: {detail}")
         serve.ensure()
         serve.poll()
@@ -1109,7 +1112,7 @@ def lines(name, prefix=''):
 print({CONTROL_MARK!r} + json.dumps([lines('results.jsonl'), lines('log', 'failed')]))
 """
         try:
-            result = control_reply(ssh(name, f"python3 -c {shlex.quote(read)} {shlex.quote(wd)}"))
+            result = control_reply(peer(name, f"python3 -c {shlex.quote(read)} {shlex.quote(wd)}"))
             if (not isinstance(result, list) or len(result) != 2
                     or any(not isinstance(values, list) or any(not isinstance(v, str) for v in values) for values in result)):
                 return {}
@@ -1128,7 +1131,7 @@ if (os.path.dirname(wd) == os.path.realpath(base) and stat.S_ISDIR(st.st_mode)
     and (st.st_dev, st.st_ino) == (int(dev), int(ino))):
  shutil.rmtree(wd)
 """
-        ssh(name, f"python3 -c {shlex.quote(cleanup)} {core().q(base)} {shlex.quote(wd)} {dev} {ino}", check=False)
+        peer(name, f"python3 -c {shlex.quote(cleanup)} {core().q(base)} {shlex.quote(wd)} {dev} {ino}", check=False)
 
 
 def home_path(p):
@@ -1212,7 +1215,8 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
     here = not force_remote and local(name)
     if not here and not sending:
         upload_chunk(CHUNK)
-    with take_lock(name, background):
+    import transfer_job
+    with transfer_job.scope(name), take_lock(name, background):
         if here:
             total = sum(v[0] for v in files.values())
             log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB {direction} {root}")
@@ -1315,7 +1319,7 @@ def pull(name, src, dst, items, resolution=MTIME_RES):
 
 
 def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
-    """Stat an inventory, or one paged source inventory with ctime and mode. Also sent over SSH."""
+    """Stat an inventory, or one paged source inventory with ctime and mode. Also run on transfer peers."""
     import heapq
     import os
     import re
@@ -1362,7 +1366,7 @@ def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
                     parent = os.path.dirname(parent)
             entry(rel)
     elif page:
-        # Resume by name: directory iteration order can change between SSH calls.
+        # Resume by name: directory iteration order can change between calls.
         # Count directories too, so a wide tree cannot inflate the returned stack.
         while pending and limit > 0:
             cursor = pending.pop()
@@ -1407,16 +1411,22 @@ def remote_source(fn):
 
 
 def remote(name, fn, top, *args, timeout=300, force_remote=False):
-    """Run the same operation locally, or send its source with JSON arguments over one ssh command."""
+    """Run the same operation locally, or send its source with JSON arguments over one remote command."""
     if not force_remote and local(name):
         return fn(home_path(top), *args)
     code = remote_source(fn) + (f"import json, sys\nprint({CONTROL_MARK!r} + "
                                 f"json.dumps({fn.__name__}(sys.argv[1], *json.load(sys.stdin))))\n")
-    return control_reply(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout))
+    import transfer_job
+    with transfer_job.scope(name):
+        try:
+            text = peer(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout)
+            return control_reply(text)
+        except RuntimeError as e:
+            raise RuntimeError(f"{fn.__name__} on {name}: {e}") from e
 
 
 def listing(name, path, rels=None, *, regular=False):
-    """scan(path, rels) on machine name (path relative to its home, or absolute), with one ssh command → (kind, {rel: (size,
+    """scan(path, rels) on machine name (path relative to its home, or absolute), with one remote command → (kind, {rel: (size,
     mtime_ns)})."""
     if rels is not None:
         rels = list(rels)
@@ -1906,6 +1916,12 @@ def copy_main(argv):
     if name is None:
         ap.error(f"{host} is neither a machine nor a machine's ssh name in the machine table")
     spath, dpath = (rs.group(2) if rs else os.path.expanduser(a.src)), (rd.group(2) if rd else os.path.expanduser(a.dst))
+    import transfer_job
+    with transfer_job.scope(name):
+        return copy_files(a, ap, name, rs, spath, dpath)
+
+
+def copy_files(a, ap, name, rs, spath, dpath):
     kind, found = listing(name, spath) if rs else scan(spath or ".")
     if kind == "none":
         print(f"{ap.prog}: {a.src}: no such file or directory", file=sys.stderr)

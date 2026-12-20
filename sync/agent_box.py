@@ -15,7 +15,9 @@ the machine table it runs the command through that machine's agent, streaming st
 a machine named otherwise goes to the real ssh with its ssh entry; anything else runs the real ssh as given.
 An agent not seen for STALE seconds (proto.AGENT_STALE) is unreachable: exit 255 at once, like ssh.
 """
+import fcntl
 import json
+import shutil
 import os
 import re
 import secrets
@@ -352,6 +354,17 @@ class Box:
         resident = False
         for m in machines:
             root = mailbox(self.d, m)
+            # A transfer mailbox belongs to a single controller. Also revoke it
+            # after a crash or SIGKILL, when its exclusive lock is released.
+            if re.fullmatch(r"io-[0-9a-f]{32}", m):
+                try:
+                    with open(os.path.join(root, P.XFER_OWNER)) as owner:
+                        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        if owner.read():
+                            shutil.rmtree(root, ignore_errors=True)
+                            continue
+                except OSError:
+                    pass
             try:
                 os.lstat(os.path.join(root, "key"))
                 resident = True

@@ -174,7 +174,12 @@ def op(name, what, data=None, timeout=600, say=None):
         else:
             say(line)
 
-    rc, out, err = C.run_on(name, cmd, timeout=timeout, input=json.dumps(data), say=forward if say else None)
+    import transfer_job
+    if what in ("prepare_copy", "list"):
+        with transfer_job.scope(name):
+            rc, out, err = transfer_job.run_on(name, cmd, timeout, input=json.dumps(data))
+    else:
+        rc, out, err = C.run_on(name, cmd, timeout=timeout, input=json.dumps(data), say=forward if say else None)
     if rc == proto.EXIT["old_bundle"]:
         raise OldBundle(out.strip().splitlines()[-1] if out.strip() else None, "site_ops.py", what)
     if rc:
@@ -192,5 +197,9 @@ def store_op(what, data, timeout=600, say=None):
     name = M.store()
     if paused := M.paused(name):
         raise RuntimeError(f"store {name} is paused ({paused})")
+    if what in ("send", "publish"):
+        import transfer_job
+        if address := transfer_job.current(data.get("to" if what == "send" else "frm")):
+            data = dict(data, transfer_session=address)
     return op(name, what, dict(data, data=M.data()), timeout, say=say)
 

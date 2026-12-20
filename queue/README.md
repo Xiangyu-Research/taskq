@@ -737,8 +737,19 @@ operations is at the top of site_ops.py.
 
 #### Transfer
 
+On Slurm sites with shared storage and outbound HTTPS from compute nodes, set
+`transfer_job` to CPU-only sbatch options (partition, qos, cpus, memory, time, account).
+This requires an Agent and the Store on the Hub. The login Agent submits a separate
+batch job. Its temporary command channel uses the same signed Agent protocol and
+expires with the transfer. No transfer command falls back to the login node.
+One allocation covers input inspection, push and verification, or result listing
+and pull. Each nightly backup uses one allocation per remote site across all
+directories and batches. Allow one submission slot per site for foreground I/O
+and one more for a simultaneous backup. Waiting for an allocation does not
+hold the data transfer lock. Ordinary scheduler commands keep using the login Agent.
+
 Bulk files between the store and executors go through `sync/tunnel.py`: the store runs a file service at the machine table's store
-`transfer` address, and all connections are initiated by the other side. Sending to a machine with ssh is a push (the other side
+`transfer` address, and all connections are initiated by the other side. Sending to a remote machine is a push (the other side
 downloads), fetching from it a pull (the other side uploads in chunks); `taskq check` asks for the store's `transfer` when any
 executor has ssh. A file already at the target as a regular file with the source's size and mtime is skipped without being read;
 any other is written to a session-specific staging file, checked against the size and MD5 of the bytes sent, flushed to disk, renamed into place
@@ -746,7 +757,7 @@ and given the source's mtime. The sender holds a lock on the session until close
 machine (such as a store that is also an executor, or an executor with `ssh=None`) copy directly: a push hard-links when both sides
 share a filesystem (checking inode and size), anything else is copied and its MD5 compared with the source's. `taskq copy` copies a
 file or a tree by relative path to or from a machine the same way (one side `<machine or ssh name>:<path>`; `-n` lists, `-u` keeps
-copies at the target that are newer, `--exclude` / `--only` match path components); the other side is listed with one ssh command.
+copies at the target that are newer, `--exclude` / `--only` match path components); the transfer peer lists the other side.
 `taskq copy` uses nanosecond mtimes for both its preview and the copy. Scratch caches allow whole-second precision.
 The public address must be https (plain http only to localhost; `taskq check` reports it). Each transfer is a session whose random
 token travels in a request header, never in the URL, and allows only the files in its list; received files never get setuid, setgid

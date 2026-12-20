@@ -163,6 +163,9 @@ def check_machines(r):
             r.bad(g, str(e))
 
     st, hub = role(M.store), role(M.hub)
+    for n, m in M.MACHINES.items():
+        if m.get("transfer_job") and (n not in M.names("slurm") or st != hub or not m.get("agent")):
+            r.bad(g, f"{n}: transfer_job needs a Slurm Agent and the Store on the Hub")
     for n in M.names("backup"):
         if not M.MACHINES[n].get("backup"):
             r.bad(g, f"MACHINES[{n!r}] is backup but has no backup set (where backups go)")
