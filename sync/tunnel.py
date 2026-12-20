@@ -50,7 +50,6 @@ with open(__file__, encoding="utf-8") as _source:
 # Import scheduler modules only on demand: _fetch and _send run with just this file.
 sys.path.insert(0, os.path.join(CORE, "queue"))
 CHUNK = int(os.environ.get("TUNNEL_CHUNK", 90 * 2 ** 20))
-NPAR = int(os.environ.get("TUNNEL_NPAR", 8))
 STALL = int(os.environ.get("TUNNEL_STALL", 3600))
 ROUNDS = 3  # retry missing or mismatched files within the same run (a few drop when there are many)
 POLL = float(os.environ.get("TUNNEL_POLL", 60))
@@ -1594,8 +1593,13 @@ class Stream:
         s = self.serve = Session({}, src=self.src if self.sending else None, dst=None if self.sending else self.dst, gate=gate if background else None)
         s.progress = Progress(self.name, not self.sending, self.total)
         try:
+            # Small task inputs on shared filesystems spend most of their time
+            # waiting for each durable rename. Spread them across more writers.
+            foreground_push = self.sending and not background
+            workers = int(os.environ.get("TUNNEL_NPAR", 16 if foreground_push else 8))
             plan = dict(base=s.open(), token=s.token, root=self.dst if self.sending else self.src,
-                        npar=NPAR, resolution=self.resolution, chunk=CHUNK, background=background)
+                        npar=workers, members=16 if foreground_push else MEMBERS,
+                        resolution=self.resolution, chunk=CHUNK, background=background)
             if background:
                 log(f"continuous tunnel transfer {'to' if self.sending else 'from'} {self.name}:{plan['root']}")
             self.db = work_db(s.base + ".db")
@@ -1957,7 +1961,7 @@ class Wire:
         return retry({} if control else self.plan, attempt)
 
 
-def frames(rows, limit):
+def frames(rows, limit, members=MEMBERS):
     """Coalesce nearby small files without delaying large ones or reading their bodies."""
     pending, size, header = [], 0, 0
     for row in rows:
@@ -1965,7 +1969,7 @@ def frames(rows, limit):
         if n > min(1 << 20, limit):
             yield [row]
             continue
-        if pending and (size + n > limit or len(pending) >= MEMBERS or header + width > HEADER):
+        if pending and (size + n > limit or len(pending) >= members or header + width > HEADER):
             yield pending
             pending, size, header = [], 0, 0
         pending.append(row)
@@ -1988,7 +1992,7 @@ def work(wire, limit):
         rows = [[r, *v] for i, r, v in page if r is not None]
         ids = {r: i for i, r, v in page}
         transfer_names(row[0] for row in rows)
-        for group in frames(rows, limit):
+        for group in frames(rows, limit, wire.plan.get("members", MEMBERS)):
             omitted = drop.intersection(row[0] for row in group)
             drop.difference_update(omitted)
             for rel in omitted:
@@ -2104,7 +2108,7 @@ def remote_copy(plan, fetching):
             wire.failed.set()
             raise
 
-    visit_bounded(work(wire, limit), copy, plan.get("npar", NPAR))
+    visit_bounded(work(wire, limit), copy, plan["npar"])
     print("complete", flush=True)
 
 

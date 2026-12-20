@@ -712,6 +712,8 @@ st = subprocess.run(["bash", "-c", tunnel.status_cmd(wdp)], env=ENV, capture_out
 ok("transfer status reads back the remote 'at' line", st[-1] == "@@TQ_TUNNEL_PROGRESS at node1: download")
 ok("wire frames group small files and stream large files independently",
    [len(group) for group in tunnel.frames([("a", 2), ("big", 1 << 27), ("b", 3)], 1024)] == [1, 2])
+ok("small inputs can keep multiple writers busy within the same manifest",
+   [len(group) for group in tunnel.frames([(str(i), 8192) for i in range(256)], tunnel.FRAME, 16)] == [16]*16)
 ok("wire frames bound metadata for zero-length members",
    [len(group) for group in tunnel.frames([(str(i), 0) for i in range(129)], 1024*1024)] == [128, 1])
 
