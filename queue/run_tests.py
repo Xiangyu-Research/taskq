@@ -7,10 +7,10 @@
 Each file runs at the core root with its own temp HOME and a short TMPDIR (unix socket paths have a length limit); the
 environment holds only PATH, LANG, HOME and TMPDIR (no TASKQ_*; tests use their own fixed config in queue/testdata/), plus
 TQTEST_* settings for optional tests (TQTEST_SSH_HOST: an sshd reaching this machine, for test_real_ssh.py).
-The temp HOME links this machine's miniforge3 etc. (where test_e2e.py looks for a Python with numpy), ~/envs/* and .gitconfig.
+Each test starts with only a local Git identity in its temporary HOME.
 Patterns: a file path or name, with * and ?, or part of a path (relay -> test_relay*.py).
 
-  Skip: files whose first lines say "# needs-gpu" (only with --gpu); a test exiting 77 (missing numpy, rsync etc.;
+  Skip: files whose first lines say "# needs-gpu" (only with --gpu); a test exiting 77 (missing rsync etc.;
         the reason is its "SKIP:" line). A test that runs but leaves out some checks (a missing tool, a shallow clone)
         passes and prints a "SKIP:" line for each part; those reasons go in its note.
   Result: one line per file (test, result, seconds, count: lines starting "PASS:" plus unittest's Ran N tests, note:
@@ -65,22 +65,6 @@ def needs_gpu(t):
         return any(GPU_MARK.match(ln) for ln in f.readlines()[:10])
 
 
-def make_home(home):
-    """Temp HOME: copy .gitconfig, link the machine's miniforge3 etc. and each env under ~/envs/* (envs a test creates stay in the temp HOME)."""
-    os.makedirs(home)
-    real = os.path.expanduser("~")
-    if os.path.isfile(os.path.join(real, ".gitconfig")):
-        shutil.copy(os.path.join(real, ".gitconfig"), home)
-    for d in ("miniforge3", "miniconda3", "anaconda3"):
-        if os.path.isdir(os.path.join(real, d)):
-            os.symlink(os.path.join(real, d), os.path.join(home, d))
-    if os.path.isdir(os.path.join(real, "envs")):
-        os.makedirs(os.path.join(home, "envs"))
-        for e in os.listdir(os.path.join(real, "envs")):
-            os.symlink(os.path.join(real, "envs", e), os.path.join(home, "envs", e))
-    return set(os.listdir(home))
-
-
 def short_base():
     """Dir for temp HOMEs and TMPDIRs: keep the path short (unix socket paths max out at 107 bytes); /tmp if writable."""
     for d in ("/tmp", tempfile.gettempdir()):
@@ -128,7 +112,9 @@ def run_one(t, i, a, out, base, env):
     if not a.gpu and needs_gpu(t):
         return t, SKIPPED, 0, 0, "needs a real GPU (only with --gpu)"
     home, tmp = os.path.join(base, str(i), "h"), os.path.join(base, str(i), "t")
-    made = make_home(home)
+    os.makedirs(home)
+    with open(os.path.join(home, ".gitconfig"), "w") as f:
+        f.write("[user]\nname = Test\nemail = test@example.invalid\n")
     os.makedirs(tmp)
     cmd = [sys.executable, t] if t.endswith(".py") else ["bash", t]
     log = os.path.join(out, log_name(t))
@@ -146,7 +132,7 @@ def run_one(t, i, a, out, base, env):
         text = lf.read()
     ran = re.search(r"^Ran (\d+) tests?\b", text, re.M)  # unittest tests
     n = sum(ln.lstrip().startswith("PASS:") for ln in text.splitlines()) + (int(ran.group(1)) if ran else 0)
-    wrote = sorted(set(os.listdir(home)) - made)
+    wrote = sorted(set(os.listdir(home)) - {".gitconfig"})
     if rc == SKIP:
         return t, SKIPPED, sec, n, skip_reason(log)
     parts = [ln.strip()[5:].strip() for ln in text.splitlines() if ln.strip().startswith("SKIP:")]  # checks it left out (missing tool, shallow clone)

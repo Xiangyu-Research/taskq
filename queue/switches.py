@@ -34,18 +34,15 @@ def fresh_rows(db=None, *, required=False):
         return [dict(zip(COLS, r)) for r in db.execute(sql)]
     if not required and (os.environ.get("TASKQ_DIR") or os.environ.get("TASKQ_ROOT")) and not os.environ.get("TASKQ_DB"):
         return []
-    conn = D.connect(ro=True)
-    if conn is None:
+    with D.reader() as conn:
+        if conn is not None:
+            return fresh_rows(conn)
         if not required:
             try:
                 os.stat(D.path())
             except FileNotFoundError:
                 return []
         raise OSError(f"cannot read Hub switches in {D.path()}")
-    try:
-        return fresh_rows(conn)
-    finally:
-        conn.close()
 
 
 def rows(now=None, *, db=None, required=False):
@@ -364,7 +361,7 @@ def main(argv):
             print(f"taskq switches: {e}", file=sys.stderr)
             return 2
         if a.json:
-            print(proto.JSON_MARK + json.dumps(dict(version=proto.VERSION, switches=rs), ensure_ascii=False))
+            print(json.dumps(dict(version=proto.VERSION, switches=rs), ensure_ascii=False))
         else:
             print("\n".join(show(rs)))
         return 0

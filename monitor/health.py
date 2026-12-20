@@ -597,21 +597,30 @@ def update(P, now, db, dry=False, unseen=(), can_write=None, notify_clock=None):
     return [cur[k] for k in keys], sent_ok
 
 
-def progress_snapshot(s, db, *, active_only=False):
-    """Each task's hub queue state, progress, machine and word (taskstate.py, as taskq status shows it) -> the progress table
-    (only what changed). Active assignments require a matching generation; only unassigned tasks use their best copy. The hub queue not read ->
-    nothing written (every task would look not queued)."""
+def record_view(s, db, *, active_only=False):
+    """Project the verified queue once for both history and the Web snapshot."""
     import events
     import overview
+    import summary
     import taskstate
-    if not taskstate.queue_readable((s.get("taskq") or {}).get(M.hub())):
-        return 0
-    rows = overview.build(s, progress_only=True)
+    hub = M.hub()
+    queue = (s.get("taskq") or {}).get(hub)
+    if not taskstate.queue_readable(queue):
+        return
+    publish = M.machine(hub).get("ui_proxy")
+    tasks = queue["tasks"]
     if active_only:
-        # A targeted read has no Store inventory. Do not rewrite history for other tasks.
-        active = {t["key"] for t in s["taskq"][M.hub()]["tasks"] if t.get("assigned") and t.get("state") == proto.S_CLAIMED}
-        rows = [r for r in rows if r["key"] in active]
-    return events.snapshot(db, rows)
+        active = [t for t in tasks if t.get("assigned") and t.get("state") == proto.S_CLAIMED]
+        if not publish:
+            tasks = active
+    data = summary.observations(queue, (s.get("jobs") or {}).get(hub), sites=s.get("site_views"))
+    rows = taskstate.observe(tasks, s["now"], data["relay"], data["hub_jobs"])
+    # Progress passes never collect Store copies. Do not rewrite unrelated history.
+    records = ((overview.progress_record(rows[t["key"]]) for t in active) if active_only
+               else overview.progress_rows(s, rows, data["relay"]))
+    events.snapshot(db, records)
+    if publish:
+        web_snapshot(data, s["now"], rows)
 
 
 def unread_from(pid, p, unseen):
@@ -729,23 +738,17 @@ def main(argv=None):
         return 1
 
 
-def web_snapshot(s):
+def web_snapshot(data, now, rows):
     """Publish both views of one pass together. The gateway can still build on demand if this fails."""
-    if not M.machine(M.hub()).get("ui_proxy"):
-        return
     try:
         import hubapi
-        import summary
         import tunnel
         import web
-        now = s["now"]
-        data = summary.read_local(now, queue=s["taskq"][M.hub()], hub_jobs=s["jobs"].get(M.hub()))
-        built = summary.build(data, now)
         policy = web.desired_web_policy()
         repo = None if cfg.standalone() else os.path.realpath(cfg.project_dir())
         if not policy or policy[0] != repo:
             return
-        web.publish(tunnel.srv_dir(), policy, hubapi.summary(now, data, built), hubapi.tasks(now, data, built["tasks"]))
+        web.publish(tunnel.srv_dir(), policy, *hubapi.snapshot(data, now, rows))
     except Exception as e:  # noqa: BLE001
         print(f"web snapshot not recorded: {type(e).__name__}: {e}", file=sys.stderr)
 
@@ -842,9 +845,8 @@ def progress(a, db):
     if s is None:
         return 0
     read = relay.observe(s, names=a.sites)
-    progress_snapshot(s, db, active_only=True)
-    web_snapshot(s)
-    print(f"read {', '.join(read) or 'no executor'}")
+    record_view(s, db, active_only=True)
+    print(f"read {', '.join(map(M.label, read)) or 'no executor'}")
     for name, error in s.get("status_errors", {}).items():
         print(f"{name}: {error}", file=sys.stderr)
     return 0
@@ -1004,7 +1006,7 @@ def schedule(a, db):
                 saved = taskq.store_status(queue, s["now"].timestamp())
                 view = current_view(saved, **s)
                 if view:
-                    progress_snapshot(view, db)
+                    record_view(view, db)
         except Exception as e:  # noqa: BLE001
             print(f"progress snapshot not recorded: {type(e).__name__}: {e}", file=sys.stderr)
         try:
@@ -1018,8 +1020,6 @@ def schedule(a, db):
             C.changed("crash_error", None)
         except Exception as e:  # noqa: BLE001  locked by a reader right now: next pass
             print(f"pass time not recorded: {e}", file=sys.stderr)
-        if view:
-            web_snapshot(view)
     if a.dry_run:
         probs = []
         for pid, p in sorted(P.items()):

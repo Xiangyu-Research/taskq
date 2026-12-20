@@ -34,7 +34,7 @@ with patch.object(C, "memory_groups", lambda: groups(proc, root)), \
     resident.setup(w)
     cap = w.mem_mb // w.slots
     ok("resident memory is bounded by the parent cgroup and divided between slots",
-       cap == 30 * 1024 and spec.fits({"mem": "30G"}, mem_mb_=cap)[0] and not spec.fits({"mem": "32G"}, mem_mb_=cap)[0])
+       cap == 30 * 1024 and spec.fits({"mem": "30G"}, mem_mb=cap)[0] and not spec.fits({"mem": "32G"}, mem_mb=cap)[0])
     (group / "memory.max").write_text("broken")
     ok("an unreadable memory limit cannot authorize a hard requirement", C.memory_limit_mb() == 0)
     proc.write_text("4:cpu:/task\n7:memory:/task\n")

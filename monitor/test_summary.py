@@ -85,7 +85,7 @@ for task, sites in [(dict(q(WAIT, "claimed"), claim_confirmed=False), {}),
                     (q(WAIT, "claimed", "site-res"), {"site-res": {"time": NOW.timestamp(), "tasks": {WAIT: dict(state="claimed", claim_token=WAIT, claim_confirmed=False)}}})]:
     ok("a protected claim without running evidence stays unobserved",
        TS.compute([task], sites, NOW)[WAIT]["word"] == TS.UNOBSERVED)
-ok("a running training has progress and an estimated finish", abs(T[RUN]["frac"] - 0.5) < 1e-9 and T[RUN]["eta"] > NOW)
+ok("a running training has progress and an estimated finish", abs(T[RUN]["frac"] - 0.5) < 1e-9 and T[RUN]["eta"] > NOW.timestamp())
 ok("a training past its estimated finish by over an hour is overdue and listed under Needs you",
    T[LATE]["word"] == TS.OVERDUE and any(LATE in a and "past its estimated finish" in a for a in AT))
 ok("Needs you: active problems, posted ones too; an executor with no news for over 2 hours",
@@ -122,7 +122,7 @@ ok("due in the next 24 hours: only running tasks with a future estimate", [t["ke
 ok("last 24 hours: done changes and failed tasks (hub queue or released by an executor, once per task)",
    (o["done"], o["failed"]) == (1, 1))
 steps = o["steps"]["toy"]
-ok("progress per step (recipe when there is no step): totals add up", steps["total"] == sum(steps[w] for w in TS.ORDER) and steps[TS.DONE] == 1)
+ok("progress per step (recipe when there is no step): totals add up", sum(steps.values()) == sum(t["step"] == "toy" for t in o["tasks"].values()) and steps[TS.DONE] == 1)
 txt = V.summary(S)
 ok("summary text: head counts what needs you, machines, due list, progress, pointers",
    txt.splitlines()[0].endswith("4 things need you") and txt.splitlines()[1] == "as of the pass at 2026-10-16 11:35"
@@ -170,7 +170,7 @@ def run(key, start, end, done=True, cut=False):
 
 
 _tk = dict(a1=task("a", TS.DONE), a2=task("a", TS.DONE), a3=task("a", TS.DONE), b1=task("b", TS.DONE),
-           r=task("a", TS.RUNNING, eta=NOW + timedelta(hours=5), frac=0.5), o=task("a", TS.OVERDUE, frac=0.75),
+           r=task("a", TS.RUNNING, eta=t0 + 5 * H, frac=0.5), o=task("a", TS.OVERDUE, frac=0.75),
            p=task("a", TS.PENDING), s=task("b", TS.SENDING), y=task("a", TS.READY), q=task("a", TS.STOPPING),
            n=task("c", TS.PENDING), f=task("a", TS.FAILED), m=task("b", TS.MISSING), x=task("a", TS.STOPPED), k=task("b", TS.BACK))
 _rn = [run("a1", -10 * DAY, -10 * DAY + 10 * H), run("a2", -9 * DAY, -9 * DAY + 20 * H), run("a3", -3 * DAY, -3 * DAY + 12 * H),
@@ -219,7 +219,7 @@ _busy = 12 * H + 4 * H + 48 * H + 6 * DAY + 6 * H + 7 * DAY
 ok("finish: a step's typical run is the median of its runs that ended done and were not cut; a running task needs the time to "
    "its estimate, one past it or not started its step's typical time (less what it has done); the pace counts running time within "
    "SUMMARY_PACE, a run with no end only while its task still runs; failed, missing and stopped are left out, as is a step with no run",
-   F == dict(eta=datetime.fromtimestamp(t0 + 21 * H), work=round(_work), pace=round(_busy / 7), over=7 * DAY, tasks=5,
+   F == dict(eta=t0 + 21 * H, work=round(_work), pace=round(_busy / 7), over=7 * DAY, tasks=5,
              unknown=3, stuck=3), (F, _work, _busy))
 ok("finish: no matching durations -> no estimate; nothing left -> none counted",
    SU.finish({"n": _tk["n"]}, _rn, NOW, [{"key":"n"}], [])["eta"] is None
@@ -381,7 +381,7 @@ for machine_label in ("short", "seven77", "long-label-10", "中文机器测试�
        machine_label in listing and listing.split(machine_label, 1)[1].startswith(" ")
        and V.machine_head(doc, machine).split(machine_label, 1)[1].startswith(" "))
 
-# events.transitions: changes into done / failed within the window, first records are not changes
+# events.outcomes: changes into done / failed within the window, first records are not changes
 db = D.connect(create=True)
 for age in (SU.P.SITE_FRESH - 1, SU.P.SITE_FRESH, SU.P.SITE_FRESH + 1, 0):
     sample = dict(d, relay={**relay, "site-res": dict(relay["site-res"], time=NOW.timestamp() - age)})
@@ -400,7 +400,8 @@ t0 = time.time()
 events.snapshot(db, [dict(key="a", state="claimed"), dict(key="b", state="done"), dict(key="c", state="free")], t=t0 - 3 * 86400)
 events.snapshot(db, [dict(key="a", state="done"), dict(key="b", state="done", progress=1.0), dict(key="c", state="failed"),
                      dict(key="d", state="done")], t=t0 - 60)
-got = sorted((c["key"], c["state"]) for c in events.transitions(db, t0 - 86400, ("done", "failed")))
+done, failed = events.outcomes(db, t0 - 86400)
+got = [(c["key"], c["state"]) for c in done] + [(c["key"], "failed") for c in failed]
 ok("transitions: a claimed->done, c free->failed; b stays done, d's first record is not a change", got == [("a", "done"), ("c", "failed")])
 
 fixture.finish()

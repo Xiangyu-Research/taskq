@@ -1,12 +1,53 @@
 """Typed transfer lifecycle shared by the relay planner, dispatcher and CLI."""
 import json
 import shlex
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, NamedTuple
 
 import proto
 
 Row = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Placement:
+    """One copy at an already selected executor and task key."""
+    claim_token: str
+    staged: float
+
+    @classmethod
+    def of(cls, row):
+        return cls(row.get("claim_token"), row.get("staged"))
+
+    def valid(self):
+        return isinstance(self.claim_token, str) and bool(self.claim_token) and proto.valid_stamp(self.staged)
+
+    def matches(self, row):
+        return proto.same_claim(row, self.claim_token) and proto.same_stamp(row.get("staged"), self.staged)
+
+
+@dataclass(frozen=True)
+class ExecutorSubmission:
+    placement: Placement
+    remote_added: float
+
+    def matches(self, row):
+        return self.placement.matches(row) and proto.same_stamp(row.get("remote_added", self.remote_added), self.remote_added)
+
+
+@dataclass(frozen=True)
+class ProgressID(ExecutorSubmission):
+    """Hub entry, assignment, staged copy and executor entry. Only Hub times share a clock."""
+    added: float
+
+    def valid(self):
+        return (self.placement.valid() and proto.valid_stamp(self.remote_added)
+                and proto.valid_stamp(self.added) and self.added <= self.placement.staged)
+
+    def current(self, task, observed):
+        return (self.placement.staged <= observed and proto.same_submission(task, self.added)
+                and proto.same_claim(task, self.placement.claim_token))
 
 
 class Phase(Enum):

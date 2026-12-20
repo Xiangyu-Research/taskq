@@ -732,7 +732,7 @@ class Worker:
                 return X["paused"], "", ""
         now = time.time()
         self.later = {k: t for k, t in self.later.items() if t > now}
-        res = ["--cpus", str(self.task_cpus), "--mem-mb", str(self.mem_mb // self.slots), "--gpu-mem", str(self.gpu_gb or 0)]
+        res = ["--cpus", str(self.task_cpus), "--mem-mb", str(C.slot_memory_mb(self.mem_mb, self.slots)), "--gpu-mem", str(self.gpu_gb or 0)]
         # Pass the deadline privately, leaving worker-next arguments compatible
         # with an older queue. Zero permits only resumable or untimed work.
         env = dict(os.environ, TASKQ_ALLOC_END=str(int(self.end))) if getattr(self, "get_end", None) else None

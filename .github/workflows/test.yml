@@ -28,10 +28,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: dependencies
-        run: |
-          python -m pip install numpy pyyaml
-          git config --global user.name ci
-          git config --global user.email ci@example.invalid
+        run: python -m pip install pyyaml
       - name: lint
         run: |
           pip install ruff==0.14.14

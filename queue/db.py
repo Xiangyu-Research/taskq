@@ -4,7 +4,7 @@ store, and the hub's bookkeeping (hubstate.py: what relay read from each executo
 Only exists on the hub. Only create=True calls (a real pass, `taskq self migrate --apply`) create it; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only; an older one is refused (None, or RuntimeError when creating) until `taskq self migrate --apply` upgrades it (migrate.DB_STEPS). Under TASKQ_DRY (read-only commands, taskq plan) a missing or older one is made or upgraded in a private temp dir, never in place (dry_path).
 """
 import atexit
-from contextlib import suppress
+from contextlib import closing, nullcontext, suppress
 from pathlib import Path
 import json
 import os
@@ -153,6 +153,14 @@ def connect(create=False, ro=False, p=None, timeout=30):
     return db
 
 
+def reader(db=None):
+    """Borrow the caller's connection or close our own read-only connection on exit."""
+    if db is not None:
+        return nullcontext(db)
+    conn = connect(ro=True)
+    return closing(conn) if conn is not None else nullcontext()
+
+
 def connect_write(p=None):
     """connect(create=True) when the connection can write -> it; else None (a read-only one is closed)."""
     db = connect(create=True, p=p)
@@ -255,7 +263,7 @@ def writable(db):
                 db.execute("ROLLBACK")
 
 
-def get_meta(db, k, default=None, *, readonly=False):
+def get_meta(db, k, default=None):
     if db is None:
         return default
     r = db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()

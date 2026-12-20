@@ -15,7 +15,7 @@ cfg.use_config()
 from taskq_api import RelayError  # noqa: E402
 import hubstate as HS  # noqa: E402
 import proto  # noqa: E402
-from relay_flow import FETCH, History, failed  # noqa: E402
+from relay_flow import FETCH, History, Placement, failed  # noqa: E402
 
 DIR = cfg.state("relay")  # on the hub: bundles and stage locks
 
@@ -32,18 +32,18 @@ def keys_of(st, name):
 
 def placement_id(site, key, row):
     """Opaque identifier for exactly one placed generation, even after the Hub claim is gone."""
-    staged = (row or {}).get("staged")
-    if type(staged) not in (int, float) or not 0 < staged < float("inf"):
+    placement = Placement.of(row or {})
+    if not placement.valid():
         return None
-    body = json.dumps([site, key, row.get("claim_token"), staged], separators=(",", ":"))
+    body = json.dumps([site, key, placement.claim_token, placement.staged], separators=(",", ":"))
     return hashlib.sha256(body.encode()).hexdigest()
 
 
-def fetch_receipt(name, key, token, staged, *, confirmed=False, connection=None):
+def fetch_receipt(name, key, placement: Placement, *, confirmed=False, connection=None):
     """Record the exact placement before touching the Store, or its committed reply."""
     def set_receipt(st):
         row = keys_of(st, name).get(key)
-        if row is None or (row.get("claim_token"), row.get("staged")) != (token, staged):
+        if not placement.matches(row):
             raise RelayError(f"{key}: placement changed while verifying results")
         row["fetch_status"] = "confirmed" if confirmed else "pending"
     update_state(set_receipt, "keys", site=name, key=key, connection=connection)
@@ -64,7 +64,7 @@ def publication_pending(task, placement, fetch, *, remote_done=False):
     token = task.get("claim_token")
     if not token or fetch and fetch["state"] == "running":
         return True
-    receipt = placement.get("fetch_status") if placement and placement.get("claim_token") == token else None
+    receipt = placement.get("fetch_status") if proto.same_claim(placement, token) else None
     return receipt != "confirmed" and (remote_done or receipt == "pending" or failed(fetch))
 
 

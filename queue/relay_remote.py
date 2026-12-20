@@ -139,7 +139,7 @@ def _edits(name, action, requests):
             if reply.status == "ok" or action == "remove" and reply.status == "absent":
                 request = requests[key]
                 expected = request["idle"][0] if request.get("idle") is not None else request.get("added", reply.added)
-                if type(reply.added) not in (int, float) or not 0 < reply.added < float("inf") or reply.added != expected:
+                if not proto.same_submission(row, expected):
                     raise ValueError("unconfirmed executor task")
             replies[key] = reply
         return replies

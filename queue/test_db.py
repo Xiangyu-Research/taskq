@@ -62,9 +62,18 @@ D.fstype = real
 db = D.connect(create=True)
 ok("create=True: made and migrated", db is not None and db.execute("PRAGMA user_version").fetchone()[0] == D.VERSION
    and db.execute("PRAGMA journal_mode").fetchone()[0] == "wal" and D.writable(db))
-ok("read-only connection is not writable", not D.writable(D.connect(ro=True)))
+with D.reader() as reader:
+    ok("read-only connection is not writable", not D.writable(reader))
+try:
+    reader.execute("SELECT 1")
+except sqlite3.ProgrammingError:
+    ok("the read scope closes its own connection", True)
+else:
+    ok("the read scope closes its own connection", False)
 with D.tx(db):
     db.execute("CREATE TABLE nested_probe(id)")
+    with D.reader(db) as borrowed:
+        ok("a borrowed connection sees uncommitted changes", borrowed is db and borrowed.in_transaction)
     ok("writable probe leaves the caller's pending SQLite transaction intact", D.writable(db) and db.in_transaction)
 ok("caller can commit independently after the writable probe",
    db.execute("SELECT name FROM sqlite_master WHERE name='nested_probe'").fetchone() == ("nested_probe",))
@@ -278,11 +287,15 @@ t1 = t0 + 100
 EV.snapshot(db, [dict(key="a", state=None), dict(key="b", state="free"), dict(key="c", state="done")], t=t1)
 EV.snapshot(db, [dict(key="a", state="done"), dict(key="b", state="done"), dict(key="c", state="done")], t=t1 + 1)
 ok("transitions: from not queued (no state) or another state counts, a task's first record does not",
-   sorted(c["key"] for c in EV.transitions(db, t1, ("done",))) == ["a", "b"])
+   sorted(c["key"] for c in EV.outcomes(db, t1)[0]) == ["a", "b"])
 EV.snapshot(db, [dict(key="b", state="failed")], t=t1 + 2)
 EV.add("relay", "x failed on site-a", kind=proto.EV_FAILED, key="x", site="site-a", db=db, t=t1 + 3)
-ok("failed_since: hub queue failures and failures released by an executor, oldest first",
-   [(r["key"], r["site"]) for r in EV.failed_since(db, t1)] == [("b", None), ("x", "site-a")])
+ok("outcomes: hub queue failures and failures released by an executor, oldest first",
+   [(r["key"], r["site"]) for r in EV.outcomes(db, t1)[1]] == [("b", None), ("x", "site-a")])
+EV.snapshot(db, [dict(key="b", state="done"), dict(key="a", added=1, state="done")], t=t1 + 4)
+done, failed = EV.outcomes(db, t1 + 2)
+ok("the exact boundary includes done to failed, failed to done counts, a reused key starts fresh",
+   [(r["key"], r["t"]) for r in done] == [("b", t1 + 4)] and [r["key"] for r in failed] == ["b", "x"])
 t2 = t1 + 1000
 
 
@@ -294,12 +307,12 @@ snap(0, r1="running", r2="running", r3="ready")
 snap(10, r1="done", r2="overdue", r3="running")
 snap(20, r2="back", r3="failed")
 snap(30, r3="running")
-R = [(r["key"], r["start"] - t2, None if r["end"] is None else r["end"] - t2, r["done"], r["cut"]) for r in EV.runs(db, t2)]
+R = [(r["key"], r["start"] - t2, None if r["end"] is None else r["end"] - t2, r["done"], r["cut"]) for r in EV.runs(db, t2)[0]]
 ok("runs: each stretch running or overdue, oldest first; done when it went on to done or coming back, not when it failed; one "
    "still running has no end; cut when its first row already said running",
    R == [("r1", 0, 10, True, True), ("r2", 0, 20, True, True), ("r3", 10, 20, False, False), ("r3", 30, None, False, False)], R)
-ok("runs: rows before since are left out, and none for no database", [r["key"] for r in EV.runs(db, t2 + 25)] == ["r3"]
-   and EV.runs(None, 0) == [])
+ok("runs: rows before since are left out, and none for no database", [r["key"] for r in EV.runs(db, t2 + 25)[0]] == ["r3"]
+   and EV.runs(None, 0) == ([], []))
 
 # compaction: only when most of the file is free pages
 _cp = os.path.join(T, "compact.db")
@@ -360,12 +373,12 @@ ok("a site snapshot includes all local shared-cache users and the requested meta
 with D.tx(db):
     db.execute("UPDATE placed SET body='{' WHERE site='a' AND key='k2'")
     db.execute("UPDATE placed SET body=? WHERE site='a' AND key='k1'", (json.dumps(dict(claim_token="token", staged=3)),))
-    RS.fetch_receipt("a", "k1", "token", 3, connection=db)
+    RS.fetch_receipt("a", "k1", RS.Placement("token", 3), connection=db)
     pending = json.loads(db.execute("SELECT body FROM placed WHERE site='a' AND key='k1'").fetchone()[0])
     ok("receipt shares the caller's transaction and cannot see unrelated placement corruption",
        pending["fetch_status"] == "pending" and "fetch_status" not in HS.relay("keys", site="a", key="k1")["keys"]["a"]["k1"])
 try:
-    RS.fetch_receipt("a", "k1", "token", 2, confirmed=True)
+    RS.fetch_receipt("a", "k1", RS.Placement("token", 2), confirmed=True)
     raise AssertionError("an old confirmation replaced the current receipt")
 except RS.RelayError:
     pass

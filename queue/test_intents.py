@@ -7,9 +7,12 @@ with the fixture config; no executor is contacted (the pass carries stops there)
   4. task replacement, concurrent edits and transaction rollback.
     python3 queue/test_intents.py
 """
+import io
+import json
 import os
 import sys
 import types
+import contextlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 from testdata import fixture  # noqa: E402
@@ -72,8 +75,6 @@ ok("five tasks in the hub queue", len(K) == 5, K)
 
 # ---- 1. rm ----
 tq("take", "--worker", "site-res", K[0])
-import contextlib  # noqa: E402
-import io  # noqa: E402
 b = io.StringIO()
 with contextlib.redirect_stdout(b):
     rc = cli("rm", K[1], K[0])
@@ -203,7 +204,11 @@ rc = cli("rm", f0, f1)
 rest = keys()
 ok("rm: free keys removed, the one in use left for an rm intent, the others stay",
    rc == 0 and f0 in rest and f1 not in rest and sorted(rest) == sorted(k for k in before if k != f1) and it_of(f0, "rm")["state"] == I.ACTIVE, rest)
-ok("taskq intents --json lists the active ones", I.rows() and all(r["state"] == I.ACTIVE for r in I.rows()))
+with contextlib.redirect_stdout(io.StringIO()) as output:
+    rc = cli("intents", "--json")
+listed = json.loads(output.getvalue())
+ok("taskq intents --json lists the active ones", rc == 0 and listed["version"] == proto.VERSION and listed["intents"] == I.rows()
+   and listed["intents"] and all(r["state"] == I.ACTIVE for r in listed["intents"]))
 # ---- 4. delayed removals are bound to the task and the exact stop written by rm ----
 def pending_rm(k):
     tq("take", "--worker", "site-res", k)

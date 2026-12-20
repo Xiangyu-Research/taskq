@@ -73,8 +73,8 @@ def remote(name, action, k, **args):
 
 
 idle = plan()
-expected = ("assignment", 123)
-placement = dict(claim_token=expected[0], staged=expected[1], private="mounted/" + "1" * 64)
+expected = RT.Placement("assignment", 123)
+placement = dict(claim_token=expected.claim_token, staged=expected.staged, private="mounted/" + "1" * 64)
 RT.ST.update_state(lambda st: st.update(keys={site: {key: placement}}), "keys")
 with patch.object(RT.RM, "op", return_value=True) as paths:
     for status in ("refused", "absent"):

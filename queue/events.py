@@ -11,8 +11,6 @@ import os
 import re
 import sys
 import time
-from contextlib import closing
-from itertools import groupby
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -174,10 +172,9 @@ def retry_times(sites, now=None, *, added=None):
     added = added or {}
     if not sites:
         return out
-    db = D.connect(ro=True)
-    if db is None:
-        return out
-    with closing(db):
+    with D.reader() as db:
+        if db is None:
+            return out
         since = (time.time() if now is None else now) - proto.RETRY_KEEP
         keys = list(sites)
         for offset in range(0, len(keys), 500):
@@ -198,10 +195,7 @@ def retry_times(sites, now=None, *, added=None):
 def retried(key, site, since):
     """Whether taskq retry was asked for key on site (an EV_RETRY_CLEAR naming that site, or none) at or after since; no database
     -> False."""
-    db = D.connect(ro=True)
-    if db is None:
-        return False
-    with closing(db):
+    with D.reader() as db:
         return any(r.get("key") == key and r.get("site") in (None, "", site) for r in query(db, since=since, key=key, kind=proto.EV_RETRY_CLEAR, source="taskq"))
 
 
@@ -214,20 +208,14 @@ def _drain_reset(db, site, since):
 
 
 def drain_reset(site, since):
-    db = D.connect(ro=True)
-    if db is None:
-        return since
-    with closing(db):
+    with D.reader() as db:
         return _drain_reset(db, site, since)
 
 
 def failures(site, since):
     """Tasks that failed on site (proto.EV_FAILED) since then and since its drain switch last changed -> {key: the data of its latest
     failure event (why, cls, group)}; no database -> {}."""
-    db = D.connect(ro=True)
-    if db is None:
-        return {}
-    with closing(db):
+    with D.reader() as db:
         since = _drain_reset(db, site, since)
         out = {}
         by_time = {}
@@ -286,11 +274,11 @@ def query(db, since=None, until=None, key=None, site=None, source=None, kind=Non
     return out[::-1]
 
 
-def fmt(d):
-    where = " ".join(x for x in (d.get("site"), d.get("key")) if x)
+def fmt(d, at, msg, key=None):
+    where = " ".join(x for x in (d.get("site"), key) if x)
     tag = d["source"] + (f"/{d['kind']}" if d.get("kind") else "")
     lvl = f" [{d['level']}]" if d.get("level") and d["level"] not in ("info",) else ""
-    return f"{time.strftime('%F %T', time.localtime(d['t']))}  {tag:16}{lvl} {where + ': ' if where and where not in d['msg'] else ''}{d['msg']}"
+    return f"{time.strftime('%F %T', time.localtime(at))}  {tag:16}{lvl} {where + ': ' if where and where not in msg else ''}{msg}"
 
 
 def as_json(d):
@@ -349,17 +337,16 @@ def cmd_events(argv):
     except (ValueError, re.error) as e:
         print(f"taskq events: {e}", file=sys.stderr)
         return 2
-    db = D.connect(ro=True)
-    if db is None:
-        print(f"taskq events: no database at {D.path()} (the first pass on the hub creates it)", file=sys.stderr)
-        return 1
-    q = dict(since=since, until=until, key=a.key, site=site_key(a.site), source=a.source, kind=a.kind, level=a.level, grep=a.grep)
-    with closing(db):
+    with D.reader() as db:
+        if db is None:
+            print(f"taskq events: no database at {D.path()} (the first pass on the hub creates it)", file=sys.stderr)
+            return 1
+        q = dict(since=since, until=until, key=a.key, site=site_key(a.site), source=a.source, kind=a.kind, level=a.level, grep=a.grep)
         if a.follow:
             rows, last = follow_rows(db, limit=a.n, **q)
         else:
             rows = query(db, limit=a.n, **q)
-    show = (lambda d: print(json.dumps(as_json(d), ensure_ascii=False))) if a.json else (lambda d: print(fmt(d)))
+    show = (lambda d: print(json.dumps(as_json(d), ensure_ascii=False))) if a.json else (lambda d: print(fmt(d, d["t"], d["msg"], d.get("key"))))
     for d in rows:
         show(d)
     if not a.follow:
@@ -368,10 +355,9 @@ def cmd_events(argv):
     try:
         while True:
             time.sleep(2)
-            conn = D.connect(ro=True)
-            if conn is None:
-                continue
-            with closing(conn):
+            with D.reader() as conn:
+                if conn is None:
+                    continue
                 new, last = follow_rows(conn, after_id=last, **{**q, "since": None})
             for d in new:
                 show(d)
@@ -447,50 +433,59 @@ def snapshot(db, tasks, t=None):
     return len(rows)
 
 
-def transitions(db, since, states):
-    """Tasks that changed into one of states at or after since -> [dict(t, key, added, state)] oldest first. An instance's first record is
-    not a change; from no state (not in the hub queue) is."""
+def outcomes(db, since):
+    """Completions and failures in the window, including failures reported by an executor."""
+    done, failed = [], []
     if db is None:
-        return []
-    marks = ",".join("?" * len(states))
-    sql = ("SELECT t,key,added,state FROM (SELECT t,key,added,state,LAG(state,1,?) OVER (PARTITION BY key,added ORDER BY t) AS prev FROM progress)"
-           f" WHERE t>=? AND state IN ({marks}) AND prev IS NOT ? AND (prev IS NULL OR prev NOT IN ({marks})) ORDER BY t")
-    first = "\x00first"
-    return [dict(t=t, key=k, added=a, state=st) for t, k, a, st in db.execute(sql, [first, since, *states, first, *states])]
+        return done, failed
+    # Look up the previous observation of the same submission, even outside the window.
+    # A missing row yields SQL NULL. A recorded NULL state still counts as a prior observation.
+    sql = """
+        SELECT p.t, p.key, p.added, p.state, NULL FROM progress p
+        WHERE p.t >= ? AND p.state IN (?, ?) AND (
+            SELECT prev.state IS NOT p.state FROM progress prev
+            WHERE prev.key=p.key AND prev.added IS p.added AND prev.t<p.t
+            ORDER BY prev.t DESC LIMIT 1)
+        UNION ALL
+        SELECT t, key, NULL, ?, site FROM log
+        WHERE t >= ? AND source='relay' AND kind=? AND key!=''
+        ORDER BY 1"""
+    for t, k, added, state, site in db.execute(sql, (since, proto.S_DONE, proto.S_FAILED, proto.S_FAILED, since, proto.EV_FAILED)):
+        if state == proto.S_DONE:
+            done.append(dict(t=t, key=k, added=added, state=state))
+        else:
+            failed.append(dict(t=t, key=k, site=site))
+    return done, failed
 
 
-def runs(db, since, moves=None):
-    """Stretches each task spent running or overdue (the progress rows' words, taskstate.py) from since on -> [dict(key, added, start,
-    end, done, cut)] oldest first. end: the next row with another word (None: none yet); done: that word is done or coming back;
-    cut: the task's first row from since on already said running, so the stretch began earlier."""
+def runs(db, since):
+    """Return run intervals and transfer durations from the same chronological scan.
+
+    Use the progress_t index. Keep just the last transition per submission, even
+    when reports for a reused key interleave. The first interval may be cut by
+    the start of the window and must not be used as a complete training time.
+    """
+    intervals, moves = [], []
     if db is None:
-        return []
-    on, fin = ("running", "overdue"), ("done", "back")
-    out = []
-    rows = db.execute("SELECT key,added,t,site,json_extract(data,'$.word') FROM progress WHERE t>=? ORDER BY key,added,t", (since,))
-    for (k, added), history in groupby(rows, lambda r: r[:2]):
-        run = previous = None
-        for _, _, t, site, w in history:
-            if previous and previous[2] == w:
-                continue
-            if moves is not None and previous and previous[2] in ("sending", "back") and w in (*on, "ready", "done"):
-                moves.append((k, previous[1] or site, previous[2], t - previous[0], added))
-            if w in on and run is None:
-                run = dict(key=k, added=added, start=t, end=None, done=False, cut=previous is None, site=site)
-                out.append(run)
-            elif w not in on and run:
-                run.update(end=t, done=w in fin)
-                run = None
-            previous = t, site, w
-    return sorted(out, key=lambda r: r["start"])
-
-
-def failed_since(db, since):
-    """Failures since then -> [dict(t, key, site)] oldest first: a hub queue task that became failed, or a task that failed on an
-    executor (proto.EV_FAILED; the hub keeps its claim, so the hub state never says failed)."""
-    rows = [dict(t=c["t"], key=c["key"], site=None) for c in transitions(db, since, (proto.S_FAILED,))]
-    rows += [dict(t=r["t"], key=r["key"], site=r["site"]) for r in query(db, since=since, kind=proto.EV_FAILED, source="relay") if r.get("key")]
-    return sorted(rows, key=lambda r: r["t"])
+        return intervals, moves
+    previous, active = {}, {}
+    rows = db.execute("SELECT key,added,t,site,json_extract(data,'$.word') FROM progress WHERE t>=? ORDER BY t", (since,))
+    for k, added, t, site, word in rows:
+        identity = k, added
+        last = previous.get(identity)
+        if last and last[0] == word:
+            continue
+        if last and last[0] in ("sending", "back") and word in (*proto.ACTIVE_WORDS, "ready", "done"):
+            moves.append((k, last[1] or site, last[0], t - last[2], added))
+        if word in proto.ACTIVE_WORDS:
+            if identity not in active:
+                run = dict(key=k, added=added, start=t, end=None, done=False, cut=last is None, site=site)
+                active[identity] = run
+                intervals.append(run)
+        elif run := active.pop(identity, None):
+            run.update(end=t, done=word in ("done", "back"))
+        previous[identity] = word, site, t
+    return intervals, moves
 
 
 def progress_rows(db, key=None, since=None):
@@ -511,8 +506,8 @@ def cmd_progress(argv):
     except ValueError as e:
         print(f"taskq progress: {e}", file=sys.stderr)
         return 2
-    db = D.connect(ro=True)
-    rows = progress_rows(db, a.key, since) if db else []
+    with D.reader() as db:
+        rows = progress_rows(db, a.key, since)
     if a.json:
         print(json.dumps(dict(version=proto.VERSION, rows=rows), ensure_ascii=False))
         return 0

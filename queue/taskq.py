@@ -947,7 +947,7 @@ def release_assignment(site, key, token):
     try:
         with Lock():
             lease = claim_info(key)
-            if not token or not lease or lease.get("assigned") != site or lease.get("token") != token:
+            if not proto.owns_assignment(lease, site, token):
                 return "the original assignment is no longer current"
             if why := ST().check_keys([key]) or assignment_release_block(key):
                 return why
@@ -1184,7 +1184,7 @@ def take(site, key, token, *, expected=None, commit=True):
             if find_task(key) != t:
                 return NOTHING, f"{key}: queue entry changed while checking files"
             ci = claim_info(key)
-            mine = bool(token and ci and ci.get("assigned") == site and ci.get("token") == token)
+            mine = proto.owns_assignment(ci, site, token)
             if ci and ci.get("assigned") and not mine:
                 return NOTHING, f"{key}: already assigned to {ci['assigned']}"
             st, note = state(t, f, ci)
@@ -1374,7 +1374,7 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
         if action != "remove" or len(idle) != 2 or idle[1] not in proto.UNCLAIMED:
             raise ValueError("invalid idle check")
         added = idle[0]
-    if type(added) not in (float, int) or not 0 < added < math.inf:
+    if not proto.valid_stamp(added):
         raise ValueError("invalid executor submission")
     if action == "remove":
         rc = remove_keys([key], idle=idle, added=added)
@@ -1387,7 +1387,7 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
         task = next((t for t in tasks if t["key"] == key), None)
         if task is None:
             return dict(status="absent", message="task no longer in queue")
-        if task.get("added") != added:
+        if not proto.same_submission(task, added):
             return dict(status="refused", message="executor submission changed")
         if collisions := qstore.collisions([key], (t["key"] for t in tasks)):
             return dict(status="refused", message=collisions[key])
@@ -1479,7 +1479,7 @@ def cmd_remove(a):
     except ValueError:
         added = 0
     if (_DB or not cfg.on_executor() or len(a.keys) != 1 or expected not in proto.UNCLAIMED
-            or not 0 < added < math.inf):
+            or not proto.valid_stamp(added)):
         return _err("invalid executor idle check", REFUSED)
     try:
         rc = remove_keys(a.keys, idle=(added, expected))
@@ -1504,7 +1504,7 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
           else {t["key"]: t for t in read_tasks(keys=requested)})
     if idle is not None or added is not None:
         key, = requested
-        if key in by and by[key].get("added") != (idle[0] if idle is not None else added):
+        if key in by and not proto.same_submission(by[key], idle[0] if idle is not None else added):
             return _err(f"not removed: {key} changed since planning", REFUSED)
     if idle is not None and by:
         key, = by
@@ -1568,11 +1568,11 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
 
 def stop_if_assignment(key, site, token, added, why):
     """Stop only the same task generation and assignment within the queue write fence."""
-    if not token or not isinstance(added, (int, float)):
+    if not token or not proto.valid_stamp(added):
         return False
     with Lock(), queue_publish_fence():
         task, claim = find_task(key), claim_info(key)
-        if not task or task.get("added") != added or not claim or claim.get("assigned") != site or claim.get("token") != token:
+        if not proto.same_submission(task, added) or not proto.owns_assignment(claim, site, token):
             return False
         if stopped_info(key) is not None:
             return False
@@ -1616,7 +1616,7 @@ def cmd_show(a):
     if a.json:
         if s is None:
             return _err(t.get("bad"), 2)
-        S.json_out(s)
+        print(json.dumps(s, ensure_ascii=False))
         return 0
     try:
         st, note = state(t, facts([t])[t["key"]]) if s else ("bad", t.get("bad", ""))
@@ -1654,12 +1654,8 @@ def display_status(full=None):
     if cfg.data_dir():
         return local_status(full)
     import db as D
-    c = D.connect(ro=True)
-    try:
-        snapshot = D.get_meta(c, "store_status", {})
-    finally:
-        if c is not None:
-            c.close()
+    with D.reader() as db:
+        snapshot = D.get_meta(db, "store_status", {})
     status = local_status(full, snapshot=snapshot)
     status["store_at"] = snapshot.get("at")
     return status
@@ -1679,7 +1675,7 @@ def _saved_facts(tasks, snapshot):
     out = {}
     for t in tasks:
         row = saved.get(t["key"], {})
-        if row.get("added") != t.get("added"):
+        if not proto.same_submission(row, t.get("added")):
             row = {}
         age = row.get("log_age")
         out[t["key"]] = dict(at=now, done=row.get("done", False), log_age=None if age is None else age + max(0, now - at),

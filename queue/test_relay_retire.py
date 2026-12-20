@@ -26,7 +26,7 @@ fixture.passed("only an exact assignment with no pending fetch can be released")
 
 tasks = [dict(taskq.find_task(k), assigned=site, claim_token="first") for k in (old, other)]
 snapshot = dict(taskq={"hub": dict(tasks=[*tasks, taskq.find_task(new)])})
-swap = dict(op="take", key=new, nice=1, swap=old, placement=("first", 2), idle=(1, "free"),
+swap = dict(op="take", key=new, nice=1, swap=old, placement=R.Placement("first", 2), idle=(1, "free"),
             expected=taskq.take_plan(taskq.find_task(new)))
 later = dict(op="release", key=other, why="finished")
 unavailable = set()

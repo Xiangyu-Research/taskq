@@ -40,12 +40,12 @@ bin/taskq self test --gpu        # also run tests that need a real GPU (files st
 - Tests kill only PIDs they recorded themselves (`$!`, `pgrep` limited to the test dir); never use broad matches such as `pkill -f`:
   real tasks run the same commands.
 
-Each file runs at the core root with its own temp HOME and an environment holding only `PATH`, `LANG`, `HOME`, `TMPDIR` and
-`TQTEST_*` settings for optional tests. Tests use a fake ssh;
+Each file runs at the core root with a temporary HOME containing only a test Git identity.
+The runner passes `PATH`, `LANG`, `HOME`, `TMPDIR` and optional `TQTEST_*` settings. Tests use fake SSH by default.
 `test_real_ssh.py` sends the core's ssh commands through a real sshd instead when `TQTEST_SSH_HOST` names one that logs into this same
 machine as this user with key auth (an alias in `~/.ssh/config` works), and skips otherwise. One result line per file (result, seconds,
 count of "PASS:" lines, skip reason) is written to `~/.taskq/tmp/tests/report.tsv`, and each file's output to `log_<file>.txt` in the
-same dir; a file that fails also leaves a copy in `log_<file>.fail.txt`, which only its next failure replaces. Tests missing numpy, rsync etc. exit 77 and count as skipped; a file that leaves out only some checks prints a `SKIP:`
+same dir; a file that fails also leaves a copy in `log_<file>.fail.txt`, which only its next failure replaces. Tests missing tools such as rsync exit 77 and count as skipped; a file that leaves out only some checks prints a `SKIP:`
 line for each, and the reasons go in its note. Exit codes: 0 all pass (or skip), 1 some failed, 2 no matching tests.
 
 CI (`.github/workflows/test.yml`, job `test`) runs the lint, the whole suite and the example project check on every push to any branch
@@ -135,8 +135,8 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 - **"Done" means the outputs are there**: count actual files on disk, not just marker files or manifests; when copying, write marker files
   (`MANIFEST.json`, top-level files) last; while a copy, fetch or transfer is running, it is not done and the source is not cleaned up.
   Follow these three rules when adding a new result path, and add a "copied halfway" test.
-- A command's `--json` output is one JSON line, its field table in `proto.py`, with a `version`; only frozen commands read back over ssh
-  start with `@@JSON `.
+- Emit plain JSON for user commands and JSON Lines for event streams. Reserve `@@JSON ` for the cross-machine
+  protocols listed above and internal site operations. Define versioned field tables in `proto.py`.
 - Config fields are defined only in `queue/schema.py` (type, default, description), and `check` reports unknown fields against it;
   `taskq machines fields` prints them (README links there, no copies).
 - README.md is for users and queue/README.md describes the mechanisms; developer rules and the test table live only here. The READMEs

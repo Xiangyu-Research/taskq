@@ -57,15 +57,19 @@ ok("in the queue, no pass recorded yet: pending, where it can go, says nothing i
 
 # ---- 2 ----
 added = taskq.read_tasks(keys={k0})[0]["added"]
-decision = dict(added=added, op="wait", kind="full", why="site-res: full; site-slurm: full", by_site=[["site-res", "full"], ["site-slurm", "full"]])
+decision = dict(added=added, op="wait", kind="full", why=None, by_site=[[n, dict(code="full")] for n in ("site-res", "site-slurm")])
+HS.put_placement(dict(t=1.8e9, tasks={k0: dict(decision, why="site-res: full", by_site=[["site-res", "full"]])}))
+ok("obsolete text snapshots expire without inheriting advice", "placement" not in W.gather(k0))
 HS.put_placement(dict(t=1.8e9, tasks={k0: decision}, sites={"site-slurm2": "unreachable"}))
 rc, out = why(k0, "--details")
 ok("show only this task's reasons, once per executor",
    out.count("site-res: full") == 1 and "    site-slurm: full" in out and "unreachable" not in out, out)
 ok("every executor full: suggests a lower nice", f"next: taskq nice <N> {k0}" in out, out)
 rc, out = why(k0, "--json")
-d = json.loads(out.split(proto.JSON_MARK, 1)[1])["why"]
-ok("--json: word, placement and next", d["word"] == "pending" and d["placement"]["by_site"][0] == ["site-res", "full"]
+d = json.loads(out)["why"]
+ok("show reports the Hub API version and epoch seconds for display times",
+   json.loads(out)["version"] == proto.API_VERSION and d["placement"]["time"] == 1.8e9)
+ok("--json: word, placement and next", d["word"] == "pending" and d["placement"]["by_site"][0] == ["site-res", dict(code="full")]
    and d["next"].startswith("taskq nice"), d)
 
 ok("configured matches are independent of the last assignment",
@@ -74,7 +78,7 @@ for previous in (added - 1, None):
     HS.put_placement(dict(t=1.8e9, tasks={k0: dict(decision, added=previous)}))
     current = W.gather(k0)
     ok("a recycled key never inherits placement or advice", "placement" not in current and not current["next"])
-HS.put_placement(dict(t=1.8e9, tasks={k0: dict(added=added, op="take", kind="take", site="site-res", why="planned for site-res", by_site=[])}))
+HS.put_placement(dict(t=1.8e9, tasks={k0: dict(added=added, op="take", kind="take", site="site-res", why=dict(code="planned", site="site-res"), by_site=[])}))
 current = W.gather(k0)
 ok("a planned assignment does not imply a claim", "planned for site-res" in W.show(current) and not current["claim"] and not current["next"])
 
@@ -125,13 +129,13 @@ with patch.object(taskq, "display_status", side_effect=taskq.DiskError("unreadab
                and "Traceback" not in out and proto.JSON_MARK not in out, out)
 
 _maintenance = dict(key=k0, queued=True, switches=[dict(name="queue")])
-_words = {word: W.suggest(dict(_maintenance, word=word)) or "" for word in ("done", "running", "overdue", "failed", "stopped", "pending")}
+_words = {word: W.suggest(dict(_maintenance, word=word))[1] or "" for word in ("done", "running", "overdue", "failed", "stopped", "pending")}
 ok("a global pause concerns pending dispatch only; task diagnosis never suggests clearing it globally",
    _words["done"] == "" and "--log" in _words["running"] and "--log" in _words["overdue"]
    and "retry " in _words["failed"] and "resume " in _words["stopped"] and "not dispatching" in _words["pending"]
    and all("--clear" not in v for v in _words.values()))
 ok("check skip reasons before retry clears their history",
-   "--spec" in W.suggest(dict(key=k0, queued=True, word="pending", switches=[], placement=dict(kind="skipped"))))
+   "--spec" in W.suggest(dict(key=k0, queued=True, word="pending", switches=[], placement=dict(kind="skipped")))[1])
 HS.put_placement(dict(t=1.8e9, tasks={}, sites={"site-res": "fixture placement unavailable"}))
 rc, out = why(k0)
 ok("missing per-task scheduling evidence is not treated as already sending",
@@ -139,29 +143,29 @@ ok("missing per-task scheduling evidence is not treated as already sending",
 with patch("refill.static_options", side_effect=ValueError("invalid fixture")):
     ok("unable to resolve the spec's targets is not made up as a worker-kind mismatch",
        "configured targets could not be resolved" in why(k0)[1])
-with patch("refill.static_options", return_value=({}, {"site-res": refill.Why("time", "job time limit"),
-                                                      "site-slurm": refill.Why("env", "env demo not configured")})) as options:
+with patch("refill.static_options", return_value=({}, {"site-res": refill.Why("time", dict(code="time", hours=10, limit=8, site="site-res")),
+                                                      "site-slurm": refill.Why("env", dict(code="env_absent", env="demo"))})) as options:
     out = why(k0)[1]
     ok("one static check reports the exact constraint per site",
-       options.call_count == 1 and "site-res: job time limit" in out and "site-slurm: env demo not configured" in out)
+       options.call_count == 1 and "site-res: needs about 10 h" in out and "site-slurm: env demo not configured" in out)
 
 long_key = "/".join(["research-data"] * 25)
-event = dict(t=1, source="relay", kind="failed", key=long_key, site="site-res",
-             msg=long_key + ": transfer failed because the file is unavailable\nextra details " * 20)
+event = dict(at=1, source="relay", kind="failed", key=long_key, site="site-res",
+             message=long_key + ": transfer failed because the file is unavailable\nextra details " * 20)
 preview = W.event_preview(event, long_key)
 ok("a long task path cannot crowd out the human reason or event category",
    len(preview) == 240 and preview.endswith("…") and "relay/failed" in preview and
    "transfer failed because the file is unavailable" in preview and long_key not in preview)
 sample = W.gather(k0)
 sample["key"] = long_key
-sample["timeline"] = [dict(event, at=1, message=event["msg"])]
+sample["timeline"] = [event]
 ok("a truncated event preview points to the full history command", "full events: taskq events --key" in W.show(sample, detail=True))
 
 # ---- 5 ----
 rc, out = why(k0, "--spec")
 ok("--spec: the run_task.sh line and the spec's fields", rc == 0 and out.startswith(f"{k0}: nice") and "run_task.sh" in out and "  cmd " in out, out)
 rc, out = why(k0, "--spec", "--json")
-ok("--spec --json: the resolved spec", rc == 0 and json.loads(out.split(proto.JSON_MARK, 1)[-1])["key"] == k0, out[:300])
+ok("--spec --json: the resolved spec", rc == 0 and json.loads(out)["key"] == k0, out[:300])
 rc, out = why("nope/x/0", "--spec")
 ok("--spec for an unknown key: exit 4", rc == taskq.GONE, out)
 data = fixture.tmpdir()

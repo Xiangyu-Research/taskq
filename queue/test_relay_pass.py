@@ -15,7 +15,7 @@ snapshot = dict(ok={"hub": True}, taskq={"hub": dict(enabled=True, tasks=tasks)}
 reports = {n: dict(bundle="new", taskq=dict(tasks=[dict(key=n, state="free")])) for n in sites}
 R.ST.update_state(lambda st: st.update(keys={n: {n: dict(claim_token=n, staged=1)} for n in sites},
                                        refused={n: {n: dict(bundle="old")} for n in sites}), "keys", "refused")
-decisions = {"queued": dict(op="wait", kind="full", why="full", added=2, by_site=[(sites[0], "full")]),
+decisions = {"queued": dict(op="wait", kind="full", why=None, added=2, by_site=[(sites[0], dict(code="full"))]),
              "ready": dict(op="take", site=sites[1], added=3)}
 
 with patch.object(R.RM, "unreachable", return_value=None), patch.object(R.RM, "op") as status:
@@ -28,7 +28,7 @@ with patch.object(R.RM, "unreachable", return_value=None), patch.object(R.RM, "o
     fixture.passed("incomplete executor reports never stand in for a confirmed empty queue")
 
 
-def assign(s, ctxs, stuck, placed):
+def assign(s, ctxs, stuck, placed, *, dry):
     assert list(ctxs) == sites and not stuck
     for name, c in ctxs.items():
         assert c["st"] is s["st"] and set(c["st"]["last_ok"]) == set(sites)
@@ -57,13 +57,13 @@ with (patch.object(R.M, "executors", return_value=sites),
     assert load.call_count == ws.call_count == 1 and view.call_count == finish.call_count == len(sites)
     assert "by_key" not in snapshot and "st" not in snapshot
     stored = R.HS.placement()
-    assert set(stored) == {"tasks", "t", "sites"} and stored["tasks"]["queued"]["added"] == 2
+    assert set(stored) == {"tasks", "t"} and stored["tasks"]["queued"]["added"] == 2
     assert all(R.HS.sites()[n]["tasks"][n]["claim_token"] == n for n in sites)
     fixture.passed("one workspace scan and one post-deployment Hub snapshot, one view per site")
 
     with patch.object(R.HS, "put_site") as put:
         lines, problems = R.run_all(snapshot, dry=True)
-        assert not problems and lines == ["queued: full; not sent"], (lines, problems)
+        assert not problems and lines == ["queued: site-res: full; not sent"], (lines, problems)
         assert not put.called and R.HS.placement() == stored
     fixture.passed("dry scheduling explains unsent tasks from the same decisions without publishing")
 

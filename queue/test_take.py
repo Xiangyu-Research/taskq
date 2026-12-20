@@ -36,7 +36,7 @@ ok("a new move invalidates the planned selection", rejected(key, original))
 old = sample.enqueue("guard/ready", nice=20)
 assert not taskq.run(["take", "--worker", site, "--token", "ready", old])[0]
 snapshot = dict(taskq={"hub": dict(tasks=[dict(taskq.find_task(old), assigned=site, claim_token="ready"), taskq.find_task(key)])})
-swap = dict(op="take", key=key, nice=2, swap=old, placement=("ready", 9), idle=(8, "free"), expected=original)
+swap = dict(op="take", key=key, nice=2, swap=old, placement=relay.Placement("ready", 9), idle=(8, "free"), expected=original)
 with patch.object(relay.RT, "drop_remote") as withdraw:
     relay.execute(site, [swap], snapshot)
     ok("a stale move plan cannot evict the Ready task", not withdraw.called and taskq.claim_info(old)["token"] == "ready")

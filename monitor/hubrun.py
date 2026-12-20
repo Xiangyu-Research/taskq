@@ -251,7 +251,7 @@ def step(me, beat, bind, now):
         beat["server"] = s
 
 
-def stopping(me, bind):
+def stopping(bind):
     if bind:
         stop_server(bind)
     log("stopped")
@@ -393,7 +393,7 @@ def locked(me, fd):
             save()
         except OSError as e:
             log(f"could not record stopped heartbeat: {e}")
-        stopping(me, bind)
+        stopping(bind)
         return 0
     finally:
         installer.stop()

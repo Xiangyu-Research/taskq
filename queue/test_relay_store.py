@@ -156,7 +156,7 @@ def hub_side():
     store = qstore.DbStore()
     try:
         with store.tx():
-            G.fetch_receipt("m", "t/1", "current", 10, connection=store.conn())
+            G.fetch_receipt("m", "t/1", G.Placement("current", 10), connection=store.conn())
             body = store.q("SELECT body FROM placed WHERE site='m' AND key='t/1'").fetchone()[0]
             assert json.loads(body)["fetch_status"] == "pending"
             raise RuntimeError("abandon lease edit")
@@ -164,17 +164,17 @@ def hub_side():
         assert str(exc) == "abandon lease edit"
     assert "fetch_status" not in G.keys_of(G.load_state("keys"), "m")["t/1"]
     with store.tx():
-        G.fetch_receipt("m", "t/1", "current", 10, connection=store.conn())
+        G.fetch_receipt("m", "t/1", G.Placement("current", 10), connection=store.conn())
     ok("a pending fetch commits or rolls back with the Hub lease check")
     assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "pending"
     for token, staged in (("obsolete", 10), ("current", 9)):
         try:
-            G.fetch_receipt("m", "t/1", token, staged, confirmed=True)
+            G.fetch_receipt("m", "t/1", G.Placement(token, staged), confirmed=True)
             raise AssertionError("another placement cannot confirm the result")
         except G.RelayError:
             pass
         assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "pending"
-    G.fetch_receipt("m", "t/1", "current", 10, confirmed=True)
+    G.fetch_receipt("m", "t/1", G.Placement("current", 10), confirmed=True)
     assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "confirmed"
     ok("the durable receipt validates the same claim token and staging identity at both transitions")
     G.update_state(lambda st: st["keys"]["m"].pop("t/1"))

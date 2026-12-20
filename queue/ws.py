@@ -95,8 +95,9 @@ def saved(path, db=None):
     if db is None:
         import taskq
         store = taskq.ST()
-        db = store.conn() if store.db and store.exists() else D.connect(ro=True)
-    return D.get_meta(db, plan_key(path))
+        db = store.conn() if store.db and store.exists() else None
+    with D.reader(db) as conn:
+        return D.get_meta(conn, plan_key(path))
 
 
 def version(plan):
@@ -121,12 +122,13 @@ def left(d, n, tasks, relay, failed):
     """Done markers and removal of the final copy determine whether a prerequisite is satisfied."""
     k = len(done_steps(d, n))
     bad = sorted(t["key"] for t in tasks if t["key"] in failed or t.get("state") in (P.S_FAILED, P.S_BAD) or t.get("bad"))
+    status = dict(path=d, done=k, total=n)
     if bad and k < n:
-        return f"waiting for {d}, whose step {parse_key(bad[0])[1]} failed ({k}/{n} steps done; taskq show {bad[0]})"
+        return dict(code="failed_step", step=parse_key(bad[0])[1], key=bad[0], **status)
     if k < n:
-        return f"waiting for {d} ({k}/{n} steps done{'' if tasks else '; none of its steps is in the hub queue'})"
+        return dict(code="waiting" if tasks else "unqueued", **status)
     if any((parse_key(r) or ("",))[0] == d for r in relay):
-        return f"waiting for {d} ({k}/{n} steps done; pending publication or removal of the last executor copy)"
+        return dict(code="publishing", **status)
     return None
 
 
@@ -183,7 +185,7 @@ def wait_reasons(keys, tasks, relay, failed=()):
         path = parse_key(key)[0]
         root = directory(path)
         if root in active and active[root] != key:
-            out[key] = f"waiting for {active[root]} to release the workspace {root}"
+            out[key] = dict(code="workspace", owner=active[root], path=root)
             continue
         try:
             why = []
@@ -193,14 +195,14 @@ def wait_reasons(keys, tasks, relay, failed=()):
                 if memo[d, n]:
                     why.append(memo[d, n])
         except (OSError, WsError, KeyError, TypeError, IndexError, AttributeError) as e:
-            out[key] = f"held: {e}"
+            out[key] = dict(code="held", detail=str(e))
             continue
         if why:
-            out[key] = "; ".join(why)
+            out[key] = dict(code="dependencies", items=why)
         else:
             sp = specs.get(key) or (read(path) or {}).get("steps", [{}])[0]
             if conflict := next(sources.conflicts(key, sp), None):
-                out[key] = f"waiting for {conflict[0]} to release mount {conflict[1]}"
+                out[key] = dict(code="mount", owner=conflict[0], path=conflict[1])
                 continue
             sources.add(key, sp)
             active[root] = key

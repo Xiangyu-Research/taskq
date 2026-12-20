@@ -8,14 +8,14 @@
 Reads only what is on the hub: the hub queue, executor state recorded by relay.py each pass (hubstate.sites), problems
 and progress snapshots in the hub database. Nothing connects to other machines, so the numbers are as of the last
 pass (shown at the top). This file reads and builds; the hub API's summary and tasks documents are made from what it
-builds (monitor/hubapi.py), and the text is drawn from those documents (monitor/views.py). --json output stays with taskq status --json (the queue) and taskq status --all --json (overview).
+builds (monitor/hubapi.py), and the text is drawn from those documents (monitor/views.py). taskq status --all --json reads the tasks document directly.
 """
 import bisect
 import os
 import sqlite3
 import statistics
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -23,46 +23,46 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import events  # noqa: E402
-import proto  # noqa: E402
+import db as D  # noqa: E402
+import proto as P  # noqa: E402
 import problems as PR  # noqa: E402
 import hubstate as HS  # noqa: E402
 
 M = cfg.mtab()
-P = proto
 
 import switches  # noqa: E402
 import taskstate as TS  # noqa: E402
 import views  # noqa: E402
-from taskstate import OVERDUE, RUNNING, ORDER  # noqa: E402
 
 
 # ---------------- reading ----------------
-def read_local(now, full=(), *, history=True, queue=None, hub_jobs=None):
-    """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, changes, failed, runs);
-    queue: taskq.display_status(full), every field only for the keys in full; runs: events.runs within SUMMARY_RUNS."""
+def observations(queue, hub_jobs=None, *, sites=None):
+    """One queue and the corresponding validated executor readings for all views of a pass."""
+    relay, site_errors = HS.view_sites() if sites is None else sites
+    return dict(queue=queue if TS.queue_readable(queue) else None, relay=relay, site_errors=site_errors, hub_jobs=hub_jobs)
+
+
+def read_local(now, full=(), *, history=True):
+    """Read the local queue and executor observations. Only selected tasks need full diagnostics."""
     import taskq
-    if queue is None:
-        try:
-            queue = taskq.display_status(full)
-        except taskq.DiskError:
-            queue = None
-    if not TS.queue_readable(queue):
-        queue = None
-    relay, site_errors = HS.view_sites()
-    db = PR.open_db(write=False)
-    data = dict(queue=queue, relay=relay, site_errors=site_errors, hub_jobs=hub_jobs)
     try:
+        queue = taskq.display_status(full)
+    except taskq.DiskError:
+        queue = None
+    return with_history(observations(queue), now, history=history)
+
+
+def with_history(data, now, *, history=True):
+    """Read history after recording the current transitions, without reloading the queue or sites."""
+    with D.reader() as db:
         if not history:
-            return dict(data, checked=PR.D.get_meta(db, "checked"))
-        moves = []
+            return dict(data, checked=D.get_meta(db, "checked"))
+        runs, moves = events.runs(db, now.timestamp() - P.SUMMARY_RUNS)
         probs, checked = PR.problems(db)
-        since = now.timestamp() - P.SUMMARY_WINDOW
+        changes, failed = events.outcomes(db, now.timestamp() - P.SUMMARY_WINDOW)
         return dict(data, problems=PR.problem_rows(probs), saved_problems=probs, checked=checked,
-                    changes=events.transitions(db, since, (P.S_DONE,)), failed=events.failed_since(db, since),
-                    runs=events.runs(db, now.timestamp() - P.SUMMARY_RUNS, moves), moves=moves)
-    finally:
-        if db is not None:
-            db.close()
+                    changes=changes, failed=failed,
+                    runs=runs, moves=moves)
 
 
 def task_rows(d, now):
@@ -132,7 +132,7 @@ def forecast(tasks, queue, speeds, moves, durations):
     links = defaultdict(TransferCalendar)
 
     # local_status already orders the queue by (nice, order, key).
-    pending.sort(key=lambda row: tasks[row["key"]]["word"] not in (RUNNING, OVERDUE, TS.BACK))
+    pending.sort(key=lambda row: tasks[row["key"]]["word"] not in (*P.ACTIVE_WORDS, TS.BACK))
     ends, work = [], 0
     for row in pending:
         k, sp = row["key"], row.get("spec") or {}
@@ -145,7 +145,7 @@ def forecast(tasks, queue, speeds, moves, durations):
                 ends.append(links[where].reserve(links[where].gap(0, duration)))
             continue
         choices = []
-        live = w in (RUNNING, OVERDUE)
+        live = w in P.ACTIVE_WORDS
         if live and where in workers:
             # A running job still occupies its slot even if new assignments are now ineligible.
             candidates = {where: [w["name"] for w in workers[where] if w["kind"] == refill.kind_of(sp)
@@ -188,7 +188,7 @@ def finish(tasks, runs, now, queue, moves):
         current = t and t.get("added") == r.get("added")
         end = r["end"]
         if end is None:
-            if not current or t["word"] not in (RUNNING, OVERDUE):
+            if not current or t["word"] not in P.ACTIVE_WORDS:
                 continue
             end = t0
         busy += max(0.0, min(end, t0) - max(r["start"], t0 - P.SUMMARY_PACE))
@@ -209,24 +209,25 @@ def finish(tasks, runs, now, queue, moves):
         left += 1
         if w in (TS.BACK, TS.UNOBSERVED, TS.STOPPING):
             continue
-        live = w in (RUNNING, OVERDUE)
-        if live and t["eta"] and t["eta"].timestamp() > t0:
-            durations[key] = t["eta"].timestamp() - t0
+        live = w in P.ACTIVE_WORDS
+        if live and t["eta"] and t["eta"] > t0:
+            durations[key] = t["eta"] - t0
         elif t["step"] in typical:
             durations[key] = typical[t["step"]] * (1 - ((t["frac"] or 0) if live else 0))
     delay, n, work = forecast(tasks, queue, speeds, moves, durations)
-    return dict(eta=datetime.fromtimestamp(t0 + delay) if delay else None, work=round(work),
+    return dict(eta=t0 + delay if delay else None, work=round(work),
                 pace=round(busy * 86400 / P.SUMMARY_PACE), over=P.SUMMARY_PACE, tasks=n, unknown=left - n, stuck=stuck)
 
 
-def build(d, now):
+def build(d, now, *, tasks=None):
     """read_local() -> dict(now, checked, queue_ok, attention, machines, tasks, steps, soon, done, failed, finish). attention:
     [dict(id, text, since, more)]; machines: [dict(name, label, paused, read, age, stale, count, slots, jobs,
     held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
     relay, site_errors = (d["relay"], d["site_errors"]) if "site_errors" in d else HS.site_views(d["relay"])
     queue_ok = TS.queue_readable(q)
-    tasks = task_rows(dict(d, relay=relay), now)
+    if tasks is None:
+        tasks = task_rows(dict(d, relay=relay), now)
     by_machine = defaultdict(list)
     for t in tasks.values():
         if t["where"]:
@@ -261,7 +262,7 @@ def build(d, now):
             continue
         by_cause.setdefault(p.get("cause") or p["id"], []).append(p)
     for entries in by_cause.values():
-        p, *others = sorted(entries, key=lambda x: proto.alert_order(x["id"], x.get("level"), x.get("first")))
+        p, *others = sorted(entries, key=lambda x: P.alert_order(x["id"], x.get("level"), x.get("first")))
         text = p["plain"] or p["msg"]
         if others:
             text += f" (+{len(others)} more with the same cause)"
@@ -270,25 +271,25 @@ def build(d, now):
         r = relay.get(n) if isinstance(relay.get(n), dict) else {}
         age = now.timestamp() - (r.get("time") or 0)
         held = r.get("held") or {}
-        mine, count = by_machine[n], dict.fromkeys(ORDER, 0)
+        mine, count = by_machine[n], Counter()
         for t in mine:
             count[t["word"]] += 1
             idle = (r.get("tasks") or {}).get(t["key"], {}).get("idle_since")
-            if idle and t["word"] in (RUNNING, OVERDUE):
+            if idle and t["word"] in P.ACTIVE_WORDS:
                 attention.append(dict(id="idle:" + t["key"], since=idle, more=[],
                                       text=f"{t['key']} on {M.label(n)}: no activity observed for {int((now.timestamp()-idle)/60)} min. Still running."))
-            if t["word"] == OVERDUE:
+            if t["word"] == TS.OVERDUE:
                 k = t["key"]
-                last = f", last progress {t['last']:%m-%d %H:%M}" if t["last"] else ""
+                last = f", last progress {datetime.fromtimestamp(t['last']):%m-%d %H:%M}" if t["last"] else ""
                 attention.append(dict(id=f"overdue:{k}", since=None,
-                                      text=f"{k} on {M.label(n)}: past its estimated finish ({t['eta']:%m-%d %H:%M}){last}"))
+                                      text=f"{k} on {M.label(n)}: past its estimated finish ({datetime.fromtimestamp(t['eta']):%m-%d %H:%M}){last}"))
         slots = sum(w["slots"] for w in M.workers(n)) if M.resident(n) else None
         squeue = r.get("squeue")
         jobs = [j[2] for j in squeue or []]
         stale = TS.stale_observation(r, now)
         known = queue_ok and controls is not None and not (
             stale or n in pauses or drains[n] or count[TS.UNOBSERVED] or count[TS.STOPPING])
-        running = [t for t in mine if t["word"] in (RUNNING, OVERDUE)]
+        running = [t for t in mine if t["word"] in P.ACTIVE_WORDS]
         machines.append(dict(name=n, label=M.label(n), paused=pauses.get(n), drains=drains[n], read=r.get("time"), age=age if r else None,
                              stale=stale, free_slots=slots - len(running) if known and slots and slots >= len(running) else None,
                              count=count, slots=slots, scheduler=M.MACHINES[n].get("scheduler"),
@@ -296,15 +297,13 @@ def build(d, now):
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None,
                              held=[dict(key=k, why=held_why(h, now), since=h.get("since")) for k, h in sorted(held.items())],
                              running=running))
-        if r and age >= proto.SITE_FRESH and n not in pauses:  # a paused machine is not read (taskq pause)
+        if r and age >= P.SITE_FRESH and n not in pauses:  # a paused machine is not read (taskq pause)
             attention.append(dict(id=f"stale:{n}", since=None,
                                   text=f"no news from {M.label(n)} for {views.ago(age)} (last recorded {views.when(r['time'], now.timestamp())})"))
-    steps = {}
+    steps = defaultdict(Counter)
     for t in tasks.values():
-        s = steps.setdefault(t["step"], dict(total=0, **{w: 0 for w in ORDER}))
-        s["total"] += 1
-        s[t["word"]] += 1
-    soon = sorted((t for t in tasks.values() if t["eta"] and 0 < t["eta"].timestamp() - now.timestamp() <= P.SUMMARY_WINDOW),
+        steps[t["step"]][t["word"]] += 1
+    soon = sorted((t for t in tasks.values() if t["eta"] and 0 < t["eta"] - now.timestamp() <= P.SUMMARY_WINDOW),
                   key=lambda t: t["eta"])
     # Keep only the last finish of a still-completed submission. Retry, reuse and a
     # pending publication must agree across the count, graph and destination list.

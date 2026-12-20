@@ -391,6 +391,22 @@ def session_state(sid):
         return None
 
 
+def memory_mb(value, *, tres=False):
+    """Slurm and task RAM sizes in MB. Only Slurm TRES reports fractional amounts."""
+    import re
+    amount = r"\d+(?:\.\d+)?" if tres else r"\d+"
+    match = re.fullmatch(f"({amount})([KMGT]?)", str(value))
+    if not match:
+        return None
+    size, unit = match.groups()
+    return (float(size) if tres else int(size)) * {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 ** 2}[unit]
+
+
+def slot_memory_mb(mb, slots):
+    """RAM per task. An unspecified capacity stays unknown, an explicit zero stays zero."""
+    return int(mb // slots) if mb is not None else None
+
+
 def slot_cpus(cpus, slots):
     """CPUs per concurrent task, or None when the host's CPU count is not known yet."""
     return max(1, int(cpus) // slots) if str(cpus).isdigit() and int(cpus) > 0 else None

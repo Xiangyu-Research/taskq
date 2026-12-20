@@ -14,6 +14,7 @@ sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import common as C  # noqa: E402
 import proto  # noqa: E402
+from reasons import text  # noqa: E402
 from budget import out_gb  # noqa: E402
 from proto import UNCLAIMED  # noqa: E402
 cfg.use_config()
@@ -26,19 +27,19 @@ from spec import kind_of  # noqa: E402
 
 
 class Why(NamedTuple):
-    """Why an executor did not take a task: kind for decisions, text for display (as it reads in messages)."""
+    """Why an executor did not take a task: kind for policy, structured facts for display."""
     kind: str
-    text: str
+    reason: dict
 
     def __str__(self):
-        return self.text
+        return text(self.reason)
 
 
 def worker_fit(w, sp):
     """Only reject known shortfalls in the resources available per slot."""
     slots = w["slots"]
-    mb = S.mem_mb(w.get("mem"))
-    return S.fits(sp.get("res"), C.slot_cpus(w.get("cpus"), slots), mb // slots if mb else None)
+    mb = C.memory_mb(w.get("mem"))
+    return S.fits(sp.get("res"), C.slot_cpus(w.get("cpus"), slots), C.slot_memory_mb(mb or None, slots))
 
 
 def job_hours(name):
@@ -54,31 +55,30 @@ def job_hours(name):
 def eligible(name, sp, *, base_of=None):
     """Return matching worker names, or the first static reason the executor cannot take this spec."""
     if name not in M.MACHINES:
-        return [], Why("worker", "no such executor")
+        return [], Why("worker", dict(code="unknown_site"))
     if not S.places(sp, [name]):
-        return [], Why("place", "excluded by place")
+        return [], Why("place", dict(code="place"))
     kind = kind_of(sp)
-    fits, short = [], []
+    fits, short = [], {}
     for w in M.workers(name, kind):
         ok, why = worker_fit(w, sp)
         if ok:
             fits.append(w["name"])
         else:
-            short.append(f"{w['name']}: {why}")
+            short[w["name"]] = why
     if not fits:
-        return [], Why("worker", "; ".join(short) or f"no {kind} worker")
+        return [], Why("worker", dict(code="limits", workers=short) if short else dict(code="no_worker", device=kind))
     seconds = S.scheduled_seconds(sp)
     if seconds and (limit := job_hours(name)) is not None and seconds > limit * 3600:
-        return [], Why("time", f"needs about {float(sp['hours']):g} h plus worker startup time, "
-                       f"longer than one job may run on {name} ({limit:g} h)")
+        return [], Why("time", dict(code="time", hours=float(sp["hours"]), site=name, limit=limit))
     have = M.machine(name).get("envs") or {}
     for env in S.envs_of(sp):
         if proto.is_ws_env(env):
             base = (base_of or EV.base_of)(env)
             if base and not M.is_spec(have.get(base)):
-                return [], Why("env", f"env {env} needs a managed base {base}")
+                return [], Why("env", dict(code="managed_base", env=env, base=base))
         elif env not in have:
-            return [], Why("env", f"env {env} not configured")
+            return [], Why("env", dict(code="env_absent", env=env))
     return fits, None
 
 
@@ -107,12 +107,12 @@ def static_options(sp, memo=None, *, base_of=None):
 def progress(s, key):
     """Reason to protect the Store copy, or None when it is safe to start fresh."""
     if not s.get("src") or s.get("collect"):
-        return "cannot verify results on the store"
+        return dict(code="store_unknown")
     for d in s["src"].values():
         if not isinstance(d.get("tasks"), dict) or key in (d.get("stuck") or []) or key in (d.get("errors") or {}):
-            return "cannot verify results on the store"
+            return dict(code="store_unknown")
         if site_progress((d.get("tasks") or {}).get(key)):
-            return "previous progress on the store"
+            return dict(code="store_progress")
     return None
 
 
@@ -121,7 +121,7 @@ def site_progress(f):
     finished epochs, a checkpoint (the spec's resume), or that side says it ran (ran: ran, released, did not fail,
     taskq.has_progress)."""
     return bool(f) and bool(f.get("final") or f.get("resumable") or f.get("ran")
-                            or any((r.get("epochs_done") or 0) > 0 for r in f.get("runs") or []))
+                            or S.epochs_done(f) > 0)
 
 
 def holders(fresh=None):
@@ -157,29 +157,29 @@ class Site:
         todo = []
         for env in sorted(missing):
             if not proto.is_ws_env(env):
-                return Why("env", f"env {env} not ready")
+                return Why("env", dict(code="env_not_ready", env=env))
             state = self.ws.get(env, ES["unobserved"])
             if state in (ES["failed"], ES["nospace"]):
-                return Why("envfail", f"env {env} failed to build here: {state}")
+                return Why("envfail", dict(code="env_failed", env=env, state=state))
             if state == ES["building"]:
                 continue
             if state not in (ES["missing"], ES["stopped"], ES["changed"]):
-                return Why("env", f"env {env}: {state}")
+                return Why("env", dict(code="env_state", env=env, state=state))
             base = base_of(env)
             if base and base not in self.envs:
-                return Why("env", f"env {env} needs base {base} ready here")
+                return Why("env", dict(code="base_not_ready", env=env, base=base))
             todo.append(env)
-        status = "not built here yet, building it" if todo else "being built here"
-        return dict(op="envbuild", site=self.name, envs=todo, why=f"env {', '.join(sorted(missing))} {status} (taskq jobs)")
+        why = dict(code="env_start" if todo else "env_building", envs=sorted(missing))
+        return dict(op="envbuild", site=self.name, envs=todo, why=why)
 
     def fit(self, task, workers, missing, disk, inventory, base_of):
         """Reject with a reason, request a build, or reserve one slot and the task's disk allowance."""
         sp = task["spec"]
         kind = kind_of(sp)
         if kind not in self.room:
-            return Why("worker", f"no {kind} worker")
+            return Why("worker", dict(code="no_worker", device=kind))
         if all(w in self.drained for w in workers):
-            return Why("drained", f"matching {kind} workers drained ({self.drained[workers[0]]})")
+            return Why("drained", dict(code="drained", device=kind, detail=self.drained[workers[0]]))
         if reason := self.refused.get(task["key"]):
             return Why("block", reason)
         build = self.env_wait(missing, base_of) if missing else None
@@ -189,9 +189,9 @@ class Site:
         if self.room[kind] <= 0:
             swaps = [x for x in self.idle.get(kind, ()) if x["nice"] > task["nice"]]
             if not swaps:
-                return Why("full", "full")
+                return Why("full", dict(code="full"))
         if disk.staging:
-            return Why("disk", "waiting for pending input transfers on this disk before reserving more space")
+            return Why("disk", dict(code="staging"))
         files = inventory()
         if isinstance(files, Why):
             return files
@@ -228,9 +228,9 @@ def choose(tasks, sites, held=None, only=None):
     routes = {}
 
     def wait(kind, why=None, reasons=(), **details):
-        by_site = [(n, str(r)) for n, r in reasons]
+        by_site = [(n, r.reason) for n, r in reasons]
         op = "envbuild" if kind == "envbuild" else "wait"
-        return dict(op=op, kind=kind, why=why or "; ".join(f"{n}: {r}" for n, r in by_site), by_site=by_site, **details)
+        return dict(op=op, kind=kind, why=why, by_site=by_site, **details)
 
     def one(task):
         key, sp = task["key"], task["spec"]
@@ -239,25 +239,25 @@ def choose(tasks, sites, held=None, only=None):
         if move := only.get(key):
             target = move["to"]
             if target not in workers:
-                reason = rejected.get(target) or Why("place", "no such executor")
-                return wait(reason.kind, f"moved to {target}, which cannot take it ({reason})", [(target, reason)])
+                reason = rejected.get(target) or Why("place", dict(code="unknown_site"))
+                return wait(reason.kind, dict(code="moved", site=target), [(target, reason)])
             opts = [target]
         if progress := held.get(key):
             opts = [n for n in opts if n in progress]
             if not opts:
-                return wait("progress", f"progress on {', '.join(progress)} conflicts with allowed destinations",
+                return wait("progress", dict(code="progress", sites=progress),
                             [(n, rejected[n]) for n in progress if n in rejected])
         if not opts:
             reasons = [(n, r) for n, r in rejected.items() if r.kind != "place"]
             if not reasons:
-                return wait("place", f"no executor can take it (its place and {kind_of(sp)} workers do not intersect)")
+                return wait("place", dict(code="no_match", device=kind_of(sp)))
             return failures(reasons)
 
         skipped = task.get("skipped_by") or ()
         candidates = [n for n in opts if n not in skipped]
         if not candidates:
-            why = f"every executor it can go to ({', '.join(opts)}) released and skipped it"
-            return wait("skipped", why, [(n, "skipped") for n in opts])
+            skipped = Why("skipped", dict(code="skipped"))
+            return wait("skipped", dict(code="all_skipped", sites=opts), [(n, skipped) for n in opts])
 
         @cache
         def inventory():
@@ -266,7 +266,7 @@ def choose(tasks, sites, held=None, only=None):
             try:
                 return mounted.export(sp, ws.store_data(), inputs=inputs, measure=True)
             except (OSError, ValueError) as e:
-                return Why("input", f"cannot inventory workspace: {e}")
+                return Why("input", dict(code="inventory", detail=str(e)))
 
         # Stable ties use machine order. Prefer a free slot to displacing a prepared task.
         kind, envs = kind_of(sp), set(S.envs_of(sp))
@@ -283,7 +283,7 @@ def choose(tasks, sites, held=None, only=None):
                 return wait("envbuild", reasons=reasons, site=n, envs=result["envs"])
             return result
         # An offline candidate can still take the task later. Never infer a permanent disk shortage from a partial view.
-        reasons.extend((n, Why("unavailable", "unavailable this pass (unreachable or off)")) for n in candidates if n not in sites)
+        reasons.extend((n, Why("unavailable", dict(code="unavailable"))) for n in candidates if n not in sites)
         return failures(reasons)
 
     def failures(reasons):
@@ -295,7 +295,7 @@ def choose(tasks, sites, held=None, only=None):
         try:
             decisions[task["key"]] = one(task)
         except Exception as e:  # noqa: BLE001  a bad spec must not stop the rest of the queue
-            decisions[task["key"]] = dict(op="error", why=f"{type(e).__name__}: {e}"[:300])
+            decisions[task["key"]] = dict(op="error", why=dict(code="error", detail=f"{type(e).__name__}: {e}"[:300]))
     return decisions
 
 

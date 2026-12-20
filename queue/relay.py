@@ -44,6 +44,7 @@ import spec as S  # noqa: E402
 import common as C  # noqa: E402
 import taskq  # noqa: E402
 import refill  # noqa: E402
+from reasons import summary as placement_summary, text as reason_text  # noqa: E402
 import remote as R  # noqa: E402
 import executors as EX  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
@@ -52,7 +53,7 @@ import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
-from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, failed  # noqa: E402
+from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, Placement, ProgressID, failed  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
 import ws  # noqa: E402
@@ -291,7 +292,7 @@ def remote_rows(rs):
 
 def replaced(rec, remote):
     """A newer submission can reuse the same key on an executor."""
-    return "remote_added" in rec and rec["remote_added"] != remote.get("added")
+    return "remote_added" in rec and not proto.same_submission(remote, rec["remote_added"])
 
 
 def plan(s, name, rs, st, now=None, *, view=None, rt=None):
@@ -414,7 +415,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
             if not a and running(history.last(STAGE, key, since)):
                 return steps
             if not a and k and k.get("claim_token") == t.get("claim_token"):
-                return steps + [act("abandon", key, token=k.get("claim_token"), staged=k.get("staged"), release="stopped before queueing")]
+                return steps + [act("abandon", key, placement=Placement.of(k), release="stopped before queueing")]
             return steps + [act("release", key, why="stopped (taskq.py stop)" + ("; remote results kept" if a else ""))]
         if a is None:
             why = None
@@ -426,8 +427,9 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
                     workers, _ = refill.eligible(name, t["spec"])
                     if not workers or switches.drain_rows(name, workers, now, active=s.get("drain_controls")):
                         return steps
-                why = ws_waits([t], mtq, st, [k for k, x in rt.items() if x["state"] in (proto.S_FAILED, proto.S_BAD)],
-                               jobs=(s.get("jobs") or {}).get(M.hub()) or ()).get(key)
+                wait = ws_waits([t], mtq, st, [k for k, x in rt.items() if x["state"] in (proto.S_FAILED, proto.S_BAD)],
+                                jobs=(s.get("jobs") or {}).get(M.hub()) or ()).get(key)
+                why = reason_text(wait)
                 if not why and not ST.in_use_by(st, name, key):
                     return steps + [act(STAGE.op, key, nice=t["nice"])]
             if why:
@@ -535,7 +537,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
             acts.append(dict(op="drop", key=real, gone=True))
         elif k.get("claim_token") and k.get("staged") and real not in history.staging:
             # A claim may have gone away after placement but before remote add.
-            acts.append(dict(op="abandon", key=real, token=k["claim_token"], staged=k["staged"]))
+            acts.append(dict(op="abandon", key=real, placement=Placement.of(k)))
     bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group"),
                                                occurred=taskq.failure_epoch(x["tail"]))
                                  for x in acts if x["op"] == "failtail"})
@@ -629,7 +631,7 @@ def site_for(name, c, s, now):
             idle[kind].append(dict(key=key, nice=t["nice"], out=reserved[key]))
     for pool in idle.values():
         pool.sort(key=lambda x: (x["nice"], s["by_key"][x["key"]]["order"]), reverse=True)
-    refused = {key: f"its queue refused this spec with the bundle {r['bundle']} ({r.get('err')}); waits for its next bundle"
+    refused = {key: dict(code="refused", bundle=r["bundle"], detail=r.get("err"))
                for key, r in RT.refused(c["st"], name, tasks=s["by_key"], bundle=rs.get("bundle")).items()}
     drained = refill.worker_drains(name, c["drains"])
     for a in c["acts"]:
@@ -674,13 +676,13 @@ def candidates(s, ctxs, held, now, decisions):
             continue
         try:
             if key in waiting:
-                decisions[key] = dict(op="wait", kind="copy", why="waiting for the previous copy to be fetched or removed")
+                decisions[key] = dict(op="wait", kind="copy", why=dict(code="copy"))
             elif reason := refill.progress(s, key):
                 decisions[key] = dict(op="wait", kind="store", why=reason)
             else:
                 tasks.append(t)
         except Exception as e:  # noqa: BLE001  isolate a bad task
-            decisions[key] = dict(op="error", why=f"{type(e).__name__}: {e}"[:300])
+            decisions[key] = dict(op="error", why=dict(code="error", detail=f"{type(e).__name__}: {e}"[:300]))
     tasks.sort(key=lambda t: refill.priority(t, held))
     waits = ws_waits(tasks, s["taskq"][taskq.queue_host()], st, failed_keys, jobs=hub_jobs)
     for key, why in waits.items():
@@ -688,7 +690,7 @@ def candidates(s, ctxs, held, now, decisions):
     return [t for t in tasks if t["key"] not in waits]
 
 
-def assign(s, ctxs, stuck=None, placed=None):
+def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     """Build a single decision per task instance, then group executable actions by site."""
     import intents
     stuck = {} if stuck is None else stuck
@@ -715,11 +717,12 @@ def assign(s, ctxs, stuck=None, placed=None):
         t = s["by_key"][k]
         d["added"] = t.get("added")
         kind = d.setdefault("kind", d["op"])
-        for n, reason in d.setdefault("by_site", []):
-            reasons.setdefault(n, set()).add(reason)
+        if dry:
+            for n, reason in d.get("by_site", ()):
+                reasons.setdefault(n, set()).add(reason_text(reason))
         if d["op"] == "take":
             n = d["site"]
-            d["why"] = f"planned for {n}"
+            d["why"] = dict(code="planned", site=n)
             action = dict(op="take", key=k, nice=t["nice"], expected=taskq.take_plan(t, moves.get(k)))
             if old := d.get("swap"):
                 ctxs[n]["editing"].add(old)
@@ -728,13 +731,14 @@ def assign(s, ctxs, stuck=None, placed=None):
         elif d["op"] == "envbuild" and d["envs"]:
             builds.setdefault(d["site"], set()).update(d["envs"])
         elif d["op"] == "error":
-            stuck[alert_id("relaytask", k)] = alert(f"{k} cannot be sent to an executor ({d['why']}); the other tasks are assigned as usual", key=k, error=d["why"])
+            error = reason_text(d["why"])
+            stuck[alert_id("relaytask", k)] = alert(f"{k} cannot be sent to an executor ({error}); the other tasks are assigned as usual", key=k, error=error)
         elif kind in ("skipped", "noroom"):
             places = [n for n, _ in d["by_site"]]
             if kind == "skipped":
-                stuck[alert_id("tqblocked", k)] = alert(f"{k}: {d['why']}; check taskq show {k}, then taskq retry {k}", key=k, places=places)
+                stuck[alert_id("tqblocked", k)] = alert(f"{k}: {placement_summary(d)}; check taskq show {k}, then taskq retry {k}", key=k, places=places)
             else:
-                stuck[alert_id("tqroom", k)] = alert(f"{k}: no executor it can go to has room ({d['why']}); free space", after=60, key=k, places=places)
+                stuck[alert_id("tqroom", k)] = alert(f"{k}: no executor it can go to has room ({placement_summary(d)}); free space", after=60, key=k, places=places)
     back, problems = stranded(s, ctxs, now)
     stuck.update(problems)
     for n, site in sites.items():
@@ -742,7 +746,7 @@ def assign(s, ctxs, stuck=None, placed=None):
         if n in builds:
             envs = sorted(builds[n])
             out[n].append(dict(op="envbuild", key=" ".join(envs), envs=envs))
-        if not out[n]:
+        if dry and not out[n]:
             why[n] = (", ".join(sorted(reasons.get(n, ()))[:3]) or ", ".join(f"{w} drained ({msg})" for w, msg in site.drained.items())
                       or "no task in the queue can go to it")
     return out, why
@@ -838,19 +842,17 @@ def newer_tail(name, remote, hub):
 
 def remote_edit_current(name, action, planned):
     """Check the assignment and desired edit inside the caller's Hub transaction."""
-    if not planned or planned.get("added") is None:
+    if not planned:
         return False
     key, op = action["key"], action["op"]
     task = taskq.find_task(key)
-    if not task or task.get("added") != planned["added"]:
+    if not proto.same_submission(task, planned.get("added")):
         return False
     stopped = taskq.stopped_info(key, strict=True) is not None
     if not planned.get("assigned"):
         # A spare executor copy must not start while the Hub has no assignment for it.
         return op == "rstop" and taskq.ST().no_claim(key)
-    ci = taskq.claim_info(key) or {}
-    token = planned.get("claim_token")
-    if not token or ci.get("token") != token or ci.get("assigned") != name or planned["assigned"] != name:
+    if planned["assigned"] != name or not proto.owns_assignment(taskq.claim_info(key), name, planned.get("claim_token")):
         return False
     if op == "rnice":
         return task["nice"] == action["nice"]
@@ -954,11 +956,11 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                     return False
                 return release(key, why)
         if a["op"] == "abandon":
-            RT.abandon(name, key, a["token"], a["staged"])
+            RT.abandon(name, key, a["placement"])
             msgs.append(events.KeyedLine(f"retired an unqueued stage of {key} on {L}", key))
         else:
             expected = a["placement"]
-            if token and expected[0] != token:
+            if token and expected.claim_token != token:
                 raise RelayError(f"{key}: planned result cleanup is for another assignment")
             try:
                 err = RT.drop_remote(name, key, gone=a.get("gone"), expected=expected, idle=a.get("idle"), added=a.get("added"))
@@ -1229,16 +1231,16 @@ def run_all(s, dry=False, times=None):
         return events, stuck
     placed = {"tasks": {}}
     try:
-        more, why = assign(s, ctxs, stuck, placed)
+        more, why = assign(s, ctxs, stuck, placed, dry=dry)
     except Exception as e:  # noqa: BLE001
         more, why = {}, {n: "assignment failed" for n in ctxs}
         placed = {"tasks": {}}
         stuck[alert_id("relay", "assign")] = f"queue/relay.py assignment failed: {type(e).__name__}: {e}"[:300]
     if dry:
-        events += [f"{key}: {d['why']}; not sent" for key, d in sorted(placed["tasks"].items()) if d["op"] != "take"]
+        events += [f"{key}: {placement_summary(d)}; not sent" for key, d in sorted(placed["tasks"].items()) if d["op"] != "take"]
     else:
         try:
-            HS.put_placement(dict(t=time.time(), sites=why, **placed))
+            HS.put_placement(dict(t=time.time(), **placed))
         except Exception as e:  # noqa: BLE001
             events.append(f"placement reasons not recorded: {type(e).__name__}: {e}")
     lap("assign")
@@ -1265,15 +1267,15 @@ def read_progress(name, requested, deadline):
         left = int(deadline - time.monotonic())
         if left < 1:
             return {}
-        reply = RM.op(name, "progress", {k: rid[3] for k, rid in requested.items()}, timeout=left)
+        reply = RM.op(name, "progress", {k: rid.remote_added for k, rid in requested.items()}, timeout=left)
         if not isinstance(reply, dict):
             return {}
         rows = {}
-        for key, (added, token, staged, remote) in requested.items():
+        for key, rid in requested.items():
             a = reply.get(key)
-            if not isinstance(a, dict) or a.get("added") != remote or a.get("state") not in proto.STATES:
+            if not proto.same_submission(a, rid.remote_added) or a.get("state") not in proto.STATES:
                 continue
-            row = lease_view(a, token, time.time())
+            row = lease_view(a, rid.placement.claim_token, time.time())
             row["final"] = a["state"] == proto.S_DONE
             if "runs" in a:
                 if not isinstance(a["runs"], list) or not all(isinstance(r, dict) for r in a["runs"]):
@@ -1287,6 +1289,7 @@ def read_progress(name, requested, deadline):
 
 def observe(s, names=None):
     """Read current assignments in parallel. Incomplete replies leave prior facts and timestamps untouched."""
+    s.pop("site_views", None)
     mtq = s.get("taskq", {}).get(taskq.queue_host()) or {}
     if mtq.get("unreadable_rows") or not mtq.get("tasks"):
         return []
@@ -1297,8 +1300,7 @@ def observe(s, names=None):
     for t in mtq.get("tasks") or ():
         n, key = t.get("assigned"), t["key"]
         rid = ids.get(n, {}).get(key)
-        if (n in wanted and t.get("state") == proto.S_CLAIMED and rid and rid[2] <= observed
-                and rid[:2] == (t.get("added"), t.get("claim_token"))):
+        if n in wanted and t.get("state") == proto.S_CLAIMED and rid and rid.current(t, observed):
             requests.setdefault(n, {})[key] = rid
     if not requests:
         return []
@@ -1306,11 +1308,13 @@ def observe(s, names=None):
     with ThreadPoolExecutor(max_workers=min(len(requests), 8)) as pool:
         futures = {n: pool.submit(read_progress, n, rows, deadline) for n, rows in requests.items()}
         reports = {n: (requests[n], observed, rows) for n, f in futures.items() if (rows := f.result())}
-    updated = HS.merge_progress(reports) if reports else {}
+    updated = {}
+    if reports:
+        updated, s["site_views"] = HS.merge_progress(reports)
     for n, rows in requests.items():
         if updated.get(n, 0) < len(rows):
             s.setdefault("status_errors", {})[n] = "incomplete executor progress"
-    return [M.label(n) for n in updated]
+    return list(updated)
 
 
 def observe_envs(name, rs, wse, s):
@@ -1381,16 +1385,14 @@ def confirm_submissions(name, assigned, placements, remote):
     matched = {}
     for key, task in assigned.items():
         rec, row = placements.get(key) or {}, remote.get(key) or {}
-        token = task.get("claim_token")
+        identity = ProgressID(placement=Placement.of(rec), remote_added=row.get("added"), added=task.get("added"))
         if (task.get("state") != proto.S_CLAIMED or task.get("assigned") != name
-                or not token or token != rec.get("claim_token") or "remote_added" in rec or rec.get("accepted") is not True
-                or rec.get("dropped") or rec.get("drop_pending") or not ST.placement_id(name, key, rec)
-                or type(task.get("added")) not in (int, float) or not 0 < task["added"] <= rec["staged"]
-                or type(row.get("added")) not in (int, float) or not 0 < row["added"] < float("inf")):
+                or "remote_added" in rec or rec.get("accepted") is not True or rec.get("dropped") or rec.get("drop_pending")
+                or not identity.valid() or not proto.same_claim(task, identity.placement.claim_token)):
             continue
         try:
             if RT.identical(row.get("spec"), RT.saved_definition(key, rec, worker=True)):
-                matched[key] = (token, rec["staged"], row["added"])
+                matched[key] = identity
         except RelayError:
             continue
     if matched:
@@ -1398,8 +1400,8 @@ def confirm_submissions(name, assigned, placements, remote):
             RT.accept(name, matched)
         except RelayError:
             return  # concurrent assignment change: retry on the next full observation
-        for key, (_, _, added) in matched.items():
-            placements[key]["remote_added"] = added
+        for key, identity in matched.items():
+            placements[key]["remote_added"] = identity.remote_added
 
 
 def project_report(s, name, c, st, dry):
@@ -1537,14 +1539,14 @@ def job_fate(s, name, rs, st, dry, now=None, run=None, *, view=None):
         def generation(task):
             task = task or {}
             token, added = task.get("claim_token"), task.get("added")
-            return [token, added] if token and isinstance(added, (int, float)) and task.get("assigned") == name else None
+            return [token, added] if token and proto.valid_stamp(added) and task.get("assigned") == name else None
         for jid, seen in r["known"].items():
             if jid not in running_jobs:
                 continue
             placements = seen.setdefault("placements", {})
             for k in seen.get("keys") or ():
                 remote, current = view.get(k) or {}, generation(hub.get(k))
-                if (current and remote.get("claim_token") == current[0] and str(remote.get("worker")) == jid
+                if (current and proto.same_claim(remote, current[0]) and str(remote.get("worker")) == jid
                         and remote.get("claim_confirmed") is not False):
                     # Once a job has been attributed, later observations cannot rebind its evidence to a replacement.
                     placements.setdefault(k, current)
@@ -1632,9 +1634,8 @@ def unsafe_worker_targets(s, name, rs, st, *, live=False):
         local, placement = hub.get(key) or {}, placements.get(key)
         claim = (taskq.claim_info(key) or {}) if live and local.get("claim_token") else None
         if (not placement or replaced(placement, remote) or placement.get("accepted") is False or local.get("state") in (proto.S_STOPPED, proto.S_DONE, proto.S_BAD)
-                or local.get("assigned") != name or local.get("control_error") or not local.get("claim_token")
-                or placement.get("claim_token") != local.get("claim_token")
-                or claim is not None and (claim.get("assigned") != name or claim.get("token") != local.get("claim_token"))
+                or local.get("assigned") != name or local.get("control_error") or not proto.same_claim(placement, local.get("claim_token"))
+                or claim is not None and not proto.owns_assignment(claim, name, local.get("claim_token"))
                 or live and taskq.stopped_info(key) is not None):
             out.append(key)
     return out
@@ -1674,7 +1675,7 @@ def finish(s, name, c, more, why, dry):
             if a["op"] == "rresume":
                 a["stopped"] = remote.get("stopped")
         if a["op"] == "drop" and (k := keys.get(key)) is not None:
-            a = dict(a, placement=(k.get("claim_token"), k.get("staged")), gone=key not in c["rt"])
+            a = dict(a, placement=Placement.of(k), gone=key not in c["rt"])
         elif a["op"] in ("take", "stage") and key not in keys:
             # Includes retries of a claim whose stage job never published a placement.
             required = M.managed_envs(name, S.envs_of(s["by_key"][key].get("spec")))
@@ -1685,7 +1686,7 @@ def finish(s, name, c, more, why, dry):
         old = a.get("swap") or (key if a["op"] == "withdraw" and not a.get("unstaged") else None)
         if old:
             rec, remote = keys[old], c["rt"][old]
-            a = dict(a, placement=(rec.get("claim_token"), rec.get("staged")), idle=(remote.get("added"), remote["state"]))
+            a = dict(a, placement=Placement.of(rec), idle=(remote.get("added"), remote["state"]))
         wanted.append(a)
     if dry:
         desc = ", ".join(f"{a['op']} {a['key']}" + (f" replacing {a['swap']}" if a.get("swap") else "") for a in wanted)

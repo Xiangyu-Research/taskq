@@ -100,7 +100,7 @@ A workspace keeps its own `.taskq/` records with its files.
 
 The Hub reads `bundle` and `bundle_skip` from `~/.taskq/runtime/settings.json` to select additional runtime files.
 Paths are relative to the runtime directory. The selection file stays on the Hub. Put command variables in the
-step's `vars` table. Remove any obsolete `task_vars` and `task_unset` settings before upgrading.
+step's `vars` table.
 Keep experiment design, parameter expansion, scripts and aggregation in the project.
 Use `--project DIR` to select a `.taskq.toml` site configuration or `--no-project` for the account alone.
 When neither mode is selected, an account with `runtime/settings.json` takes precedence over implicit project discovery.
@@ -142,7 +142,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq submit` | queue a pipeline file, a directory of pipelines, or one command with explicit mounts. Preview with `-n` |
 | `taskq nice` | change priority with `taskq nice N KEY`. Lower numbers run first. Preview with `-n` |
 | `taskq show` | current state, progress, blocking reason and next step for one task. Use `--details` for scheduling decisions, `--spec` for its definition or `--log` for history, recent output and jobs |
-| `taskq status` | Hub summary or matching tasks. `--all` groups tasks by state. Add search terms to narrow the list |
+| `taskq status` | Hub summary or matching tasks. `--all` groups tasks by state. Add search terms to narrow the list. `--inventory` probes machines for result copies and part logs |
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and its failed hub jobs; the hub's next pass clears the failure on the executor (<key>...; worker <machine>/<worker>: restart a failed resident worker) |
@@ -207,7 +207,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq self test` | run every core test (own temp HOME, several at once, result table) |
 | `taskq self layout` | preview links from the account directory to existing files on this machine (`--apply` creates them) |
 | `taskq self clean` | remove generated test logs and reports under the default test directory (`-n` previews) |
-| `taskq self migrate` | rewrite old on-disk formats and the hub database schema to current ones (run once at a cutover; lists by default, --apply changes) |
+| `taskq self migrate` | check root formats and preview Hub database upgrades. Use `--apply` to snapshot and upgrade the database |
 | `taskq self repath` | after a dir tree on the hub's host moved (OLD/x is now NEW/x), `taskq self repath OLD NEW` rewrites the hub's records and workspace links naming OLD (lists by default, --apply changes; queue/README.md "Moving a dir tree") |
 
 **Low-level commands (workers, programs on executors, the scheduler itself; arguments and exit codes do not change)**
@@ -248,8 +248,16 @@ The fixed test config [`queue/testdata/`](queue/testdata/) shows every field in 
 
 ## Conventions
 
-- Commands with `--json` print one JSON line with a `version`, its fields in `queue/proto.py`; fields are add-only. Commands the hub
-  reads back over ssh (`taskq status --json`, `taskq spec collect --json`) put that line behind `@@JSON `, and the hub reads only that line.
+- On the Hub, `taskq status --all --json` and `taskq hub get tasks` return the same document as the console.
+  Use `word` for state, `where` for the machine key, `frac` for progress and `eta` for the estimated finish in Unix seconds.
+  Check `queue_ok` before treating an empty list as an empty queue.
+- For diagnostics, `taskq status --inventory` prints JSON with the best available result copy per key, part logs,
+  training commits, machines and jobs. Add `--no-remote` to skip remote probes. A copy may predate the current submission.
+  Use `taskq problems --all --json` for alerts.
+- `taskq show KEY --json`, `taskq switches --json` and `taskq intents --json` each print one JSON object.
+  `taskq show KEY --spec --json` prints the resolved spec. `taskq events --json` prints one object per event.
+- The worker protocols `taskq status --json` and `taskq spec collect --json` prefix their output with `@@JSON `.
+  The Hub reads only the framed line over SSH. See `queue/proto.py` for field definitions.
 - `taskq worker`, `taskq spec` and `taskq internal` are low-level: for workers, programs on executors and the scheduler itself.
 - Half-written files end in `.tmp` and are renamed when done.
 

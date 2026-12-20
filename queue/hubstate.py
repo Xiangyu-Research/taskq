@@ -72,15 +72,18 @@ def view_sites():
     Scheduling readers keep using sites(); a failed display row must not become
     affirmative executor state.
     """
-    records, errors = {}, {}
     with _db() as db:
-        rows = db.execute("SELECT name, body FROM site") if db else ()
-        for name, body in rows:
-            try:
-                records[name] = json.loads(body)
-            except (ValueError, TypeError, UnicodeError, RecursionError):
-                errors[name] = "site snapshot cannot be decoded"
-    return site_views(records, errors)
+        return site_views(*_site_records(db))
+
+
+def _site_records(db):
+    records, errors = {}, {}
+    for name, body in db.execute("SELECT name, body FROM site") if db else ():
+        try:
+            records[name] = json.loads(body)
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            errors[name] = "site snapshot cannot be decoded"
+    return records, errors
 
 
 def site_views(records, errors=None):
@@ -125,6 +128,7 @@ def put_site(name, rec):
 
 def _progress_ids(db):
     """Only acknowledged placements that still own the Hub claim. Leave inventories in SQLite."""
+    from relay_flow import Placement, ProgressID
     if db is None:
         return {}
     ids = {}
@@ -133,13 +137,16 @@ def _progress_ids(db):
                    json_extract(p.body,'$.staged'), json_extract(p.body,'$.remote_added')
               FROM placed p JOIN task t USING(key) JOIN claim c USING(key)
              WHERE json_extract(p.body,'$.accepted') = 1
+               AND json_type(p.body,'$.staged') IN ('integer','real')
+               AND json_type(p.body,'$.remote_added') IN ('integer','real')
                AND NOT coalesce(json_extract(p.body,'$.dropped'),0)
                AND json_extract(p.body,'$.drop_pending') IS NULL
                AND CASE WHEN json_valid(c.info) THEN
                    json_extract(c.info,'$.assigned') = p.site
                    AND json_extract(c.info,'$.token') = json_extract(p.body,'$.claim_token') END"""):
-        if token and all(type(t) in (int, float) and 0 < t < float("inf") for t in (added, staged, remote)) and added <= staged:
-            ids.setdefault(site, {})[key] = (added, token, staged, remote)
+        identity = ProgressID(placement=Placement(token, staged), remote_added=remote, added=added)
+        if identity.valid():
+            ids.setdefault(site, {})[key] = identity
     return ids
 
 
@@ -153,16 +160,14 @@ def merge_progress(reports):
     updated = {}
     with _db(write=True) as db:
         live = _progress_ids(db)
+        records, errors = _site_records(db)
+        # Views sanitize broken diagnostics but share the validated task dictionaries.
+        # Persist only the original records, never display fallbacks.
+        views, errors = site_views(records, errors)
         for name, (requested, observed, rows) in reports.items():
-            record = db.execute("SELECT body FROM site WHERE name=?", (name,)).fetchone()
-            if not record:
+            if name not in views or records[name]["time"] > observed:
                 continue
-            try:
-                site = json.loads(record[0])
-            except (ValueError, TypeError):
-                continue
-            if name not in site_views({name: site})[0] or site["time"] > observed:
-                continue
+            site = records[name]
             tasks = site.get("tasks")
             if not isinstance(tasks, dict) or not isinstance(site.get("tails", {}), dict) or not isinstance(site.get("tail_clipped", []), list):
                 continue
@@ -188,12 +193,11 @@ def merge_progress(reports):
                 updated[name] = updated.get(name, 0) + 1
             if name in updated:
                 db.execute("UPDATE site SET body=? WHERE name=?", (_dump(site), name))
-    return updated
+    return updated, (views, errors)
 
 
 def put_placement(rec):
-    """Save the last scheduling plan. Each tasks[key] decision belongs to one submission (added).
-    The sites map describes executors as a whole. Only a task's by_site entries explain its placement."""
+    """Save the last scheduling plan. Each tasks[key] decision belongs to one submission (added)."""
     with _db(write=True) as db:
         D.set_meta(db, "placement", rec)
 

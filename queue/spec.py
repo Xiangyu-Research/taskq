@@ -143,7 +143,7 @@ def _resources(raw):
         if v is None:
             continue
         if k == "mem":
-            if mem_mb(v) is None:
+            if _C.memory_mb(v) is None:
                 raise SpecError(f"res.mem must look like 32G: {v!r}")
             res[k] = str(v)
             continue
@@ -215,14 +215,6 @@ def envs_of(s):
     return names
 
 
-def mem_mb(v):
-    """"32G" -> MB; absent or unrecognized -> None."""
-    m = re.fullmatch(r"(\d+)([KMGT]?)", str(v))
-    if not m:
-        return None
-    return int(m.group(1)) * {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 ** 2}[m.group(2)]
-
-
 def uninterrupted_seconds(s):
     """A task without a restart mechanism must fit the remaining allocation."""
     return 0 if s.get("resumable") or s.get("resume") else float(s.get("hours") or 0) * 3600
@@ -234,13 +226,13 @@ def scheduled_seconds(s):
     return required + 60 if required else 0
 
 
-def fits(res, cpus=None, mem_mb_=None, gpu_mem=None):
+def fits(res, cpus=None, mem_mb=None, gpu_mem=None):
     """The task's res fits what the worker offers (an item the worker does not state is not checked) -> (fits, shortfall)."""
     res = res or {}
-    need = [("cpus", res.get("cpus"), cpus, " CPUs"), ("mem", mem_mb(res.get("mem")), mem_mb_, " MB memory"),
-            ("gpu_mem", res.get("gpu_mem"), gpu_mem, " GB GPU memory")]
-    short = [f"{k} needs {n}{u}, only {h}" for k, n, h, u in need if n is not None and h is not None and n > h]
-    return not short, "; ".join(short)
+    need = [("cpus", res.get("cpus"), cpus), ("mem", _C.memory_mb(res.get("mem")), mem_mb),
+            ("gpu_mem", res.get("gpu_mem"), gpu_mem)]
+    short = [(k, n, h) for k, n, h in need if n is not None and h is not None and n > h]
+    return not short, short
 
 
 def expand(v, data, repo=REPO):
@@ -403,7 +395,7 @@ def last_run_points(runs):
 
 
 def eta_at(runs, nep, since=None, *, points=None):
-    """Extrapolate in absolute seconds, then localize only the returned display time."""
+    """Extrapolate in epoch seconds. Display code owns the local time zone."""
     pts = last_run_points(runs) if points is None else points
     if since:
         pts = [(t, e) for t, e in pts if t >= int(since)]
@@ -414,18 +406,15 @@ def eta_at(runs, nep, since=None, *, points=None):
     if done >= nep or done <= first or b <= a:
         return None
     try:
-        return datetime.fromtimestamp(b + (b - a) * ((nep - done) / (done - first)))
-    except (OSError, ValueError, OverflowError):
+        eta = b + (b - a) * ((nep - done) / (done - first))
+        return eta if 0 < eta < 100_000_000_000 else None
+    except OverflowError:
         return None
 
 
-def total_of(f):
-    """A task record (collect / one_task) -> total epochs (latest runs, else the debug info the task reported); unknown -> None."""
-    runs = (f or {}).get("runs") or []
-    t = max([r.get("total") or 0 for r in runs] or [0])
-    if not t:
-        t = ((f or {}).get("debug") or {}).get(P.TOTAL_INFO) or 0
-    return t if isinstance(t, (int, float)) and t > 0 else None
+def epochs_done(f):
+    """Completed units on one copy, independent of ETA and the display time zone."""
+    return max((r.get("epochs_done") or 0 for r in f.get("runs") or ()), default=0)
 
 
 def progress_of(f):
@@ -436,14 +425,12 @@ def progress_of(f):
     if not f:
         return out
     runs = f.get("runs") or []
-    out["total"] = total = total_of(f)
-    out["epochs"] = max([r.get("epochs_done") or 0 for r in runs] or [0])
+    total = max((r.get("total") or 0 for r in runs), default=0) or (f.get("debug") or {}).get(P.TOTAL_INFO)
+    out["total"] = total = total if type(total) in (int, float) and 0 < total < math.inf else None
+    out["epochs"] = epochs_done(f)
     points = last_run_points(runs)
     if points:
-        try:
-            out["last"] = datetime.fromtimestamp(points[-1][0])
-        except (OSError, ValueError, OverflowError):
-            pass
+        out["last"] = points[-1][0]
     if f.get("final"):
         out["frac"] = 1.0
     elif total:
@@ -454,8 +441,7 @@ def progress_of(f):
 
 def progress_json(fd, seen=None):
     """The task's own out/PROGRESS_FILE ({"done": n, "total": m}, written by its command) -> (one progress entry, its points to
-    keep); absent or unreadable -> None. seen: earlier points of this file ([[epoch seconds, done], ...]); tl holds them too, so
-    eta_at has a rate."""
+    keep); absent or unreadable -> None. tl_epoch holds [epoch seconds, done] samples."""
     p = os.path.join(fd, P.PROGRESS_FILE)
     try:
         d = json.load(open(p))
@@ -474,8 +460,8 @@ def progress_json(fd, seen=None):
     pts = progress_points(prior, mt, done)
     if started:
         pts = [[started, initial], [mt, done]]
-    tl = [[time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(a)), n] for a, n in pts]
-    return dict(start=None, end=tl[-1][0], epochs_done=done, total=total, tl=tl, tl_epoch=pts, phase=phase), dict(stage=identity, points=pts)
+    end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mt))
+    return dict(start=None, end=end, epochs_done=done, total=total, tl_epoch=pts, phase=phase), dict(stage=identity, points=pts)
 
 
 def progress_points(seen, mt, done):
@@ -1005,7 +991,14 @@ def collect_cmd(args):
         raise SpecError(f"input must be {{\"specs\": [...], \"root\": ...}}: {type(e).__name__}: {e}") from None
     if not root:
         raise SpecError("cannot tell this machine's data dir (input root, TASKQ_DATA or machines.py data)")
-    json_out({"version": P.VERSION, **collect(specs, os.path.expanduser(root), wait=wait)})
+    result = collect(specs, os.path.expanduser(root), wait=wait)
+    # The frozen collect protocol includes wall-clock samples. Keep these at
+    # the wire boundary only. The internal progress path uses epoch seconds.
+    for task in result["tasks"].values():
+        for run in task["runs"]:
+            if "tl_epoch" in run and "tl" not in run:
+                run["tl"] = [[time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)), n] for t, n in run["tl_epoch"]]
+    json_out({"version": P.VERSION, **result})
     sys.stdout.flush()
     os._exit(0)  # do not wait for stuck reader threads
 

@@ -94,10 +94,8 @@ again, so a pushed change applies from the next pass.
   a part that is off only records "what it would do" and changes nothing.
 - `cron`: `taskq site setup` clones the hub repo's git origin into the repo of each machine an entry names, when it is missing.
 
-Command variables belong in the step's `vars` table. Remove legacy `task_vars` and `task_unset` from site settings.
-`taskq machines show` returns configuration JSON version 2. `manual_envs` lists hand-managed environments.
-Use `taskq site env MACHINE` for actual managed environment readiness. The former `ready_envs` and `task_sh`
-fields are gone. The worker status and collection protocols are unchanged.
+Declare command variables in the step's `vars` table. `taskq machines show` lists hand-managed environments
+under `manual_envs`. Use `taskq site env MACHINE` to check the readiness of managed environments.
 
 Push settings belong to the hub's deployment, not the project: the channel name is in `~/.taskq/config/ntfy_topic` and an access token
 in `~/.taskq/config/ntfy_token` (files on the hub, not in the repo); `TASKQ_PUSH_URL` is the ntfy server (default https://ntfy.sh;
@@ -225,6 +223,8 @@ The loop's own timers (last runs in `<state>/hub-run.json`, carried across resta
 - **progress** reads active assignments in parallel every `PROGRESS_EVERY`. A change to an executor's claims reported by its
   Agent can request an earlier read of that site. Only verified executor observations supply task state. The progress pass updates
   history and the console without scheduling, collecting GPU logs, launching work or sending notifications.
+  History records only assigned tasks during this pass. With the console enabled, history and both Web documents
+  share one projection of the whole queue. Otherwise only assigned tasks need a projection.
 - **git**, every `GIT_EVERY`, between passes: fetch pinned revisions and check the candidate core and project together in temporary
   worktrees before fast-forwarding either live checkout. Preflight loads the modules used on demand and checks the
   existing Hub database schema in read-only mode. Failed preflight leaves the old pair in use. If publication itself is
@@ -334,8 +334,10 @@ A Hub assignment names its executor in `assigned` and keeps its claim token unti
 Local workers keep their distinct `worker`, `host` and heartbeat fields. A worker that still holds
 the task can be writing results. Missing, stale or mismatched observations show as `unobserved`.
 Only a fresh executor report with no entry for the task can confirm that it is still being sent.
-`taskq status --all --json` uses overview version 2
-(`proto.OVERVIEW_VERSION`). The worker commands `status --json` and `collect --json` use `proto.VERSION`.
+`taskq status --all --json` reads the Hub's `tasks` document (`proto.API_TASKS`, `proto.API_TASK`).
+The CLI and Web use the same state codes, machine keys, fractional progress and Unix timestamps.
+For result evidence, `taskq status --inventory` reports copies and logs under `proto.INVENTORY_*`.
+The worker commands `status --json` and `collect --json` retain their frozen `proto.VERSION` framing.
 
 A failure has one record: `release --failed` writes `failtail/<key>` (`proto.FAIL_TAIL_FIELDS`) with the reason given and the last 50
 lines of the run's part log (each cut to 300 characters, about 8 KB at most; for progress bars only the text after the last carriage
@@ -566,6 +568,11 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
 3. **Assign** (`assign`, `refill.choose`). The hub considers free tasks by lower nice, then existing progress, then arrival
    order. It checks previous copies, store results and workspace ownership first. Each task gets one decision for this pass
    (`take`, `envbuild`, `wait` or `error`). A bad spec affects only its own task.
+   `taskq show KEY --json` returns the same `why` object as the detailed Hub task page.
+   Its `placement` belongs to that submission. The optional `placement.why` gives an overall reason,
+   and `placement.by_site` pairs machine keys with reasons. Each reason has a `code` and its parameters.
+   The CLI and Web format these separately. Retry times and the last placement time are Unix seconds.
+   The scheduler, worker and Slurm simulation compare RAM in MB. GPU memory limits use GB.
    - `refill.eligible` checks the frozen spec against each machine's placement, per-slot resources, job time limit and
      configured environments. A task needing one uninterrupted allocation must fit with a minute for worker startup.
      A move pins the target. Existing progress pins the task to its holders unless the move requests `--restart`.
@@ -833,8 +840,7 @@ than the code running it is refused (migrate it with an older taskq first); one 
 
 #### The web console
 
-The hub's queue can be read in a browser at `<public address>/ui/`, by people only and read only. Four layers, each usable on
-its own:
+The read-only console at `<public address>/ui/` shares its status documents with the CLI.
 
 - **Documents** (`monitor/hubapi.py`): `taskq hub get <document> [<parameter>=<value> ...]` prints one document of the hub API
   as a line of JSON, on the hub, from what the last pass left on disk (it connects to no machine). When the store is separate, the hub combines its current queue with
@@ -851,12 +857,12 @@ its own:
   Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`), 4 (`not_found`), or 5 (`failed`: the queue could not be read to confirm whether the task exists).
-- **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v8/` reports the API
-  version and who is signed in. `GET /ui/api/v8/<document>?<parameter>=<value>` returns a document. When the console is enabled,
+- **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v9/` reports the API
+  version and who is signed in. `GET /ui/api/v9/<document>?<parameter>=<value>` returns a document. When the console is enabled,
   each scheduling and progress pass publishes `summary` and `tasks` together in `tunnel_srv/serve.queue`. Both use the same
   queue, executor readings and store observations. The gateway checks the live project, grant epoch, API version, window boundaries and snapshot age before
   serving either one. Conditional requests with a matching ETag return 304.
-  Missing or expired snapshots, task details and transfer logs use `taskq hub get` in a child process in the hub's
+  Missing or expired snapshots, task details and job logs use `taskq hub get` in a child process in the hub's
   live project. The gateway shares these answers for `API_CACHE` seconds (`API_LIVE` for live transfers), with up to `API_BUILDS` concurrent builds.
   A previous success up to `API_STALE` seconds old can stand in after `API_WAIT` seconds. `Age` reports the age of the
   answer in seconds. For live transfers the wait is `API_LIVE` and the maximum fallback age is `API_CACHE`.
@@ -978,9 +984,7 @@ without changing the queue. If a root is unreachable or uses another format, res
 With `--apply` it holds the scheduling lock, snapshots the database and format stamp under the Hub state directory and
 runs the pending schema upgrades in one transaction. It keeps the newest `proto.SNAPSHOT_KEEP` snapshots. Repeating
 the command after a successful upgrade leaves the existing database and executor roots untouched.
-Schema 12 stores literal pipeline commands and prerequisite plan IDs. Schema 13 removes the old
-template expansion data from these steps. The upgrade preserves
-claims and frozen placements so existing executor copies finish under their original assignments.
+Database upgrades preserve claims and frozen placements so existing executor copies finish under their original assignments.
 Rolling back across the schema boundary requires restoring the matching Hub snapshot.
 
 ### Moving a dir tree
@@ -1034,7 +1038,7 @@ Core source:
 | `queue/` | queue, worker, task specs, scheduling (advance, relay, refill), site_ops, protocol `proto.py`, field tables `schema.py`, checks `check.py` |
 | `queue/consumers/` | worker environments and admission policies |
 | `sites/` | machine table (`mtab.py`), executor types (`executors.py`; resident / Slurm: `resident.py`, `slurm.py`), ssh adapter helpers (`remote.py`), env builds (`envs.py`, `envlock.py`) |
-| `sync/` | tunnel transfer |
+| `sync/` | SSH and Agent connections, tunnel transfers, the Web gateway and console |
 | `monitor/` | `taskq hub run` and its loop, the scheduling pass, pushes, GPU usage records, state summaries |
 
 ## Adding things
@@ -1049,7 +1053,8 @@ Each step inherits the submitted priority. The worker accepts progress written a
 sample gives the remaining time. Otherwise the rate uses observations from the same stage and claim.
 A new phase or total starts another series. Progress history separates submissions by `added`.
 The `data.word` field in `taskq progress --json` uses the same status codes as the Web API and `wait`.
-Overview version 2 continues to render the corresponding labels in `taskq status --all --json`.
+Progress refreshes reuse the validated executor observations from the merge transaction for both history and Web documents.
+Historical copies may supply progress for unassigned work. They never replace an active or uncertain claim's readings.
 Older samples with no provable submission retain a null `added`. For a dispatched step, the executor's
 completion marker starts result collection. The Hub waits for verified publication before reporting success
 or advancing dependent steps.

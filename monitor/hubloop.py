@@ -467,12 +467,8 @@ class Loop:
         import db as D
         running = 0
         try:
-            db = D.connect(ro=True)
-            if db is not None:
-                try:
-                    running = D.get_meta(db, "pass_running", 0)
-                finally:
-                    db.close()
+            with D.reader() as db:
+                running = D.get_meta(db, "pass_running", 0)
         except Exception as e:  # noqa: BLE001
             self.log(f"the running tasks' count not read: {e}")
         self.running = running or 0

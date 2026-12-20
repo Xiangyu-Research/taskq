@@ -110,6 +110,21 @@ AGENT_LITERALS = {"boot id"}
 
 
 class ProtoAlone(unittest.TestCase):
+    def test_submission_and_claim(self):
+        self.assertTrue(proto.same_submission({"added": 1.0}, 1))
+        self.assertTrue(proto.same_claim({"claim_token": "lease"}, "lease"))
+        lease = {"assigned": "site", "token": "lease"}
+        self.assertTrue(proto.owns_assignment(lease, "site", "lease"))
+        self.assertFalse(proto.owns_assignment(lease, "other", "lease"))
+        self.assertFalse(proto.owns_assignment(lease, "site", "other"))
+        for invalid in (None, True, 0, -1, "1", float("inf"), float("nan")):
+            self.assertFalse(proto.same_submission({"added": invalid}, 1))
+            self.assertFalse(proto.same_submission({"added": 1}, invalid))
+            self.assertFalse(proto.same_submission({"added": invalid}, invalid))
+        for invalid in (None, "", True, 1):
+            self.assertFalse(proto.same_claim({"claim_token": invalid}, invalid))
+            self.assertFalse(proto.owns_assignment(dict(lease, token=invalid), "site", invalid))
+
     def test_dry_run(self):
         self.assertIsNone(proto.hub_command("add", ["step"]))
         for command in ("submit", "nice", "rm"):
@@ -243,7 +258,7 @@ class NoCopies(unittest.TestCase):
     def test_status_doc(self):
         """taskq status --json --help describes every --json field."""
         doc = {k for _, d in proto.STATUS_DOC for k in d}
-        want = set(proto.STATUS_TOP + proto.TASK_FIELDS + proto.STATUS_FIELDS + proto.OVERVIEW_TOP + proto.OVERVIEW_TASK + proto.OVERVIEW_TASK_QUEUE)
+        want = set(proto.STATUS_TOP + proto.TASK_FIELDS + proto.STATUS_FIELDS)
         self.assertEqual(want - doc, set())
         self.assertEqual(doc - want, set())
 

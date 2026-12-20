@@ -156,6 +156,17 @@ class Routing(unittest.TestCase):
         self.assertTrue(a.stdout.startswith("@@JSON "))
         self.assertEqual(len(json.loads(a.stdout[len("@@JSON "):])["tasks"]), len(TASKS))
 
+    def test_status_all_json_is_hub_tasks(self):
+        first = taskq("status", "--json", "--all")
+        second = taskq("hub", "get", "tasks")
+        for result in (first, second):
+            self.assertEqual(result.returncode, 0, result.stderr)
+        a, b = map(json.loads, (first.stdout, second.stdout))
+        self.assertTrue(a.pop("now") and b.pop("now"))
+        self.assertEqual(a, b)
+        self.assertTrue(a["queue_ok"] and len(a["tasks"]) == len(TASKS))
+        self.assertEqual(taskq("status", "--all", "--json", "--no-remote").returncode, 2)
+
     def test_status_text_same_as_script(self):
         """Not on the hub: this machine's queue, as taskq.py status prints it."""
         r = taskq("status", env=dict(ENV, TASKQ_MACHINE="site-res"))
@@ -239,7 +250,7 @@ class Routing(unittest.TestCase):
             print(json.dumps(dict(order=4, nice=0, key=key, recipe="missing", params={})), file=f)
         rows = json.loads(taskq("hub", "get", "tasks").stdout)["tasks"]
         self.assertEqual(next(row for row in rows if row["key"] == key)["word"], "bad")
-        self.assertEqual(json.loads(taskq("show", key, "--json").stdout.split("@@JSON ")[1])["why"]["word"], "bad")
+        self.assertEqual(json.loads(taskq("show", key, "--json").stdout)["why"]["word"], "bad")
         self.assertEqual(taskq("wait", key, "--until", "failed", "--timeout", "0").returncode, 0)
 
     def test_unknown_site_name(self):

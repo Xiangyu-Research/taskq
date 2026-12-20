@@ -515,7 +515,7 @@ q["tasks"][0]["state"] = "done"
 saved = taskq.store_status(q, NOW.timestamp() - P.SITE_FRESH)
 c = D.connect(create=True)
 with patch.object(taskq.cfg, "data_dir", return_value=""), patch.object(RM, "store_op", side_effect=AssertionError("remote read")):
-    with patch("events.transitions", side_effect=AssertionError("unexpected history scan")):
+    with patch("events.outcomes", side_effect=AssertionError("unexpected history scan")):
         ok("task list and detail avoid summary history", HA.tasks(NOW)["queue_ok"] and HA.task(NOW, K[0])["key"] == K[0])
     D.set_meta(c, "store_status", saved)
     sm = HA.summary(NOW)
@@ -571,17 +571,19 @@ def snapshot(at, added, word):
 ok("deduplication is per submission even for overlapping reads and matching words",
    [snapshot(50, None, "sending"), snapshot(51, 9, "running"), snapshot(52, 10, "running"), snapshot(53, 9, "running"),
     snapshot(54, 10, "done"), snapshot(55, 11, "done")] == [1, 1, 1, 0, 1, 1])
-moves = []
-runs = events.runs(c, 50, moves)
+runs, moves = events.runs(c, 50)
 ok("a new submission cannot complete an earlier run or transfer",
    not moves and [(r["added"], r["end"]) for r in runs] == [(9, None), (10, 54)]
-   and events.transitions(c, 50, ["done"]) == [dict(t=54, key=DONE, added=10, state="done")])
+   and events.outcomes(c, 50)[0] == [dict(t=54, key=DONE, added=10, state="done")])
 ok("raw progress retains older submissions while the task page reports only its own",
    [r["added"] for r in events.progress_rows(c, DONE)] == [None, 9, 10, 10, 11]
    and [r["at"] for r in WF.progress(c, DONE, 10)] == [54, 52])
 finished = next(row for row in HA.tasks(NOW, d)["tasks"] if row["key"] == DONE)
 ok("the task list reads the same submission's finish time and last executor",
    (finished["finished"], finished["last_site"]) == (54, "site-res"))
+recent = HA.summary(NOW, d)["recent"][0]
+ok("on-demand recent completions include the same executor and the window's transition time",
+   recent["key"] == DONE and recent["last_site"] == finished["last_site"] and recent["finished"] == int(since))
 nodes = {n["key"]: n for n in WF.pipeline(c, "work/demo@1", True)[0]}
 ok("workspace dependencies include the required final step and the previous step",
    nodes["work/demo@1"]["deps"] == ["work/parent@3"] and nodes["work/demo@2"]["deps"] == ["work/demo@1"])

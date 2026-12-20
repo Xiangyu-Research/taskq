@@ -69,7 +69,7 @@ const response = (status, body = null, headers = {}) => ({
   json:async () => body,
 });
 function seed(f) {
-  const old = {task:{key:"private-fixture"},age:2,etag:"fixture",now:1,version:8};
+  const old = {task:{key:"private-fixture"},age:2,etag:"fixture",now:1,version:9};
   const root = new Element();
   root.append("private-fixture payload");
   f.S.view = {root,name:"task",stale:false,need:() => ["task",{key:"private-fixture"}]};
@@ -82,7 +82,7 @@ function seed(f) {
   const f = init((url,o) => {
     if (url.endsWith("transfers")) {
       waitingSignal = o.signal;
-      return new Promise(resolve => { o.signal.addEventListener("abort", () => resolve(response(200,{version:8,now:1}))); });
+      return new Promise(resolve => { o.signal.addEventListener("abort", () => resolve(response(200,{version:9,now:1}))); });
     }
     return Promise.resolve(response(401));
   });
@@ -148,7 +148,7 @@ function seed(f) {
   assert.match(timed.el("banner-text").textContent,/当前显示的是/);
 
   const body = init(async () => {
-    const headers = response(200, {version:8, now:1});
+    const headers = response(200, {version:9, now:1});
     headers.json = () => new Promise(() => {});
     return headers;
   });
@@ -279,7 +279,7 @@ function seed(f) {
   await pendingRead;
   assert.equal(common.S.pending,null);
 
-  const draw = init(async () => response(200,{task:{key:"but-unrenderable"},version:8,now:9},{ETag:"must-not-be-used"}));
+  const draw = init(async () => response(200,{task:{key:"but-unrenderable"},version:9,now:9},{ETag:"must-not-be-used"}));
   const good = seed(draw);
   draw.S.view.paint = doc => {
     draw.S.view.root.replaceChildren(doc.task.key);

@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 
 import proto
+import reasons
 
 GB = 1_000_000_000
 
@@ -12,8 +13,7 @@ def out_gb(sp):
 
 
 def _shortfall(left, keep, inputs, out):
-    return (f"no room (after {inputs / GB:.0f} GB input and {out:.0f} GB output, {left / GB:.0f} GB left, "
-            f"need to keep {keep / GB:.0f} GB)")
+    return dict(code="space", input_gb=inputs / GB, out_gb=out, left_gb=left / GB, keep_gb=keep / GB)
 
 
 def transfer_issue(have, files, spec, keep):
@@ -26,7 +26,7 @@ def transfer_issue(have, files, spec, keep):
     out = out_gb(spec)
     left = free - inputs - round(out * GB)
     if left < round(keep * GB):
-        return _shortfall(left, round(keep * GB), inputs, out)
+        return reasons.text(_shortfall(left, round(keep * GB), inputs, out))
 
 
 @dataclass(frozen=True)

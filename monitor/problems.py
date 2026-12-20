@@ -111,7 +111,7 @@ def clear(db, name):
 
 # ---------------- command line ----------------
 def problem_rows(probs, everything=False):
-    """-> [proto.OVERVIEW_PROBLEM dict] with plain wording; by default only active ones."""
+    """-> [proto.PROBLEM_FIELDS dict] with plain wording; by default only active ones."""
     sys.path.insert(0, HERE)
     try:
         import plain as PL
@@ -129,7 +129,7 @@ def problem_rows(probs, everything=False):
         if r.get("cause") is None:  # saved by a pass before causes
             r.update(cause=proto.alert_cause(pid, p.get("data")), push=proto.alert_push(pid, p.get("data")) and p.get("level") != "info",
                      members=1)
-        rows.append({k: r.get(k) for k in proto.OVERVIEW_PROBLEM})
+        rows.append({k: r.get(k) for k in proto.PROBLEM_FIELDS})
     return rows
 
 
@@ -139,13 +139,9 @@ def cmd_problems(argv):
     ap.add_argument("--json", action="store_true", help="saved problem records only; taskq hub get summary includes full attention and queue availability")
     a = ap.parse_args(argv)
     if a.json:
-        db = open_db(write=False)
-        try:
+        with D.reader() as db:
             probs, checked = problems(db)
             rows = problem_rows(probs, a.all)
-        finally:
-            if db is not None:
-                db.close()
         print(json.dumps(dict(version=proto.VERSION, checked=checked, problems=rows), ensure_ascii=False))
         return 0
     sys.path.insert(0, HERE)

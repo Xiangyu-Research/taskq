@@ -16,7 +16,6 @@ import ws as WS  # noqa: E402
 OVERDUE, RUNNING, SENDING, READY, BACK = "overdue", "running", "sending", "ready", "back"
 FAILED, MISSING, STOPPED, BAD, PENDING, DONE = "failed", "missing", "stopped", "bad", "pending", "done"
 STOPPING, UNOBSERVED = P.S_STOPPING, P.S_UNOBSERVED
-ORDER = tuple(P.TASK_WORDS)
 # hub queue state -> word; claimed by a worker on the hub itself, or unclaimed but its log still changing (busy), it is running
 HUB_WORDS = {P.S_FAILED: FAILED, P.S_INPUT: MISSING, P.S_STOPPED: STOPPED, P.S_BAD: BAD, P.S_DONE: DONE,
              P.S_FREE: PENDING, P.S_STALE: PENDING, P.S_BUSY: RUNNING, P.S_CLAIMED: RUNNING, P.S_STOPPING: STOPPING}
@@ -79,8 +78,7 @@ def claim_snapshot(task, sites, now=None):
         return None
     tasks = site.get("tasks")
     f = tasks.get(task["key"]) if isinstance(tasks, dict) else None
-    token = task.get("claim_token")
-    return f if token and isinstance(f, dict) and f.get("claim_token") == token else None
+    return f if P.same_claim(f, task.get("claim_token")) else None
 
 
 def effective_state(t, now):
@@ -137,7 +135,7 @@ def compute(queue, sites, now, *, pending=()):
         row = tasks[k] = dict(key=k, exp=x.get("exp"), added=x.get("added"), state=state, rank=rank if word != DONE else None,
                               step=sp.get("step") or sp.get("recipe") or "?", title=WS.title(sp), group=None, word=word,
                               where=where or (x.get("host") if word in (RUNNING, STOPPING) else None),
-                              since=None, frac=None, eta=None, last=None, epochs=None, total=None)
+                              since=None, frac=1.0 if word == DONE else None, eta=None, last=None, epochs=None, total=None)
         if f:
             row["observed"] = f.get("observed", site.get("time"))
         if f and word == RUNNING:
@@ -146,7 +144,7 @@ def compute(queue, sites, now, *, pending=()):
                 row["phase"] = f["runs"][-1]["phase"]
             row.update(since=f.get("since"), frac=pg["frac"], eta=pg["eta"], last=pg["last"] if not f.get("final") else None,
                        epochs=pg["epochs"], total=pg["total"])
-            if row["eta"] and row["eta"].timestamp() < now.timestamp() - P.SUMMARY_OVERDUE:
+            if row["eta"] and row["eta"] < now.timestamp() - P.SUMMARY_OVERDUE:
                 row["word"] = OVERDUE
     rows = dir_rows(list(dirs.values()))
     for k, d in dirs.items():

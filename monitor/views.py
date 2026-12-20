@@ -13,8 +13,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import proto as P  # noqa: E402
 
-ACTIVE = ("running", "overdue")  # TASK_WORDS keys of a task that is running
-
 
 def when(ts, now):
     """Epoch seconds -> HH:MM on the day of now (epoch seconds), otherwise MM-DD HH:MM."""
@@ -70,7 +68,7 @@ def task_line(doc, t, where=False):
         bits.append(f"{100 * t['frac']:.0f}%")
     if t["eta"] and t["word"] == "running":
         bits.append(f"done ~{when(t['eta'], now)}")
-    elif t["since"] and t["word"] in ACTIVE and t["frac"] is None:
+    elif t["since"] and t["word"] in P.ACTIVE_WORDS and t["frac"] is None:
         bits.append(f"for {ago(now - t['since'])}")
     w = f"{label(doc, t['where']):<6} " if where and t["where"] else (" " * 7 if where else "")
     return f"    {w}{t['key']:<58} {'  '.join(bits)}".rstrip()
@@ -79,7 +77,7 @@ def task_line(doc, t, where=False):
 def machine_head(doc, m):
     """One API_MACHINE on a line."""
     c = m["count"].get
-    run = sum(c(w, 0) for w in ACTIVE)
+    run = sum(c(w, 0) for w in P.ACTIVE_WORDS)
     uncertain = not doc["queue_ok"] or m["stale"] or c("unobserved") or c("stopping")
     bits = [f"running {run}" if not uncertain else f"running ≥{run}" if run else "running unknown"]
     if m["free_slots"] is not None:
@@ -186,8 +184,8 @@ def progress(doc, rows):
 def totals(doc, tasks):
     """API_TASKs -> one line: how many, done, running, failed, then any other word with tasks."""
     c = Counter(t["word"] for t in tasks)
-    bits = [f"{c['done']} done", f"{sum(c[x] for x in ACTIVE)} running", f"{c['failed']} failed"]
-    bits += [f"{c[x]} {name}" for x, name in doc["words"] if c[x] and x not in (*ACTIVE, "done", "failed")]
+    bits = [f"{c['done']} done", f"{sum(c[x] for x in P.ACTIVE_WORDS)} running", f"{c['failed']} failed"]
+    bits += [f"{c[x]} {name}" for x, name in doc["words"] if c[x] and x not in (*P.ACTIVE_WORDS, "done", "failed")]
     return f"{len(tasks)} task{'' if len(tasks) == 1 else 's'}: " + ", ".join(bits)
 
 

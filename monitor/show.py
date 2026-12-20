@@ -42,10 +42,10 @@ def queue_view(key):
 def event_preview(event, key, limit=240):
     """The detail page already names the task; keep room for actual event context."""
     import events
-    msg = " ".join(event["msg"].split())
+    msg = " ".join(event["message"].split())
     if len(key) > 48 and key in msg:
         msg = msg.replace(key, "this task", 1)
-    line = events.fmt(dict(event, key=None, msg=msg))
+    line = events.fmt(event, event["at"], msg)
     return line if len(line) <= limit else line[:limit - 1] + "…"
 
 
@@ -54,7 +54,7 @@ def gather(key, q=None, rows=None, *, detail=True):
     import events
     import hubstate as HS
     import intents as I
-    import problems as PR
+    import db as D
     import refill
     import relay_store as ST
     import switches
@@ -76,19 +76,20 @@ def gather(key, q=None, rows=None, *, detail=True):
     row = rows[key]
     word = row["word"]
     out = dict(key=key, word=word, text=P.TASK_WORDS[word], where=row["where"], frac=row["frac"],
-               eta=row["eta"].strftime("%m-%d %H:%M") if row["eta"] else None, queued=True)
+               eta=row["eta"], queued=True)
     sp = x.get("spec")
     places = []
     if not sp:
-        out["places_reason"] = "the task specification is unavailable"
+        out["places_reason"] = dict(code="no_spec")
     else:
         try:
             workers, rejected = refill.static_options(sp)
             places = list(workers)
             if not places:
-                out["places_reason"] = "; ".join(f"{n}: {r}" for n, r in rejected.items()) or "no executors configured"
+                rows = [(n, r.reason) for n, r in rejected.items()]
+                out["places_reason"] = dict(code="sites", by_site=rows) if rows else dict(code="no_executors")
         except Exception:  # noqa: BLE001
-            out["places_reason"] = "configured targets could not be resolved"
+            out["places_reason"] = dict(code="targets")
     ci = {k: x.get(k) for k in ("worker", "host", "assigned", "since", "beat")}
     import ws
     w = ws.of_task(x) if detail else None
@@ -98,13 +99,14 @@ def gather(key, q=None, rows=None, *, detail=True):
     note = x.get("note") if row["state"] == x["state"] or x.get("control_error") else None
     out.update(nice=x.get("nice"), exp=x.get("exp"), state=row["state"], note=note, claim=ci if ci["worker"] or ci["assigned"] else None,
                stopped=stopped or None, intents=intents, input_since=x.get("input_since"), failures=x.get("failures") or 0,
-               skipped_by=x.get("skipped_by") or [], retry_at={n: hm(t) for n, t in (x.get("retry_at") or {}).items()},
+               skipped_by=x.get("skipped_by") or [], retry_at=x.get("retry_at") or {},
                fail_tail=x.get("fail_tail"), places=places)
     if word == "pending" and x.get("added") is not None:
         pl = HS.placement()
         decision = pl.get("tasks", {}).get(key)
-        if decision and decision.get("added") == x["added"]:
-            out["placement"] = dict(decision, time=hm(pl.get("t")))
+        # Only the latest pass is cached. An older text-only snapshot expires on the next pass.
+        if P.same_submission(decision, x["added"]) and not isinstance(decision.get("why"), str):
+            out["placement"] = dict(decision, time=pl.get("t"))
     out["in_use"] = {}
     for n, waits in HS.relay("in_use").get("in_use", {}).items():
         if key in waits and (users := ST.in_use_by(HS.relay("keys", "in_use", site=n), n, key)):
@@ -118,15 +120,10 @@ def gather(key, q=None, rows=None, *, detail=True):
                                 why=P.log_line(ft["why"]) if ft.get("why") else None)
     recent = []
     if detail:
-        db = PR.open_db(write=False)
-        try:
+        with D.reader() as db:
             recent = events.query(db, key=key, since=x.get("added"), limit=10)
-        finally:
-            if db is not None:
-                db.close()
     out["timeline"] = events.timeline(recent)
-    out["action"] = action(out)
-    out["next"] = suggest(out)
+    out["action"], out["next"] = suggest(out)
     return out
 
 
@@ -141,7 +138,7 @@ def action(o):
         return "retry"
     if w == "missing":
         return "check_inputs"
-    if w in ("running", "overdue"):
+    if w in P.ACTIVE_WORDS:
         return "log"
     if w == "pending":
         if any(s["name"] == "queue" for s in o["switches"]):
@@ -152,7 +149,8 @@ def action(o):
 
 def suggest(o):
     k = shlex.quote(o["key"])
-    return {
+    op = action(o)
+    return op, {
         "resume": f"taskq resume {k}",
         "wait_retry": f"nothing: it runs again by itself (taskq retry {k} runs it now)",
         "retry": f"fix the cause shown above, then taskq retry {k}" + (f" (or taskq move {k} --to <executor>)" if o.get("claim") else ""),
@@ -162,17 +160,19 @@ def suggest(o):
         "check_skips": f"inspect each executor's skip reason with taskq show {k} --spec, fix it, then taskq retry {k}",
         "nice": f"taskq nice <N> {k} with a lower N raises its priority",
         "space": "free disk space on an eligible executor",
-    }.get(action(o))
+    }.get(op)
 
 
 def show(o, *, detail=False):
+    import reasons
     lines = [f"{o['key']}: {o['text']}" + (f" on {o['where']}" if o.get("where") else "")
-             + (f", {round(o['frac'] * 100)}%" if o.get("frac") is not None else "") + (f", expected {o['eta']}" if o.get("eta") else "")]
+             + (f", {round(o['frac'] * 100)}%" if o.get("frac") is not None else "") + (f", expected {hm(o['eta'])}" if o.get("eta") else "")]
     if not detail:
         ft = o.get("fail_tail") or {}
-        why = (o.get("placement") or {}).get("why") or o.get("places_reason") if o["word"] == "pending" else None
-        if o["word"] == "pending" and not why:
-            why = "last assignment: not recorded for this task"
+        why = None
+        if o["word"] == "pending":
+            why = reasons.summary(o["placement"]) if o.get("placement") else reasons.text(o.get("places_reason"))
+            why = why or "last assignment: not recorded for this task"
         if o["word"] in ("failed", "bad"):
             why = ft.get("why") or o.get("failure_class")
         if reason := o.get("stopped") or why or o.get("note"):
@@ -201,7 +201,7 @@ def show(o, *, detail=False):
         lines.append(f"  stop request: {o['stopped'].strip()}")
     if o.get("input_since"):
         lines.append(f"  waiting for inputs since {o['input_since']}")
-    lines.append(f"  configured matches: {', '.join(o['places']) or o['places_reason']}")
+    lines.append(f"  configured matches: {', '.join(o['places']) or reasons.text(o['places_reason'])}")
     ft = o.get("fail_tail")
     if ft:
         lines.append(f"  failed {ft.get('time') or ''}" + (f" on {ft['machine']}" if ft.get("machine") else "")
@@ -209,15 +209,12 @@ def show(o, *, detail=False):
     if o.get("skipped_by"):
         lines.append(f"  skipped by: {', '.join(o['skipped_by'])} (released as unable to run it)")
     for n, t in sorted((o.get("retry_at") or {}).items()):
-        lines.append(f"  runs again on {n} from {t} (automatic retry; taskq retry {o['key']} for now)")
+        lines.append(f"  runs again on {n} from {hm(t)} (automatic retry; taskq retry {o['key']} for now)")
     p = o.get("placement")
     if o["word"] == "pending":
         if p:
-            why = p["why"]
-            if why == "; ".join(f"{n}: {r}" for n, r in p["by_site"]):
-                why = ""
-            lines.append(f"  last assignment ({p['time']}): {why}".rstrip())
-            lines += [f"    {n}: {r}" for n, r in p["by_site"]]
+            lines.append(f"  last assignment ({hm(p['time'])}): {reasons.text(p.get('why'))}".rstrip())
+            lines += [f"    {n}: {reasons.text(r)}" for n, r in p.get("by_site", ())]
         else:
             lines.append("  last assignment: not recorded for this task")
     for s in o["switches"]:
@@ -229,7 +226,7 @@ def show(o, *, detail=False):
         lines.append("  the end of its log:")
         lines += [f"    | {ln}" for ln in ft["lines"][-8:]]
     if o["timeline"]:
-        previews = [event_preview(dict(e, t=e["at"], msg=e["message"]), o["key"]) for e in o["timeline"]]
+        previews = [event_preview(e, o["key"]) for e in o["timeline"]]
         lines.append("  recent events:")
         lines += [f"    {e}" for e in previews]
         if any(e.endswith("…") for e in previews):
@@ -270,7 +267,7 @@ def main(argv):
         print(f"{a.key}: not in the hub queue", file=sys.stderr)
         return taskq.GONE
     if a.json:
-        print(P.JSON_MARK + json.dumps(dict(version=P.VERSION, why=o), ensure_ascii=False, default=str))
+        print(json.dumps(dict(version=P.API_VERSION, why=o), ensure_ascii=False, default=str))
     else:
         print(show(o, detail=a.details))
     return 0

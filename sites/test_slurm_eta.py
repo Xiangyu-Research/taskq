@@ -27,6 +27,11 @@ import proto  # noqa: E402
 ok = fixture.ok
 
 
+ok("Slurm TRES, claim and scheduling agree on MB", E.tres("mem=1.5G")["mem"] == E.C.memory_mb("1536M") == 1536
+   and E.tres("mem=2T")["mem"] == E.C.memory_mb("2097152") and E.C.memory_mb("1.5G") is None)
+ok("an unknown slot capacity and a known zero stay distinct",
+   E.C.slot_memory_mb(None, 2) is None and E.C.slot_memory_mb(0, 2) == 0 and E.C.slot_memory_mb(9, 2) == 4)
+
 NOW = 1_800_000_000
 H = 3600
 

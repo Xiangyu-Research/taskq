@@ -360,7 +360,7 @@ PR.save_problems(_wdb, _old, "x")
 ok("concurrent clear wins", "posted:new" not in current())
 doc = json.loads(tqp("--json", "--all"))
 ok("problems document schema and order", tuple(doc) == H.proto.PROBLEMS_TOP
-   and [p["id"] for p in doc["problems"]] == ["disk:hub", "posted:board"] and all(tuple(p) == H.proto.OVERVIEW_PROBLEM for p in doc["problems"]))
+   and [p["id"] for p in doc["problems"]] == ["disk:hub", "posted:board"] and all(tuple(p) == H.proto.PROBLEM_FIELDS for p in doc["problems"]))
 tqp("clear", "board")
 PR.save_problems(_wdb, {"disk:hub": dict(H.problem("y"), active=True, first="2026-11-05 13:00"), "gone:hub": H.problem("z")}, "2026-11-05 14:00")
 tqp("post", "board2", "a note for the user")
@@ -1168,8 +1168,9 @@ try:
     _front = os.path.join(_TU.srv_dir(), H.proto.UI_FRONT)
     ok("web_front: writes the hub's front proxies for the file service, readable only by this account",
        _err is None and _WEB.read_front_record(_TU.srv_dir())[0] == ["172.18.255.10", "fd00::1"] and os.stat(_front).st_mode & 0o077 == 0)
+    _snap_db = H.PR.open_db()
     with patch.object(H.taskq, "facts", side_effect=AssertionError("repeated store scan")):
-        H.web_snapshot(snap(taskq={"hub": {"tasks": []}}))
+        H.record_view(snap(taskq={"hub": {"tasks": []}}), _snap_db)
     with open(os.path.join(_TU.srv_dir(), H.proto.UI_SNAPSHOT)) as f:
         _snapshot = json.load(f)
     ok("a pass publishes both documents together without another store scan",
@@ -1181,12 +1182,38 @@ try:
     _queue = dict(tasks=[_row])
     with patch.object(JB, "jobs", side_effect=AssertionError("repeated Hub jobs scan")), \
             patch.object(H.taskq, "local_status", return_value=_queue):
-        H.web_snapshot(snap(taskq={"hub": _queue}, jobs={"hub": [_fetch]}))
+        H.record_view(snap(taskq={"hub": _queue}, jobs={"hub": [_fetch]}), _snap_db)
     with open(os.path.join(_TU.srv_dir(), H.proto.UI_SNAPSHOT)) as f:
         _snapshot = json.load(f)
     ok("a pass reuses Hub jobs to keep an unconfirmed result out of both completion counts",
        [t["word"] for t in _snapshot["tasks"]["tasks"]] == ["unobserved"]
        and _snapshot["summary"]["steps"][0]["count"] == {"unobserved": 1})
+    import hubapi
+    import hubstate
+    import overview
+    import taskstate
+    _active = dict(key=MET2, state="claimed", assigned=PH, claim_token="current", added=123)
+    _sites = {PH: dict(time=NOW.timestamp(), tasks={MET2: dict(state="claimed", worker="w", claim_token="current")})}
+    _view = snap(taskq={"hub": dict(tasks=[_active, dict(key="other", state="free")])})
+    _view["site_views"] = (_sites, {})
+    with patch.object(hubstate, "view_sites", side_effect=AssertionError("reloaded sites")), \
+            patch.object(taskstate, "compute", wraps=taskstate.compute) as projections, \
+            patch.object(hubapi, "task_titles", return_value={(MET2, 123): "Current run"}) as names, \
+            patch.object(overview, "best_copy", side_effect=AssertionError("scanned historical copies")):
+        H.record_view(_view, _snap_db, active_only=True)
+    with open(os.path.join(_TU.srv_dir(), H.proto.UI_SNAPSHOT)) as f:
+        _snapshot = json.load(f)
+    _current, _other = _snapshot["tasks"]["tasks"]
+    ok("merged executor observations serve history and both Web documents without another site scan",
+       projections.call_count == names.call_count == 1
+       and _snapshot["summary"]["running"] == [_current] and _current["stage_title"] == "Current run"
+       and _current["word"] == "running" and _other["word"] == "pending"
+       and _EVP.progress_rows(_snap_db, MET2)[-1]["data"]["word"] == _current["word"]
+       and not _EVP.progress_rows(_snap_db, "other"))
+    with patch.dict(_hubm, ui_proxy=()), patch.object(taskstate, "observe", wraps=taskstate.observe) as projection:
+        H.record_view(_view, _snap_db, active_only=True)
+    ok("without a console the progress pass projects only active assignments", projection.call_args.args[0] == [_active])
+    _snap_db.close()
     _hubm["ui_proxy"] = "172.18.255.10"
     ok("web_front: one address given as a string is one address", H.web_front() is None and _WEB.read_front_record(_TU.srv_dir())[0] == ["172.18.255.10"])
     _hubm.pop("ui_proxy")

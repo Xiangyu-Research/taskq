@@ -409,10 +409,35 @@ def hours(sec):
     return f"{h:g} hour{'' if h == 1 else 's'}"
 
 
+def valid_stamp(value):
+    """Queue admissions and staging times are positive, finite seconds. JSON booleans are not times."""
+    return type(value) in (int, float) and 0 < value < float("inf")
+
+
+def same_stamp(actual, expected):
+    return valid_stamp(actual) and valid_stamp(expected) and actual == expected
+
+
+def same_submission(row, added):
+    """Callers select by key first. Only the exact entry time in that queue identifies the submission."""
+    return isinstance(row, dict) and same_stamp(row.get("added"), added)
+
+
+def owns_assignment(claim, site, token):
+    """Check the Hub's claim record under the task key before changing an assignment."""
+    return (isinstance(claim, dict) and isinstance(token, str) and bool(token) and bool(site)
+            and claim.get("assigned") == site and claim.get("token") == token)
+
+
+def same_claim(row, token):
+    """Within one executor and key, two missing tokens never prove assignment ownership."""
+    return isinstance(row, dict) and isinstance(token, str) and bool(token) and row.get("claim_token") == token
+
+
 def known_local_claim(info):
     """An incomplete lease blocks a takeover but is not evidence of a running worker."""
     beat = (info or {}).get("beat")
-    return bool((info or {}).get("worker") and type(beat) in (int, float) and 0 < beat < float("inf"))
+    return bool((info or {}).get("worker") and valid_stamp(beat))
 
 
 def worker_holds(a, now):
@@ -519,27 +544,13 @@ STATUS_DOC = (
         progress="half-done somewhere (has epochs or a checkpoint)", fail_tail="the last failure's log tail, or null",
         retry_at="{executor: when (seconds) the hub runs it again there after its failure}; empty: not retried automatically, it needs you (taskq retry)",
         stall="Reserved for older status readers. Always null.")),
-    ("taskq status --all --json: every task with its copies (overview.py)", dict(
-        version="format version", now="when it was built", hub="hub machine", data="data dir", queue="hub queue switch and readability",
-        sources="where state was read and when", machines="each machine: reachable, GPUs, jobs", tasks="one entry per task, fields below",
-        health="the last pass's problems (taskq problems --json fields)", code="code version")),
-    ("each task (--all)", dict(
-        key="task id", exp="experiment", recipe="recipe", params="parameters", names="experiment names filled in",
-        out="output dir", queue="its hub queue entry: rank, state, nice, assigned, note, worker, host (null: not queued)",
-        copy="the best copy of its results: where, epochs, last, metrics", total="rounds in all", progress="fraction done (0-1)",
-        eta="expected finish (seconds)", parts="training parts (part logs)", commits="code commits it ran with",
-        word="where it is in plain words, as taskq status shows it", where="machine it runs on or waits at", since="started there (seconds; null unless running)")),
-    ("its queue entry (--all)", dict(
-        rank="position among unfinished tasks", state="hub queue state (above)", nice="priority", assigned="executor",
-        note="state in words", worker="claiming job", host="host")),
 )
 
-_STATUS_QUEUE, _STATUS_ROW, _OVERVIEW, _OVERVIEW_ROW, _OVERVIEW_QUEUE = (dict(fields) for _, fields in STATUS_DOC)
+_STATUS_QUEUE, _STATUS_ROW = (dict(fields) for _, fields in STATUS_DOC)
 STATUS_TOP = tuple(_STATUS_QUEUE)
 # File queue layout is independent of help text and status field ordering.
 TASK_FIELDS = ("order", "nice", "key", "exp", "recipe", "params", "spec", "added")
 STATUS_FIELDS = ("spec", *(k for k in _STATUS_ROW if k not in TASK_FIELDS))
-OVERVIEW_TOP, OVERVIEW_TASK, OVERVIEW_TASK_QUEUE = map(tuple, (_OVERVIEW, _OVERVIEW_ROW, _OVERVIEW_QUEUE))
 
 
 COLLECT_FIELDS = ("key", "out", "done", "log", "progress", "info", "metrics", "resume", "trained", "ws")  # spec fields spec.collect wants
@@ -558,21 +569,23 @@ MSHOW_MACHINE = ("name", "label", "scheduler", "roles", "executor", "paused", "k
 MSHOW_SPEC = ("hash", "base", "torch", "error")  # torch: {variant: index_url}; error: why the description is unreadable, null when fine
 
 
-# overview.py --json: all state a summary like the ledger needs, one JSON line
-OVERVIEW_VERSION = 2  # status --all --json is independent of the worker's frozen status --json protocol
-OVERVIEW_MACHINE = ("name", "label", "scheduler", "ok", "why", "gpus", "jobs")  # gpus: [{gpu, uuid, util, mem, apps: [{pid, mem, args}]}]; jobs: queue/jobs.py dicts (the hub's own, a resident executor's workers), null when the machine was not read
+# taskq status --inventory: live diagnostic facts, separate from the Hub task document
+INVENTORY_TOP = ("version", "now", "hub", "data", "queue", "sources", "machines", "tasks", "code")
+INVENTORY_TASK = ("key", "added", "copy", "parts", "commits")
+INVENTORY_MACHINE = ("name", "label", "scheduler", "ok", "why", "gpus", "jobs")  # gpus: [{gpu, uuid, util, mem, apps: [{pid, mem, args}]}]; jobs: queue/jobs.py dicts (the hub's own, a resident executor's workers), null when the machine was not read
 # taskq wait (monitor/wait.py): --until name -> the task words (TASK_WORDS keys) that count as reached; a task in another settled word
 # ends the wait early; exit codes, first that applies: timeout, gone (a key not known, or removed from the queue without results), other, reached
-WAIT_UNTIL = dict(running=("running", "overdue", "back", "done"), done=("done",), failed=("failed", "bad"),
+ACTIVE_WORDS = ("running", "overdue")
+WAIT_UNTIL = dict(running=(*ACTIVE_WORDS, "back", "done"), done=("done",), failed=("failed", "bad"),
                   settled=("done", "failed", "bad", "stopped"))
 WAIT_SETTLED = WAIT_UNTIL["settled"]
 WAIT_EXIT = dict(reached=0, other=1, usage=2, gone=4, unreadable=5, timeout=124)
 WAIT_POLL = (60, 600)  # first interval, cap (doubles each time)
 WAIT_TIMEOUT = 24 * 3600
 
-OVERVIEW_COPY = ("where", "source", "final", "epochs", "start", "last", "runs", "metrics", "debug", "resumable")
-OVERVIEW_PART = ("name", "job", "part", "machine", "trained", "commit")  # part log: job, part number, machine, at least one round done, code commit
-OVERVIEW_PROBLEM = ("id", "msg", "level", "kind", "first", "active", "notified", "plain", "type",  # kind: event | state; plain: push text in plain words (plain.problem); type: alert_type(id)
+INVENTORY_COPY = ("source", "final", "epochs", "runs", "metrics", "debug", "resumable")
+INVENTORY_PART = ("name", "job", "part", "machine", "trained", "commit")  # part log: job, part number, machine, at least one round done, code commit
+PROBLEM_FIELDS = ("id", "msg", "level", "kind", "first", "active", "notified", "plain", "type",  # kind: event | state; plain: push text in plain words (plain.problem); type: alert_type(id)
                     "cause", "push", "members")  # cause: alert_cause (pushed as one line); push: this problem is pushed at all; members: problems with the same cause
 SUMMARY_WINDOW = 24 * 3600  # taskq status (monitor/summary.py): "due in the next" / "last" window
 SUMMARY_OVERDUE = 3600  # a running task this far past its estimated finish is listed under "Needs you"
@@ -1028,7 +1041,7 @@ INTENT_KEEP = 24 * 3600  # rm and move give up after this long (a stop they made
 RETRY_WORKER = "worker:"  # key prefix of a resident worker's retry events (then its id)
 PROGRESS_TOP = ("version", "rows")  # taskq progress --json
 PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data", "added")  # a row whenever state, progress or machine changes
-PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM
+PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each problem's fields in PROBLEM_FIELDS
 
 
 # ---------------- hub API and web console ----------------
@@ -1036,7 +1049,7 @@ PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each
 # monitor/hubapi.py); the file service passes them on over HTTP to the people the front proxy signed in (sync/web.py), for the
 # console page (sync/ui/). A document depends only on its name and parameters, never on who asks, and is read from what the hub
 # has on disk (as of the last pass); making one connects to no machine. Nothing over HTTP changes the hub.
-API_VERSION = 8               # in the path and in every document; fields are add-only, bump only when one changes or goes
+API_VERSION = 9               # in the path and in every document; fields are add-only, bump only when one changes or goes
 # GET UI_PREFIX + API_PATH -> API_HELLO; GET UI_PREFIX + API_PATH + <document>?<parameter>=<value>&... -> that document
 API_PATH = f"api/v{API_VERSION}/"
 API_LIVE = 1                  # seconds a live transfer document may be reused

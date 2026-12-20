@@ -79,7 +79,7 @@ def busy_copies(a, missing):
     idle = {t["key"]: t for t in local_status()["tasks"]
             if t["state"] == state and not (t.get("worker") or t.get("worker_held") or t.get("control_error"))}
     row = idle.get(key)
-    if not row or not added or row.get("added") != added or not taskq.ST().no_claim(key):
+    if not proto.same_submission(row, added) or not taskq.ST().no_claim(key):
         return [key]
     if not repair:
         return []
@@ -308,7 +308,7 @@ def op_progress(added):
     import taskq
     import spec
     data = sub(root(), "data")
-    tasks = [t for t in taskq.read_tasks(keys=added) if t["added"] == added[t["key"]]]
+    tasks = [t for t in taskq.read_tasks(keys=added) if proto.same_submission(t, added[t["key"]])]
     rows = taskq.status_rows(tasks)
     seen = spec.progress_cache(data) if any(row.get("worker") for row in rows) else {}
     out = {}

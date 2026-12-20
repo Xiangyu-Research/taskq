@@ -78,9 +78,9 @@ for field, cases in invalid.items():
         ok(f"invalid {field}={str(value)[:50]!r} is rejected both on submit and receipt",
            raises(lambda: step({**G, **override})) and raises(lambda: S.from_sent({**S.sendable(g), **override})))
 ok("fits: unstated items are not checked; CPU, memory or GPU memory over the limit -> not claimed", S.fits({"cpus": 64, "mem": "200G", "gpu_mem": 90})[0]
-   and not S.fits({"cpus": 64}, cpus=16)[0] and not S.fits({"mem": "200G"}, mem_mb_=64 * 1024)[0]
+   and not S.fits({"cpus": 64}, cpus=16)[0] and not S.fits({"mem": "200G"}, mem_mb=64 * 1024)[0]
    and not S.fits({"gpu_mem": 40}, gpu_mem=32)[0] and S.fits({"cpus": 8, "mem": "32G", "gpu_mem": 20}, 16, 64 * 1024, 80)[0]
-   and S.mem_mb("2T") == 2 * 1024 ** 2)
+   and C.memory_mb("2T") == 2 * 1024 ** 2)
 for removed in ("wait_gpu", "gpus"):
     bad = {removed: 1}
     ok(f"reject removed {removed} on submission and receipt",
@@ -146,23 +146,28 @@ open(pf, "w").write('{"done": 4, "total": 10}')
 os.utime(pf, (t1 + 600, t1 + 600))
 c2 = S.collect([cs], gr)["tasks"]["guest/c"]
 p2 = S.progress_of(c2)
-want = datetime.fromtimestamp(int(t1) + 600 + 1800)
+want = int(t1) + 600 + 1800
 ok("collect: a second point -> finish estimated from the rate (2 per 10 min, 6 left -> 30 min after the last write)",
-   p2["frac"] == 0.4 and p2["eta"] is not None and abs((p2["eta"] - want).total_seconds()) <= 2
+   p2["frac"] == 0.4 and p2["eta"] is not None and abs(p2["eta"] - want) <= 2
    and [n for _, n in S.progress_cache(gr)["guest/c"]["points"]] == [2, 4])
+wire = subprocess.run([sys.executable, S.__file__, "collect", "--json"], text=True, capture_output=True, check=True,
+                      input=json.dumps(dict(specs=[cs], root=gr)))
+report = C.json_frame(wire.stdout)["tasks"]["guest/c"]["runs"][0]
+ok("the frozen collect protocol still exposes local samples", [v for _, v in report["tl"]] == [2, 4]
+   and report["tl_epoch"] == c2["runs"][0]["tl_epoch"])
 c2b = S.collect([cs], gr)["tasks"]["guest/c"]
-ok("collect: unchanged progress file -> same points", c2b["runs"][0]["tl"] == c2["runs"][0]["tl"])
+ok("collect: unchanged progress file -> same points", "tl" not in c2b["runs"][0] and c2b["runs"][0]["tl_epoch"] == c2["runs"][0]["tl_epoch"])
 open(pf, "w").write('{"done": 1, "total": 10}')
 os.utime(pf, (t1 + 900, t1 + 900))
 ok("collect: progress file went back (rewritten from the start) -> points start over",
-   [n for _, n in S.collect([cs], gr)["tasks"]["guest/c"]["runs"][0]["tl"]] == [1])
+   [n for _, n in S.collect([cs], gr)["tasks"]["guest/c"]["runs"][0]["tl_epoch"]] == [1])
 open(pf, "w").write('{"done": 5, "total": 10, "phase": "Prediction"}')
 now_stage = S.collect([cs], gr)["tasks"]["guest/c"]
 ok("a new phase never inherits its predecessor's rate", S.progress_of(now_stage)["eta"] is None)
 open(pf, "w").write(json.dumps(dict(done=60, total=100, phase="Prediction", started=int(t1), initial=40)))
 os.utime(pf, (t1 + 300, t1 + 300))
 resume = S.collect([cs], gr)["tasks"]["guest/c"]
-ok("resume at 40%, gain 20% in 300 sec, remaining 600 sec", abs(S.progress_of(resume)["eta"].timestamp() - t1 - 900) < 2)
+ok("resume at 40%, gain 20% in 300 sec, remaining 600 sec", abs(S.progress_of(resume)["eta"] - t1 - 900) < 2)
 ok("progress predating the current claim gives no ETA", S.progress_of(dict(resume, since=t1+301))["eta"] is None)
 old_tz = os.environ.get("TZ")
 before_rollback = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc).timestamp()
@@ -177,7 +182,7 @@ try:
         os.environ["TZ"] = zone
         time.tzset()
         p = S.progress_of(dict(runs=[series], since=before_rollback+90))
-        outcomes.append((p["eta"].timestamp(), p["last"].timestamp()))
+        outcomes.append((p["eta"], p["last"]))
         ok("resume cutoff compares absolute point times in " + zone,
            S.progress_of(dict(runs=[series], since=before_rollback+1900))["eta"] is None)
     ok("new progress carries absolute sample time and keeps the legacy human timeline; DST and Hub zone do not change ETA",
@@ -362,8 +367,8 @@ ok("hours: durations for people", proto.hours(3 * 3600) == "3 hours" and proto.h
 _tl = [["2026-01-01 00:00:00", 10], ["2026-01-01 01:00:00", 20]]
 _pg = S.progress_of(dict(final=False, runs=[dict(epochs_done=20, total=40, end="x", tl=_tl)]))
 ok("progress_of: fraction from epochs / total, ETA from the latest run's speed, last point",
-   _pg["frac"] == 0.5 and _pg["epochs"] == 20 and _pg["total"] == 40 and str(_pg["eta"]) == "2026-01-01 03:00:00"
-   and str(_pg["last"]) == "2026-01-01 01:00:00")
+   _pg["frac"] == 0.5 and _pg["epochs"] == 20 and _pg["total"] == 40 and _pg["eta"] == datetime(2026, 1, 1, 3).timestamp()
+   and _pg["last"] == datetime(2026, 1, 1, 1).timestamp())
 _p0 = S.progress_of(dict(final=False, runs=[dict(epochs_done=0, total=40, end=None)]))
 ok("progress_of: before the first epoch 0.0 (total known); done -> 1.0 and no ETA; no total -> None; no record -> empty",
    _p0["frac"] == 0.0 and S.progress_of(dict(final=True, runs=[dict(epochs_done=40, total=40, end="x", tl=_tl)]))["frac"] == 1.0

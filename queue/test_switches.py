@@ -376,7 +376,7 @@ r = SW.get("drain", "site-res/gpu1")
 ok("drain: set with an end about 2h away, left to the next pass", rc == 0 and r and abs(r["until"] - time.time() - 7200) < 60 and not pushed
    and "the hub pushes this to site-res at its next pass" in out, out)
 rc, out = cli("switches", "--json")
-j = json.loads(out.split(proto.JSON_MARK, 1)[1])
+j = json.loads(out)
 ok("switches --json: the switch, with the fields", rc == 0 and [x["target"] for x in j["switches"]] == ["site-res/gpu1"]
    and set(j) == set(proto.SWITCH_TOP) and set(j["switches"][0]) == set(proto.SWITCH_FIELDS), out)
 rc, out = cli("switches")

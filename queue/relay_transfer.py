@@ -20,10 +20,12 @@ import mtab as M  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
 from frozen import identical  # noqa: E402
+from reasons import text as reason_text  # noqa: E402
 from proto import alert, alert_id  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
+from relay_flow import ExecutorSubmission, Placement  # noqa: E402
 
 
 class Gone(RelayError):
@@ -76,22 +78,20 @@ def saved_definition(key, k, *, worker):
 
 def check_claim(name, key, token):
     """A queued transfer belongs to one hub assignment, even when its successor uses the same machine."""
-    if token:
-        ci = taskq.claim_info(key) or {}
-        if ci.get("token") != token or name and ci.get("assigned") != name:
-            raise RelayError(f"{key}: {name} no longer holds this claim")
+    if token and not proto.owns_assignment(taskq.claim_info(key), name, token):
+        raise RelayError(f"{key}: {name} no longer holds this claim")
 
 
 def accept(name, sent):
     """Confirm the exact assignment, placement and executor row under one Hub transaction."""
     def record(st):
         placed = ST.keys_of(st, name)
-        for key, (token, staged, added) in sent.items():
+        for key, submission in sent.items():
             row = placed.get(key) or {}
-            if (row.get("claim_token"), row.get("staged"), row.get("remote_added", added)) != (token, staged, added):
+            if not submission.matches(row):
                 raise RelayError(f"{key}: placement changed before acceptance")
-            check_claim(name, key, token)
-            row.update(accepted=True, remote_added=added)
+            check_claim(name, key, submission.placement.claim_token)
+            row.update(accepted=True, remote_added=submission.remote_added)
 
     with taskq.Lock():
         store = taskq.ST()
@@ -166,7 +166,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
         if old:
             if not identical(saved_definition(key, old, worker=False), real):
                 raise RelayError(f"{key}: a different frozen definition is still staged on {name}")
-            if old.get("dropped") or old.get("drop_pending") or not ST.placement_id(name, key, old):
+            if old.get("dropped") or old.get("drop_pending") or not Placement.of(old).valid():
                 raise RelayError(f"{key}: cannot reuse this placement")
             submitted = saved_definition(key, old, worker=True)
         else:
@@ -175,12 +175,12 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             raise RelayError(f"private copy for {key} overlaps another placement")
         previous = ST.inputs_of(old or {})
         if idle is not None:
-            if (not old or old.get("claim_token") != token or old.get("accepted") is False or len(idle) != 2
-                    or old.get("remote_added", idle[0]) != idle[0]):
+            if (not proto.same_claim(old, token) or old.get("accepted") is False or len(idle) != 2
+                    or not proto.same_stamp(old.get("remote_added", idle[0]), idle[0])):
                 raise RelayError(f"{key}: repair requires the original accepted placement")
             if "remote_added" not in old:
                 reply = RM.edit(name, "verify", key, spec=submitted)
-                if reply.status != "ok" or reply.added != idle[0]:
+                if reply.status != "ok" or not proto.same_stamp(reply.added, idle[0]):
                     raise RelayError(f"{key}: cannot verify the original executor submission")
             confirm_sent(name, real, token, ex, verify=True)
             if set(shared) - previous:
@@ -194,12 +194,12 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             # A concurrent stage may have queued this task after the planner saw an empty queue.
             reply = RM.edit(name, "verify", key, spec=submitted)
             if reply.status == "ok":
-                if old.get("claim_token") == token:
+                if proto.same_claim(old, token):
                     verify_baseline(name, old, real, ex)
-                    accept(name, {key: (token, old["staged"], reply.added)})
+                    accept(name, {key: ExecutorSubmission(Placement.of(old), reply.added)})
                     return key
-                if (not old.get("claim_token") or old.get("accepted") is False
-                        or old.get("remote_added", reply.added) != reply.added or not previous.issuperset(shared)):
+                if (old.get("accepted") is False or not proto.same_stamp(old.get("remote_added", reply.added), reply.added)
+                        or not previous.issuperset(shared)):
                     raise RelayError(f"{key}: cannot identify the stopped copy")
                 request["stopped"] = reply.added
                 verified = meta_op(name, "prepare_copy", request, len(ex["files"]))
@@ -219,7 +219,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                     ST.chill(st, name, previous - set(shared))
                 ST.update_state(rebind, "keys", "cold", site=name)
                 return key
-            if reply.status != "absent" or old.get("accepted") is not False or old.get("claim_token") != token:
+            if reply.status != "absent" or old.get("accepted") is not False or not proto.same_claim(old, token):
                 raise RelayError(f"{key}: cannot confirm the earlier placement: {reply.message}")
 
         first = meta_op(name, "prepare_copy", request, len(ex["files"]))
@@ -262,7 +262,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             reply = RM.edit(name, "input-ok", key, added=idle[0], input_since=idle[1])
         if reply.status != "ok":
             raise RelayError(f"{key}: executor did not confirm the queue edit: {reply.message}")
-        accept(name, {key: (token, staged_at, reply.added)})
+        accept(name, {key: ExecutorSubmission(Placement(token, staged_at), reply.added)})
         say(reply.message)
         return key
 
@@ -387,7 +387,7 @@ def refused(st, name, *, tasks=None, bundle=None):
     rows = ((st or {}).get("refused") or {}).get(name) or {}
     return {key: row for key, row in rows.items()
             if (bundle is None or row.get("bundle") == bundle) and (tasks is None or
-                (key in tasks and row.get("added") == tasks[key].get("added")
+                (proto.same_submission(tasks.get(key), row.get("added"))
                  and row.get("plan_id") == (tasks[key].get("spec") or {}).get("plan_id")))}
 
 
@@ -397,7 +397,7 @@ def keep_refused(st, name, bundle, *, tasks=None):
 
 
 def refuse(name, key, err, say=print, *, bundle, task):
-    if not bundle or not task or task.get("added") is None:
+    if not bundle or not task or not proto.valid_stamp(task.get("added")):
         raise RelayError(f"{key}: spec refused without a verifiable bundle or submission")
     if RM.current_bundle(name) != bundle:
         say(f"{key}: an earlier bundle refused the spec; do not mark the current bundle as refusing it")
@@ -433,7 +433,7 @@ def waiting(key, say=print):
                  state=proto.S_DONE if done else proto.S_CLAIMED)
     why = WS.wait_reasons([key], tasks, WS.blocking_keys(tasks, None, placed)).get(key)
     if why:
-        say(f"{key}: {why}; not sending it")
+        say(f"{key}: {reason_text(why)}; not sending it")
     return bool(why)
 
 
@@ -479,12 +479,12 @@ def resend(name, say=print, *, only=None, token=None):
         if not held:
             raise RelayError(f"{name}: staging is active; try resending after it finishes")
         rows = ST.keys_of(ST.load_state("keys", site=name, key=only), name)
-        if only is not None and (not token or rows.get(only, {}).get("claim_token") != token):
+        if only is not None and not proto.same_claim(rows.get(only), token):
             raise RelayError(f"{only}: no matching placement")
         specs = []
         for key, row in rows.items():
             try:
-                if row.get("dropped") or row.get("drop_pending") or not row.get("claim_token") or not ST.placement_id(name, key, row):
+                if row.get("dropped") or row.get("drop_pending") or not Placement.of(row).valid():
                     raise RelayError("no verifiable placement")
                 check_claim(name, key, row["claim_token"])
                 real = saved_definition(key, row, worker=False)
@@ -503,7 +503,7 @@ def resend(name, say=print, *, only=None, token=None):
         matched = {}
         for key, reply in replies.items():
             if reply.status == "ok":
-                matched[key] = (rows[key]["claim_token"], rows[key]["staged"], reply.added)
+                matched[key] = ExecutorSubmission(Placement.of(rows[key]), reply.added)
             elif only is not None or reply.status == "unknown":
                 raise RelayError(f"{key}: cannot verify executor copy: {reply.message}")
             say(reply.message)
@@ -529,12 +529,13 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     if placement and ST.placement_id(name, key, k) != placement:
         raise RelayError(f"{key}: the orphan result's placement is no longer current")
     check_claim(name, key, token)
-    if k and not placement and k.get("claim_token") != token:
+    if k and not placement and not proto.same_claim(k, token):
         raise RelayError(f"{key}: the staging record belongs to a different claim")
     if not k:
         lookup(key)  # Distinguish a missing task from one awaiting placement.
         raise RelayError(f"no record of {key} staged to {M.label(name)}")
-    if not k.get("claim_token") or bool(token) == bool(placement) or (partial and placement):
+    record = Placement.of(k)
+    if not record.valid() or bool(token) == bool(placement) or (partial and placement):
         raise RelayError(f"{key}: fetch requires exactly one assignment or orphan identity")
     real = saved_definition(key, k, worker=False)
     mounted = pipeline_mounts(real)
@@ -551,14 +552,14 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     proof = proto.result_receipt(token or placement, name, real, res["items"], res["links"], res["mounted_dirs"], partial=partial)
     # cmd_release checks for a running fetch under the same lock. Once accepted here,
     # the assignment cannot change while the store verifies and commits the results.
-    record = (token, k.get("staged")) if not partial and token else None
+    full_fetch = not partial and bool(token)
     with taskq.Lock():
         check_claim(name, key, token)
         if not token and (taskq.claim_info(key) or {}).get("token"):
             raise RelayError(f"{key}: results belong to a previous claim")
-        if record:
+        if full_fetch:
             store = taskq.ST()
-            ST.fetch_receipt(name, key, *record, connection=store.conn() if store.db else None)
+            ST.fetch_receipt(name, key, record, connection=store.conn() if store.db else None)
     with contextlib.ExitStack() as guard:
         if placement:
             guard.enter_context(target_lock(name))
@@ -587,14 +588,14 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
 
         def mark_sync(st):
             row = ST.keys_of(st, name).get(key)
-            if not row or row.get("claim_token") != token or row.get("staged") != k.get("staged"):
+            if not record.matches(row):
                 raise RelayError("assignment changed while synchronizing failed task")
             row["synced_failure"] = partial
 
         ST.update_state(mark_sync, "keys", site=name, key=key)
-    if record:
+    if full_fetch:
         check_claim(name, key, token)
-        ST.fetch_receipt(name, key, *record, confirmed=True)
+        ST.fetch_receipt(name, key, record, confirmed=True)
     say(f"{key} fetched {r['files']} files and {r['links']} links" + (f", deleted {len(r['deleted'])}" if r.get("deleted") else ""))
 
 
@@ -607,12 +608,12 @@ class PathsLeft(Exception):
     """The remote task was dropped but its paths were not: mark it dropped in the record and relay.plan retries next pass."""
 
 
-def retire_placement(name, key, token, staged):
+def retire_placement(name, key, placement):
     """Under target_lock, release only the original placement and its unused cache entries."""
     def retire(st):
         keys = ST.keys_of(st, name)
         rec = keys.get(key)
-        if not rec or (rec.get("claim_token"), rec.get("staged")) != (token, staged):
+        if not placement.matches(rec):
             raise RelayError(f"{key}: placement on {name} changed; retry next pass")
         del keys[key]
         unhold(st, name, key)
@@ -625,12 +626,12 @@ def executor_absent(name, key):
     return isinstance(states, dict) and key not in states
 
 
-def abandon(name, key, token, staged):
+def abandon(name, key, placement):
     """A cancelled stage ended without queueing its task. Never touch a successor or delete results."""
     with target_lock(name, wait=False) as held:
         if not held or not executor_absent(name, key):
             raise RelayError(f"{key}: staging may have queued it on {name}; retry next pass")
-        retire_placement(name, key, token, staged)
+        retire_placement(name, key, placement)
 
 
 def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
@@ -640,10 +641,11 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
             return "the executor's staging lock is busy"
         keys = ST.keys_of(ST.load_state("keys", site=name), name)
         rec = keys.get(key)
-        if not rec or expected is not None and (rec.get("claim_token"), rec.get("staged")) != expected:
+        if not rec or expected is not None and not expected.matches(rec):
             return "the executor placement changed after planning"
-        token, staged = rec.get("claim_token"), rec.get("staged")
-        if not token or not ST.placement_id(name, key, rec):
+        placement = Placement.of(rec)
+        token = placement.claim_token
+        if not placement.valid():
             return "cannot identify the executor placement"
         retry = rec.get("drop_pending") == token
         # A lost reply never turns an idle handback into an unconditional removal.
@@ -657,7 +659,7 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
             if state not in proto.UNCLAIMED:
                 return "cannot confirm the idle executor task"
         original = rec.get("remote_added")
-        if added is not None and original is not None and original != added:
+        if added is not None and original is not None and not proto.same_stamp(original, added):
             return "the executor task changed after staging"
         if added is None:
             added = original
@@ -665,7 +667,7 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
         def mark(phase):
             def update(st):
                 row = ST.keys_of(st, name).get(key)
-                if not row or (row.get("claim_token"), row.get("staged")) != (token, staged):
+                if not placement.matches(row):
                     raise RelayError(f"{key}: placement changed during removal")
                 if phase == "pending":
                     row["drop_pending"] = token
@@ -680,7 +682,7 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
             ST.update_state(update, "keys", site=name, key=key)
 
         if not gone or (retry and added is not None) or idle is not None:
-            if type(added) not in (int, float) or not 0 < added < float("inf"):
+            if not proto.valid_stamp(added):
                 return "cannot confirm the executor task"
             mark("pending")
             guard = dict(idle=idle) if idle is not None else dict(added=added)
@@ -700,5 +702,5 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
         except (RuntimeError, OSError, RelayError) as e:
             raise PathsLeft(str(e)[-150:]) from e
 
-        retire_placement(name, key, token, staged)
+        retire_placement(name, key, placement)
         return None

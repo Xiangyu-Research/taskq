@@ -32,18 +32,8 @@ LAYOUTS = ("together", "store", "slurm")
 LAYOUT = os.environ.get("E2E_LAYOUT")
 
 
-def numpy_python():
-    cands = [sys.executable] + sorted(glob.glob(os.path.expanduser("~/miniforge3/envs/*/bin/python"))) \
-        + [os.path.expanduser("~/miniforge3/bin/python3")]
-    return next((p for p in cands if p and os.path.exists(p)
-                 and subprocess.run([p, "-c", "import numpy, venv"], capture_output=True).returncode == 0), None)
-
-
 def runner():
     """Start one subprocess per layout at the same time and print each layout's output when done."""
-    if not numpy_python():
-        print("SKIP:no Python with numpy on this machine (a miniforge env)")
-        return 77  # run_tests.py: skip
     ps = {n: subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=dict(os.environ, E2E_LAYOUT=n),
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for n in LAYOUTS}
     bad = []
@@ -73,7 +63,7 @@ T = (tempfile.mkdtemp if KEEP else fixture.tmpdir)(prefix=f"e2e_{LAYOUT}_", dir=
 LOCAL = re.escape(socket.gethostname().split(".")[0])
 BIN = os.path.join(T, "bin")
 FAKE = os.path.join(BIN, "ssh")
-VENV = os.path.join(T, "venv")  # hand-made venv entry: activate only puts bin on PATH (bin/python3 is a local Python with numpy)
+VENV = os.path.join(T, "venv")
 ORDER = os.path.join(T, "order")  # site_ops operations recorded by sitecustomize (which machine, which op) and the file order on fetch
 HOOK = os.path.join(T, "hook")
 CONF = os.path.join(T, "config")
@@ -194,7 +184,7 @@ import slurm as SL  # noqa: E402
 HUB = M.hub()
 LOG, FAILS = [], []
 TOY = r'''import argparse, glob, json, os, time
-import numpy as np
+from toy_math import checksum
 p = argparse.ArgumentParser()
 p.add_argument("--data"); p.add_argument("--out"); p.add_argument("--rounds", type=int, default=3)
 p.add_argument("--pause", type=float, default=0)
@@ -207,7 +197,7 @@ ck = sorted(glob.glob(f"{a.out}/ckpt_*.json"))
 if ck:
     st = json.load(open(ck[-1])); start, total = st["round"], st["total"]
 for r in range(start, a.rounds):
-    total += int(np.frombuffer(text.encode(), dtype=np.uint8).sum())
+    total += checksum(text)
     json.dump(dict(round=r + 1, total=total), open(f"{a.out}/ckpt.tmp", "w"))
     os.replace(f"{a.out}/ckpt.tmp", f"{a.out}/ckpt_{r + 1:02d}.json")
     for old in sorted(glob.glob(f"{a.out}/ckpt_*.json"))[:-1]:
@@ -238,17 +228,23 @@ def wb(p, data):
         f.write(data)
 
 
+def toy_python(root):
+    """An isolated Python with a module the test runner itself cannot import."""
+    full = ".".join(map(str, sys.version_info[:3]))
+    real = os.path.realpath(sys.executable)
+    wb(os.path.join(root, "pyvenv.cfg"), f"home = {os.path.dirname(real)}\ninclude-system-site-packages = false\nversion = {full}\n")
+    lib = os.path.join(root, "lib", f"python{sys.version_info.major}.{sys.version_info.minor}", "site-packages")
+    wb(os.path.join(lib, "toy_math.py"), "def checksum(text): return sum(text.encode())\n")
+    os.makedirs(os.path.join(root, "bin"))
+    for name in ("python3", "python"):
+        os.symlink(real, os.path.join(root, "bin", name))
+    return full
+
+
 def toy_env():
-    """Env spec toy: a Python env whose lock's standalone Python is a stand-in tarball (a venv-shaped dir: pyvenv.cfg, bin/python3
-    linking to a local Python with numpy, a .pth adding numpy's site dir), put into the hub's wheelhouse; no pip packages."""
-    full, site, real = subprocess.run([numpy_python(), "-c", "import sys, os, numpy; print('%d.%d.%d' % sys.version_info[:3]); "
-                                       "print(os.path.dirname(os.path.dirname(numpy.__file__))); print(os.path.realpath(sys.executable))"],
-                                      capture_output=True, text=True, check=True).stdout.split()
+    """Pack the toy Python and lock it in the Hub wheelhouse without downloading packages."""
     src = os.path.join(T, "pbs", "python")
-    wb(os.path.join(src, "pyvenv.cfg"), f"home = {os.path.dirname(real)}\ninclude-system-site-packages = false\nversion = {full}\n")
-    wb(os.path.join(src, "lib", "python" + ".".join(full.split(".")[:2]), "site-packages", "e2e_numpy.pth"), site + "\n")
-    os.makedirs(os.path.join(src, "bin"))
-    os.symlink(real, os.path.join(src, "bin", "python3"))
+    full = toy_python(src)
     fn = f"cpython-{full}+e2e-x86_64-unknown-linux-gnu-install_only.tar.gz"
     tgz = os.path.join(T, "pbs", fn)
     with tarfile.open(tgz, "w:gz") as t:
@@ -258,7 +254,7 @@ def toy_env():
     wb(os.path.join(HS, proto.wheel(sha)), data)
     spec = f'# test\npython: "{full}"\n'
     wb(os.path.join(CONF, "specs", "toy.yml"), spec)
-    wb(os.path.join(CONF, "specs", "toy.check.py"), "import numpy\nprint('numpy', numpy.__version__)\n")
+    wb(os.path.join(CONF, "specs", "toy.check.py"), "from toy_math import checksum\nassert checksum('a') == 97\n")
     lock = dict(format=proto.LOCK_FORMAT, name="toy", variant="default", spec_sha256=hashlib.sha256(spec.encode()).hexdigest(),
                 platform=dict(python_full=full), base=None, python=dict(version=full, release="e2e", url=None, fn=fn, size=len(data), sha256=sha),
                 micromamba=None, conda=[], pip=[], tools={}, created="2026-01-01T00:00:00+00:00")
@@ -294,13 +290,7 @@ def register_bundle(bid, *, first=False):
 
 
 def setup_common():
-    py = numpy_python()
-    os.makedirs(os.path.join(VENV, "bin"))
-    for n in ("python3", "python"):
-        # A symlink outside the selected venv loses its pyvenv.cfg and numpy.
-        launcher = os.path.join(VENV, "bin", n)
-        wb(launcher, f'#!/bin/sh\nexec {shlex.quote(py)} "$@"\n')
-        os.chmod(launcher, 0o755)
+    toy_python(VENV)
     wb(os.path.join(VENV, "bin", "activate"), f'export PATH="{VENV}/bin:$PATH"\n')
     toy_env()
     J.start = hub_start
@@ -566,8 +556,8 @@ def step_env_gate():
     step("how taskq site env builds (envs.build): built, checked, .ok written (= hash of the spec plus this machine's variant lock)",
          rc == 0 and open(okf).read().strip() == E.spec_hash("toy", E.spec_variant(NAME, "toy")), out)
     a = M.activate(NAME, "toy")
-    r = subprocess.run(["bash", "-c", a + "\npython -c 'import numpy,sys; print(sys.prefix)'"], capture_output=True, text=True)
-    step("after activation the built env is used and numpy imports", r.returncode == 0 and "/envs/toy-" in r.stdout, r.stdout + r.stderr)
+    r = subprocess.run(["bash", "-c", a + "\npython -c 'import toy_math,sys; print(sys.prefix)'"], capture_output=True, text=True)
+    step("after activation the built env is used and its local module imports", r.returncode == 0 and "/envs/toy-" in r.stdout, r.stdout + r.stderr)
     st = E.states(NAME)
     step("state: toy ok", st["toy"] == "ok", st)
 

@@ -40,7 +40,7 @@ const {S, reload} = context.fixture;
 const painted = [];
 S.view = {name: "overview", minute: null, root: node(), need: () => ["summary"],
   paint(d) { if (d.failPaint) throw new TypeError("fixture rendering failure"); painted.push(d.now); }};
-const old = {version:8, now: 1800000000, running: [], soon: [], machines: [], steps: [], attention: []};
+const old = {version:9, now: 1800000000, running: [], soon: [], machines: [], steps: [], attention: []};
 
 async function test() {
   response = Promise.resolve(reply(old, {etag: '"safe"'}));

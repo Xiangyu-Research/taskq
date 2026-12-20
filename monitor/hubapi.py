@@ -23,6 +23,7 @@ from datetime import datetime
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
+import db as D  # noqa: E402
 import proto as P  # noqa: E402
 
 CODES = dict(bad_request=P.EXIT["api_bad"], not_found=P.EXIT["api_none"], failed=P.EXIT["api_read"])
@@ -84,6 +85,14 @@ def task_times(db, tasks):
     return results
 
 
+def completion_times(rows):
+    """Read only the task instances needed by this document."""
+    if not rows:
+        return {}
+    with D.reader() as db:
+        return task_times(db, rows)
+
+
 def task_titles():
     """A missing or invalid optional display file must not hide the queue."""
     import cfg
@@ -120,10 +129,6 @@ def rower(d, times):
     return row
 
 
-def count(c):
-    return {w: n for w, n in c.items() if w in P.TASK_WORDS and n}
-
-
 # ---------------- documents ----------------
 def index(now):
     docs = [cut(P.API_DOC, dict(name=n, needs=list(needs), takes=list(takes), text=text)) for n, (needs, takes, text) in P.API_DOCS.items()]
@@ -154,23 +159,29 @@ def machine_info(name, snapshot, stale, *, detail=False):
     return dict(workers=workers, environments=environments, worker_jobs=snapshot.get("worker_jobs"), bundle=snapshot.get("bundle"))
 
 
-def summary(now, d=None, built=None, *, machine=None):
+def summary(now, d=None, *, machine=None):
     """d: what summary.read_local read (tests pass their own)."""
     import summary as SU
     d = SU.read_local(now) if d is None else d
-    o = built if built is not None else SU.build(d, now)
+    return summary_doc(now, d, SU.build(d, now), machine=machine)
+
+
+def summary_doc(now, d, o, *, row=None, machine=None):
     if machine is not None and not any(m["name"] == machine for m in o["machines"]):
         raise Refused("not_found", "unknown executor")
-    row = rower(d, {k: (t, None) for k, t in o["completed"].items()})
+    latest = sorted(o["completed"], key=o["completed"].get, reverse=True)[:5]
+    if row is None:
+        row = rower(d, completion_times({k: o["tasks"][k] for k in latest}))
     machines = []
     for m in o["machines"]:
         info = machine_info(m["name"], d["relay"].get(m["name"]), m["stale"], detail=m["name"] == machine)
         machines.append(cut(P.API_MACHINE, dict(
-            m, **info, read=epoch(m["read"]), count=count(m["count"]),
+            m, **info, read=epoch(m["read"]),
             jobs=dict(running=m["jobs"][0], queued=m["jobs"][1]) if m["jobs"] is not None else None,
             held=[cut(P.API_HELD, dict(h, since=epoch(h["since"]))) for h in m["held"]],
             running=[row(t) for t in sorted(m["running"], key=lambda t: t["key"])])))
-    steps = [dict(step=s, total=c["total"], count=count(c)) for s, c in sorted(o["steps"].items(), key=lambda x: (-x[1]["total"], x[0]))]
+    steps = [dict(step=s, total=sum(c.values()), count=c) for s, c in o["steps"].items()]
+    steps.sort(key=lambda x: (-x["total"], x["step"]))
     current, window = now.timestamp(), P.SUMMARY_WINDOW
     bins = [0] * 12
     width = window / len(bins)
@@ -184,38 +195,41 @@ def summary(now, d=None, built=None, *, machine=None):
         boundaries.append(t + (bucket + 1) * width)
     for t in o["tasks"].values():
         if t["eta"]:
-            due = t["eta"].timestamp()
+            due = t["eta"]
             boundaries.extend((due - window, due, due + P.SUMMARY_OVERDUE))
     expires = min((t for t in boundaries if t > current), default=None)
-    latest = sorted(o["completed"], key=o["completed"].get, reverse=True)[:5]
-    recent = [row(o["tasks"][k]) for k in latest]
+    # Keep the finish time tied to the transition counted in this window.
+    recent = [dict(row(o["tasks"][k]), finished=epoch(o["completed"][k])) for k in latest]
     return cut(P.API_SUMMARY, dict(
         head(now), checked=epoch(o["checked"]), queue_ok=o["queue_ok"],
         attention=[cut(P.API_ATTENTION, dict(id=a["id"], text=a["text"], since=epoch(a.get("since")), more=list(a.get("more") or [])))
                    for a in o["attention"]],
-        running=[row(t) for t in o["tasks"].values() if t["word"] in (SU.RUNNING, SU.OVERDUE)],
+        running=[row(t) for t in o["tasks"].values() if t["word"] in P.ACTIVE_WORDS],
         machines=machines, steps=steps, soon=[row(t) for t in o["soon"]], window=P.SUMMARY_WINDOW, done=o["done"], failed=o["failed"],
         recent=recent, completions=bins, expires=expires, finish=cut(P.API_FINISH, dict(o["finish"], eta=epoch(o["finish"]["eta"])))))
 
 
 def tasks(now, d=None, rows=None):
-    import problems
     import summary as SU
     d = SU.read_local(now, history=False) if d is None else d
     if rows is None:
         rows = SU.task_rows(d, now)
-    db = problems.open_db(write=False)
-    try:
-        row = rower(d, task_times(db, rows))
-        return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=SU.TS.queue_readable(d["queue"]), tasks=[row(t) for t in rows.values()]))
-    finally:
-        if db is not None:
-            db.close()
+    row = rower(d, completion_times(rows))
+    return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=SU.TS.queue_readable(d["queue"]), tasks=[row(t) for t in rows.values()]))
+
+
+def snapshot(data, now, rows):
+    """Build both Web documents from the same projected and formatted tasks."""
+    import summary as SU
+    data = SU.with_history(data, now)
+    listing = tasks(now, data, rows)
+    index = {t["key"]: t for t in listing["tasks"]}
+    overview = SU.build(data, now, tasks=rows)
+    return summary_doc(now, data, overview, row=lambda t: index[t["key"]]), listing
 
 
 def task(now, key, d=None, *, detail=None):
     import cfg
-    import problems
     import summary as SU
     import show
     import task_detail
@@ -247,11 +261,10 @@ def task(now, key, d=None, *, detail=None):
                 if detail:
                     related.append(job_row(j, ref))
                 if (j["state"] == "running" and j.get("to") == current.get("assigned")
-                        and j.get("claim_token") == current.get("claim_token") and j.get("claim_token")):
+                        and P.same_claim(j, current.get("claim_token"))):
                     transfer = transfer_row(directory, j, ref)
     rows = SU.task_rows(d, now)
-    db = problems.open_db(write=False)
-    try:
+    with D.reader() as db:
         if db is not None:
             db.execute("BEGIN")
         row = rower(d, task_times(db, {key: rows[key]} if key in rows else {}))
@@ -260,9 +273,6 @@ def task(now, key, d=None, *, detail=None):
         if detail:
             execution = task_detail.execution(current, node, d, now)
             execution["changes"] = task_detail.progress(db, key, current.get("added"))
-    finally:
-        if db is not None:
-            db.close()
     o = show.gather(key, queue.values(), rows, detail=bool(detail))
     if not o and pipeline:
         word = next(n["word"] for n in pipeline["nodes"] if n["key"] == key)
@@ -288,9 +298,9 @@ def read_log(d, jid, limit, *, starting=False):
     except FileNotFoundError:
         if starting:
             return b""
-        raise Refused("not_found", "this transfer log is no longer available") from None
+        raise Refused("not_found", "this job log is no longer available") from None
     except OSError:
-        raise Refused("failed", "could not read the transfer log; retry shortly") from None
+        raise Refused("failed", "could not read the job log; retry shortly") from None
 
 
 def displayed_job(d, jid):
@@ -421,10 +431,9 @@ def activity(now, source=None, site=None, key=None, cursor=None):
                 raise ValueError
         except ValueError:
             raise Refused("bad_request", "invalid event cursor") from None
-    db = problems.open_db(write=False)
-    if db is None:
-        raise Refused("failed", "Scheduler history is unavailable")
-    try:
+    with D.reader() as db:
+        if db is None:
+            raise Refused("failed", "Scheduler history is unavailable")
         db.execute("BEGIN")
         issues, ops, controls, automatic, checked = [], [], [], None, None
         if not any((source, site, key, cursor)):
@@ -432,7 +441,7 @@ def activity(now, source=None, site=None, key=None, cursor=None):
             issues = [dict(id=r["id"], level=r["level"], text=r["plain"] or r["msg"], since=epoch(r["first"]),
                            active=r["active"]) for r in problems.problem_rows(probs, everything=True)]
             ops = [cut(("id", "key", "kind", "t", "note", "by", "deadline"), r) for r in intents.rows(db)]
-            controls, automatic = switches.rows(), cfg.auto("advance")
+            controls, automatic = switches.rows(db=db), cfg.auto("advance")
         task_row = db.execute("SELECT added FROM task WHERE key=?", (key,)).fetchone() if key else None
         recent = events.query(db, source=source, site=site, key=key, limit=11, before=before,
                               since=task_row[0] if task_row else None)
@@ -444,8 +453,6 @@ def activity(now, source=None, site=None, key=None, cursor=None):
         sources = [r[0] for r in db.execute("SELECT DISTINCT source FROM log ORDER BY source")]
         return cut(P.API_ACTIVITY, dict(head(now), checked=epoch(checked), switches=controls, intents=ops,
                                         problems=issues, events=log, sources=sources, automatic=automatic, next=more))
-    finally:
-        db.close()
 
 
 DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers,

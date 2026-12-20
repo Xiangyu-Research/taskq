@@ -143,10 +143,16 @@ def cmd_status(argv, prog):
     tq = load("taskq")
     hub = tq.here() == tq.queue_host()
     opts = argv[:argv.index("--")] if "--" in argv else argv
-    if "--all" in opts and ("--json" in opts or not hub):
-        args = argv.copy()
-        args.remove("--all")
-        return call("overview", args, prog)
+    if "--inventory" in opts:
+        return call("overview", argv, prog)
+    if "--all" in opts:
+        if "--json" in opts:
+            if sorted(argv) != ["--all", "--json"]:
+                say(f"usage: {prog} --all --json")
+                return USAGE
+            return call("hubapi", ["tasks"], prog)
+        if not hub and tq.off_hub("status"):
+            return proto.EXIT["no_queue"]
     if hub and "--json" not in opts:
         return call("summary", argv, prog)
     return call("taskq", ["status", *argv], "taskq")
@@ -155,7 +161,7 @@ def cmd_status(argv, prog):
 def status_doc():
     if proto is None:
         return ""
-    out = []
+    out = ["taskq status --all --json: hub get tasks (proto.API_TASKS, proto.API_TASK)"]
     for title, fields in proto.STATUS_DOC:
         w = max(map(len, fields)) + 2
         out += ["", f"{title}:"] + [f"  {k:{w}}{v}" for k, v in fields.items()]
@@ -220,9 +226,10 @@ SECTIONS = {
         "nice": Cmd("change priority (nice N KEY..., lower first, -n to preview)", sub("taskq")),
         "show": Cmd("one task, its progress and next step", py("show")),
         "status": Cmd("summary of the queue, or tasks matching all words", cmd_status,
-                      "[--all] [--json] [words...]",
+                      "[--all] [--json] [words...] | --inventory [--no-remote]",
                       "On the Hub, --all includes every state. Filter by key or title.\n"
-                      "Use --here for this machine. --json reads its queue, --all --json the overview.\n"
+                      "Use --here for this machine. --json reads its queue, --all --json reads hub get tasks.\n"
+                      "--inventory probes machines and lists result copies and part logs as JSON.\n"
                       "JSON fields: taskq status --json --help"),
         "stop": Cmd("stop tasks and prevent further claims", sub("taskq")),
         "resume": Cmd("undo a stop", sub("taskq")),
@@ -292,7 +299,7 @@ SECTIONS = {
                           py("layout"), project=False),
             "clean": Cmd("remove generated logs and reports from the default test directory (-n to preview)",
                          py("run_tests", entry="clean"), project=False),
-            "migrate": Cmd("rewrite old on-disk formats and the hub database schema to the current ones (run once at cutover; lists by default, --apply writes)",
+            "migrate": Cmd("check root formats and preview Hub database upgrades (--apply snapshots and upgrades the database)",
                            py("migrate")),
             "repath": Cmd("after a dir tree moved (OLD/x is now NEW/x): rewrite the hub's records and workspace links naming OLD (lists by default, --apply writes)",
                           py("repath")),

@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { chromium, webkit } = require("playwright");
 const path = require("node:path");
 const now = 1800000000;
-const base = { version:8, now, checked: now - 30, queue_ok: true, labels: { one: "First", two: "Second" },
+const base = { version:9, now, checked: now - 30, queue_ok: true, labels: { one: "First", two: "Second" },
   words: ["overdue", "running", "ready", "failed", "pending", "done"].map(w => [w, w]) };
 const running = [
   { key: "train/small", step: "train", exp: "sun", where: "one", word: "running", frac: 0.45, eta: now + 90000 },
@@ -54,7 +54,7 @@ async function test(browser) {
         "Content-Security-Policy":"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:"
       }});
     }
-    assert.equal(url.pathname,"/ui/api/v8/"+filename);
+    assert.equal(url.pathname,"/ui/api/v9/"+filename);
     requests.push(filename);
     if (filename === deny) return bare ? r.fulfill({status:404, body:""}) : r.fulfill({status:401, body:""});
     if (hang && filename === "task") { held = r; return; }
@@ -88,11 +88,14 @@ async function test(browser) {
     const task = tasks.find(t => t.key === url.searchParams.get("key"));
     if (url.searchParams.get("key")==="store")
       return r.fulfill({json:{...base,task:{key:"store",word:"pending"},why:{queued:true,state:"free",places:["two"],
-        placement:{op:"wait",kind:"store",why:"cannot verify results on the store",by_site:[]}}}});
+        placement:{op:"wait",kind:"store",why:{code:"store_unknown"},by_site:[]}}}});
+    if (url.searchParams.get("key")==="limits")
+      return r.fulfill({json:{...base,task:{key:"limits",word:"pending"},why:{queued:true,state:"free",places:[],
+        placement:{op:"wait",kind:"worker",by_site:[["one",{code:"limits",workers:{"a: full; b":[["cpus",16,8],["mem",128,64]]}}]]}}}});
     if (url.searchParams.get("key")==="waiting")
       return r.fulfill({json:{...base,task:{key:"waiting",word:"pending"},why:{queued:true,state:"free",places:["one","two"],
-        placement:{op:"wait",kind:"mixed",why:"one: full; two: unavailable this pass (unreachable or off)",
-          by_site:[["one","full"],["two","unavailable this pass (unreachable or off)"]]}}}});
+        placement:{op:"wait",kind:"mixed",why:null,
+          by_site:[["one",{code:"full"}],["two",{code:"unavailable"}]]}}}});
     if (url.searchParams.get("key")==="eval/small")
       return r.fulfill({json:{...base,task:null,pipeline,why:{word:"planned",queued:false}}});
     if (!task) return r.fulfill({status:404,json:{error:{kind:"not_found", text:"No such task"}}});
@@ -333,6 +336,9 @@ async function test(browser) {
   await p.click('[aria-label="调度原因"]');
   await p.waitForSelector(".answer .explanation");
   assert.deepEqual(await p.locator(".answer .explanation").allTextContents(), ["First · 槽位已满","Second · 本轮无法连接或已关闭"]);
+  await p.evaluate(() => { location.hash = "task?key=limits"; });
+  await p.waitForSelector('.task .explanation:text("a: full; b 需要 16 个 CPU，仅有 8")');
+  assert.match(await text(".task .explanation"), /a: full; b 需要 128 MB 内存，仅有 64/);
   await p.evaluate(() => { location.hash = "task?key=store"; });
   await p.waitForSelector('.task .explanation:text("无法核实存储端的任务结果")');
   await fits(390);

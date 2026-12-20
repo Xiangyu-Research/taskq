@@ -22,26 +22,26 @@ ACTIVE = "active"
 
 
 def rows(db=None, everything=False, key=None, kind=None):
-    db = db if db is not None else D.connect(ro=True)
-    if db is None:
-        return []
     w, a = [], []
     for col, v in (("state", None if everything else ACTIVE), ("key", key), ("kind", kind)):
         if v is not None:
             w.append(f"{col} = ?")
             a.append(v)
     out = []
-    for r in db.execute(f"SELECT {', '.join(proto.INTENT_FIELDS)} FROM intent{' WHERE ' + ' AND '.join(w) if w else ''} ORDER BY id", a):
-        d = dict(zip(proto.INTENT_FIELDS, r))
-        d["args"] = json.loads(d["args"] or "{}")
-        out.append(d)
+    sql = f"SELECT {', '.join(proto.INTENT_FIELDS)} FROM intent{' WHERE ' + ' AND '.join(w) if w else ''} ORDER BY id"
+    with D.reader(db) as conn:
+        if conn is None:
+            return []
+        for r in conn.execute(sql, a):
+            d = dict(zip(proto.INTENT_FIELDS, r))
+            d["args"] = json.loads(d["args"] or "{}")
+            out.append(d)
     return out
 
 
 def current(it, hub, *, resuming=False):
     """One active operation still applies to this submission and owns any stop it made."""
-    added = it["args"].get("added")
-    if added is None or hub.get(it["key"], {}).get("added") != added:
+    if not proto.same_submission(hub.get(it["key"]), it["args"].get("added")):
         return False
     if resuming or it["kind"] == "rm" or it["args"].get("stop"):
         return _owns_stop(it)
@@ -199,7 +199,7 @@ def cmd_rm(a):
     db, free = taskq.ST().conn(), []
     with D.tx(db):
         current = _hub(selected)
-        if any(t.get("added") is None or current.get(k, {}).get("added") != t["added"] for k, t in selected.items()):
+        if any(not proto.same_submission(current.get(k), t.get("added")) for k, t in selected.items()):
             return taskq._err("not removed: task changed during selection", taskq.REFUSED)
         active = _active(db, selected)
         for k, it in active.items():
@@ -258,7 +258,7 @@ def cmd_list(a):
         return 0
     rs = rows(everything=a.all)
     if a.json:
-        print(proto.JSON_MARK + json.dumps(dict(version=proto.VERSION, intents=rs), ensure_ascii=False))
+        print(json.dumps(dict(version=proto.VERSION, intents=rs), ensure_ascii=False))
         return 0
     if not rs:
         print("no intents under way" if not a.all else "no intents")
@@ -335,10 +335,10 @@ def run(dry=False, kinds=None):
     """Advance active operations, then recheck removals after relay releases assignments."""
     if not taskq.ST().db:
         return [], False, {}
-    db = D.connect(ro=True) if dry else taskq.ST().conn()
+    db = None if dry else taskq.ST().conn()
     lines, edited, stuck = [], False, {}
     now = time.time()
-    for it in rows(db) if db is not None else ():
+    for it in rows(db):
         if kinds and it["kind"] not in kinds:
             continue
         try:

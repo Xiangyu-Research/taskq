@@ -134,13 +134,6 @@ def fmt_limit(sec):
     return f"{sec / 60:.0f} min" if sec < 3600 else f"{sec / 3600:.0f} h"
 
 
-def mem_g(v):
-    m = re.match(r"([\d.]+)([KMGT]?)", v or "")
-    if not m:
-        return 0.0
-    return float(m.group(1)) * {"K": 1 / 2**20, "M": 1 / 1024, "": 1 / 1024, "G": 1, "T": 1024}[m.group(2)]
-
-
 def tres(s):
     out = {"cpu": 0, "mem": 0.0, "gpu": 0}
     for part in (s or "").split(","):
@@ -150,7 +143,7 @@ def tres(s):
         if k == "cpu":
             out["cpu"] = int(v)
         elif k == "mem":
-            out["mem"] = mem_g(v)
+            out["mem"] = C.memory_mb(v, tres=True) or 0
         elif k == "gres/gpu":
             out["gpu"] = int(v)
     return out
@@ -316,7 +309,7 @@ def simulate(snap):
         return j["base"] + age
 
     def fit(j):
-        ok = [n for n, f in free.items() if f["gpu"] >= j["gpu"] and f["cpu"] >= j["cpu"] and f["mem"] >= j["mem"] - 1e-6]
+        ok = [n for n, f in free.items() if f["gpu"] >= j["gpu"] and f["cpu"] >= j["cpu"] and f["mem"] >= j["mem"] - 1024e-6]
         return min(ok, key=lambda n: (free[n]["gpu"], free[n]["cpu"])) if ok else None
 
     def shadow_time(j):

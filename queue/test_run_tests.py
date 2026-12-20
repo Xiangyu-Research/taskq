@@ -74,6 +74,15 @@ ok("timeout: result says so, the file's background child is stopped with it", re
 res, _, note, _ = run("test_g.sh", 'touch "$HOME/left_here"\necho PASS:x\n')
 ok("a file that writes to HOME: noted", res == RT.PASS and "wrote HOME: left_here" in note)
 
+caller = os.path.join(T, "caller")
+os.makedirs(os.path.join(caller, "envs", "private"))
+os.makedirs(os.path.join(caller, "miniforge3"))
+with open(os.path.join(caller, ".gitconfig"), "w") as f:
+    f.write("[user]\nname = Private\n")
+with patch.dict(os.environ, HOME=caller):
+    res, _, _, log = run("test_home.sh", 'ls -A "$HOME"\ngit config --global user.name\n')
+ok("tests inherit neither local environments nor Git settings", res == RT.PASS and log.splitlines() == [".gitconfig", "Test"])
+
 os.environ.update(TQTEST_SOMETHING="v 1", TASKQ_CONFIG="/should/not/pass", SOME_OTHER="x")
 expected = {"PATH", "LANG", "HOME", "TMPDIR"} | {k for k in os.environ if k.startswith("TQTEST_")}
 env = RT.child_env()
