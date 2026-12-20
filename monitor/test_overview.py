@@ -247,7 +247,7 @@ ok("a duplicate log is counted once, using the last copy", not parts["t"][0]["tr
 with patch.object(O.H, "gather", return_value=s) as gather:
     rc, stdout, stderr = fixture.capture(O.main, ["--json", "--no-remote"])
     ok("overview CLI requests GPU details without overriding the no-remote flag",
-       rc == 0 and not stderr and gather.call_args.kwargs == dict(remote=False, gpu="summary")
+       rc == 0 and not stderr and gather.call_args.kwargs == dict(remote=False)
        and json.loads(stdout)["machines"][0]["gpus"] == s["gpus"]["hub"])
 
 

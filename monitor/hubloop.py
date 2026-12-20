@@ -70,19 +70,18 @@ def env():
 
 
 def kill(p, grace=5):
-    try:
-        os.killpg(p.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        p.wait()
-        return
-    try:
-        p.wait(grace)
-    except subprocess.TimeoutExpired:
+    """Stop only our child's session. An uninterruptible child must not stall supervision."""
+    for sig, timeout in ((signal.SIGTERM, grace), (signal.SIGKILL, 1)):
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
             pass
-        p.wait()
+        try:
+            p.wait(timeout=timeout)
+            return True
+        except subprocess.TimeoutExpired:
+            continue
+    return False
 
 
 def publication_path():
@@ -148,7 +147,8 @@ def validate_publication(repo):
 
 
 def clear_publication(repo, entry):
-    with project.update_lock(CORE), project.update_lock(repo):
+    # Called on the supervisor thread. A competing updater leaves the journal pending for the next retry.
+    with project.update_lock(CORE, wait=False), project.update_lock(repo, wait=False):
         if read_publication(repo) != entry or any(project._git(r["root"], "rev-parse", "HEAD") != r["target"]
                                                 for r in entry.values()):
             raise project.PublicationError("the checked Hub revision pair changed before completion")
@@ -156,10 +156,10 @@ def clear_publication(repo, entry):
         sync_publication_dir()
 
 
-def git_sync(repo=None, *, retain=False, cancelling=lambda: False):
+def git_sync(repo=None, *, cancelling=lambda: False):
     """Check the candidate core/project together before either is visible to a pass."""
     moved = False
-    pending = read_publication(repo)
+    read_publication(repo)
     if repo and os.path.exists(os.path.join(repo, ".git")) and not os.path.samefile(repo, CORE):
         with project.prepare(CORE, tries=5) as core, project.prepare(repo) as app:
             if cancelling():
@@ -168,7 +168,7 @@ def git_sync(repo=None, *, retain=False, cancelling=lambda: False):
                 project.preflight(core.preview, app.preview, hub=True)
                 app.check()  # recheck both before recording and making the first live change
                 core.check()
-                pending = write_publication(core, app)
+                write_publication(core, app)
             if cancelling():
                 raise RuntimeError("Hub stopped before publishing checkout updates")
             before, after = core.publish()
@@ -179,34 +179,29 @@ def git_sync(repo=None, *, retain=False, cancelling=lambda: False):
     else:
         if cancelling():
             raise RuntimeError("Hub stopped before publishing checkout updates")
-        before, after = project.fast_forward(CORE, tries=5, hub=True, repo=repo)
+        before, after = project.fast_forward(CORE, tries=5, hub=True, repo=repo, cancelling=cancelling)
     if before != after:
         try:
-            subprocess.run(["bash", os.path.join(CORE, "skills", "link.sh")], capture_output=True, timeout=120)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise project.PublicationError(f"taskq was updated but skill linking failed: {e}") from e
-    if pending and not retain:
-        clear_publication(repo, validate_publication(repo))
+            subprocess.run(["bash", os.path.join(CORE, "skills", "link.sh")], capture_output=True, timeout=10, check=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"taskq updated; optional skill links could not be refreshed: {e}", file=sys.stderr)
     return dict(core=before != after, project=moved)
 
 
 def reach(at, root):
-    """TASKQ_AT on the Hub (checkout identity, or old "<origin> <commit>" format): return once root, the hub's clone, has
+    """TASKQ_AT on the Hub (checkout identity): return once root, the hub's clone, has
     the commit, asking the loop for its git step when it does not yet; raises RuntimeError for another project's checkout, when
     taskq hub run is not up, when the git step asked for failed or ended without the commit, or after GIT_WAIT."""
-    if at.startswith("{"):
-        try:
-            context = json.loads(at)
-            origin, commit, location = (context[k] for k in ("origin", "commit", "project"))
-            if not all(isinstance(x, str) for x in (origin, commit, location)) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) or not location:
-                raise ValueError("missing checkout fields")
-        except (TypeError, ValueError, KeyError) as e:
-            raise RuntimeError(f"invalid forwarded project identity: {e}") from None
-        mine_location = project.checkout_location(root)
-        if location != mine_location:
-            raise RuntimeError(f"typed in project {location!r}; the Hub is configured for project {mine_location!r}")
-    else:
-        origin, _, commit = at.rpartition(" ")
+    try:
+        context = json.loads(at)
+        origin, commit, location = (context[k] for k in ("origin", "commit", "project"))
+        if not all(isinstance(x, str) for x in (origin, commit, location)) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) or not location:
+            raise ValueError("missing checkout fields")
+    except (TypeError, ValueError, KeyError) as e:
+        raise RuntimeError(f"invalid forwarded project identity: {e}") from None
+    mine_location = project.checkout_location(root)
+    if location != mine_location:
+        raise RuntimeError(f"typed in project {location!r}; the Hub is configured for project {mine_location!r}")
     mine = project.origin(root)
     if origin and mine and origin != mine:
         raise RuntimeError(f"typed in a checkout of {origin}; the hub runs {mine}")
@@ -278,12 +273,16 @@ class Loop:
         self.carried = list(previous.get("pending_wakes") or ())
         self.wake_cleanup = set(previous.get("wake_cleanup") or ())
         self.cleanup_after = 0.0
-        self.alerts, self.restart = {}, False
+        self.alerts, self.restart = dict(previous.get("alerts") or {}), False
         self.timers = {k: v for k, v in ((prev or {}).get("timers") or {}).items() if k in TIMERS}
         if self.sync_pending:
             self.timers["git"] = 0
         beat.update(timers=self.timers, last_pass=(prev or {}).get("last_pass"), git=(prev or {}).get("git"))
         self.publish(now)
+
+    def blocked(self):
+        """The checkout may change until the Git result has been consumed and any restart completed."""
+        return self.restart or self.sync_pending or self.git is not None or pending_publication()
 
     def children(self):
         # Git owns subprocesses in another thread. Defer all reaping until it joins.
@@ -307,8 +306,13 @@ class Loop:
             self.alerts[pid] = text
             self.dirty.setdefault(f"loop alert {pid}", now)
 
+        # The pass that normally sends notifications may itself be unable to start.
+        if error := PU.once(pid, text, datetime.fromtimestamp(now)):
+            self.log(error)
+
     def clear(self, pid, now):
         if self.alerts.pop(pid, None) is not None:
+            PU.recovered(pid)
             self.dirty.setdefault(f"loop alert {pid} cleared", now)
 
     def remove_wake(self, name, now):
@@ -368,18 +372,16 @@ class Loop:
             delay = pass_delay(self.spawn_failures)
             self.spawn_after = now + delay
             msg = f"could not start {mode} pass: {e.strerror or str(e)}; retrying"
-            self.alert("pass-start", msg, now)
+            self.alert(P.alert_id("health", "pass-start"), msg, now)
             self.log(msg)
             self.publish(now)
             return
-        recovering = self.spawn_failures
         self.spawn_failures, self.spawn_after = 0, 0.0
         self.proc = dict(p=p, start=now, why=why, mode=mode, names=names, reasons=reasons)
         self.log(f"pass ({mode}): {why}")
         if mode == "schedule":
             self.wakes, self.dirty, self.last_start, self.carried = {}, {}, now, []
-        if recovering:
-            self.alerts.pop("pass-start", None)
+        self.clear(P.alert_id("health", "pass-start"), now)
         self.publish(now)  # Persist this process's wake obligations before removing the files.
         for n in names:
             self.remove_wake(n, now)
@@ -389,23 +391,33 @@ class Loop:
     def stop_pass(self):
         """Reap only this loop's scheduling session, never detached worker jobs."""
         if self.proc:
-            kill(self.proc["p"])
+            if not kill(self.proc["p"]):
+                self.log("pass child still awaiting reap after KILL")
+                return
             self.proc = None
 
     def check_pass(self, now):
         pr = self.proc
         rc = pr["p"].poll()
         took = now - pr["start"]
-        if rc is None:
+        if pr.get("killed"):
+            if rc is None:
+                return  # still waiting for the kernel to reap it; never overlap a second pass
+            rc = "killed"
+        elif rc is None:
             if took <= P.PASS_MAX:
                 return
-            kill(pr["p"])
+            pr["killed"] = True
+            reaped = kill(pr["p"])
             rc = "killed"
             msg = f"A scheduling pass ran longer than {P.PASS_MAX // 60} min and was stopped (it ran for: {pr['why'][:200]})"
             self.log(msg)
             err = PU.once("pass_killed", msg, datetime.fromtimestamp(now))
             if err:
                 self.log(err)
+            if not reaped:
+                self.log("pass child still awaiting reap after KILL")
+                return
         self.proc, self.last_end = None, now
         self.busy += took
         if rc == P.EXIT["pass_busy"]:
@@ -418,6 +430,7 @@ class Loop:
             if mode == "schedule":
                 self.fails, self.retry_at = 0, 0.0
                 self.last_success = now
+                PU.recovered("pass_killed")
                 self.read_meta()
             else:
                 self.maintenance_retry.pop(mode, None)
@@ -510,7 +523,7 @@ class Loop:
         healthy = (self.fails == 0 and self.spawn_failures == 0 and self.last_success is not None and now - self.last_success <= P.PASS_EVERY + P.PASS_SLOW
                    and (self.lock_since is None or now - self.lock_since < P.PASS_SLOW)
                    and not (self.proc and now - self.proc["start"] > P.PASS_SLOW))
-        if (healthy and self.git is None and not self.sync_pending and not pending_publication()
+        if (healthy and not self.blocked()
                 and self.due_timer("heartbeat", P.HEARTBEAT_EVERY, now)):
             self.timers["heartbeat"] = now
             threading.Thread(target=self._heartbeat, daemon=True).start()
@@ -518,6 +531,8 @@ class Loop:
             self.git = None
             self.git_done(now)
             # Always return a turn to scheduling before another explicit git wake.
+            return
+        if self.restart and not (self.sync_pending or pending_publication()):
             return
         if self.git is None and self.proc is None and self.due_timer("git", P.GIT_EVERY, now):
             self.timers["git"] = self.git_start = now
@@ -539,7 +554,7 @@ class Loop:
     def _git(self):
         try:
             repo = None if cfg.standalone() else cfg.project_dir()
-            self.git_result = git_sync(repo, retain=True, cancelling=lambda: self.git_cancelled)
+            self.git_result = git_sync(repo, cancelling=lambda: self.git_cancelled)
             if entry := validate_publication(repo):
                 self.checked_publication = (repo, entry)
             elif self.sync_pending:
@@ -568,7 +583,7 @@ class Loop:
             self.git_fail = self.git_fail or now
             if now - self.git_fail > P.GIT_ALERT:
                 self.alert(pid, f"The hub cannot sync its code for {(now - self.git_fail) / HOUR:.0f} h: {r}", now)
-            self.save()
+            self.publish(now)
             return
         self.git_fail = None
         if self.sync_pending:
@@ -580,14 +595,14 @@ class Loop:
         if r["project"]:
             self.log(f"{cfg.project_dir()} fast-forwarded to its origin: starting again in place")
             self.restart = True
-        self.save()
+        self.publish(now)
 
     def poll(self, now, *, allow_start=True):
         """One tick at time now. An in-flight site setup lets existing work finish without starting another child."""
         self.read_wakes(now)
         if self.proc is not None:
             self.check_pass(now)
-        elif allow_start and not self.restart and not self.sync_pending and not pending_publication():  # Git can still retry
+        elif allow_start and not self.blocked():  # Git can still retry
             self.maybe_start(now)
         if allow_start:
             self.timers_due(now)

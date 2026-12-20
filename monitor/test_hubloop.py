@@ -208,12 +208,13 @@ nonce = HS.poke("poke")
 wakefile = os.path.join(HL.cfg.state(P.WAKE), nonce)
 fake_child = SimpleNamespace(poll=lambda: 0)
 with (patch.object(HL.subprocess, "Popen", side_effect=[OSError(24, "fixture descriptor limit"), fake_child]) as pop,
+      patch.object(HL.PU, "once", return_value=None) as send, patch.object(HL.PU, "recovered") as recovered,
       patch.object(spawned, "read_meta")):
     spawned.read_wakes(t)
     spawned.maybe_start(t)
     ok("failed process creation leaves the original nonce and dirty reasons pending without a false pass receipt",
        spawned.proc is None and os.path.isfile(wakefile) and nonce in spawned.wakes
-       and "fixture descriptor limit" in sb["loop"]["alerts"]["pass-start"] and sb["last_pass"] is None)
+       and "fixture descriptor limit" in sb["loop"]["alerts"]["health:pass-start"] and sb["last_pass"] is None)
     for seconds in (.2, .5, 1):
         spawned.poll(t + seconds)
     ok("the original poke cannot keep bypassing spawn backoff", pop.call_count == 1)
@@ -223,7 +224,10 @@ with (patch.object(HL.subprocess, "Popen", side_effect=[OSError(24, "fixture des
     spawned.poll(again + 1)
     ok("successful retry produces one terminal receipt and clears the launch alert",
        pop.call_count == 2 and sb["last_pass"]["names"] == [nonce] and sb["last_pass"]["rc"] == 0
-       and "pass-start" not in sb["loop"]["alerts"] and spawned.spawn_failures == 0)
+       and "health:pass-start" not in sb["loop"]["alerts"] and spawned.spawn_failures == 0)
+
+    ok("a launch failure is reported and recovered without depending on a pass",
+       send.call_args.args[0] == "health:pass-start" and any(c.args == ("health:pass-start",) for c in recovered.call_args_list))
 
 busy_loop = HL.Loop({}, lambda: None, logs.append, t, timers=())
 busy_loop.wakes[poke] = "poke"
@@ -323,6 +327,12 @@ with patch.object(HL.threading.Thread, "start") as ping:
     ok("no heartbeat before a successful schedule, on prolonged lock wait or after scheduling goes stale", not ping.called)
     healthy.timers_due(t + 1)
     ok("only a recent successful schedule resumes heartbeats", ping.call_count == 1)
+
+settled, _, _ = new_loop(timers=("heartbeat", "git"))
+settled.restart, settled.last_success = True, t
+with patch.object(HL.threading.Thread, "start") as spawn, patch.object(settled, "maybe_start") as start:
+    settled.poll(t + 1)
+    ok("a pending restart prevents a heartbeat, Git retry or new pass", not spawn.called and not start.called)
 
 # ---- 2 ----
 n0 = len(passes())
@@ -437,6 +447,25 @@ for mode, rc in (("housekeep", P.EXIT["pass_busy"]), ("progress", 1), ("schedule
     loop.proc["p"].wait(5)
     loop.check_pass(loop.proc["start"] + 1)
 
+# A child in uninterruptible I/O can outlast KILL. Keep supervising its PID without any blocking wait or second pass.
+stuck_loop, _, _ = new_loop(timers=())
+with (patch.object(HL.subprocess, "Popen") as spawn, patch.object(HL.os, "killpg") as send,
+      patch.object(HL.PU, "once", return_value=None) as notify):
+    child = spawn.return_value
+    child.pid = 2 ** 22 + 19
+    child.wait.side_effect = HL.subprocess.TimeoutExpired("hung", 1)
+    child.poll.return_value = None
+    stuck_loop.start("schedule", t)
+    stuck_loop.poll(t + P.PASS_MAX + 1)
+    stuck_loop.poll(t + P.PASS_MAX + 12)
+    ok("KILL still pending: bounded waits, one alert, one child",
+       all(c.kwargs.get("timeout") for c in child.wait.call_args_list) and send.call_count == 2
+       and spawn.call_count == notify.call_count == 1 and stuck_loop.proc is not None)
+    child.poll.return_value = -9
+    stuck_loop.poll(t + P.PASS_MAX + 13)
+    ok("the delayed reap closes the timed-out pass exactly once",
+       stuck_loop.proc is None and stuck_loop.beat["last_pass"]["rc"] == "killed" and notify.call_count == 1)
+
 ctl(sleep=60)
 stop_loop, _, _ = new_loop()
 stop_loop.start("schedule", time.time())
@@ -469,16 +498,7 @@ os.makedirs(os.path.join(CLONE, "bin"))
 with open(os.path.join(CLONE, "bin", "taskq"), "w") as f:
     f.write("import os, sys\nif '--project' in sys.argv and os.path.exists(os.path.join(sys.argv[sys.argv.index('--project')+1], 'INVALID')): sys.exit(1)\n")
 # A minimal valid pair for actual import-and-role preflight without a real service.
-for rel, body in {
-    ".taskq.toml": 'name = "fixture-project"\n',
-    "queue/taskq.py": "",
-    "queue/project.py": "",
-    "queue/cfg.py": "def use_config(): pass\n",
-    "sites/mtab.py": "def whoami(): return 'hub'\ndef hub(): return 'hub'\n",
-    "monitor/hubrun.py": "def main(argv): assert False, 'must not start a Hub during preflight'\n",
-    "monitor/hubloop.py": "",
-    "monitor/health.py": "def main(argv): assert False, 'must not run a pass during preflight'\n",
-}.items():
+for rel, body in {**fixture.hub_sources(), ".taskq.toml": 'name = "fixture-project"\n'}.items():
     dest = os.path.join(CLONE, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with open(dest, "w") as f:
@@ -491,16 +511,16 @@ B = git("rev-parse", "HEAD")
 git("reset", "-q", "--hard", A)
 
 
-def reach(at):
+def reach(commit, origin="example.com/lab/demo"):
     try:
-        HL.reach(at, CLONE)
+        HL.reach(json.dumps(dict(origin=origin, commit=commit, project=".")), CLONE)
         return None
     except RuntimeError as e:
         return str(e)
 
 
-ok("reach: the clone has the commit: at once", reach(f"example.com/lab/demo {A}") is None)
-ok("reach: a checkout of another repo is refused", "the hub runs example.com/lab/demo" in (reach(f"example.com/lab/other {A}") or ""))
+ok("reach: the clone has the commit: at once", reach(A) is None)
+ok("reach: a checkout of another repo is refused", "the hub runs example.com/lab/demo" in (reach(A, "example.com/lab/other") or ""))
 same_name = os.path.join(CLONE, "project-a")
 other_name = os.path.join(CLONE, "project-b")
 os.makedirs(same_name)
@@ -522,13 +542,13 @@ HL.reach(identity, mapped_project)
 ok("the same subproject identity works across different absolute paths of local Git clones", True)
 real_up = HL.cfg.hub_run
 HL.cfg.hub_run = lambda: None
-ok("reach: a commit the clone lacks, taskq hub run not up: refused", "not up" in (reach(f"example.com/lab/demo {B}") or ""))
+ok("reach: a commit the clone lacks, taskq hub run not up: refused", "not up" in (reach(B) or ""))
 HL.cfg.hub_run = lambda: 1
 P.GIT_WAIT = 30
 threading.Timer(1, git, ("reset", "-q", "--hard", B)).start()
 t0 = time.time()
 ok("reach: waits until the git step brings the commit, after asking for it with a git wake",
-   reach(f"example.com/lab/demo {B}") is None and time.time() - t0 < 10 and any(n.startswith("git.") for n in os.listdir(HL.cfg.state(P.WAKE))))
+   reach(B) is None and time.time() - t0 < 10 and any(n.startswith("git.") for n in os.listdir(HL.cfg.state(P.WAKE))))
 git("reset", "-q", "--hard", A)
 P.GIT_WAIT = 3
 
@@ -541,12 +561,12 @@ def stepped(after, error=None):
 
 stepped(-10)
 ok("reach: not within GIT_WAIT: refused, naming the commit; a git step from before it asked does not count",
-   "did not reach " + B[:12] in (reach(f"example.com/lab/demo {B}") or ""))
+   "did not reach " + B[:12] in (reach(B) or ""))
 P.GIT_WAIT = 30
 for err, want in (("boom", "syncing it failed: boom"), (None, "synced with its origin's main, does not have")):
     t0 = time.time()
     with patch.object(HL.HS, "poke", side_effect=lambda kind: stepped(0, err)):
-        got = reach(f"example.com/lab/demo {B}") or ""
+        got = reach(B) or ""
     ok(f"reach: the git step it asked for ended {'failing' if err else 'without the commit'}: refused at once, saying so",
        want in got and time.time() - t0 < 8, got)
 os.remove(HL.cfg.hub_run_path())
@@ -557,6 +577,13 @@ lp.git_result = RuntimeError("no network")
 lp.git_done(106.0)
 ok("each git step's start, end and error go into hub-run.json (reach reads them)",
    g1 == dict(start=100.0, end=105.0, error=None) and beat["git"]["error"] == "no network", (g1, beat["git"]))
+with patch.object(HL.PU, "once", return_value=None) as report:
+    lp.git_done(107.0 + P.GIT_ALERT)
+    ok("a blocked Git sync immediately publishes the supervisor alert", "health:git" in beat["loop"]["alerts"] and report.called)
+    lp.git_result = dict(core=False, project=False)
+    lp.git_done(108.0 + P.GIT_ALERT)
+    ok("Git recovery is published before another pass", "health:git" not in beat["loop"]["alerts"])
+
 ORIGIN, OTHER = os.path.join(HOME, "origin.git"), os.path.join(HOME, "other")
 subprocess.run(["git", "init", "-q", "--bare", ORIGIN], check=True)
 subprocess.run(["git", "-C", ORIGIN, "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
@@ -588,6 +615,9 @@ with HL.project.prepare(CLONE) as change:
 moved = HL.git_sync(CLONE)
 ok("git step: the project clone fetched and fast-forwarded to its origin's main when behind, left alone when not",
    moved == dict(core=False, project=True) and git("rev-parse", "HEAD") == C and HL.git_sync(CLONE)["project"] is False, moved)
+HL.clear_publication(CLONE, HL.validate_publication(CLONE))
+
+
 def refuses_sync(why):
     before = git("rev-parse", "HEAD")
     try:

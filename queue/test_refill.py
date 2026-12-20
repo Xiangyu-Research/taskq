@@ -243,6 +243,10 @@ ok("holders: executors with progress that are usable now (not paused, not the hu
    held == {"h/c": ["site-res"], "h/b": ["site-slurm"]})
 ok("site_progress: ran counts as progress, empty does not", R.site_progress({"ran": True}) and not R.site_progress({}) and not R.site_progress(None))
 
+ok("missing Store observation and collection failure block a fresh assignment",
+   all(R.progress(s, "k/1") for s in ({}, {"src": {}}, {"src": {"hub": {}}},
+                                       {"src": {"hub": {"tasks": {}}}, "collect": {"hub": "timeout"}})))
+ok("a successful empty Store observation allows a fresh assignment", not R.progress({"src": {"hub": {"tasks": {}}}}, "k/1"))
 # files on that side unreadable (spec.collect stuck): count as progress, do not hand out as new
 st = {"src": {"site-slurm": {"tasks": {}, "stuck": ["k/1"]}, "hub": {"tasks": {}}}}
 ok("progress: an unreadable task counts as progress; other tasks as usual", R.progress(st, "k/1") and not R.progress(st, "k/2"))

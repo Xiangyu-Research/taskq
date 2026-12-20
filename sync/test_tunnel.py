@@ -985,8 +985,21 @@ import proto as tunnel_proto  # noqa: E402
 HS_DIR = os.path.join(T, "hubrun_state")
 os.makedirs(HS_DIR)
 HR = Path(HS_DIR, tunnel_proto.HUB_RUN + ".json")
-cmd = [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()", "hub", "run"]
-with patch.dict(os.environ, TASKQ_STATE=HS_DIR), subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as hub:
+with patch.dict(os.environ, HOME=HOME):
+    account_lock = Path(cfg.account_lock_path())
+account_lock.parent.mkdir(parents=True, exist_ok=True)
+cmd = [sys.executable, "-c", """
+import sys, os, fcntl
+print("ready", flush=True)
+sys.stdin.readline()
+locks = [open(p, "w+") for p in sys.argv[1:]]
+for f in locks:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    print(os.getpid(), file=f, flush=True)
+print("locked", flush=True)
+sys.stdin.read()
+""", account_lock, Path(HS_DIR, tunnel_proto.HUB_RUN + ".lock")]
+with patch.dict(os.environ, TASKQ_STATE=HS_DIR, HOME=HOME), subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as hub:
     assert hub.stdout.readline() == b"ready\n"
     ok("no hub run up: this process may start the file server", tunnel.may_start())
     os.environ["TASKQ_DRY"] = "1"
@@ -994,7 +1007,10 @@ with patch.dict(os.environ, TASKQ_STATE=HS_DIR), subprocess.Popen(cmd, stdin=sub
     del os.environ["TASKQ_DRY"]
     HR.write_text(json.dumps({"pid": os.getpid()}))
     ok("the hub run file names a live process that is not a hub run (left behind): no hub run up", cfg.hub_run() is None and tunnel.may_start())
-    HR.write_text(json.dumps({"pid": hub.pid}))
+    hub.stdin.write(b"lock\n")
+    hub.stdin.flush()
+    assert hub.stdout.readline() == b"locked\n"
+    HR.write_text(json.dumps({"pid": hub.pid, "identity": cfg.process_identity(hub.pid)}))
     ok("a hub run up in another process: this one may not start the file server", cfg.hub_run() == hub.pid and not tunnel.may_start())
     gone = os.path.join(T, "srv_gone")
     os.makedirs(gone)

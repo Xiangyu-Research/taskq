@@ -87,7 +87,13 @@ def ids(s):
 # ---------------- check ----------------
 ok("everything fine: no problems", ids(snap()) == set())
 
-ok("the hub's jobs not readable here (None): no problem", ids(snap(jobs={"hub": None, PH: None})) == set())
+unknown_jobs = snap(jobs={"hub": None, PH: None})
+ok("unreadable jobs pause scheduling and retain any prior observations",
+   ids(unknown_jobs) == {"health:jobs"} and H.unread_from("backup:failed:site", {}, H.unseen(unknown_jobs))
+   and H.unread_from(f"site:{PH}:jobs", {}, H.unseen(unknown_jobs)) and not H.unread_from(f"disk:{PH}", {}, H.unseen(unknown_jobs)))
+with patch.object(H.JB, "jobs", side_effect=PermissionError("unreadable")):
+    ok("an inaccessible jobs directory is distinct from an empty one", H.hub_jobs() is None)
+ok("a fresh installation has no Hub jobs", H.hub_jobs() == [])
 
 s = snap(src={"hub": {"tasks": {}, "errors": {MEN0: "OSError: [Errno 5] Input/output error"}}})
 ok("reading task status on the store failed (collect errors) -> reported separately, not as unreadable", "readerr:hub" in ids(s) and "unread:hub" not in ids(s))
@@ -109,27 +115,22 @@ ok("blocked tasks in the hub queue are not reported by a pass (relay reports tqb
 
 import subprocess  # noqa: E402
 
-# ---------------- gather: cards and their processes, local only, job status collected on the store ----------------
+# ---------------- gather: GPU overview and scheduling probes ----------------
 fakebin = fixture.tmpdir()
-sl = subprocess.Popen(["sleep", "30"])
 with open(os.path.join(fakebin, "nvidia-smi"), "w") as f:
-    f.write(f'#!/bin/bash\ncase "$*" in *query-gpu=*) echo "0, GPU-a, 37, 1200"; echo "1, GPU-b, 0, 5";;\n'
-            f'*query-compute-apps*) echo "GPU-a, {sl.pid}, 1100"; echo "GPU-x, 1, 9";; esac\n')
+    f.write('#!/bin/bash\necho "0, GPU-a, 37, 1200"; echo "1, GPU-b, 0, 5"\n')
 os.chmod(os.path.join(fakebin, "nvidia-smi"), 0o755)
-out = subprocess.run(["bash", "-s"], input=H.GPU_PROBE, capture_output=True, text=True,
+summary = H.probe_script(H.M.machine("hub"))
+out = subprocess.run(["bash", "-s"], input=summary, capture_output=True, text=True,
                      env=dict(os.environ, PATH=fakebin + ":" + os.environ["PATH"])).stdout
-sl.kill()
 gp = H.gpus_of(out.splitlines())
-ok("GPU probe real run: one item per card, processes carry the command line, processes for unknown cards are dropped",
-   [(x["gpu"], x["util"], x["mem"]) for x in gp] == [("0", "37", "1200"), ("1", "0", "5")]
-   and [(a["pid"], a["mem"], a["args"]) for a in gp[0]["apps"]] == [(str(sl.pid), "1100", "sleep 30")] and gp[1]["apps"] == [])
-ok("the probe script: the GPU lines and GPU usage logs only when observing (a progress pass); machines without gpu_log, disk keep the default",
-   H.GPU_PROBE in H.probe_script(H.M.machine("hub"), observe=True) and H.GPU_PROBE not in H.probe_script(H.M.machine("hub"))
+ok("GPU overview lists cards without collecting command lines",
+   [(x["gpu"], x["util"], x["mem"], x["apps"]) for x in gp] == [("0", "37", "1200", []), ("1", "0", "5", [])]
+   and "query-compute-apps" not in summary and "ps -o args" not in summary)
+ok("scheduling checks configured GPU logs without polling graphics devices",
+   H.GPU_SUMMARY not in H.probe_script(H.M.machine(PH), observe=True)
    and "GPULOG" not in H.probe_script(H.M.machine("hub"), observe=True) and "GPULOG" in H.probe_script(H.M.machine(PH), observe=True)
    and "GPULOG" not in H.probe_script(H.M.machine(PH)))
-summary = H.probe_script(H.M.machine("hub"), gpu="summary")
-ok("GPU overview counts cards without running process-command diagnostics",
-   H.GPU_SUMMARY in summary and "query-compute-apps" not in summary and "ps -o args" not in summary)
 with open(os.path.join(fakebin, "df"), "w") as f:
     f.write('#!/bin/sh\n[ "$#" -eq 4 ] && [ "$4" = "/fixture/one path" ] || exit 3\nprintf "Avail\\n0\\n"\n')
 os.chmod(os.path.join(fakebin, "df"), 0o700)
@@ -149,7 +150,7 @@ def fake_run_on(name, script, timeout=120):
     calls.append(("run_on", H.M.MACHINES[name]["label"]))
     scripts[name] = script
     jl = RES_LINE if "JOBS|" in script else []
-    return 0, "\n".join(["BOOT|2026-10-01 08:00:00", "DISK|123", "GPU|0, GPU-a, 37, 1200", "APP|GPU-a| 42| 1100|python x|y"] + jl) + "\n"
+    return 0, "\n".join(["BOOT|2026-10-01 08:00:00", "DISK|123", "GPU|0, GPU-a, 37, 1200"] + jl) + "\n"
 
 
 COLLECTED = {"tasks": {MEN0: prog()}, "seglogs": []}
@@ -174,9 +175,9 @@ def parallel_probe(name, script):
 with patch.object(H, "run_on", parallel_probe):
     g = H.gather()
 ok("gather: independent probes overlap and results keep machine order", list(g["ok"]) == H.M.probed())
-ok("gather: GPU and APP lines go to gpus, not probe; a | inside the command line is kept",
+ok("gather: GPU lines are parsed separately from health fields",
    g["probe"][PH] == {"BOOT": "2026-10-01 08:00:00", "DISK": "123"}
-   and g["gpus"][PH] == [dict(gpu="0", uuid="GPU-a", util="37", mem="1200", apps=[dict(pid="42", mem="1100", args="python x|y")])])
+   and g["gpus"][PH] == [dict(gpu="0", uuid="GPU-a", util="37", mem="1200", apps=[])])
 ok("gather: the probed machines (resident executor, hub and store) are probed; other machines are not connected",
    set(H.M.probed()) == {"hub", PH} and set(g["ok"]) == {"hub", PH}
    and sorted(c[1] for c in calls if c[0] == "run_on") == sorted(H.M.MACHINES[n]["label"] for n in ("hub", PH)))
@@ -188,9 +189,9 @@ ok("gather: only a resident executor's probe asks for its worker jobs (jobs.py l
    and f"{H.M.machine(PH)['root']}/{H.proto.ROOT['jobs']}" in scripts[PH], scripts)
 RES_LINE = ["JOBS|"]
 with patch.object(H, "probe_script", wraps=H.probe_script) as build:
-    g = H.gather(observe=True, gpu=False, worker_jobs=False)
-    ok("progress gather keeps GPU usage logs but neither full GPU probe nor resident history",
-       not g["worker_jobs"] and all(call.args[2] is None and call.kwargs["gpu"] is False
+    g = H.gather(observe=True)
+    ok("scheduling requests no live GPU scan or resident history",
+       not g["worker_jobs"] and all(call.args[2] is None and call.args[1]
                                     for call in build.call_args_list))
 
 with patch.object(H, "runs_here", return_value=False):
@@ -211,6 +212,13 @@ with patch.dict(H.M.MACHINES["hub"], {"scheduler": "resident", "root": os.path.j
            and any(j["id"] == hj and j["name"] == f"relay_fetch:{MEN0}" and j["state"] == "done" for j in g["jobs"]["hub"]),
            (g["jobs"], g["worker_jobs"]))
 
+with patch.object(H.taskq, "local_status", return_value=None), patch.object(H.RM, "store_op") as collect:
+    g = H.gather()
+    ok("an unreadable queue cannot replace Store observations with an empty success",
+       not collect.called and not g["src"] and ("readerr", H.M.store()) in H.unseen(g))
+with patch.object(H.RM, "store_op", return_value={}):
+    g = H.gather()
+    ok("an incomplete Store response is unknown", not g["src"] and H.M.store() in g["collect"])
 with patch.object(H.RM, "store_op", side_effect=RuntimeError("timeout")):
     g = H.gather()
 ok("gather: collection on the store failed -> record the reason, report collect (not machine down: relay still swaps its bundle), no error",
@@ -390,27 +398,35 @@ ok("a failed disk reading preserves only the prior disk problem",
    and not H.unread_from(f"site:{PH}:fail:fixture", {}, missing))
 s["probe"][PH]["DISK"] = "40000000000"
 ok("a valid reading ends disk uncertainty", ("disk", PH) not in H.unseen(s))
-s["gpulog"] = {PH: dict(last=ts(NOW - timedelta(minutes=30)), at=int(NOW.timestamp()))}
-P = H.check(s)
-ok("GPU records stopped (as the last progress pass saw them) -> reported", f"gpulog:{PH}" in P)
-s["gpulog"][PH] = dict(last="still local text", age="601", at=int(NOW.timestamp()))
+s["probe"][PH].update(GPULOG="local time", GPULOGAGE="601")
 ok("GPU logging age computed on its own host does not depend on the Hub timezone", f"gpulog:{PH}" in H.check(s))
-s["gpulog"][PH]["age"] = "90"
+s["probe"][PH]["GPULOGAGE"] = "90"
 ok("an idle host with a fresh GPU log needs no warning", f"gpulog:{PH}" not in H.check(s))
-s["gpulog"][PH]["age"] = None
-ok("a missing GPU probe preserves the previous log warning only", ("gpulog", PH) in H.unseen(s))
-
+s["probe"][PH]["GPULOGAGE"] = "missing"
+ok("a confirmed missing log is reported", f"gpulog:{PH}" in H.check(s))
+s["probe"][PH]["GPULOGAGE"] = "bogus"
+ok("an unreadable GPU probe preserves the previous log warning", ("gpulog", PH) in H.unseen(s))
 
 s = snap()
-s["probe"][PH]["BOOT"] = ts(NOW - timedelta(hours=2))
-s["probe"]["hub"]["BOOT"] = ts(NOW - timedelta(hours=3))
+boot_id = "adb179fe-a1b4-4084-862c-befd49ca6aef"
+s["probe"][PH]["BOOT"] = f"{boot_id}|7200.12|{ts(NOW - timedelta(hours=2))}"
+s["probe"]["hub"]["BOOT"] = f"{boot_id}|10800|{ts(NOW - timedelta(hours=3))}"
 P = H.check(s)
-ok("rebooted -> an event per machine with its boot time; a resident executor's says its workers start again when there is work",
+ok("a boot event belongs to one host and boot, even when the Hub shares that boot",
    sorted((k, p["msg"], p["kind"]) for k, p in P.items() if k.startswith("boot:")) == [
-       (f"boot:hub:{ts(NOW - timedelta(hours=3))}", "hub rebooted at 10-16 09:00", "event"),
-       (f"boot:{PH}:{ts(NOW - timedelta(hours=2))}", "res rebooted at 10-16 10:00" + H.proto.REBOOT_RESIDENT, "event")]
-   and P[f"boot:{PH}:{ts(NOW - timedelta(hours=2))}"]["data"] == dict(time=ts(NOW - timedelta(hours=2))))
-s["probe"][PH]["BOOT"] = s["probe"]["hub"]["BOOT"] = "2026-10-01 08:00:00"
+       (f"boot:hub:{boot_id}", "hub rebooted at 10-16 09:00", "event"),
+       (f"boot:{PH}:{boot_id}", "res rebooted at 10-16 10:00" + H.proto.REBOOT_RESIDENT, "event")])
+prev = f"boot:{PH}:{ts(NOW - timedelta(hours=2, seconds=1))}"
+prior, causes = {prev: dict(notified=True, cause=prev)}, {prev: {"n": 1}}
+H.migrate_boot_keys(P, prior, causes)
+new_id = f"boot:{PH}:{boot_id}"
+ok("the first boot-ID reading inherits the same host's earlier notification",
+   set(prior) == set(causes) == {new_id} and prior[new_id]["notified"] and prior[new_id]["cause"] == new_id)
+s["probe"][PH]["BOOT"] = f"{boot_id}|7201|2026-10-15 01:00:00"
+ok("time zone changes do not alter the notification identity", new_id in H.check(s))
+s["probe"][PH]["BOOT"] = "unavailable"
+ok("incomplete boot information cannot retire the previous event", ("boot", PH) in H.unseen(s))
+s["probe"][PH]["BOOT"] = s["probe"]["hub"]["BOOT"] = f"{boot_id}|86400|2026-10-16 11:59:59"
 ok("a reboot long ago is not reported", not [k for k in H.check(s) if k.startswith("boot:")])
 
 
@@ -608,6 +624,76 @@ H.update(_clock_alert(_urgent, "urgent"), _sleep, _wdb, notify_clock=lambda: _sl
 ok("an urgent alert can still be sent across the quiet boundary", len(sent) == 1 and "urgent" in sent[0][0])
 
 
+def _blocked_at(place):
+    return {"tqroom:move": H.problem("no capacity", data=dict(places=[place]))}
+
+
+ok("an unchanged alert id with a different cause is independently eligible",
+   len(run(_blocked_at("first"), _wake)) == 1 and len(run(_blocked_at("second"), _wake)) == 1
+   and not run(_blocked_at("second"), _wake))
+
+
+# The observation commits before delivery. Edits in the same generation retain their text,
+# while a cleared and re-posted reminder must independently request a notification.
+import push as _notify  # noqa: E402
+other = PR.open_db()
+_delivery = datetime.now().replace(hour=12, minute=0) + timedelta(days=1)
+for label in ("edit", "replace", "remove"):
+    PR.post(other, label, "original", push=True)
+
+
+def concurrent_post(text, **kw):
+    assert not _wdb.in_transaction and "original" in text
+    assert PR.problems(other)[1] == _delivery.strftime("%Y-%m-%d %H:%M")
+    PR.post(other, "edit", "updated", push=True)
+    PR.clear(other, "remove")
+    PR.clear(other, "replace")
+    PR.post(other, "replace", "replacement", push=True)
+
+
+with patch.object(H, "push", concurrent_post):
+    _, confirmed = H.update({}, _delivery, _wdb)
+    after_delivery = current()
+    ok("in-flight notification cannot replace edits, resurrect a clear, or acknowledge a new generation",
+       confirmed and after_delivery["posted:edit"]["msg"] == "updated" and after_delivery["posted:edit"]["notified"]
+       and "posted:remove" not in after_delivery and not after_delivery["posted:replace"]["notified"])
+replacement = run({}, _delivery)
+ok("only the replacement requests another push", len(replacement) == 1 and replacement[0][1] == "replacement")
+PR.clear(other, "edit"), PR.clear(other, "replace")
+other.close()
+
+with patch.object(H, "push", side_effect=OSError("offline")):
+    _, confirmed = H.update(_clock_alert("fixture:network"), _wake, _wdb)
+    ok("delivery failure leaves an active unacknowledged alert", not confirmed and not current()["fixture:network"]["notified"])
+with patch.object(H, "logged", side_effect=OSError("logging unavailable")):
+    retry = run(_clock_alert("fixture:network"), _wake)
+    ok("a log failure after confirmed delivery never retries the push", len(retry) == 1
+       and current()["fixture:network"]["notified"] and not run(_clock_alert("fixture:network"), _wake))
+with patch.object(PR, "acknowledge", side_effect=OSError("disk unavailable")):
+    _, confirmed = H.update(_clock_alert("fixture:ack"), _wake, _wdb)
+    ok("missing local acknowledgement is distinguished from transport failure",
+       confirmed and not current()["fixture:ack"]["notified"])
+
+with patch.object(_notify, "push") as notify, patch.object(_notify, "logged"):
+    H.update({}, _sleep, None, can_write=False)
+    H.update({}, _sleep, None, can_write=False)
+    ok("database outage reports immediately without a writable database and deduplicates during quiet hours", notify.call_count == 1)
+    H.update({}, _sleep, _wdb)
+    H.update({}, _sleep, None, can_write=False)
+    ok("a recovered database permits a future outage alert", notify.call_count == 2)
+    _notify.recovered("db-unwritable")
+    _notify.once("fixture-start", "retry one", _sleep)
+    _notify.once("fixture-start", "retry two", _wake)
+    _notify.once("fixture-start", "retry three", _wake)
+    ok("independent alerts wait for daylight and deduplicate by fault across attempts", notify.call_count == 3)
+    _notify.recovered("fixture-start")
+    with patch.object(_notify, "push", side_effect=OSError("failed")):
+        assert "failed" in _notify.once("fixture-start", "offline", _wake)
+    _notify.once("fixture-start", "online", _wake)
+    ok("a failed independent alert retries", notify.call_count == 4)
+    _notify.recovered("fixture-start")
+
+
 # ---------------- relay / advance errors do not stop the pass ----------------
 import types  # noqa: E402
 got = {}
@@ -637,6 +723,25 @@ with patch.object(cfg, "standalone", return_value=True), patch.object(adv, "run"
         with patch.object(cfg, "settings_file", return_value=path):
             H.main(["-n"])
             ok(f"standalone runtime {path} advances once", advance.call_count == i)
+# Unknown job state and a database without a writer must never become permission to start work.
+with (patch.object(rl, "enforce_drains", create=True, return_value=([], {})) as drains,
+      patch.object(rl, "run_all") as feed, patch.object(adv, "run") as advance,
+      patch.object(H, "gather", return_value=snap(jobs={H.M.hub(): None})) as gather,
+      patch.object(H, "update") as notify):
+    ok("an unreadable Hub job list prevents dispatch while existing drains are still enforced",
+       H.main([]) == 0 and drains.call_count == 1 and not feed.called and not advance.called)
+    gather.reset_mock()
+    notify.reset_mock()
+    with patch.object(PR, "open_db", return_value=None), patch.object(rl, "update_code") as deploy:
+        ok("an unavailable database blocks dispatch, deployment and upkeep before mutation",
+           H.main([]) == 1 and drains.call_count == 2 and not deploy.called and not gather.called
+           and notify.call_count == 1 and notify.call_args.kwargs["can_write"] is False)
+        with patch.object(H, "housekeep") as maintenance:
+            ok("background progress never pushes and upkeep requires a writer",
+               H.main(["--progress"]) == 1 and notify.call_count == 1 and H.main(["--housekeep"]) == 1
+               and not maintenance.called and drains.call_count == 2)
+with patch.object(H, "hub_jobs", return_value=None), patch.object(H.taskq, "local_status", return_value={"tasks": []}):
+    ok("an incomplete job inventory never publishes a new empty view", H.current_view({}) is None)
 sys.modules["relay"] = None  # import fails
 got.clear()
 H.main()
@@ -666,7 +771,7 @@ class _Noon(_real_dt):
 
 
 H.datetime = _Noon
-_lk = open(os.path.join(H.HDIR, H.proto.PASS + ".lock"), "a+")
+_lk = open(H.C.pass_lock_path(), "a+")
 fcntl.flock(_lk, fcntl.LOCK_EX)
 _lk.seek(0)
 _lk.truncate()
@@ -685,7 +790,7 @@ _db = PR.open_db(write=False)
 ok("lock free: the pass runs, takes the lock (its pid in the lock file), records how long it took, its parts and how many tasks run",
    len(gathered) == 2 and isinstance(PR.D.get_meta(_db, "pass_took"), int)
    and {"gather", "advance", "feed", "push"} <= set(PR.D.get_meta(_db, "pass_steps") or {})
-   and open(os.path.join(H.HDIR, H.proto.PASS + ".lock")).read().split()[0] == str(os.getpid())
+   and open(H.C.pass_lock_path()).read().split()[0] == str(os.getpid())
    and PR.D.get_meta(_db, "pass_running") == 0)
 # Both follow-up reads happen after an initially good scan; health and progress
 # must reflect the last available authoritative view rather than the first scan.

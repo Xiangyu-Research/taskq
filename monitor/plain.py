@@ -54,10 +54,6 @@ def label(lab):
     return "Other", lab, None
 
 
-def _who(key):
-    return key_name(key)
-
-
 def problem(pid, p):
     """Health problem id -> push wording (what happened + effect). Structured facts (counts, progress, ...) come from p["data"]
     (set by health.py and relay.py); when data is missing or unmatched, fall back to p["msg"]."""
@@ -83,9 +79,6 @@ def problem(pid, p):
             return f"{what}; if the disk fills, jobs and backups fail"
         if kind == "gpulog":
             return f"GPU usage logging on {M.label(part[1])} stopped (does not affect jobs)"
-        if kind == "boot":
-            return (f"{M.label(part[1])} rebooted at {(d.get('time') or pid.split(':', 2)[2])[5:16]}"
-                    + (proto.REBOOT_RESIDENT if part[1] in M.MACHINES and M.resident(part[1]) else ""))
         if kind == "advance" and part[1] == "error":
             return "The automatic scheduler failed: finished tasks will not queue their downstream steps"
         if kind == "site":  # executor (relay.py): site:<machine>:<sub>[:<key>]
@@ -129,7 +122,7 @@ def problem(pid, p):
         if kind == "topup":
             return f"Submitting more jobs to {M.label(part[1])} failed; its queue will slowly drain"
         if kind == "advance":
-            return f"{_who(':'.join(part[2:]))} {step_name(part[1])} failed and stopped; this result will be delayed"
+            return f"{key_name(':'.join(part[2:]))} {step_name(part[1])} failed and stopped; this result will be delayed"
     except Exception:  # noqa: BLE001
         pass
     return msg

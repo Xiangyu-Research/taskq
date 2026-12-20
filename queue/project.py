@@ -231,14 +231,37 @@ cfg.use_config()
 import mtab
 if mtab.whoami() is None or mtab.whoami() != mtab.hub():
     raise SystemExit('the selected configuration does not identify this machine as the hub')
-for name in ('hubrun', 'health'):
-    mod = importlib.import_module(name)
-    if os.path.realpath(mod.__file__) != os.path.realpath(os.path.join(core, 'monitor', name + '.py')):
-        raise SystemExit('wrong module loaded for ' + name)
-    if not callable(getattr(mod, 'main', None)):
-        raise SystemExit('missing entry point: ' + name)
-    if getattr(mod, 'LOAD_ERROR', None) is not None:
-        raise SystemExit('startup imports failed for ' + name)
+# Include pass actions and services that startup imports only on first use.
+for directory, entries in {
+    'monitor': ('hubrun.main', 'health.main', 'hubapi.main', 'summary.read_local', 'overview.build'),
+    'queue': ('advance.run', 'intents.run', 'relay.run_all', 'relay.observe', 'backup.run_due', 'db.connect'),
+    'sync': ('tunnel.serve_main', 'web.Gateway', 'agent_box.change_hints'),
+}.items():
+    for entry in entries:
+        name, fn = entry.split('.')
+        mod = importlib.import_module(name)
+        if os.path.realpath(mod.__file__) != os.path.join(core, directory, name + '.py'):
+            raise SystemExit('wrong module loaded for ' + name)
+        if not callable(getattr(mod, fn, None)):
+            raise SystemExit('missing entry point: ' + entry)
+        if getattr(mod, 'LOAD_ERROR', None) is not None:
+            raise SystemExit('startup imports failed for ' + name)
+import db
+try:
+    size = os.stat(db.path()).st_size
+except FileNotFoundError:
+    size = 0  # first installation: the first pass owns creation
+if size:
+    conn = db.connect(ro=True)
+    if conn is None:
+        raise SystemExit('candidate cannot read the Hub database')
+    try:
+        if db.user_version(conn) != db.VERSION:
+            raise SystemExit('Hub database schema does not match candidate')
+        for table in ('task', 'claim', 'placed', 'site', 'problem', 'meta', 'log', 'progress'):
+            conn.execute('SELECT 1 FROM ' + table + ' LIMIT 0')
+    finally:
+        conn.close()
 print('taskq-preflight-ok')
 """
 
@@ -263,6 +286,7 @@ def preflight(core, repo=None, *, hub=False):
                 raise RuntimeError(f"preflight {' '.join(args)} failed: {(r.stderr or r.stdout).strip()[-300:]}")
         if hub:
             child_env = {k: v for k, v in os.environ.items() if k not in ENV_VARS}
+            child_env.pop("TASKQ_DRY", None)  # preflight checks the real schema without creating a private migration copy
             if repo:
                 child_env.pop("TASKQ_STANDALONE", None)
                 child_env.update(env_of(os.path.realpath(repo)))
@@ -278,10 +302,12 @@ def preflight(core, repo=None, *, hub=False):
         raise RuntimeError(f"preflight failed: {e}") from e
 
 
-def fast_forward(root, tries=1, *, hub=False, repo=None):
+def fast_forward(root, tries=1, *, hub=False, repo=None, cancelling=lambda: False):
     with prepare(root, tries) as change:
         if change.changed:
             preflight(change.preview, repo, hub=hub)
+        if cancelling():
+            raise RuntimeError("Hub stopped before publishing checkout updates")
         return change.publish()
 
 

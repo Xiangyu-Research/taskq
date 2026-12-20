@@ -193,9 +193,13 @@ def get(d, jid, now=None, *, strict=False, name=None):
         return dict(j, state="running", unconfirmed=True)
 
 
-def jobs(d, now=None):
-    """Every job in d, oldest first."""
-    return [j for j in (get(d, i, now) for i in ids(d)) if j]
+def jobs(d, now=None, *, strict=False):
+    """Oldest first. A new installation may have no job directory yet."""
+    try:
+        listed = ids(d, strict=strict)
+    except FileNotFoundError:
+        return []
+    return [j for i in listed if (j := get(d, i, now, strict=strict))]
 
 
 def running(d, name):

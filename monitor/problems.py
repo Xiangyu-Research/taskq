@@ -53,6 +53,25 @@ def save_problems(db, cur, checked):
         D.set_meta(db, "checked", checked)
 
 
+def acknowledge(db, cur, messages):
+    """Only acknowledge the delivered generation. An edit keeps its text, a clear/repost keeps its own pending delivery."""
+    with D.tx(db):
+        causes = D.get_meta(db, "notified_causes", {})
+        for cause, ids, level in messages:
+            receipt = dict(n=len(ids), level=level)
+            if proto.alert_type(cause) == "posted":
+                receipt["generation"] = cur[ids[0]].get("generation")
+            for pid in ids:
+                # Only the pass writes automatic problems. Users can replace posted records during network I/O.
+                changed = db.execute("""
+                    UPDATE problem SET body=json_set(body, '$.notified', json('true'))
+                    WHERE id=? AND json_extract(body,'$.generation') IS ?
+                """, (pid, cur[pid].get("generation"))).rowcount
+                if changed:
+                    causes[cause] = receipt
+        D.set_meta(db, "notified_causes", causes)
+
+
 def valid(name):
     return bool(re.fullmatch(proto.POSTED_NAME, name or ""))
 

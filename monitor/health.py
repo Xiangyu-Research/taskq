@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 from functools import cache
 
@@ -37,7 +37,6 @@ try:  # everything that reads the config dir or plugins: when any of it is broke
     import mtab as M  # noqa: E402
     import remote as R  # noqa: E402  sites/remote.py
     import problems as PR  # noqa: E402
-    HDIR = cfg.state("health")
     NAME = cfg.setting("name")
     import spec  # noqa: E402  queue/spec.py: task specs, collection on each machine
     import relay_remote as RM  # noqa: E402  queue/relay_remote.py: runs site_ops on the store (reads plugins at import)
@@ -57,7 +56,7 @@ else:
 def broken(msg, key, dry=False):
     """The pass cannot do its work (msg): print it and push it once (push.once under key)."""
     print(msg, file=sys.stderr)
-    err = None if dry else once(key, msg, datetime.now())
+    err = None if dry else once(key, msg, datetime.now(), identity=msg)
     if err:
         print(err, file=sys.stderr)
 
@@ -69,22 +68,18 @@ def load_failed(e, dry=False):
 
 
 GPU_SUMMARY = r"timeout 20 nvidia-smi --query-gpu=index,uuid,utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | sed 's/^/GPU|/'"
-GPU_PROBE = GPU_SUMMARY + r"""
-timeout 20 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null | while IFS=, read u p m; do
-  echo "APP|$u|$p|$m|$(ps -o args= -p $p 2>/dev/null | cut -c1-400)"; done"""
 
 
 def gpus_of(lines):
-    """GPU|, APP| lines from the probe -> [dict(gpu=index, uuid, util, mem, apps=[dict(pid, mem, args)])]."""
-    gpus = {}
-    for ln in lines:
-        p = [x.strip() for x in ln.split("|", 4)]
-        if p[0] == "GPU" and len(p) >= 2 and p[1].count(",") >= 3:
-            idx, uuid, util, mem = [x.strip() for x in p[1].split(",")][:4]
-            gpus[uuid] = dict(gpu=idx, uuid=uuid, util=util, mem=mem, apps=[])
-        elif p[0] == "APP" and len(p) >= 5 and p[1] in gpus:
-            gpus[p[1]]["apps"].append(dict(pid=p[2], mem=p[3], args=p[4]))
-    return list(gpus.values())
+    """The overview needs card totals only. Preserve its empty apps field."""
+    cards = []
+    for line in lines:
+        if line.startswith("GPU|"):
+            columns = [x.strip() for x in line[4:].split(",")]
+            if len(columns) == 4:
+                idx, uuid, util, mem = columns
+                cards.append(dict(gpu=idx, uuid=uuid, util=util, mem=mem, apps=[]))
+    return cards
 
 
 def probe_ok(rc, out):
@@ -120,11 +115,11 @@ def jobs_of(probe):
     return js if isinstance(js, list) else None
 
 
-def probe_script(m, observe=False, jobs=None, *, gpu=None):
-    """One item per line. observe adds the GPU log; gpu selects devices (or a card-only summary).
-    jobs, when provided, is the resident executor's worker-history command."""
-    gpu = observe if gpu is None else gpu
-    lines = ['echo "BOOT|$(uptime -s)"'] + ([GPU_SUMMARY if gpu == "summary" else GPU_PROBE] if gpu else []) + ([f'echo "JOBS|$({jobs} 2>/dev/null)"'] if jobs else [])
+def probe_script(m, observe=False, jobs=None):
+    """Scheduling reads disk and log health. The overview asks for cards and resident jobs."""
+    lines = [] if observe else [GPU_SUMMARY]
+    if jobs:
+        lines.append(f'if rows=$({jobs} 2>/dev/null); then echo "JOBS|$rows"; fi')
     if m["disk"]:
         lines.append(f"if available=$(df -B1 --output=avail -- {R.q(m['disk'][0])} 2>/dev/null); then")
         lines.append(r"""  echo "DISK|$(tail -1 <<< "$available" | tr -d ' ')" """.rstrip())
@@ -145,6 +140,10 @@ def probe_script(m, observe=False, jobs=None, *, gpu=None):
             r"""  echo "GPULOG|${row%%,*}"; echo "GPULOGAGE|$(($(date +%s)-modified))" """.rstrip(),
             r"""elif [[ -d "$logs" && -r "$logs" && ! -e "$gpu_log" ]]; then echo 'GPULOG|'; echo 'GPULOGAGE|missing'; fi""",
         ])
+    # The final marker also separates a complete probe from truncated output.
+    lines.extend([f'read -r boot < {proto.BOOT_ID} || boot=',
+                  f'read -r uptime _ < {proto.UPTIME} || uptime=',
+                  'echo "BOOT|$boot|$uptime|$(uptime -s 2>/dev/null)"'])
     return "\n".join(lines) + "\n"
 
 
@@ -176,7 +175,15 @@ def refresh_queue(s, remote=True):
         why.pop("taskq", None)
 
 
-def gather(remote=True, observe=False, *, gpu=None, worker_jobs=True):
+def hub_jobs():
+    """An unreadable job is not evidence its operation finished."""
+    try:
+        return JB.jobs(cfg.state(proto.JOBS), strict=True)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def gather(remote=True, *, observe=False):
     """Read-only observations. remote=False only probes this machine. observe adds GPU log timestamps.
     Hub jobs and worker jobs are independent snapshots, including when their machine names coincide."""
     s = dict(now=datetime.now(), ok={}, why={}, probe={}, gpus={}, src={}, taskq={})
@@ -185,14 +192,15 @@ def gather(remote=True, observe=False, *, gpu=None, worker_jobs=True):
         if reason := M.paused(name):
             s["ok"][name], s["why"][name] = False, f"paused: {reason}"
         elif remote or runs_here(name):
-            jobs = EX.of(name).jobs_cmd(name, "list", "--json") if worker_jobs and M.resident(name) else None
-            probes[name] = probe_script(M.machine(name), observe, jobs, gpu=gpu)
+            jobs = EX.of(name).jobs_cmd(name, "list", "--json") if not observe and M.resident(name) else None
+            probes[name] = probe_script(M.machine(name), observe, jobs)
     hub = M.hub()
-    s["jobs"] = {hub: JB.jobs(cfg.state(proto.JOBS)) if runs_here(hub) else None}
+    s["jobs"] = {hub: hub_jobs() if runs_here(hub) else None}
     s["worker_jobs"] = {}
     # the hub queue is on the hub: collecting job status needs the queued tasks
     refresh_queue(s, remote)
-    queue = list((s["taskq"][hub] or {}).get("tasks", []))
+    import taskstate
+    queue = s["taskq"][hub]
     # Only run independent shell commands in parallel. Read DB and merge in machine order here.
     with ThreadPoolExecutor() as pool:
         results = pool.map(run_on, probes, probes.values())
@@ -201,23 +209,24 @@ def gather(remote=True, observe=False, *, gpu=None, worker_jobs=True):
         if not s["ok"][name]:
             s["why"][name] = probe_failure(rc, out)
         lines = out.splitlines() if s["ok"][name] else []
-        probe = dict(ln.split("|", 1) for ln in lines if "|" in ln and not ln.startswith(("GPU|", "APP|")))
-        if worker_jobs and M.resident(name):
+        probe = dict(ln.split("|", 1) for ln in lines if "|" in ln and not ln.startswith("GPU|"))
+        if not observe and M.resident(name):
             s["worker_jobs"][name] = jobs_of(probe)
             if name != hub:
                 s["jobs"][name] = s["worker_jobs"][name]
         if s["ok"][name]:
             s["probe"][name] = probe
-            s["gpus"][name] = gpus_of(lines)
-            if "GPULOG" in probe:
-                s.setdefault("gpulog", {})[name] = dict(last=probe["GPULOG"], at=int(s["now"].timestamp()),
-                                                          age=probe.get("GPULOGAGE"))
-    specs = spec.task_specs(queue)
+            if not observe:
+                s["gpus"][name] = gpus_of(lines)
     st = M.store()  # each task's job status on the store (spec.collect, runs there); executor ones are read by relay status
     s["collect"] = {}  # collection failures: {store: reason} (unreachable, bundle unusable, storage stuck; not treated as machine down)
-    if (remote or runs_here(st)) and s["ok"].get(st, True):
+    if taskstate.queue_readable(queue) and (remote or runs_here(st)) and s["ok"].get(st, True):
         try:
-            s["src"][st] = RM.store_op("collect", dict(specs=specs, wait=spec.COLLECT_WAIT), timeout=2 * spec.COLLECT_WAIT + 120)
+            args = dict(specs=spec.task_specs(queue["tasks"]), wait=spec.COLLECT_WAIT)
+            report = RM.store_op("collect", args, timeout=2 * spec.COLLECT_WAIT + 120)
+            if not isinstance(report, dict) or not isinstance(report.get("tasks"), dict):
+                raise RuntimeError("incomplete Store observation")
+            s["src"][st] = report
         except RuntimeError as e:
             s["collect"][st] = str(e)[-300:]
     if remote:  # resident agents (sync/agent_box.py): when each last called the hub, whose agents take turns; and whether the file
@@ -354,10 +363,49 @@ def queue_problems(s, out):
         out[disabled] = problem(f"The hub queue on {L(hub)} is off ({off}); no tasks are sent to executors", after=60)
 
 
+def log_age(probe):
+    """Use elapsed seconds on the probed host, including explicit absence."""
+    if "GPULOG" not in probe:
+        return None
+    raw = probe.get("GPULOGAGE", "")
+    if raw == "missing":
+        return float("inf")
+    return int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 16 else None
+
+
+def boot_record(probe):
+    """Wall time is display-only. Boot ID identifies the event and uptime determines its age."""
+    import uuid
+    try:
+        identity, age, stamp = probe["BOOT"].split("|")
+        identity = str(uuid.UUID(identity))
+        age = float(age)
+        datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
+    except (KeyError, ValueError, OverflowError):
+        return None
+    return (identity, age, stamp) if 0 <= age < float("inf") else None
+
+
+def migrate_boot_keys(problems, old, causes):
+    """Transfer a live wall-clock boot notification to the same boot's stable identity once."""
+    for pid, row in problems.items():
+        data = row.get("data") or {}
+        if proto.alert_type(pid) != "boot" or not data.get("boot_id") or pid in old:
+            continue
+        machine = proto.alert_parts(pid)["machine"]
+        at = datetime.strptime(data["time"], "%Y-%m-%d %H:%M:%S")
+        for shift in (0, -1, 1):  # uptime -s can round a second either way
+            previous = alert_id("boot", machine, at + timedelta(seconds=shift))
+            if previous in old and not (old[previous].get("data") or {}).get("boot_id"):
+                old[pid] = dict(old.pop(previous), cause=pid)
+                if previous in causes:
+                    causes[pid] = causes.pop(previous)
+                break
+
+
 def check(s):
     """-> {problem id: dict(msg, level=urgent|normal|info, kind=event|state, after=minutes before reporting, data=structured facts (optional))}."""
-    now, P = s["now"], {}
-    L = lambda n: M.MACHINES[n]["label"]  # noqa: E731
+    P = {}
 
     def add(pid, msg, level="normal", kind="state", after=0, data=None):
         P[pid] = problem(msg, level, kind, after, data)
@@ -393,6 +441,8 @@ def check(s):
     if s.get("front_err"):
         add(alert_id("web", M.hub()), "The front proxy addresses in the machine table (ui_proxy) could not be handed to the hub's file "
             f"server; the Web console will not serve an unsynchronized project or proxy policy: {s['front_err']}")
+    if (s.get("jobs") or {}).get(M.hub(), ()) is None:
+        add(alert_id("health", "jobs"), "Cannot read Hub job history. Scheduling waits for a confirmed job list.", after=5)
     # --- hub queue (on the hub) ---
     for name, why in (s.get("collect") or {}).items():
         add(alert_id("collect", name), f"Collecting job status on {L(name)} failed: {why}", after=30)
@@ -406,31 +456,17 @@ def check(s):
             if free < warn:
                 add(alert_id("disk", name), f"{L(name)} {m['disk'][0]} has only {free:.0f} GB left", level="urgent" if urgent and free < urgent else "normal",
                     data=dict(path=m["disk"][0], free_gb=free))
-        g = (s.get("gpulog") or {}).get(name)
-        if m["gpu_log"] and g:
-            age = g.get("age")
-            if "age" not in g:
-                # Older snapshots and static readers carry the local-format timestamp only.
-                try:
-                    age = (datetime.fromtimestamp(g["at"]) - datetime.strptime(g["last"], "%Y-%m-%d %H:%M:%S")).total_seconds()
-                except (ValueError, TypeError):
-                    age = None
-            try:
-                old = int(age) > 600
-            except (ValueError, TypeError):
-                old = age == "missing"
-            if old:
-                add(alert_id("gpulog", name), f"GPU usage logging on {L(name)} stopped (last row {g['last'] or 'none'})")
-        boot = pr.get("BOOT", "").strip()
-        try:
-            t = datetime.strptime(boot, "%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            continue
-        if now - t < timedelta(hours=24):
-            add(alert_id("boot", name, boot), f"{L(name)} rebooted at {t:%m-%d %H:%M}" + (proto.REBOOT_RESIDENT if M.resident(name) else ""),
-                kind="event", data=dict(time=boot))
+        age = log_age(pr)
+        if m["gpu_log"] and age is not None and age > 600:
+            add(alert_id("gpulog", name), f"GPU usage logging on {L(name)} stopped (last row {pr['GPULOG'] or 'none'})")
+        boot = boot_record(pr)
+        if boot and boot[1] < 86400:
+            identity, _, stamp = boot
+            add(alert_id("boot", name, identity), f"{L(name)} rebooted at {stamp[5:16]}" + (proto.REBOOT_RESIDENT if M.resident(name) else ""),
+                kind="event", data=dict(time=stamp, boot_id=identity))
     for pid, text in (s.get("loop_alerts") or {}).items():
-        add(pid, text)
+        independent = pid in (alert_id("health", "git"), alert_id("health", "pass-start"))
+        add(pid, text, data=dict(push=False) if independent else None)
     return P
 
 
@@ -446,14 +482,12 @@ def cause_line(ids, cur):
     return text if len(ids) == 1 else f"{text} (+{len(ids) - 1} more with the same cause; taskq problems lists them)"
 
 
-def update(P, now, db, dry=False, unseen=(), can_write=None, notify_clock=None):
-    """Compare with the last state and push what became active, one line per cause (proto.ALERT_RULES; plain.py wording; one
-    message per pass). A cause already pushed is pushed again only when its active problems double or get worse; a pass
-    without any of them ends it. A problem stays listed as it was until PROBLEM_GONE_PASSES passes in a row miss it, and while
-    the machine it was read from is in unseen (this pass could not read it); one back within PROBLEM_KEEP of going is listed
-    but not pushed again. In quiet hours only urgent ones are pushed; the rest go with a pass when they end. can_write: db can
-    be written (probed when None)."""
+def plan_notifications(P, now, db, unseen, silent):
+    """Two confirmed misses retire a problem. Unreadable sources retain their last evidence.
+    Group only confirmed active problems and alert again on escalation or a doubling in size."""
     old = PR.problems(db)[0] if db else {}
+    causes = PR.D.get_meta(db, "notified_causes", {}) if db else {}
+    migrate_boot_keys(P, old, causes)
     frozen = {pid for pid, o in old.items() if pid not in P and unread_from(pid, o, unseen)}
     for pid, o in old.items():  # posted by hand (taskq problems post): kept until cleared
         if proto.alert_type(pid) == "posted":
@@ -461,16 +495,16 @@ def update(P, now, db, dry=False, unseen=(), can_write=None, notify_clock=None):
     stamp = now.strftime("%Y-%m-%d %H:%M")
     keep = (now - timedelta(seconds=proto.PROBLEM_KEEP)).strftime("%Y-%m-%d %H:%M")
     gone = {k: v for k, v in (PR.D.get_meta(db, "gone_problems", {}) if db else {}).items() if v.get("gone", "") >= keep}
-    causes = PR.D.get_meta(db, "notified_causes", {}) if db else {}
     log, cur, groups = [], {}, {}
     for pid, p in P.items():
         o = old.get(pid) or {}
         was = o or gone.get(pid) or {}
         p["first"] = o.get("first", stamp)
-        p["notified"] = was.get("notified", False) and RANK.get(p["level"], 1) <= RANK.get(was.get("level"), 1)  # worse than when pushed: push again
         first = datetime.strptime(p["first"], "%Y-%m-%d %H:%M")
         p["active"] = (now - first).total_seconds() / 60 >= p["after"]
         p["cause"] = proto.alert_cause(pid, p.get("data"))
+        p["notified"] = (was.get("notified", False) and was.get("cause", p["cause"]) == p["cause"]
+                         and RANK.get(p["level"], 1) <= RANK.get(was.get("level"), 1))
         p["push"] = proto.alert_push(pid, p.get("data")) and p["level"] != "info"
         if pid not in old:
             log.append(f"new problem {pid}: {p['msg']}")
@@ -493,7 +527,6 @@ def update(P, now, db, dry=False, unseen=(), can_write=None, notify_clock=None):
     for pid, p in cur.items():
         p["members"] = len(groups.get(p["cause"], ())) or 1
     causes, msgs = {c: v for c, v in causes.items() if c in groups}, []
-    silent = quiet(notify_clock() if notify_clock is not None else now)
     for c, listed in sorted(groups.items()):
         ids = [k for k in listed if k not in frozen and not cur[k].get("absent")]
         fresh = [k for k in ids if not cur[k].get("notified")]
@@ -506,41 +539,62 @@ def update(P, now, db, dry=False, unseen=(), can_write=None, notify_clock=None):
         if prev and proto.alert_type(c) == "posted" and prev.get("generation") != cur[ids[0]].get("generation"):
             prev = None
         if prev is None or len(ids) >= 2 * prev.get("n", 1) or lvl > RANK.get(prev.get("level"), 1):
-            msgs.append((c, ids, lvl))
+            msgs.append((c, ids, LEVEL[lvl]))
         else:
             for k in fresh:
                 cur[k]["notified"] = True  # covered by this cause's earlier push
-    sent_ok = True
+    gone = {**{k: v for k, v in gone.items() if k not in cur},
+            **{k: dict(v, gone=stamp) for k, v in old.items() if k not in cur and proto.alert_type(k) != "posted"}}
+    return cur, causes, gone, msgs, log, stamp
+
+
+def update(P, now, db, dry=False, unseen=(), can_write=None, notify_clock=None):
+    """Persist the observation before contacting ntfy. No database lock spans a network request."""
+    from push import recovered
     if not dry:
-        try:
-            if msgs:
-                urgent = any(lvl == RANK["urgent"] for _, _, lvl in msgs)
-                texts = [cause_line(ids, cur) for _, ids, _ in msgs]
-                text = texts[0] if len(texts) == 1 else "\n".join("- " + t for t in texts)
-                title = (f"{NAME}: urgent" if urgent else f"{NAME}: needs attention") + (f" ({len(texts)} items)" if len(texts) > 1 else "")
-                push(text, title=title, priority="high" if urgent else "default", tags="rotating_light" if urgent else "warning")
-                logged([k for _, ids, _ in msgs for k in ids], text, title, "high" if urgent else "default", db=db)
-                for c, ids, lvl in msgs:
-                    for k in ids:
-                        cur[k]["notified"] = True
-                    causes[c] = dict(n=len(ids), level=LEVEL[lvl])
-                    if proto.alert_type(c) == "posted":
-                        causes[c]["generation"] = cur[ids[0]].get("generation")
-        except Exception as e:  # noqa: BLE001  push failed: try again next pass
-            sent_ok = False
-            log.append(f"push failed: {e}")
         if can_write is None:
             can_write = db is not None and PR.D.writable(db)
-        if can_write:
+        if not can_write:
+            error = once("db-unwritable", "Cannot write the Hub database. Scheduling is paused until it is writable.", now, urgent=True)
+            if error:
+                print(error, file=sys.stderr)
+            return [], error is None
+        recovered("db-unwritable")
+    silent = quiet(notify_clock() if notify_clock is not None else now)
+    with PR.D.tx(db) if not dry else nullcontext():
+        cur, causes, gone, msgs, log, stamp = plan_notifications(P, now, db, unseen, silent)
+        if not dry:
             PR.save_problems(db, cur, stamp)
-            gone = {**{k: v for k, v in gone.items() if k not in cur},
-                    **{k: dict(v, gone=stamp) for k, v in old.items() if k not in cur and proto.alert_type(k) != "posted"}}
-            with PR.D.tx(db):
-                PR.D.set_meta(db, "gone_problems", gone)
-                PR.D.set_meta(db, "notified_causes", causes)
+            PR.D.set_meta(db, "gone_problems", gone)
+            PR.D.set_meta(db, "notified_causes", causes)
+    keys = [k for _, ids, _ in msgs for k in ids]
+    sent_ok = True
+    if not dry and msgs:
+        urgent = any(level == "urgent" for _, _, level in msgs)
+        priority = "high" if urgent else "default"
+        texts = [cause_line(ids, cur) for _, ids, _ in msgs]
+        text = texts[0] if len(texts) == 1 else "\n".join("- " + t for t in texts)
+        title = (f"{NAME}: urgent" if urgent else f"{NAME}: needs attention") + (f" ({len(texts)} items)" if len(texts) > 1 else "")
+        try:
+            push(text, title=title, priority=priority, tags="rotating_light" if urgent else "warning")
+        except Exception as e:  # noqa: BLE001  unconfirmed, retry while still active
+            sent_ok = False
+            log.append(f"push failed: {e}")
+        else:
+            for k in keys:
+                cur[k]["notified"] = True
+            try:
+                PR.acknowledge(db, cur, msgs)
+            except Exception as e:  # noqa: BLE001
+                log.append(f"push sent but delivery confirmation could not be saved: {e}")
+            try:
+                logged(keys, text, title, priority, db=db)
+            except Exception as e:  # noqa: BLE001
+                log.append(f"push sent but local logging failed: {e}")
+    if not dry:
         import events
         events.lines("health", log, db=db)
-    return [cur[k] for _, ids, _ in msgs for k in ids], sent_ok
+    return [cur[k] for k in keys], sent_ok
 
 
 def progress_snapshot(s, db, *, active_only=False):
@@ -568,7 +622,10 @@ def unread_from(pid, p, unseen):
     kind = proto.alert_type(pid)
     parts = proto.alert_parts(pid)
     m = parts.get("machine") or (p.get("data") or {}).get("machine")
-    if kind in ("agent", "unread", "readerr", "logindex"):
+    if ("actions", None) in unseen and kind in ("relay", "relaystage", "relayfetch", "relayadd", "relaytask", "feed", "site",
+                                               "tqblocked", "tqroom", "topup", "backup", "advance", "intent", "ws"):
+        return True
+    if kind in ("agent", "unread", "readerr", "logindex", "collect", "tqoff"):
         return (kind, m) in unseen
     if kind not in proto.READ_ALERTS:
         return False
@@ -582,15 +639,23 @@ def unseen(s):
                 if n in M.MACHINES and not M.paused(n)}
     disks = {("disk", n) for n, probe in (s.get("probe") or {}).items()
              if n in M.MACHINES and not M.paused(n) and M.machine(n)["disk"] and disk_free(probe) is None}
-    logs = {("gpulog", n) for n in (s.get("probe") or {})
-            if n in M.MACHINES and not M.paused(n) and M.machine(n)["gpu_log"] and
-            (s.get("gpulog", {}).get(n) or {}).get("age") is None}
+    logs = {("gpulog", n) for n, probe in (s.get("probe") or {}).items()
+            if n in M.MACHINES and not M.paused(n) and M.machine(n)["gpu_log"] and log_age(probe) is None}
+    boots = {("boot", n) for n, probe in (s.get("probe") or {}).items()
+             if n in M.MACHINES and not M.paused(n) and not boot_record(probe)}
     agents = {("agent", n) for n in s.get("agents_unknown") or () if n in M.MACHINES and not M.paused(n)}
     store = M.store()
     task_reads = {(kind, store) for kind in ("unread", "readerr", "logindex")
                   if not M.paused(store) and (store in machines or store in (s.get("collect") or {})
                                               or store not in (s.get("src") or {}))}
-    return machines | disks | logs | agents | task_reads
+    if not M.paused(store) and store not in (s.get("src") or {}):
+        task_reads.add(("collect", store))
+    import taskstate
+    if M.hub() in (s.get("taskq") or {}) and not taskstate.queue_readable(s["taskq"][M.hub()]):
+        task_reads.add(("tqoff", M.hub()))
+    if s.get("actions_skipped") or (s.get("jobs") or {}).get(M.hub(), ()) is None:
+        task_reads.add(("actions", None))
+    return machines | disks | logs | boots | agents | task_reads
 
 
 def from_step(v):
@@ -757,7 +822,11 @@ def current_view(snapshot, **observations):
     hub = M.hub()
     queue = taskq.local_status((), snapshot=snapshot)
     queue["store_at"] = snapshot.get("at")
-    return dict(observations, now=datetime.now(), taskq={hub: queue}, jobs={hub: JB.jobs(cfg.state(proto.JOBS))})
+    jobs = hub_jobs()
+    if jobs is None:
+        print("Hub jobs unavailable, keeping the last confirmed view", file=sys.stderr)
+        return None
+    return dict(observations, now=datetime.now(), taskq={hub: queue}, jobs={hub: jobs})
 
 
 def progress(a, db):
@@ -767,6 +836,8 @@ def progress(a, db):
     if not saved:
         return 0  # scheduling has not collected a readable Store yet
     s = current_view(saved)
+    if s is None:
+        return 0
     read = relay.observe(s, names=a.sites)
     progress_snapshot(s, db, active_only=True)
     web_snapshot(s)
@@ -786,6 +857,43 @@ def pass_step(stuck, name, kind="error"):
 
 
 def one_pass(a):
+    if format_refused(a.dry_run, observe=a.progress):
+        return 1
+    try:
+        db = PR.open_db(write=not a.dry_run)
+    except (sqlite3.Error, OSError) as error:
+        if a.dry_run:
+            raise
+        print(f"cannot open Hub database: {error}", file=sys.stderr)
+        db = None
+    with closing(db) if db is not None else nullcontext():
+        if a.dry_run:
+            return schedule(a, db)
+        if db is None or not PR.D.writable(db):
+            if not a.progress:
+                update({}, datetime.now(), db, can_write=False)
+                if not a.housekeep:
+                    import relay
+                    lines, errors = relay.enforce_drains()
+                    for line in [*lines, *errors.values()]:
+                        print(line, file=sys.stderr)
+            return 1
+        if PR.D.get_meta(db, proto.REPATH_PENDING):
+            print("taskq hub pass: a workspace migration is incomplete; finish the recorded taskq self repath --apply before scheduling",
+                  file=sys.stderr)
+            return proto.EXIT["refused"]
+        if a.progress:
+            return progress(a, db)
+        C.changed("load_error", None)
+        if a.housekeep:
+            print("\n".join(housekeep(db)) or "nothing to do")
+            return 0
+        return schedule(a, db)
+
+
+def schedule(a, db):
+    import events
+    can_write = not a.dry_run
     t0 = time.time()
     steps, lap0 = {}, t0
 
@@ -794,19 +902,7 @@ def one_pass(a):
         t = time.time()
         steps[name] = round(t - lap0, 1)
         lap0 = t
-    if format_refused(a.dry_run, observe=a.progress):  # before anything opens the database (a real pass's first open migrates its schema)
-        return 1
-    import events
-    db = PR.open_db(write=not a.dry_run)
-    if not a.dry_run and db is not None and PR.D.get_meta(db, proto.REPATH_PENDING):
-        print("taskq hub pass: a workspace migration is incomplete; finish the recorded taskq self repath --apply before scheduling",
-              file=sys.stderr)
-        return proto.EXIT["refused"]
-    can_write = not a.dry_run and db is not None and PR.D.writable(db)
-    if a.progress:
-        return progress(a, db) if can_write else 1
     if can_write:
-        C.changed("load_error", None)
         try:
             events.flush(db)
         except Exception as e:  # noqa: BLE001
@@ -815,9 +911,6 @@ def one_pass(a):
             switches.prune()
         except Exception as e:  # noqa: BLE001
             print(f"expired switches not removed: {e}", file=sys.stderr)
-    if a.housekeep:
-        print("\n".join(housekeep(db)) or "nothing to do")
-        return 0
     lap("open")
     front_err = web_front() if not a.dry_run else None
     stuck = {}
@@ -828,7 +921,7 @@ def one_pass(a):
             wanted = cache(relay.wanted_bundle)
             relay.update_code(stuck, wanted=wanted)
     lap("code")
-    s = gather(observe=True, gpu=False, worker_jobs=False)
+    s = gather(observe=True)
     s["wanted"] = wanted
     s["loop_alerts"] = loop_alerts()
     if front_err:
@@ -848,63 +941,67 @@ def one_pass(a):
             if pid in P:
                 P[pid]["msg"] += f"; {why}"
     lap("revive")
-    done = []
-    with pass_step(stuck, "advance"):  # queue downstream steps first so this pass can send them
-        import advance
-        done, st = advance.run(s, dry=a.dry_run, say=after)
-        stuck.update(st)
-    if done and not a.dry_run:
-        with pass_step(stuck, "advance-refresh"):
-            refresh_queue(s)
-    lap("advance")
-    with pass_step(stuck, "intent"):
-        import intents
-        intent_lines, edited, st = intents.run(dry=a.dry_run)
-        stuck.update(st)
-        if edited:
-            refresh_queue(s)
-    lap("intents")
-    queue_problems(s, P)
-    relay_t = {}
-    with pass_step(stuck, "relay"):
-        import relay
-        ev, st = relay.run_all(s, dry=a.dry_run, times=relay_t)
-        messages.extend(ev)
-        stuck.update(st)
-    lap("feed")
-    with pass_step(stuck, "backup"):
-        import backup
-        ev, st = backup.run_due(s, dry=a.dry_run)
-        messages.extend(ev)
-        stuck.update(st)
-    lap("backup")
-    with pass_step(stuck, "intent"):
-        import intents
-        stuck.update(intents.run(dry=a.dry_run, kinds=("rm",))[2])
-    steps.update({f"relay {k}": v for k, v in relay_t.items()})
+    if (s.get("jobs") or {}).get(M.hub()) is None:
+        s["actions_skipped"] = True
+        with pass_step(stuck, "relay"):
+            import relay
+            lines, errors = relay.enforce_drains(dry=a.dry_run)
+            messages.extend(lines)
+            stuck.update(errors)
+    else:
+        done = []
+        with pass_step(stuck, "advance"):  # queue downstream steps first so this pass can send them
+            import advance
+            done, st = advance.run(s, dry=a.dry_run, say=after)
+            stuck.update(st)
+        if done and not a.dry_run:
+            with pass_step(stuck, "advance-refresh"):
+                refresh_queue(s)
+        lap("advance")
+        with pass_step(stuck, "intent"):
+            import intents
+            intent_lines, edited, st = intents.run(dry=a.dry_run)
+            stuck.update(st)
+            if edited:
+                refresh_queue(s)
+        lap("intents")
+        queue_problems(s, P)
+        relay_t = {}
+        with pass_step(stuck, "relay"):
+            import relay
+            ev, st = relay.run_all(s, dry=a.dry_run, times=relay_t)
+            messages.extend(ev)
+            stuck.update(st)
+        lap("feed")
+        with pass_step(stuck, "backup"):
+            import backup
+            ev, st = backup.run_due(s, dry=a.dry_run)
+            messages.extend(ev)
+            stuck.update(st)
+        lap("backup")
+        with pass_step(stuck, "intent"):
+            import intents
+            stuck.update(intents.run(dry=a.dry_run, kinds=("rm",))[2])
+        steps.update({f"relay {k}": v for k, v in relay_t.items()})
     for pid, v in stuck.items():
         P[pid] = from_step(v)
     took = PR.D.get_meta(db, "pass_took") if db is not None else None
     if isinstance(took, (int, float)) and took > proto.PASS_SLOW:
         P[alert_id("health", "slow")] = problem(f"the last pass took {took / 60:.0f} min; events waited behind it"
                                                 + slowest(PR.D.get_meta(db, "pass_steps") or {}), data=dict(took=took))
-    if not a.dry_run and not can_write:
-        can_write = db is not None and PR.D.writable(db)
-    if not a.dry_run and not can_write:
-        P[alert_id("db", M.hub())] = problem(f"cannot write the hub database {PR.D.path()} (on a network disk, or created by a newer "
-                                             "taskq): every pass will push these problems again", level="urgent")
     update(P, s["now"], db, dry=a.dry_run, unseen=unseen(s), can_write=can_write, notify_clock=datetime.now)
     lap("push")
     if can_write:
         import taskstate
         view = None
+        saved = None
         try:
             queue = (s.get("taskq") or {}).get(M.hub())
-            saved = None
             if taskstate.queue_readable(queue):
                 saved = taskq.store_status(queue, s["now"].timestamp())
                 view = current_view(saved, **s)
-                progress_snapshot(view, db)
+                if view:
+                    progress_snapshot(view, db)
         except Exception as e:  # noqa: BLE001
             print(f"progress snapshot not recorded: {type(e).__name__}: {e}", file=sys.stderr)
         try:
@@ -920,8 +1017,6 @@ def one_pass(a):
             print(f"pass time not recorded: {e}", file=sys.stderr)
         if view:
             web_snapshot(view)
-    if not a.dry_run:
-        mark_live()
     if a.dry_run:
         probs = []
         for pid, p in sorted(P.items()):

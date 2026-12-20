@@ -67,6 +67,28 @@ def use():
     return CONFIG, PLUGINS
 
 
+def hub_sources():
+    """A candidate with importable deferred actions that may never be executed during preflight."""
+    entries = {
+        "monitor/hubrun": "main", "monitor/health": "main", "monitor/hubapi": "main",
+        "monitor/summary": "read_local", "monitor/overview": "build",
+        "queue/advance": "run", "queue/intents": "run", "queue/relay": "run_all observe", "queue/backup": "run_due",
+        "sync/tunnel": "serve_main", "sync/web": "Gateway", "sync/agent_box": "change_hints",
+    }
+    sources = {module + ".py": "".join(f"def {fn}(*a): raise AssertionError('preflight called {fn}')\n" for fn in names.split())
+               for module, names in entries.items()}
+    sources.update({
+        "queue/taskq.py": "", "queue/project.py": "", "monitor/hubloop.py": "",
+        "queue/cfg.py": "def use_config(): pass\n",
+        "sites/mtab.py": "def whoami(): return 'hub'\ndef hub(): return 'hub'\n",
+    })
+    sources["queue/db.py"] = """import os
+def path(): return os.path.join(os.path.dirname(__file__), 'dummy.db')
+def connect(*, ro): assert ro
+"""
+    return sources
+
+
 def use_hub():
     """Load a fresh Hub fixture and return its database module; no on-disk state from the user's HOME."""
     use()

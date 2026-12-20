@@ -67,7 +67,7 @@ if [[ -d $DEST/.git ]]; then
         echo "install.sh: cannot run the current launcher in $DEST; link left unchanged" >&2
         exit 1
     fi
-    if ! "$DEST/bin/taskq" self update; then
+    if [[ ${1:-} != --link-only ]] && ! "$DEST/bin/taskq" self update; then
         version=$(read_version "$DEST" || true)
         echo "install.sh: update did not complete (version now: ${version:-unreadable}); installer link left unchanged" >&2
         exit 1

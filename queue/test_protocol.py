@@ -250,7 +250,7 @@ class NoCopies(unittest.TestCase):
     def test_alert_rules(self):
         """ALERT_RULES only names alert types; a cause is filled from the id's parts and the data, else it is the id."""
         self.assertEqual(set(proto.ALERT_RULES) - set(proto.ALERTS), set())
-        self.assertEqual(proto.alert_parts("boot:box:2026-11-14 17:24:27"), dict(machine="box", time="2026-11-14 17:24:27"))
+        self.assertEqual(proto.alert_parts("boot:box:fixture-boot-id"), dict(machine="box", boot_id="fixture-boot-id"))
         self.assertEqual(proto.alert_parts("site:lab:fail"), dict(machine="lab", sub="fail"))
         self.assertEqual(proto.alert_cause("tqroom:a/b", dict(key="a/b", places=["lab", "dicc1"])), "tqroom:dicc1,lab")
         self.assertEqual(proto.alert_cause("site:lab:orphan:a/b"), "site:lab:orphan")

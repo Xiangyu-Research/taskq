@@ -24,6 +24,7 @@ chmod +x "$T/source/bin/taskq"
 cat > "$T/bin/git" <<'SH'
 #!/bin/bash
 set -eu
+[[ -z ${OFFLINE_GIT:-} ]]
 [[ $1 == clone ]]
 if [[ ${@: -2:1} == "$TASKQ_ORIGIN" ]]; then
     if [[ -n ${TQTEST_OTHER_INSTALL:-} ]]; then
@@ -42,8 +43,10 @@ chmod +x "$T/bin/git"
 hub="$CORE/deploy/hub/entry.sh"
 check_paths() {
     local expected="$1/bin/taskq --project $2 hub run"
-    bash "$hub" run > "$T/out"
+    TQTEST_FAIL_UPDATE=1 bash "$hub" run > "$T/out"
     [[ $(tail -1 "$T/out") == "$expected" && -d $2/.git ]]
+    TQTEST_FAIL_UPDATE=1 OFFLINE_GIT=1 bash "$hub" run > "$T/out"
+    [[ $(tail -1 "$T/out") == "$expected" ]]
     [[ $(bash "$hub" check) == "$expected --check" ]]
     bash "$CORE/install.sh" > "$T/out"
     [[ $(readlink "$HOME/.local/bin/taskq") == "$1/bin/taskq" ]]
@@ -55,7 +58,11 @@ if HUB_PROJECT_ORIGIN=local:group/.. bash "$hub" run > "$T/out" 2>&1; then exit 
 [[ ! -e "$HOME/.taskq" ]]
 echo "PASS: a project name cannot escape the projects directory"
 check_paths "$HOME/.taskq/core" "$HOME/.taskq/projects/demo"
-echo "PASS: fresh hub, health check and installer share the new layout"
+echo "PASS: fresh hub, offline restart, health check and installer share the new layout"
+mv "$HOME/.taskq/core/install.sh" "$T/unused-installer"
+OFFLINE_GIT=1 bash "$hub" run > "$T/out"
+[[ $(tail -1 "$T/out") == "$HOME/.taskq/core/bin/taskq --project $HOME/.taskq/projects/demo hub run" ]]
+echo "PASS: restarting an installed Hub needs no installer or network"
 
 export HOME="$T/old"
 mkdir -p "$HOME/.local/share" "$HOME/auto/demo/.git"

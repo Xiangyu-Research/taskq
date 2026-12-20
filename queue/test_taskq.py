@@ -1114,21 +1114,24 @@ def sspec(key):
 tqp("add", "--nice", "80", "--frozen-stdin", stdin=json.dumps([sspec("s/new"), sspec("s/half"), sspec("s/bad"), sspec("s/half/sub")]))
 LOGS = os.path.join(DATA, "logs/tasks")
 os.makedirs(LOGS, exist_ok=True)
-for k in ("s/half", "s/bad"):
-    open(os.path.join(LOGS, k.replace("/", "__") + "__host-1107_part1.log"), "w").close()
-os.makedirs(os.path.join(TQP, "failtail"), exist_ok=True)
-write_json(os.path.join(TQP, "failtail", "s__bad"), dict(time="2026-11-07 10:00:00", job="p0", lines=[], why="exit code 1"))
-got = [tqp("next", "--worker", f"s{i}", "--envs", "stats")[1].split("\n")[0] for i in range(4)]
-check("next: steps without resume that ran and were released are claimed first within their nice; ones with only a sub-key log follow add order; failed ones are not claimed",
-      got[:3] == ["s/half", "s/new", "s/half/sub"] and "s/bad" not in got)
 
-# a redone task: logs from before it was added do not count as half-done; ones written after it was added do. Release records the reason; a missing-input release is not moved up
+
+# Set the log timestamp explicitly. File creation can use a clock tick just before submission.
 def slog(k, age=0):
     f = os.path.join(LOGS, k.replace("/", "__") + "__host-1107_part1.log")
     open(f, "a").close()
     os.utime(f, (time.time() - age, time.time() - age))
 
 
+for k in ("s/half", "s/bad"):
+    slog(k)
+os.makedirs(os.path.join(TQP, "failtail"), exist_ok=True)
+write_json(os.path.join(TQP, "failtail", "s__bad"), dict(time="2026-11-07 10:00:00", job="p0", lines=[], why="exit code 1"))
+got = [tqp("next", "--worker", f"s{i}", "--envs", "stats")[1].split("\n")[0] for i in range(4)]
+check("next: steps without resume that ran and were released are claimed first within their nice; ones with only a sub-key log follow add order; failed ones are not claimed",
+      got[:3] == ["s/half", "s/new", "s/half/sub"] and "s/bad" not in got, got)
+
+# a redone task: logs from before it was added do not count as half-done; ones written after it was added do. Release records the reason; a missing-input release is not moved up
 tqp("add", "--nice", "70", "--frozen-stdin", stdin=json.dumps([sspec("r/old"), sspec("r/new")]))
 rec = {t["key"]: t for t in records(TQP)}
 slog("r/old", age=3600)

@@ -15,6 +15,7 @@ A labels.py plugin may provide PLAN_TITLES() -> {analysis id: title}. Only one p
 readers/*.py supply PROGRESS and INFO to spec.py and are carried to executors.
 Plugins import only taskq_api from the core.
 """
+import fcntl
 import importlib.util
 import json
 from functools import lru_cache
@@ -290,6 +291,10 @@ def account_lock_path():
     return os.path.join(os.path.expanduser(P.BASE_DIR), P.HUB_RUN + ".account.lock")
 
 
+def hub_lock_path():
+    return state(P.HUB_RUN + ".lock")
+
+
 def hub_run_path():
     """hub-run.json in the state dir: taskq hub run's heartbeat and loop state (monitor/hubrun.py writes it)."""
     return state(P.HUB_RUN + ".json")
@@ -299,19 +304,46 @@ def hub_run_state():
     """hub-run.json as read; missing or unreadable -> {}."""
     try:
         with open(hub_run_path()) as f:
-            return json.load(f)
+            value = json.load(f)
+            return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def hub_run():
-    """The pid of the hub run (taskq hub run) up on this machine: its heartbeat file names a live process running it; else None."""
-    try:
-        pid = int(hub_run_state()["pid"])
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return pid if b"\0hub\0run" in f.read() else None
-    except Exception:  # noqa: BLE001  no config, no file, no such process: none up
+def process_identity(pid):
+    """A process lifetime on this boot, independent of the command line or PID reuse."""
+    from common import proc_stat
+    row = proc_stat(pid)
+    if not row or row[0] in ("Z", "X"):
         return None
+    with open(P.BOOT_ID) as f:
+        boot = f.read().strip()
+    return f"{boot}/{row[19]}" if boot else None
+
+
+def _owned(path, pid):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return os.read(fd, 64).strip() == str(pid).encode()
+        return False
+    finally:
+        os.close(fd)
+
+
+def hub_run(beat=None):
+    """Return the live supervisor holding both locks. Heartbeat freshness is a separate health check."""
+    try:
+        b = hub_run_state() if beat is None else beat
+        pid = b.get("pid")
+        if type(pid) is int and pid > 0 and not b.get("stopped") and b.get("identity") and b["identity"] == process_identity(pid):
+            if _owned(account_lock_path(), pid) and _owned(hub_lock_path(), pid):
+                return pid
+    except (OSError, ValueError, OverflowError):
+        pass
+    return None
 
 
 def bundle_root():

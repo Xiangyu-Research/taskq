@@ -264,6 +264,8 @@ class Jobs(unittest.TestCase):
         name = "fixture-worker"
         meta, pid = (J.path(self.d, 1, field) for field in ("meta", "pid"))
         with patch.object(J.os, "listdir", side_effect=PermissionError("fixture directory unreadable")):
+            with self.assertRaises(PermissionError):
+                J.jobs(self.d, strict=True)
             with self.assertRaisesRegex(RuntimeError, "cannot confirm existing jobs"):
                 J.start(self.d, name, "true")
         with open(meta, "w") as f:
@@ -273,6 +275,8 @@ class Jobs(unittest.TestCase):
         J.write_json(meta, dict(id=1, name=name, started=time.time() - J.STARTING - 1))
         J.write_json(pid, [])
         self.assertTrue(J.get(self.d, 1)["unconfirmed"])
+        with self.assertRaises(ValueError):
+            J.jobs(self.d, strict=True)
         self.assertIsNone(J.stop_all(self.d, 1))
         self.assertFalse(J.remove(self.d, 1))
         with self.assertRaisesRegex(RuntimeError, "cannot confirm existing jobs"):

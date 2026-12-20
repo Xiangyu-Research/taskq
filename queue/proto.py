@@ -189,6 +189,7 @@ PUSH_URL = "https://ntfy.sh"
 PUSH_TOPIC = CONFIG_DIR + "/ntfy_topic"  # file holding the channel name (the name does not go in a repo)
 PUSH_TOKEN = CONFIG_DIR + "/ntfy_token"  # file holding an access token, sent as Authorization: Bearer when it exists
 # ---------------- boot ----------------
+UPTIME = "/proc/uptime"
 BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (sync/agent.py keeps a copy for @reboot clock entries, it runs alone)
 
 # ---------------- workspaces (queue/ws.py): each step runs one command in a private copy; only writable mounts return ----------------
@@ -591,7 +592,7 @@ REBOOT_RESIDENT = (f"; its workers start again when there is work for them, and 
 ALERTS = dict(
     down=("machine",), unread=("machine",), readerr=("machine",), logindex=("machine",), collect=("machine",), code=("machine",), taskq=("machine",),
     tqoff=("machine",), tqblocked=("key",), tqroom=("key",),
-    disk=("machine",), gpulog=("machine",), boot=("machine", "time"),
+    disk=("machine",), gpulog=("machine",), boot=("machine", "boot_id"),
     site=("machine", "sub", "key"), topup=("machine", "qos", "kind"), advance=("step", "who"),
     relaystage=("key",), relayfetch=("key",), relay=("machine",), feed=("sub", "machine"),
     relayadd=("machine", "op", "key"),
@@ -752,7 +753,7 @@ ENV["TASKQ_SESSION_FD"] = ("run", "private pipe from the new training session to
 ENV["TASKQ_LAUNCH_FD"] = ("run", "private unlinked file containing the worker lease to recheck immediately before running")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
 ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in the switches and intents it makes; bin/taskq sets it to the caller when it runs a command in the hub's container (HUB_EXEC); default <user>@<host>")
-ENV["TASKQ_AT"] = ("run", "the commit of the checkout a command was typed in, set by bin/taskq when it runs a command that changes something in the hub's container: the command waits for the hub's clone to have it (GIT_WAIT)")
+ENV["TASKQ_AT"] = ("run", "JSON with project, origin and commit from bin/taskq for forwarded changes. The Hub verifies the checkout and waits for that revision (GIT_WAIT)")
 ENV["TASKQ_SEEN"] = ("run", "the paths a command names, as {real path: \"<device>:<inode>\"} where it was typed, set by bin/taskq when it runs the command in the hub's container: the container refuses a path that is not the same file or dir there")
 ENV["TASKQ_XFER"] = ("run", "latest transfer sample for one Hub job, assigned by jobs.py")
 ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for the read commands of HUB_COMMANDS and by taskq plan): a missing hub database is made, and one older than this code upgraded, in a private copy, never in place (db.dry_path)")
@@ -1155,7 +1156,7 @@ UI_SNAPSHOT = "serve.queue"  # atomic {repo, summary, tasks} from the last sched
 # ---------------- commands that run on the hub ----------------
 # command words -> "read" (it only reads: bin/taskq sets TASKQ_DRY) or "change". Typed on another machine on the hub's host
 # (both ssh None in the machine table, the hub's container set), bin/taskq runs the command line in the hub's container
-# instead: HUB_EXEC [-t when stdin and stdout are terminals] -e TASKQ_BY=<user>@<host> [-e TASKQ_AT=<commit>] [-e TASKQ_SEEN=<paths>] <container>
+# instead: HUB_EXEC [-t when stdin and stdout are terminals] -e TASKQ_BY=<user>@<host> [-e TASKQ_AT=<revision JSON>] [-e TASKQ_SEEN=<paths>] <container>
 # taskq --project <the hub's repo> <words> <arguments>; elsewhere the commands that need the hub refuse (taskq.off_hub).
 # A command that changes something, typed in a checkout of the project, is refused there while that checkout's commit is not
 # on its origin/main, and runs on the hub once the hub's clone has it (TASKQ_AT): it asks the hub loop for a git step and

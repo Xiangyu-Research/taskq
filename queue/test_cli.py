@@ -602,6 +602,39 @@ class Self(unittest.TestCase):
         r = taskq("self", "update", exe=os.path.join(fake, "bin", "taskq"))
         self.assertEqual(r.returncode, 1, "not a git checkout: does not update")
 
+    def test_candidate_checks_live_schema_read_only(self):
+        import db
+        import project
+        path = Path(T, "preview.db")
+        with mock.patch.dict(os.environ, dict(ENV, TASKQ_DB=str(path)), clear=True):
+            project.preflight(CORE, PROJ, hub=True)
+            self.assertFalse(path.exists())
+            conn = sqlite3.connect(path)
+            try:
+                conn.executescript(db.SCHEMA)
+                conn.execute(f"PRAGMA user_version={db.VERSION}")
+                before = path.read_bytes()
+                project.preflight(CORE, PROJ, hub=True)
+                self.assertEqual(path.read_bytes(), before)
+                conn.execute(f"PRAGMA user_version={db.VERSION + 1}")
+                with self.assertRaisesRegex(RuntimeError, "schema does not match"):
+                    project.preflight(CORE, PROJ, hub=True)
+                conn.execute(f"PRAGMA user_version={db.VERSION}")
+                conn.execute("DROP TABLE claim")
+                with self.assertRaisesRegex(RuntimeError, "no such table: claim"):
+                    project.preflight(CORE, PROJ, hub=True)
+            finally:
+                conn.close()
+
+    def test_cancel_after_preflight(self):
+        import project
+        candidate = mock.Mock(changed=True)
+        with mock.patch.object(project, "prepare") as staging, mock.patch.object(project, "preflight") as check:
+            staging.return_value.__enter__.return_value = candidate
+            with self.assertRaisesRegex(RuntimeError, "stopped before publishing"):
+                project.fast_forward(CORE, hub=True, cancelling=lambda: check.called)
+            candidate.publish.assert_not_called()
+
     def test_install_and_update(self):
         origin = os.path.join(T, "origin")
         os.makedirs(origin)

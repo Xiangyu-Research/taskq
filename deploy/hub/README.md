@@ -5,7 +5,8 @@ timed commands `taskq site setup` gives it, with `@reboot` once per start of the
 table's `transfer` bind (the hub API, the web console, agents' mailboxes, transfers).
 
 The image holds the system and the start script only. On first start the hub clones the scheduler into `~/.taskq/core` in the
-home volume. The default command is `taskq --no-project hub run`. It uses the site settings, can schedule workspaces without
+home volume and installs its local links. A restart uses the existing checkout without contacting Git.
+The Hub checks candidate updates in the background once it is running. The default command is `taskq --no-project hub run`. It uses the site settings, can schedule workspaces without
 a project and reads `~/.taskq/runtime/settings.json` when present. It updates only taskq and restarts in place when it changes.
 
 ## Install

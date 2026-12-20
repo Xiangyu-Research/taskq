@@ -106,8 +106,10 @@ def static_options(sp, memo=None, *, base_of=None):
 
 def progress(s, key):
     """Reason to protect the Store copy, or None when it is safe to start fresh."""
-    for d in (s.get("src") or {}).values():
-        if key in (d.get("stuck") or []) or key in (d.get("errors") or {}):
+    if not s.get("src") or s.get("collect"):
+        return "cannot verify results on the store"
+    for d in s["src"].values():
+        if not isinstance(d.get("tasks"), dict) or key in (d.get("stuck") or []) or key in (d.get("errors") or {}):
             return "cannot verify results on the store"
         if site_progress((d.get("tasks") or {}).get(key)):
             return "previous progress on the store"

@@ -81,24 +81,34 @@ def logged(names, msg, title=None, priority="default", db=None):
                data=dict(problems=list(names), title=title, priority=priority))
 
 
-def once(key, msg, now=None):
-    """Push msg as a warning unless now is within the quiet hours or msg is what was last pushed under key (common.changed; when
-    that cannot be kept, as with a broken config, every time) -> why the push failed (not kept: tried again next time), or None."""
+def recovered(key):
+    """Allow the next occurrence of an independent supervisor fault to be reported."""
     import common as C
-    if quiet(now or datetime.now()):
+    try:
+        C.changed(key, None)
+    except Exception as e:  # noqa: BLE001  supervisor faults include failure to access the state directory
+        return f"could not clear notification marker {key}: {e}"
+
+
+def once(key, msg, now=None, *, urgent=False, identity=True):
+    """Independent fallback when no pass can persist alerts. Deduplicate by fault until recovery."""
+    import common as C
+    if not urgent and quiet(now or datetime.now()):
         return None
     try:
-        if not C.changed(key, msg):
+        if not C.changed(key, identity):
             return None
-    except Exception:  # noqa: BLE001
-        key = None
+    except Exception:  # noqa: BLE001  a broken state directory must not hide a failure
+        pass
     try:
-        push(msg, priority="high", tags="warning")
+        push(msg, priority="high", tags="rotating_light" if urgent else "warning")
     except Exception as e:  # noqa: BLE001
-        if key:
-            C.changed(key, None)
-        return f"push failed: {e}"
-    logged([key] if key else [], msg, priority="high")
+        reset = recovered(key)
+        return f"push failed: {e}" + (f" ({reset})" if reset else "")
+    try:
+        logged([key], msg, priority="high")
+    except Exception as e:  # noqa: BLE001
+        return f"push sent but local logging failed: {e}"
     return None
 
 

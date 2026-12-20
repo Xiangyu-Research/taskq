@@ -26,7 +26,6 @@ for _d in ("queue", "sites", "sync"):
     sys.path.insert(0, os.path.join(CORE, _d))
 import agent as A  # noqa: E402  sync/agent.py: the clock
 import cfg  # noqa: E402
-import common as C  # noqa: E402
 import proto as P  # noqa: E402
 import hubloop as HL  # noqa: E402
 
@@ -41,10 +40,6 @@ class Stop(BaseException):
 def log(msg):
     sys.stdout.write(f"{time.strftime('%F %T')} hub run: {msg}\n")
     sys.stdout.flush()
-
-
-def paths():
-    return cfg.hub_run_path(), cfg.state(P.HUB_RUN + ".lock")
 
 
 def _run_lock(path):
@@ -64,23 +59,10 @@ def boot():
     return f"{A.boot_id()}/{start}"
 
 
-def setup_command():
-    return ["bash", os.path.join(CORE, "queue", "setup.sh")], dict(os.environ, TASKQ_PROG="taskq site setup")
-
-
-def setup():
-    """Synchronous setup for a direct step; the foreground supervisor polls its setup child."""
-    cmd, env = setup_command()
-    try:
-        return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, timeout=SETUP_TIMEOUT).returncode
-    except subprocess.TimeoutExpired:
-        log(f"taskq site setup did not finish within {SETUP_TIMEOUT} s")
-        return P.EXIT["timeout"]
-
-
 def start_setup():
-    cmd, env = setup_command()
-    return subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+    cmd = ["bash", os.path.join(CORE, "queue", "setup.sh")]
+    return subprocess.Popen(cmd, env=dict(os.environ, TASKQ_PROG="taskq site setup"),
+                            stdin=subprocess.DEVNULL, start_new_session=True)
 
 
 class SetupLoop:
@@ -126,18 +108,8 @@ class SetupLoop:
             log(f"cannot start site setup: {err}")
 
     def stop(self):
-        if self.child is None:
-            return
-        self.signal(signal.SIGTERM)
-        try:
-            self.child.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            self.signal(signal.SIGKILL)
-            try:
-                self.child.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                log("site setup is not yet reaped after its stop timeout")
-
+        if self.child and not HL.kill(self.child, grace=2):
+            log("site setup is not yet reaped after its stop timeout")
 
 
 def transfer(me):
@@ -169,7 +141,7 @@ def reap(keep=()):
             return
         if r is None or r.si_pid in keep:
             return
-        os.waitpid(r.si_pid, 0)
+        os.waitpid(r.si_pid, os.WNOHANG)
 
 
 def stop_server(bind):
@@ -179,7 +151,10 @@ def stop_server(bind):
     except (OSError, RuntimeError):
         return
     if pid:
-        os.kill(pid, signal.SIGTERM)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
         for _ in range(100):
             reap()
             if not T.alive(pid):
@@ -255,12 +230,8 @@ def setup_result(me, beat, rc):
         log(f"taskq site setup: exit {beat['setup']}; again after the retry interval")
 
 
-def step(me, beat, bind, now, keep=(), *, supervised_setup=False):
-    """One step at time now (beat: the heartbeat so far, updated; keep: see reap)."""
-    reap(keep)
-    if beat["setup"] != 0 and not supervised_setup:
-        log("taskq site setup")
-        setup_result(me, beat, setup())
+def step(me, beat, bind, now):
+    """Only tick and start services on a settled checkout."""
     beat["boot"] = beat["boot"] or boot()
     try:
         entries = checked_clock(me)
@@ -278,8 +249,6 @@ def step(me, beat, bind, now, keep=(), *, supervised_setup=False):
         if s != "up":
             log(f"file server on {bind}: {s}")
         beat["server"] = s
-    beat["step"] = int(time.time() if supervised_setup else now)
-    A.write_json(paths()[0], beat, mode=0o644)
 
 
 def stopping(me, bind):
@@ -288,43 +257,17 @@ def stopping(me, bind):
     log("stopped")
 
 
-def process_identity(pid):
-    """Identity for a live process on this boot, not just a reusable numeric PID."""
-    row = C.proc_stat(pid)
-    boot_id = A.boot_id()
-    if not row or row[0] in ("Z", "X") or not boot_id:
-        return None
-    return f"{boot_id}/{row[19]}"
-
-
-def holds_hub_lock(pid, lock_path):
-    fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return os.read(fd, 64).strip() == str(pid).encode()
-        return False
-    finally:
-        os.close(fd)
-
-
 def check():
-    beat_path, lock_path = paths()
     try:
-        with open(beat_path) as f:
-            b = json.load(f)
-        pid, step = b["pid"], b["step"]
-        if type(pid) is not int or pid <= 0 or b.get("stopped"):
-            raise ValueError("hub run stopped or has no valid PID")
+        b = cfg.hub_run_state()
+        pid, step = cfg.hub_run(b), b.get("step")
+        if not pid:
+            raise ValueError("the recorded process does not hold both Hub locks")
         if type(step) not in (int, float) or not math.isfinite(step):
             raise ValueError("hub run has not completed a valid first step")
         late = time.time() - step
         if late < -5:
             raise ValueError("hub run step is ahead of the local clock")
-        identity = process_identity(pid)
-        if not identity or b.get("identity") != identity or not holds_hub_lock(pid, lock_path):
-            raise ValueError("the recorded process does not hold the hub lock")
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as e:
         print(f"taskq hub run is not up here ({e})", file=sys.stderr)
         return 1
@@ -360,7 +303,7 @@ def run():
             return 1
         os.ftruncate(account, 0)
         os.write(account, f"{os.getpid()}\n".encode())
-        fd = _run_lock(paths()[1])  # Keep the older per-state lock, always acquired second.
+        fd = _run_lock(cfg.hub_lock_path())  # Keep the older per-state lock, always acquired second.
         try:
             return locked(me, fd)
         finally:
@@ -377,7 +320,6 @@ def locked(me, fd):
         return 1
     os.ftruncate(fd, 0)
     os.write(fd, f"{os.getpid()}\n".encode())
-    HL.mark_live()
 
     loop, polling, requested = None, False, False
     installer = SetupLoop()
@@ -390,48 +332,51 @@ def locked(me, fd):
             raise Stop
     bind, fp = transfer(me), code()
     beat = dict.fromkeys(HEARTBEAT)
-    beat.update(pid=os.getpid(), identity=process_identity(os.getpid()), started=int(time.time()), code=fp)
-    save = lambda: A.write_json(paths()[0], beat, mode=0o644)  # noqa: E731
+    beat.update(pid=os.getpid(), identity=cfg.process_identity(os.getpid()), started=int(time.time()), code=fp)
+    save = lambda: A.write_json(cfg.hub_run_path(), beat, mode=0o644)  # noqa: E731
     try:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         log(f"up on {me} (pid {os.getpid()}, code {fp and fp[:12]})")
         loop = Loop(beat, save, log, time.time(), prev=cfg.hub_run_state())
-        next_step, retry_load, moved = 0, 0, None
+        next_step, retry_load, moved, deferred = 0, 0, None, False
+        if not loop.blocked():
+            HL.mark_live()
         while True:
             now = time.time()
             polling = True  # Wait out process creation so TERM cannot lose an unregistered child.
-            installer.poll(me, beat, busy=bool(loop.proc or loop.git or loop.restart or loop.sync_pending))
-            polling = False
-            if requested:
-                raise Stop
-            if now >= next_step:
+            blocked = loop.blocked()
+            due = now >= next_step or (deferred and not blocked)
+            if due and not blocked:
+                new = code()
+                if new and fp and new != fp:
+                    moved = f"scheduler code changed ({fp[:12]} -> {new[:12]})"
+                    loop.restart = True
+            installer.poll(me, beat, busy=bool(loop.proc or loop.blocked()))
+            if due:
                 children = loop.children()
                 if children is not None and installer.child is not None:
-                    children = {*children, installer.child.pid}
-                step(me, beat, bind, now, children, supervised_setup=True)
+                    children.add(installer.child.pid)
+                reap(children)
+                deferred = loop.blocked()
+                if deferred:
+                    beat["clock_paused"] = True
+                else:
+                    step(me, beat, bind, now)
                 now = time.time()
+                beat["step"] = int(now)
+                loop.publish(now)
                 next_step = now - now % P.HUB_STEP + P.HUB_STEP + 1
-                new = code()
-                if new and fp and new != fp and not moved and loop.git is None and not loop.sync_pending:
-                    if loads():
-                        moved = f"scheduler code changed ({fp[:12]} -> {new[:12]})"
-                        loop.restart = True
-                    else:
-                        log(f"scheduler code changed to {new[:12]} but does not load; pausing new passes")
-                        loop.restart = True
-                        retry_load = next_step
-            polling = True
-            loop.poll(time.time(), allow_start=installer.child is None)
+            if not requested:
+                loop.poll(time.time(), allow_start=installer.child is None)
             polling = False
             if requested:
                 raise Stop
-            if (moved or loop.restart) and loop.proc is None and loop.git is None and installer.child is None and not loop.sync_pending and now >= retry_load:
+            if (loop.restart and not loop.proc and loop.git is None and installer.child is None
+                    and not loop.sync_pending and not HL.pending_publication() and now >= retry_load):
                 try:
                     with update_locks():
-                        # An earlier successful check is not sufficient: a pass
-                        # may have kept this process alive while the checkout changed.
-                        if loads():
+                        if not HL.pending_publication() and loads():
                             restart(moved or "the project clone changed")
                         log("updated checkout does not load; pausing new passes until the next check")
                 except (RuntimeError, OSError) as e:

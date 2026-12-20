@@ -161,6 +161,11 @@ ignores the file.
 Which command or file answers what (what is wrong now, what happened, one task, one executor, the hub loop, agents, logs) is in the
 taskq-check skill ([`../skills/taskq-check/SKILL.md`](../skills/taskq-check/SKILL.md)).
 
+The Hub records the latest observation in a short transaction, releases the database while contacting ntfy, then
+confirms delivery for the same generation of each problem. A concurrent replacement or clear wins. A failed delivery can
+be retried while the problem is active. Boot notifications use the boot ID and elapsed uptime, so changes to the clock or
+time zone do not create new reboot events.
+
 Problem ids are `<kind>:<machine or key>...` (kinds in `proto.ALERTS`); each problem is kept and listed on its own and disappears on its
 own when fixed: once `PROBLEM_GONE_PASSES` passes in a row did not find it. A problem read from one machine (kinds in
 `proto.READ_ALERTS`: its probe or its status) stands as it was while a pass cannot read that machine (a status read past
@@ -197,7 +202,11 @@ Wake files, in `<state>/wake/` (each a reason, logged and given to the pass as `
 - A wake of kind `git` (`git.<nonce>`: a command waiting for the hub's clone, "Commands on the hub") makes no pass: it makes the git
   step due now.
 
-Everything else is found by the next pass, at most `PASS_EVERY` later: what changed on an executor (each pass reads them), a
+A scheduling pass requires a writable Hub database. If it cannot record actions, only previously requested hard drains can
+still be enforced. If the job inventory cannot be read, the Hub skips dispatch, backups, pipeline advances and pending
+queue operations until it can verify existing work. An incomplete observation cannot confirm recovery.
+
+The next scheduled pass checks for a
 retry wait ending (a failed task's, a resident worker's restart, a failed transfer's), a switch or an intent's deadline ending, an executor that could not be read (reported once
 unreadable for `SITE_FRESH` while it holds claimed tasks), a fetched task the hub queue does not show as done yet (`FETCH_LATE`),
 the end of the quiet hours. Each pass also checks how long ago each agent called: silent for `AGENT_REVIVE`, the pass starts it
@@ -217,16 +226,18 @@ The loop's own timers (last runs in `<state>/hub-run.json`, carried across resta
   Agent can request an earlier read of that site. Only verified executor observations supply task state. The progress pass updates
   history and the console without scheduling, collecting GPU logs, launching work or sending notifications.
 - **git**, every `GIT_EVERY`, between passes: fetch pinned revisions and check the candidate core and project together in temporary
-  worktrees before fast-forwarding either live checkout. Failed preflight leaves the old pair in use. If publication itself is
-  interrupted, pause scheduling and heartbeats until a retry verifies both live checkouts. A changed core also runs `skills/link.sh`;
+  worktrees before fast-forwarding either live checkout. Preflight loads the modules used on demand and checks the
+  existing Hub database schema in read-only mode. Failed preflight leaves the old pair in use. If publication itself is
+  interrupted, pause scheduling, clock launches and heartbeats until a retry verifies both live checkouts.
+  A changed core also runs `skills/link.sh`. A failed link is logged separately. In either case,
   changing either checkout restarts `taskq hub run` in place.
   Local changes, divergent history or commits ahead of the remote block the update and are reported. Each step's start, end and error go into `hub-run.json` (`git`). Checks that keep failing are reported after `GIT_ALERT`
   (`health:git`).
 - **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass drops input file lists no record names, compacts the hub database and prunes old bundles on the hub.
 - **heartbeat**, every `HEARTBEAT_EVERY` while passes succeed: fetch `TASKQ_HEARTBEAT` when the hub's deployment sets it.
 
-What the loop notices but only a pass can report (failing git checks) goes into `hub-run.json` (`loop.alerts`), and the next pass
-raises it as a problem. Pushes follow `.taskq.toml`'s `quiet_hours` (hub time): in those hours only urgent problems are pushed, the
+The loop records faults in `hub-run.json` (`loop.alerts`). A failure that prevents a pass from starting can be
+reported independently, with repeated reports suppressed until recovery. Pushes follow `.taskq.toml`'s `quiet_hours` (hub time): in those hours only urgent problems are pushed, the
 rest by the first pass after they end.
 
 ### Timings

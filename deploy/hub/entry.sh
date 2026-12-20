@@ -28,11 +28,13 @@ if [[ ${0##*/} == taskq ]]; then exec python3 "$T/bin/taskq" "${mode[@]}" "$@"; 
 if [[ ${1:-run} == check ]]; then
     exec python3 "$T/bin/taskq" "${mode[@]}" hub run --check
 fi
-if [[ ! -d $T/.git ]]; then
+if [[ ! -e $T/.git ]]; then
     mkdir -p "$(dirname "$T")"
     git clone -q "${TASKQ_ORIGIN:-git@github.com:Xiangyu-Research/taskq.git}" "$T"
+    # A fresh clone needs its local links only. The Hub owns all subsequent updates.
+    TASKQ_HOME=$T bash "$T/install.sh" --link-only
 fi
-TASKQ_HOME=$T bash "$T/install.sh"
+[[ -x $T/bin/taskq ]] || { echo "Missing Hub launcher at $T/bin/taskq" >&2; exit 1; }
 if [[ -n ${TASKQ_PROJECT:-} ]] && ! has_project "$TASKQ_PROJECT"; then
     : "${HUB_PROJECT_ORIGIN:?set HUB_PROJECT_ORIGIN (.env): $TASKQ_PROJECT is not cloned yet}"
     mkdir -p "$(dirname "$TASKQ_PROJECT")"

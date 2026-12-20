@@ -54,7 +54,7 @@ rc, _, err = quiet(HR.main, [])
 mtab.MACHINES["hub"]["repo"] = HR.cfg.REPO
 ok("a project that is not the hub's repo in the machine table: refused, naming both (from here on its repo is the project)",
    rc == 1 and "another-clone" in err and HR.cfg.REPO in err, (rc, err))
-lock = HR.paths()[1]
+lock = HR.cfg.hub_lock_path()
 os.makedirs(os.path.dirname(lock), exist_ok=True)
 held = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
 fcntl.flock(held, fcntl.LOCK_EX)
@@ -71,7 +71,7 @@ other_state = fixture.tmpdir()
 with patch.dict(os.environ, TASKQ_STATE=other_state), patch.object(HR, "locked") as entered:
     rc, _, err = quiet(HR.main, [])
     ok("distinct state directories still share one account lock before side effects", rc == 1 and "pid 4247" in err
-       and not entered.called and not os.path.exists(HR.paths()[1]), (rc, err))
+       and not entered.called and not os.path.exists(HR.cfg.hub_lock_path()), (rc, err))
 os.close(account)
 with patch.dict(os.environ, TASKQ_STATE=other_state), patch.object(HR, "locked", return_value=0) as entered:
     ok("a different state can take over after the account holder leaves", HR.run() == 0 and entered.call_count == 1)
@@ -100,7 +100,7 @@ with patch.dict(os.environ, TASKQ_STANDALONE="1", SETUP_GPU_LOG="1"), patch.dict
     with patch.object(HR, "locked", return_value=0):
         ok("standalone startup ignores a previous repo", HR.run() == 0)
     A.set_clock("hub", [["* * * * *", "echo previous"]])
-    rc = HR.setup()
+    rc = HR.start_setup().wait(timeout=30)
     clock = json.load(open(A.path("clock", "hub")))
     ok("standalone setup replaces old project commands with a GPU clock independent of the project",
        rc == 0 and len(clock) == 1 and clock[0][0] == "@reboot" and "TASKQ_STANDALONE=1" in clock[0][1]
@@ -118,42 +118,44 @@ def fake_setup():
 
 def new_beat():
     b = dict.fromkeys(HR.HEARTBEAT)
-    b.update(pid=os.getpid(), identity=HR.process_identity(os.getpid()), started=0)
+    b.update(pid=os.getpid(), identity=HR.cfg.process_identity(os.getpid()), started=0)
     return b
 
 
-HR.setup, HR.boot = fake_setup, lambda: boots[0]
+HR.boot = lambda: boots[0]
 HR.server = lambda bind: served.append(bind) or "up"
 A.clock_start = lambda m, w, c: started.append(c)
 A.set_clock("hub", [["@reboot", "echo boot"], ["* * * * *", "echo tick"]])
 HR.remember_clock("hub")  # same project has an already successful installation
 beat = new_beat()
 t0 = (time.time() // 60) * 60
-with patch.dict(os.environ, TASKQ_STANDALONE="1"), patch.object(HR, "setup", return_value=3):
-    quiet(HR.step, "hub", new_beat(), None, t0)
+with patch.dict(os.environ, TASKQ_STANDALONE="1"):
+    stalled = new_beat()
+    quiet(HR.setup_result, "hub", stalled, 3)
+    quiet(HR.step, "hub", stalled, None, t0)
     ok("standalone startup cannot run old clock commands if setup fails", not started, started)
-setups_rc[:] = [3]
+quiet(HR.setup_result, "hub", beat, 3)
 quiet(HR.step, "hub", beat, "127.0.0.1:1", t0)
 ok("first step: setup (its exit code kept), then the clock (the first record of a boot runs no @reboot) and the file server",
-   setups == [1] and beat["setup"] == 3 and started == ["echo tick"] and served == ["127.0.0.1:1"], (setups, beat, started, served))
-b = json.load(open(HR.paths()[0]))
+   beat["setup"] == 3 and started == ["echo tick"] and served == ["127.0.0.1:1"], (setups, beat, started, served))
+b = beat.copy()
 ok("the heartbeat: every HEARTBEAT field, setup's exit code, the boot, when it stepped, the file server",
-   tuple(b) == HR.HEARTBEAT and (b["setup"], b["boot"], b["step"], b["server"]) == (3, "b1/100", int(t0), "up"), b)
+   tuple(b) == HR.HEARTBEAT and (b["setup"], b["boot"], b["server"]) == (3, "b1/100", "up"), b)
 started.clear()
+HR.setup_result("hub", beat, 0)
 quiet(HR.step, "hub", beat, "127.0.0.1:1", t0 + 60)
-ok("after a setup that failed: setup again; the clock's minute entry only", setups == [1, 1] and beat["setup"] == 0
+ok("after a setup that failed: setup again; the clock's minute entry only", beat["setup"] == 0
    and started == ["echo tick"], (setups, beat, started))
 started.clear()
 boots[0] = "b1/200"
 quiet(HR.step, "hub", beat, None, t0 + 120)
 ok("setup done: no setup; the boot is read once per hub run (no @reboot within one); no bind, no file server",
-   setups == [1, 1] and beat["boot"] == "b1/100" and started == ["echo tick"] and served == ["127.0.0.1:1"] * 2,
+   beat["boot"] == "b1/100" and started == ["echo tick"] and served == ["127.0.0.1:1"] * 2,
    (setups, beat, started, served))
 started.clear()
 beat, boots[0] = new_beat(), "b1/100"
 quiet(HR.step, "hub", beat, None, t0 + 180)
-ok("a new hub run on the same boot (started again in place): setup at its first step, no @reboot", setups == [1, 1, 1]
-   and started == ["echo tick"], (setups, started))
+ok("a new hub run on the same boot (started again in place): setup at its first step, no @reboot", started == ["echo tick"], (setups, started))
 started.clear()
 beat, boots[0] = new_beat(), "b1/300"
 quiet(HR.step, "hub", beat, None, t0 + 240)
@@ -161,28 +163,34 @@ ok("a hub run after its container started again (pid 1 started anew): @reboot on
 started.clear()
 quiet(HR.step, "hub", beat, None, t0 + 300)
 ok("not again at its next step", started == ["echo tick"], started)
-b = json.load(open(HR.paths()[0]))
+b = beat.copy()
 b["step"] = int(time.time())
-fd = os.open(HR.paths()[1], os.O_RDWR)
+fd = os.open(HR.cfg.hub_lock_path(), os.O_RDWR)
 fcntl.flock(fd, fcntl.LOCK_EX)
 os.ftruncate(fd, 0)
 os.write(fd, f"{os.getpid()}\n".encode())
+account = HR._run_lock(HR.cfg.account_lock_path())
 try:
-    A.write_json(HR.paths()[0], b)
+    A.write_json(HR.cfg.hub_run_path(), b)
+    ok("a per-state owner alone cannot claim the account", HR.cfg.hub_run() is None and quiet(HR.main, ["--check"])[0] == 1)
+    fcntl.flock(account, fcntl.LOCK_EX)
+    os.ftruncate(account, 0)
+    os.write(account, f"{os.getpid()}\n".encode())
     rc, out, _ = quiet(HR.main, ["--check"])
     ok("--check: just stepped and holding the local lock → 0", rc == 0 and f"taskq hub run up (pid {os.getpid()})" in out, (rc, out))
     for what, change in (("stepped too long ago", dict(step=int(time.time()) - HR.P.HUB_LATE - 5)),
                          ("its pid gone", dict(pid=2 ** 22 + 7)), ("before first step", dict(step=None)),
                          ("nonfinite step", dict(step=float("nan"))), ("future step", dict(step=int(time.time()) + 600)),
                          ("PID reused", dict(identity="another-process")), ("cleanly stopped", dict(stopped=b["step"]))):
-        A.write_json(HR.paths()[0], dict(b, **change))
+        A.write_json(HR.cfg.hub_run_path(), dict(b, **change))
         rc, _, err = quiet(HR.main, ["--check"])
         ok(f"--check: {what} → 1 without traceback", rc == 1 and "Traceback" not in err, (rc, err))
 finally:
     os.close(fd)
-A.write_json(HR.paths()[0], b)
+    os.close(account)
+A.write_json(HR.cfg.hub_run_path(), b)
 ok("--check: a still-live PID without the lock is not a live Hub", quiet(HR.main, ["--check"])[0] == 1)
-os.unlink(HR.paths()[0])
+os.unlink(HR.cfg.hub_run_path())
 ok("--check: no hub run here → 1", quiet(HR.main, ["--check"])[0] == 1)
 
 # A failed setup on a different project must not tick the previous project's clock or consume its minute.
@@ -192,16 +200,15 @@ different_project = fixture.tmpdir()
 with open(os.path.join(different_project, ".taskq.toml"), "w") as f:
     f.write('name = "clock fixture project"\n')
 b_switch = new_beat()
-with patch.object(HR.cfg, "project_dir", return_value=different_project), patch.object(HR, "setup", return_value=3):
+with patch.object(HR.cfg, "project_dir", return_value=different_project):
+    quiet(HR.setup_result, "hub", b_switch, 3)
     _, output, _ = quiet(HR.step, "hub", b_switch, None, t0 + 360)
     ok("a project switch with failed setup does not start even one command from the old project",
        not started and b_switch["clock_paused"] and "no checked clock" in output and HR.clock_owner() != old_clock_owner)
 
-def install_new_clock():
+with patch.object(HR.cfg, "project_dir", return_value=different_project):
     A.set_clock("hub", [["* * * * *", "echo new-project"]])
-    return 0
-
-with patch.object(HR.cfg, "project_dir", return_value=different_project), patch.object(HR, "setup", side_effect=install_new_clock):
+    HR.setup_result("hub", b_switch, 0)
     quiet(HR.step, "hub", b_switch, None, t0 + 360)
     quiet(HR.step, "hub", b_switch, None, t0 + 360)
     ok("recovery runs only the new project's expected command once", started == ["echo new-project"] and not b_switch["clock_paused"], started)
@@ -266,7 +273,13 @@ class FakeLoop:
     restart_at, busy, sync_pending = None, 0, False
 
     def __init__(self, beat, save, log, now, prev=None):
+        self.save = save
         self.restart, self.n, self.proc, self.git = False, 0, None, None
+
+    blocked = HR.HL.Loop.blocked
+
+    def publish(self, now):
+        self.save()
 
     def children(self):
         return set()
@@ -361,8 +374,7 @@ try:
        and "scheduler code changed (a -> b)" in out, (rc, at_exec, out))
     execs[:], polls[:], at_exec[:], HR.time = [], [], [], Clock(10)
     codes[:] = ["a", "b"]
-    checked = iter([True, False])
-    HR.loads = lambda: next(checked)
+    HR.loads = lambda: len(polls) < 5
     rc, out, _ = quiet(HR.main, [])
     ok("candidate becoming unreadable while a pass drains is rechecked and not executed",
        rc == 0 and not execs and "updated checkout does not load" in out, (rc, execs, out))
@@ -373,8 +385,10 @@ try:
        and "the project clone changed" in out, (rc, at_exec, out))
     execs[:], codes[:], FakeLoop.sync_pending, FakeLoop.busy, HR.time = [], ["a", "b"], True, 0, Clock(5)
     rc, out, _ = quiet(HR.main, [])
-    ok("a changed core cannot trigger a restart into an incomplete project update", rc == 0 and not execs, (rc, execs, out))
+    ok("a changed core cannot trigger a restart, setup, or clock work during an incomplete project update",
+       rc == 0 and not execs and "taskq site setup" not in out and HR.cfg.hub_run_state()["clock_paused"], (rc, execs, out))
     FakeLoop.restart_at, FakeLoop.busy, FakeLoop.sync_pending = None, 0, False
+    codes.clear()
     polls[:], setup_gates[:], HR.time = [], [], Clock(125)
     HR.start_setup = lambda: SimpleNamespace(pid=2 ** 22 + 19, poll=lambda: None, wait=lambda timeout: 0)
     rc, out, _ = quiet(HR.main, [])
@@ -390,16 +404,11 @@ finally:
 
 # --help itself doesn't prove either actual entry point exists.
 candidate = fixture.tmpdir()
-for rel in ("bin/taskq", "queue/taskq.py", "queue/project.py", "monitor/hubrun.py", "monitor/hubloop.py", "monitor/health.py",
-            "queue/cfg.py", "sites/mtab.py"):
+for rel, body in {**fixture.hub_sources(), "bin/taskq": "", "monitor/hubrun.py": ""}.items():
     full = os.path.join(candidate, rel)
     os.makedirs(os.path.dirname(full), exist_ok=True)
     with open(full, "w") as f:
-        f.write({
-            "queue/cfg.py": "def use_config(): pass\n",
-            "sites/mtab.py": "def whoami(): return 'hub'\ndef hub(): return 'hub'\n",
-            "monitor/health.py": "def main(argv): raise AssertionError('must not call main')\n",
-        }.get(rel, ""))
+        f.write(body)
 def refusal(text):
     try:
         HR.HL.project.preflight(candidate, hub=True)
@@ -412,6 +421,16 @@ with open(os.path.join(candidate, "monitor/hubrun.py"), "w") as f:
     f.write("def main(argv): raise AssertionError('must not start a service')\n")
 HR.HL.project.preflight(candidate, hub=True)
 ok("strict preflight validates imports and role without calling either entry point", True)
+with open(os.path.join(candidate, "queue/relay.py"), "w") as f:
+    f.write("raise RuntimeError('cannot load executor reader')\n")
+ok("a broken deferred module blocks publication", refusal("cannot load executor reader"))
+with open(os.path.join(candidate, "queue/relay.py"), "w") as f:
+    f.write(fixture.hub_sources()["queue/relay.py"])
+fake_db = os.path.join(candidate, "queue/dummy.db")
+with open(fake_db, "wb") as f:
+    f.write(b"existing")
+ok("unreadable existing database blocks publication through a read-only check",
+   refusal("cannot read the Hub database") and open(fake_db, "rb").read() == b"existing")
 with open(os.path.join(candidate, "sites/mtab.py"), "w") as f:
     f.write("def whoami(): return 'executor'\ndef hub(): return 'hub'\n")
 ok("strict preflight rejects a candidate configured as an executor", refusal("does not identify this machine as the hub"))

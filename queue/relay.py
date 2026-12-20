@@ -1173,6 +1173,25 @@ def prepare_pass(s, dry, drains, stuck, lap):
     return s, ctxs
 
 
+def enforce_drains(names=None, dry=False):
+    """Honor existing hard stops independently of dispatch and job inventory."""
+    events, stuck = [], {}
+    if names is None:
+        names = [n for n in M.executors() if not M.paused(n)]
+    # A failed queue read must not suppress an active stop. This path never
+    # assigns work or clears controls based on an unknown executor state.
+    for name in names:
+        try:
+            lines, problems = push_switches(name, None, dry)
+            events += lines
+            stuck.update(problems)
+            if lines and not dry:
+                log(lines, name)
+        except Exception as e:  # noqa: BLE001
+            stuck[alert_id("site", name, "switches")] = f"Cannot apply drains on {name} ({type(e).__name__})"
+    return events, stuck
+
+
 def run_all(s, dry=False, times=None):
     """Apply window drains, collect reports, reconcile, assign once, then act per machine.
     Return messages and problems. Report unread executors in s["unread"] and stage timings in times."""
@@ -1202,17 +1221,9 @@ def run_all(s, dry=False, times=None):
             ready = False
             stuck[alert_id("relay", "snapshot")] = f"cannot read Hub scheduling state: {type(e).__name__}: {e}"[:300]
     s["unread"][:] = [n for n in s["unread"] if (ctxs.get(n) or {}).get("rs") is None]
-    # A failed queue read must not suppress an active stop. This path never
-    # assigns work or clears controls based on an unknown executor state.
-    for name in s["unread"]:
-        try:
-            lines, problems = push_switches(name, None, dry)
-            events += lines
-            stuck.update(problems)
-            if lines and not dry:
-                log(lines, name)
-        except Exception as e:  # noqa: BLE001
-            stuck[alert_id("site", name, "switches")] = f"Cannot apply drains on {name} ({type(e).__name__})"
+    lines, errors = enforce_drains(s["unread"], dry)
+    events.extend(lines)
+    stuck.update(errors)
     if not ready:
         return events, stuck
     placed = {"tasks": {}}

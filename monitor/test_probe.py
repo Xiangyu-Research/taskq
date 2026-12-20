@@ -21,13 +21,12 @@ def run(script):
     return r, dict(ln.split("|", 1) for ln in r.stdout.splitlines() if "|" in ln)
 
 
-health.GPU_PROBE = "true"
 r, lines = run(health.probe_script(dict(disk=[T, 50, 10], gpu_log=True), observe=True))
 assert health.probe_ok(r.returncode, r.stdout), (r.returncode, r.stdout)
 assert lines["DISK"].strip().isdigit() and "GPULOG" not in lines and "GPULOGAGE" not in lines and "JOBS" not in lines, r.stdout
-up = subprocess.run(["uptime", "-s"], capture_output=True, text=True).stdout.strip()
-assert lines["BOOT"] == up, (lines["BOOT"], up)
-print("PASS:real run: reachable, boot time (uptime -s only), disk free, no reading for an absent GPU log directory; no JOBS line without a jobs command")
+identity, age, display = health.boot_record(lines)
+assert identity == open(health.proto.BOOT_ID).read().strip() and age >= 0 and display
+print("PASS:each host reports boot identity, elapsed uptime and a local timestamp for display")
 import time  # noqa: E402
 st = os.path.join(T, "mroot", "state")
 os.makedirs(os.path.join(st, "gpu_usage"))
