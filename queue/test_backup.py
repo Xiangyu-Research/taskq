@@ -277,7 +277,7 @@ def simulate_relay_space(caps, files):
 
     with patch.object(tunnel, "remote", side_effect=inventory), patch.object(tunnel, "Stream", SpaceStream), \
             patch.object(tunnel.shutil, "disk_usage", side_effect=usage):
-        result = tunnel._mirror(BK, "/fixture/source", "/fixture/backup", {}, source_site, None, None, True, None, {})
+        result = tunnel._mirror(BK, "/fixture/source", "/fixture/backup", {}, source_site, None)
     return result, pulled
 
 mb = 10**6
@@ -337,7 +337,7 @@ ok("adopt the moved directory in place", stored.stat().st_ino == inode and not p
 ok("links are rewritten among copies from the same machine only",
    (incoming / "other").resolve() == dest / "site-res" / right.relative_to("/") / "one"
    and os.readlink(dest / "hub" / left.relative_to("/") / "other") == os.path.relpath(stored / "one", dest / "hub" / left.relative_to("/")))
-ok("indexes are independent", len(list(account.rglob("*.json"))) == 4 and all(r["cached"] for r in copy(items)))
+ok("indexes are independent", len(list(account.rglob("*.sqlite"))) == 4 and all(r["cached"] for r in copy(items)))
 (incoming / "one").unlink()
 ok("forced check repairs missing files", copy(items, full=True)[0]["files"] == 1 and (incoming / "one").read_text() == "a")
 

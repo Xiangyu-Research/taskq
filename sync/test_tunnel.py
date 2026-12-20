@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -136,6 +137,11 @@ al = Path(HOME, "st/aliases")
 ok("writable task input aliases arrive as three independent files",
    rc.returncode == 0 and "transfer of 3 files" in rc.stdout and same(src, al, ["top.pth","alias","second"])
    and len({p.stat().st_ino for p in al.iterdir()}) == 3, rc.stdout + rc.stderr)
+rc = subprocess.run([sys.executable, "-c",
+                     "import tunnel,sys; assert not tunnel.push(sys.argv[1],{'dir/input':sys.argv[2]},'st/mapped',['dir/input'],link=False)",
+                     HOST, os.path.join(src, "top.pth")], cwd=HERE, env=ENV, capture_output=True, text=True)
+ok("push from a private source path uses only its workspace name at the destination",
+   rc.returncode == 0 and Path(HOME, "st/mapped/dir/input").read_bytes() == Path(src, "top.pth").read_bytes(), rc.stdout + rc.stderr)
 os.unlink(os.path.join(src, "alias"))
 os.unlink(os.path.join(src, "second"))
 
@@ -524,9 +530,25 @@ while remaining:
     assert len(page) <= 2 and not page.keys() & found.keys()
     found.update(page)
 ok("remote pages resume inside a wide directory without duplicates or omitted files", found.keys() == user_files.keys())
+names = list(user_files) + [f"d/missing{i}" for i in range(600)]
+packed = tunnel.pack(names)
+ok("compressed inventory round-trips paths", tunnel.unpack(packed) == names and len(packed) < len(json.dumps(names)))
+try:
+    tunnel.unpack(packed[:24])
+    raise AssertionError("accepted truncated inventory")
+except RuntimeError as e:
+    assert "invalid inventory" in str(e)
+ok("parallel destination checks return only existing entries",
+   namespace["scan"](wide, names, True) == tunnel.scan(wide, list(user_files), True))
+(wide / "alias").symlink_to("d")
+try:
+    namespace["scan"](wide, names + ["alias/a.tunnelpart"], True)
+    raise AssertionError("followed a parent symlink")
+except RuntimeError as e:
+    assert "parent is a symlink" in str(e)
 
 # Mirroring an unchanged tree scans the local source, not the remote namespace.
-snap = Path(T) / "inventory.json"
+snap = Path(T) / "inventory.sqlite"
 source_tree, dest = Path(T) / "incremental", Path(T) / "dest"
 make(source_tree, {"a": 5, "dir/b": 7})
 (source_tree / "symlink").symlink_to(bws + "/w.txt")
@@ -610,8 +632,11 @@ def vanished(*args, **kwargs):
 
 
 with patch.object(tunnel, "transfer", vanished):
+    report = backup()
+    with tunnel.closing(sqlite3.connect(snap)) as db:
+        removed = not tunnel.Inventory.lookup(db, ["a"])
     ok("source deleted during transfer keeps the previous backup and leaves the inventory",
-       not backup()["bad"] and (dest / "a").read_bytes() == safe and "a" not in json.loads(snap.read_text())["entries"])
+       not report["bad"] and (dest / "a").read_bytes() == safe and removed)
 
 admitted = threading.Event()
 
@@ -631,7 +656,7 @@ with patch.object(tunnel, "LOCK", T + "/priority"):
 # A confirmed file in a full audit survives interruption. A forced audit ignores it.
 one, two = Path(T) / "resume-src", Path(T) / "resume-dst"
 make(one, {"p": 7, "q": 8})
-resume = dict(name="hub", src=one, dst=two, index=T + "/resume.json")
+resume = dict(name="hub", src=one, dst=two, index=T + "/resume.sqlite")
 destination_read = tunnel.remote
 with patch.object(proto, "INVENTORY_LIMIT", 1):
     with patch.object(tunnel, "remote", side_effect=[(None, {}), KeyboardInterrupt()]):
@@ -659,7 +684,7 @@ except RuntimeError:
 
 # Simulate two remote hosts with one store. Pull then push through the real HTTP protocol.
 remote_dst = Path(T) / "remote-dst"
-relay = dict(host=HOST2, source=HOST, dst=remote_dst, n=2, index=T + "/relay.json")
+relay = dict(host=HOST2, source=HOST, dst=remote_dst, n=2, index=T + "/relay.sqlite")
 os.chmod(bsrc + "/top.json", 0o751)
 r, res = mirror(**relay)
 stage = Path(HOME) / ".taskq/tmp/backup"
@@ -910,14 +935,12 @@ ok("local push: all match, hard-linked on the same disk (a source symlink follow
    and os.stat(os.path.join(ldst, "link.pth")).st_ino == os.stat(os.path.join(lsrc, "top.pth")).st_ino
    and not os.path.islink(os.path.join(ldst, "link.pth")) and not any(p.endswith(".tunnelpart") for p in tree(ldst)))
 lcp = os.path.join(T, "lcopied")
-with patch.object(tunnel.os, "link", side_effect=OSError("test: another disk")), patch.object(tunnel, "md5_of", wraps=tunnel.md5_of) as md5, \
+with patch.object(tunnel.os, "link", side_effect=OSError("test: another disk")), \
         patch.object(tunnel, "digest_at", wraps=tunnel.digest_at) as digest:
     bad = tunnel.push("hub", lsrc, lcp, list(FILES))
-md5s = [c.args[0] for c in md5.call_args_list]
 ok("local push where a hard link fails (another disk): copied, MD5 of the copy compared with the source's, mode and mtime set",
    not bad and same(lsrc, lcp, FILES) and os.stat(os.path.join(lcp, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino
    and os.stat(os.path.join(lcp, "a/b/y.bin")).st_mode & 0o777 == 0o600
-   and os.path.join(lsrc, "a/x.bin") in md5s
    and len(digest.call_args_list) == len(FILES) and all(c.args[1].endswith(".tunnelpart") for c in digest.call_args_list))
 lnl = os.path.join(T, "lnolink")
 assert not tunnel.push("hub", lsrc, lnl, list(FILES))

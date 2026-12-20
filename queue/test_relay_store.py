@@ -250,9 +250,10 @@ def push_local(tmp):
     assert rc == 0 and res == [], (rc, res, err[-300:])
     assert all(os.stat(os.path.join(troot, "data", r)).st_size == n for r, n, _ in (a, b))
     assert not os.path.samefile(os.path.join(troot, "data", a[0]), os.path.join(srcd, a[0]))
-    assert not os.listdir(os.path.join(tmp, "push_root", "tmp"))
+    assert not os.path.exists(os.path.join(tmp, "push_root", "tmp"))
+    assert push(files + files[:1])[0] != 0
     ok("push: files land at their relative paths under the target's data dir as independent copies, a partial file there "
-       "(copied halfway) is replaced, and the temp link tree is removed")
+       "(copied halfway) is replaced, without building a temp link tree")
     rc, res, err = push(files[:1], into="pkgs")
     assert rc == 0 and res == [] and os.path.isfile(os.path.join(troot, "pkgs", a[0])), (rc, res, err[-300:])
     assert os.path.samefile(os.path.join(troot, "pkgs", a[0]), os.path.join(srcd, a[0]))

@@ -65,7 +65,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 27  # 27: continuous file streams, hub API 10
+SERVER_VERSION = 28  # 28: direct source paths in the private manifest, hub API 10
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -189,14 +189,6 @@ def read_chunks(read, size):
     while count < size and (data := read(min(1 << 20, size - count))):
         count += len(data)
         yield count, data
-
-
-def md5_of(path):
-    m = hashlib.md5()
-    with open(path, "rb") as f:
-        while b := f.read(1 << 20):
-            m.update(b)
-    return m.hexdigest()
 
 
 PART_SUFFIX = ".tunnelpart"
@@ -396,6 +388,11 @@ def exact(inp, n):
     if len(data) != n:
         raise IOError("truncated transfer")
     return data
+
+
+def source_file(src, rel):
+    """A named workspace input can live outside a common directory tree."""
+    return src[rel] if isinstance(src, dict) else os.path.join(src, rel)
 
 
 def source_matches(st, row):
@@ -690,7 +687,7 @@ def handler(reg, key, box=None, web=None):
                     row = files[rel]
                     h = hashlib.md5()
                     try:
-                        with open(os.path.join(S.src, rel), "rb") as f:
+                        with open(source_file(S.src, rel), "rb") as f:
                             if not source_matches(os.fstat(f.fileno()), row):
                                 raise IOError("source changed")
                             for _, data in read_chunks(f.read, row[0]):
@@ -966,7 +963,8 @@ class Session:
                 db.execute("CREATE TABLE work(id INTEGER PRIMARY KEY, rel TEXT UNIQUE, meta TEXT)")
                 db.executemany("INSERT INTO work(rel,meta) VALUES(?,?)", ((r, json.dumps(row)) for r, row in files.items()))
             self.acks, self.waiting, self.end = deque(), False, threading.Event()
-            json.dump(dict(gate=gate, src=src and os.path.abspath(src), dst=dst and os.path.abspath(dst), chunk=CHUNK), self.owner)
+            json.dump(dict(gate=gate, src=src if isinstance(src, dict) else src and os.path.abspath(src),
+                           dst=dst and os.path.abspath(dst), chunk=CHUNK), self.owner)
             self.owner.flush()
             os.close(os.open(self.base + ".out", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             os.replace(tmp, self.base + ".json")
@@ -1273,21 +1271,25 @@ def home_path(p):
 
 
 def copy_body(inp, out, progress):
+    digest = hashlib.md5()
     while data := inp.read(1 << 20):
+        digest.update(data)
         n = out.write(data)
         if progress:
             progress.sample(progress.traffic + n)
+    return digest.hexdigest()
 
 
 def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None):
     """Copy verified source bytes into an opened target parent, never through a parent alias."""
     transfer_names(files)
     bad = []
-    for r, (size, mtime, *extra) in files.items():
-        a = os.path.join(src, r)
+    for r, row in files.items():
+        size, mtime = row[:2]
+        a = source_file(src, r)
         try:
             st = os.stat(a)
-            if not stat.S_ISREG(st.st_mode) or (st.st_size, st.st_mtime_ns) != (size, mtime):
+            if not source_matches(st, row):
                 raise IOError("changed since it was listed")
             with owned_parent(dst, r, create=True) as (fd, leaf):
                 if matches_at(fd, leaf, size, mtime, resolution) and (link or file_at(fd, leaf).st_nlink == 1):
@@ -1310,8 +1312,10 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None)
                         with open(a, "rb") as inp:
                             with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                                    0o600, dir_fd=fd), "wb") as out:
-                                copy_body(inp, out, progress)
-                        expected = extra[1] if len(extra) > 1 else md5_of(a)
+                                expected = copy_body(inp, out, progress)
+                            for current in (os.fstat(inp.fileno()), os.stat(a)):
+                                if not os.path.samestat(st, current) or st.st_ctime_ns != current.st_ctime_ns:
+                                    raise IOError("changed during copy")
                         if file_at(fd, part).st_size != size or digest_at(fd, part) != expected:
                             raise IOError("the copy's size or MD5 differs from the source's")
                         place_at(fd, part, leaf, st.st_mode, mtime)
@@ -1393,7 +1397,7 @@ def push(name, src, dst, rels, *, link=True, resolution=MTIME_RES):
     transfer_names(rels)
     files = {}
     for r in rels:
-        st = os.stat(os.path.join(src, r))
+        st = os.stat(source_file(src, r))
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"{r}: the transfer source is not a regular file")
         files[r] = (st.st_size, st.st_mtime_ns, st.st_mode & MODE_BITS)
@@ -1448,9 +1452,9 @@ def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
             if required:
                 raise
 
-    if rels is not None:
+    def inspect_paths(paths):
         checked = set()
-        for rel in rels:
+        for rel in paths:
             if links and not page:  # A former backup link must not redirect writes.
                 parent = os.path.dirname(rel)
                 while parent not in checked:
@@ -1459,6 +1463,17 @@ def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
                     checked.add(parent)
                     parent = os.path.dirname(parent)
             entry(rel)
+
+    if rels is not None:
+        if links and not page and len(rels) >= 512:
+            # Hide network filesystem latency. Keep siblings together so that
+            # each thread can safely reuse its own parent checks.
+            from concurrent.futures import ThreadPoolExecutor
+            width = (len(rels) + 7) // 8
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(inspect_paths, (rels[i:i + width] for i in range(0, len(rels), width))))
+        else:
+            inspect_paths(rels)
     elif page:
         # Resume by name: directory iteration order can change between calls.
         # Count directories too, so a wide tree cannot inflate the returned stack.
@@ -1504,17 +1519,36 @@ def remote_source(fn):
     return plain
 
 
+def pack(value):
+    """Inventory paths share long prefixes. Compress before crossing the command channel."""
+    import base64
+    import json
+    import zlib
+    return base64.b64encode(zlib.compress(json.dumps(value, separators=(",", ":")).encode(), 1)).decode()
+
+
+def unpack(payload):
+    import base64
+    import json
+    import zlib
+    try:
+        return json.loads(zlib.decompress(base64.b64decode(payload, validate=True)))
+    except (ValueError, TypeError, zlib.error) as exc:
+        raise RuntimeError("invalid inventory payload") from exc
+
+
 def remote(name, fn, top, *args, timeout=300, force_remote=False):
-    """Run the same operation locally, or send its source with JSON arguments over one remote command."""
+    """Use the same inventory operations locally and on remote peers."""
     if not force_remote and local(name):
         return fn(home_path(top), *args)
-    code = remote_source(fn) + (f"import json, sys\nprint({CONTROL_MARK!r} + "
-                                f"json.dumps({fn.__name__}(sys.argv[1], *json.load(sys.stdin))))\n")
+    code = "\n".join(map(remote_source, (fn, pack, unpack))) + (
+        f"import json, sys\nprint({CONTROL_MARK!r} + "
+        f"json.dumps(pack({fn.__name__}(sys.argv[1], *unpack(sys.stdin.read())))))\n")
     import transfer_job
     with transfer_job.scope(name):
         try:
-            text = peer(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout)
-            return control_reply(text)
+            text = peer(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=pack(args), timeout=timeout)
+            return unpack(control_reply(text))
         except RuntimeError as e:
             raise RuntimeError(f"{fn.__name__} on {name}: {e}") from e
 
@@ -1657,7 +1691,7 @@ class Stream:
                 s.progress.total -= row[0]
             elif ok:
                 s.progress.confirmed += row[0]
-            if not ok and retries < ROUNDS and (not self.sending or os.path.isfile(os.path.join(self.src, r))):
+            if not ok and retries < ROUNDS and (not self.sending or os.path.isfile(source_file(self.src, r))):
                 retrying.append((r, row, retries + 1))
             else:
                 results.append((r, ok))
@@ -1691,71 +1725,105 @@ class Stream:
                         clear_owned_part(self.dst, r, self.serve.token)
 
 
-def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, scanned=0, final=True):
-    """A checked index is published only on success. Resume individual verified files."""
-    import proto
-    index = os.fspath(index) if index else None
-    src, dst = os.path.normpath(src), os.path.normpath(dst)
-    if index and not source and core().inside(index, src):
-        raise RuntimeError("backup index must be outside the source tree")
-    with core().flock(index + ".lock") if index else nullcontext():
-        identity = [source, src, name, dst]
-        old, checked, now = None, None, time.time()
-        completed = {}
-        if index:
-            try:
-                with open(index) as f:
-                    record = json.load(f)
-                if isinstance(record, dict) and record.get("tree") == identity and isinstance(record.get("entries"), dict):
-                    old, checked = record["entries"], record.get("checked")
-            except (FileNotFoundError, ValueError):
-                pass
-            dirty = index + ".dirty"
-            interrupted = os.path.exists(dirty)
-            fresh = isinstance(checked, (int, float)) and 0 <= now - checked < proto.BACKUP_VERIFY_EVERY
-            if interrupted and not full:
+class Inventory:
+    """A complete snapshot and one resumable SQLite file, both private to the Store."""
+    def __init__(self, path, identity, force, stack):
+        import sqlite3
+        import proto
+
+        self.path, self.pending = path, path + ".pending"
+        self.run, now = secrets.randbits(63), time.time()
+        identity = json.dumps(identity)
+
+        def existing(filename):
+            if os.path.isfile(filename):
+                db = stack.enter_context(closing(work_db(filename)))
                 try:
-                    with open(dirty) as f:
-                        tree, since = json.loads(f.readline())
-                        if tree == identity and 0 <= now - since < proto.BACKUP_VERIFY_EVERY:
-                            for line in f:
-                                r, row = json.loads(line)
-                                completed[r] = row
-                except (TypeError, ValueError):
+                    row = db.execute("SELECT tree, checked, started FROM inventory").fetchone()
+                    if row and row[0] == identity:
+                        return db, row[1], row[2]
+                except sqlite3.DatabaseError:
                     pass
-            full = full or not fresh or interrupted
-            if not completed:
-                core().atomic_write(dirty, json.dumps([identity, now]) + "\n", mode=0o600)
-            else:
-                # Discard any torn last line before appending new confirmations.
-                with open(dirty, "r+b") as f:
-                    f.seek(-1, os.SEEK_END)
-                    if f.read() != b"\n":
-                        f.seek(0)
-                        for line in f:
-                            if not line.endswith(b"\n"):
-                                f.truncate(f.tell() - len(line))
-        else:
-            full = True
-        current = {} if index else None
+                db.close()
+            return None, None, None
+
+        def recent(at):
+            return isinstance(at, (float, int)) and 0 <= now - at < proto.BACKUP_VERIFY_EVERY
+
+        self.old, checked, _ = existing(path)
+        self.full = force or not recent(checked) or os.path.exists(self.pending)
+        self.db, _, started = existing(self.pending)
+        self.resume = not force and self.db is not None and recent(started)
+        if not self.resume:
+            if self.db:
+                self.db.close()
+            # Replace only the unfinished snapshot. An incomplete scan can never
+            # change the published signatures used to detect restored mtimes.
+            with suppress(FileNotFoundError):
+                os.unlink(self.pending)
+            os.close(os.open(self.pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            self.db = stack.enter_context(closing(work_db(self.pending)))
+            with self.db:
+                self.db.execute("CREATE TABLE inventory(tree TEXT, checked REAL, started REAL)")
+                self.db.execute("INSERT INTO inventory VALUES(?,?,?)", (identity, now if self.full else checked, now))
+                self.db.execute("CREATE TABLE files(path TEXT PRIMARY KEY, signature TEXT, seen INTEGER) WITHOUT ROWID")
+        self.buffer = []
+
+    @staticmethod
+    def lookup(db, names):
+        rows = {}
+        if db:
+            paths = iter(names)
+            while keys := list(islice(paths, 512)):
+                query = "SELECT path,signature FROM files WHERE path IN (" + ",".join("?" for _ in keys) + ")"
+                rows.update((r, json.loads(v)) for r, v in db.execute(query, keys))
+        return rows
+
+    def confirm(self, path, signature):
+        self.buffer.append((path, json.dumps(signature, separators=(",", ":")), self.run))
+
+    def flush(self):
+        if self.buffer:
+            with self.db:
+                self.db.executemany("INSERT OR REPLACE INTO files VALUES(?,?,?)", self.buffer)
+            self.buffer.clear()
+
+    def publish(self):
+        self.flush()
+        if self.resume:
+            with self.db:
+                self.db.execute("DELETE FROM files WHERE seen != ?", (self.run,))
+        self.db.close()
+        os.replace(self.pending, self.path)
+        core().fsync_paths([os.path.dirname(os.path.abspath(self.path))])
+
+
+def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, scanned=0, final=True):
+    """Keep the last complete inventory intact until every change is verified."""
+    import sqlite3
+    src, dst = os.path.normpath(src), os.path.normpath(dst)
+    with ExitStack() as stack:
         try:
-            with open(dirty, "a") if index else nullcontext() as journal:
-                out = _mirror(name, src, dst, moved or {}, source, old, current, full, journal, completed, scanned, final)
-            if not index:
+            cache = None
+            if index:
+                index = os.fspath(index)
+                if not source and core().inside(index, src):
+                    raise RuntimeError("backup index must be outside the source tree")
+                stack.enter_context(core().flock(index + ".lock"))
+                cache = Inventory(index, [source, src, name, dst], full, stack)
+            out = _mirror(name, src, dst, moved or {}, source, cache, scanned, final)
+            if cache:
+                out["full"] = cache.full
+                if not out["bad"]:
+                    cache.publish()
+            else:
                 del out["cached"]
-                return out
-            out["full"] = full
-            if not out["bad"]:
-                if full or old or len(current) != out["cached"]:
-                    saved = dict(tree=identity, checked=now if full else checked, entries=current)
-                    core().atomic_write(index, json.dumps(saved, separators=(",", ":")), mode=0o600)
-                os.unlink(dirty)
             return out
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, sqlite3.Error) as e:
             raise RuntimeError(f"backup of {src}: {e}") from e
 
 
-def _mirror(name, src, dst, moved, source, old, current, full, journal, completed, scanned=0, final=True):
+def _mirror(name, src, dst, moved, source, cache, scanned=0, final=True):
     import proto
     out = dict(files=0, bytes=0, links=0, same=0, cached=0, bad=[])
     agent = bool(machines().MACHINES.get(name, {}).get("agent") and name != machines().whoami())
@@ -1765,8 +1833,8 @@ def _mirror(name, src, dst, moved, source, old, current, full, journal, complete
         os.makedirs(staging, exist_ok=True)
 
     def confirm(r, row):
-        if journal:
-            journal.write(json.dumps([r, row], separators=(",", ":")) + "\n")
+        if cache:
+            cache.confirm(r, row)
 
     def read():
         n = proto.INVENTORY_LIMIT
@@ -1788,8 +1856,6 @@ def _mirror(name, src, dst, moved, source, old, current, full, journal, complete
                 st = os.lstat(path)
             except FileNotFoundError:
                 log(f"backup source gone, keeping any existing copy: {r}")
-                if current is not None:
-                    current.pop(r, None)
                 return
             if not source_matches(st, (row[0], row[1], row[3], row[2])):
                 raise RuntimeError(f"backup source changed during transfer: {r}")
@@ -1805,15 +1871,11 @@ def _mirror(name, src, dst, moved, source, old, current, full, journal, complete
         path = os.path.join(here, r)
         if source:
             ctime = os.lstat(path).st_ctime_ns
+        planned = (size, mtime, mode, ctime)
         if shared:
-            try:
-                planned = (size, mtime, mode, md5_of(path))
-            except FileNotFoundError:
-                finish(r, False)
-                return
             finish(r, not transfer(name, here, dst, {r: planned}, sending=True, resolution=None, background=True))
         else:
-            writer.put(r, (size, mtime, mode, ctime))
+            writer.put(r, planned)
 
     def advance(wait=False):
         if reader:
@@ -1822,17 +1884,15 @@ def _mirror(name, src, dst, moved, source, old, current, full, journal, complete
                     _, found = remote(source, scan, src, [r], False, [], 1, force_remote=True)
                     if r not in found:
                         inflight.pop(r)
-                        if current is not None:
-                            current.pop(r, None)
                         continue
                     raise RuntimeError(f"{source}: failed to stage {r}")
                 send(r)
         for r, ok in writer.drain(wait and bool(writer.pending)):
             finish(r, ok)
-        if journal:
-            journal.flush()
+        if cache:
+            cache.flush()
 
-    def compare(changed):
+    def compare(changed, old):
         _, there = remote(name, scan, dst, list(changed), True, timeout=1800, force_remote=agent)
         links = {}
         for r, v in changed.items():
@@ -1840,9 +1900,12 @@ def _mirror(name, src, dst, moved, source, old, current, full, journal, complete
             if isinstance(v, str):
                 if had != v:
                     links[r] = v
+                else:
+                    confirm(r, v)
             elif ((old is None or old.get(r) == v) and isinstance(had, list)
                   and had[0] == v[0] and had[1] // MTIME_RES == v[1] // MTIME_RES):
                 out["same"] += 1
+                confirm(r, v)
             else:
                 while len(inflight) >= OUTSTANDING:
                     advance(True)
@@ -1857,7 +1920,10 @@ def _mirror(name, src, dst, moved, source, old, current, full, journal, complete
                 else:
                     send(r)
         if links:
-            out["bad"] += remote(name, put_links, dst, links, timeout=1800, force_remote=agent)
+            failed = remote(name, put_links, dst, links, timeout=1800, force_remote=agent)
+            out["bad"] += failed
+            for r in links.keys() - set(failed):
+                confirm(r, links[r])
             out["links"] += len(links)
 
     shared = not agent and local(name)
@@ -1873,22 +1939,22 @@ def _mirror(name, src, dst, moved, source, old, current, full, journal, complete
             changed = {}
             page = read()
             scanned += len(page)
+            old = Inventory.lookup(cache.old, page) if cache and cache.old else None
+            completed = Inventory.lookup(cache.db, page) if cache and cache.resume else {}
             for r, v in page.items():
                 if not r or os.path.isabs(r) or ".." in r.split("/") or any(c in r for c in "\t\r\n"):
                     raise RuntimeError(f"unsafe backup path: {r!r}")
                 if isinstance(v, str):
                     v = relink(v, r, dst, moved)
-                if (not full and v == old.get(r)) or v == completed.pop(r, None):
-                    current[r] = v
+                if (cache and not cache.full and v == old.get(r)) or v == completed.get(r):
+                    confirm(r, v)
                     out["cached"] += 1
                     out["same"] += int(not isinstance(v, str))
                     continue
-                if current is not None:
-                    current[r] = v
                 changed[r] = v
             if changed:
                 transfer_names(changed)
-                compare(changed)
+                compare(changed, old)
             advance()
             transfer_event(channel=name, phase="scanning", last=time.time(), scanned=scanned)
         if final and not source and writer.serve:

@@ -15,7 +15,6 @@ import re
 import shutil
 import stat
 import sys
-import tempfile
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -578,31 +577,24 @@ def op_send(A):
     """to: executor; files [[relative path, path here]]; into: "data" or "pkgs" → put each file at that relative path under the
     executor's R/<into>. Only packages may hard link. Workspace copies are always independent."""
     T = mods()[2]
-    R = root()
     troot = reach(A["to"])
     if A["into"] not in ("data", "pkgs"):
         raise Bad(f"cannot push into {A['into']}")
-    os.makedirs(sub(R, "tmp"), exist_ok=True)
-    tmp = tempfile.mkdtemp(prefix="push_", dir=sub(R, "tmp"))
-    try:
-        rels = []
-        for rel, p in A["files"]:
-            r = rel_ok(rel)
-            q = os.path.join(tmp, r)
-            os.makedirs(os.path.dirname(q), exist_ok=True)
-            os.symlink(os.path.realpath(p), q)
-            rels.append(r)
-        def check_versions():
-            versions = A.get("versions", {})
-            for rel, path in A["files"]:
-                if rel in versions and os.stat(path).st_ctime_ns != versions[rel]:
-                    raise Bad(f"read-only source changed during staging: {path}")
-        check_versions()
-        failed = T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels), link=A["into"] == "pkgs")
-        check_versions()
-        return failed
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    paths = {}
+    versions = A.get("versions", {})
+    for rel, path in A["files"]:
+        r = rel_ok(rel)
+        if r in paths:
+            raise Bad(f"duplicate file: {r}")
+        paths[r] = os.path.realpath(path)
+    def check_versions():
+        for rel, path in A["files"]:
+            if rel in versions and os.stat(path).st_ctime_ns != versions[rel]:
+                raise Bad(f"read-only source changed during staging: {path}")
+    check_versions()
+    failed = T.push(A["to"], paths, f"{troot}/{proto.ROOT[A['into']]}", sorted(paths), link=A["into"] == "pkgs")
+    check_versions()
+    return failed
 
 
 def op_publish(A):
@@ -740,7 +732,7 @@ def copy_trees(target, into, groups, host, cache, full):
             label = f"{name}:{here}"
             print(f"backup of {label} to {target}:{there}", file=sys.stderr, flush=True)
             digest = hashlib.sha256(json.dumps([name, here, target, there]).encode()).hexdigest()
-            index = os.path.join(cache, digest + ".json") if cacheable else None
+            index = os.path.join(cache, digest + ".sqlite") if cacheable else None
             try:
                 r = T.mirror(target, here, there, moved, source=None if name == host else name,
                              index=index, full=full or paths[here] in missing, scanned=scanned, final=not remaining)

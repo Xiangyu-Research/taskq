@@ -729,11 +729,14 @@ operations is at the top of site_ops.py.
   When a container is the store, set its `backup_host` to the machine sharing that mount.
   The store validates sources and destinations before copying. Missing, nested, conflicting or unsafe roots fail the job.
   A paused or unreachable machine delays the backup. Remote sources stream through the store.
-  The hub runs a job per target every `BACKUP_EVERY`. A manual stop stays in job history and waits for the next interval. Unexpected failures still alert. A source scan still runs each time. An index on the store lets
-  unchanged files skip destination checks until `BACKUP_VERIFY_EVERY`. Run `taskq internal backup <machine> --full`
-  to check destination sizes and mtimes immediately, for example after restoring a disk. This does not compare file hashes.
+  The hub runs a job per target every `BACKUP_EVERY`. A manual stop stays in job history and waits for the next interval. Unexpected failures still alert.
+  Each run scans the sources. A SQLite index per tree on the store lets unchanged files skip destination checks
+  until `BACKUP_VERIFY_EVERY`. The store records confirmed file signatures in a pending index. An interrupted run
+  can reuse recent confirmations if the signatures still match. Only a successful scan and transfer replace the
+  last complete index. Run `taskq internal backup <machine> --full` to bypass both indexes and
+  check destination sizes and mtimes immediately, for example after restoring a disk. This does not compare file hashes.
   The store scans up to `INVENTORY_LIMIT` entries per listing, queues changed files as they are discovered
-  and removes staged files once the destination confirms them. Missing source files leave the existing destination intact. Links to copied paths
+  and removes staged files once the destination confirms them. Remote inventory requests and replies are compressed. Links to copied paths
   point to the copy. Deleting a source file leaves its backup intact.
 
 #### Transfer
@@ -749,6 +752,7 @@ directories. Allow one submission slot per site for foreground I/O
 and one more for a simultaneous backup. Waiting for an allocation does not
 hold the data transfer lock. Ordinary scheduler commands keep using the login Agent.
 
+For task inputs the store maps workspace names directly to local source paths. Only workspace names go to the executor.
 Bulk files between the store and executors go through `sync/tunnel.py`: the store runs a file service at the machine table's store
 `transfer` address, and all connections are initiated by the other side. Sending to a remote machine is a push (the other side
 downloads), fetching from it a pull (the other side uploads in chunks); `taskq check` asks for the store's `transfer` when any
