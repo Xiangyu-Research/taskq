@@ -449,6 +449,11 @@ def progress_json(fd, seen=None):
         mt = os.path.getmtime(p)
     except (OSError, ValueError, OverflowError, TypeError, AttributeError):
         return None
+    return progress_sample(d, done, mt, seen)
+
+
+def progress_sample(d, done, mt, seen):
+    """Apply the same time and rate rules to file and workspace observations."""
     total = d.get("total")
     total = int(total) if isinstance(total, (float, int)) and 0 < total < 2**63 else None
     phase = d["phase"][:100] if isinstance(d.get("phase"), str) else ""
@@ -498,6 +503,7 @@ def plain_log(path):
 # TASKQ_PLUGINS dir (PROGRESS, INFO tables, stdlib only), merged on load.
 PROGRESS = {"progress_json": plain_log, None: plain_log}  # progress_json: the log supplies the time, progress is read separately
 INFO = {None: lambda fd: {}}
+WORKSPACE_PROGRESS = []
 
 
 def reader_sources():
@@ -521,6 +527,10 @@ def load_readers(sources):
     for name, src in sources.items():
         m = types.ModuleType(f"spec_reader_{name}")
         exec(compile(src, f"readers/{name}.py", "exec"), m.__dict__)
+        if hasattr(m, "workspace_progress"):
+            if not callable(m.workspace_progress):
+                raise SpecError(f"readers/{name}.py workspace_progress must be callable")
+            WORKSPACE_PROGRESS.append(m.workspace_progress)
         for table, own in ((PROGRESS, getattr(m, "PROGRESS", {})), (INFO, getattr(m, "INFO", {}))):
             dup = sorted(set(own) & set(table))
             if dup:
@@ -638,6 +648,22 @@ def one_task(s, root, seen=None, pts=None):
                 metrics=metrics(s, fd), debug=INFO.get(s.get("info"), INFO[None])(fd), resumable=resumable(s, fd))
 
 
+def workspace_progress(s, root, fd, seen):
+    """Trusted account readers may recognize a workspace without a progress file. Never run workspace code."""
+    for read in WORKSPACE_PROGRESS:
+        try:
+            sample = read(fd, parts_of(root, s["key"]))
+            if not sample:
+                continue
+            done, total, at = sample["done"], sample["total"], sample["at"]
+            if (type(done) is int and type(total) is int and 0 <= done <= total and 0 < total < 2**63
+                    and type(at) in (int, float) and 0 < at < 1e11):
+                return progress_sample(sample, done, at, seen)
+        except Exception:  # An optional reader must not hide the task or its output markers.
+            continue
+    return None
+
+
 def task_runs(s, root, fd, seen, pts=None):
     """Read training runs without collecting metrics, resume data or task-directory inventory."""
     logs = sorted(training_logs(s, fd))
@@ -649,7 +675,10 @@ def task_runs(s, root, fd, seen, pts=None):
         except OSError:
             pass
     ck = os.path.relpath(fd, root)
-    pj = progress_json(fd, (seen or {}).get(ck)) if s.get("progress") in (None, "progress_json") else None
+    previous = (seen or {}).get(ck)
+    pj = progress_json(fd, previous) if s.get("progress") in (None, "progress_json") else None
+    if not pj and s.get("ws") and s.get("progress") is None and not s.get("log"):
+        pj = workspace_progress(s, root, fd, previous)
     if pj:
         run, kept = pj
         run["end"] = max([run["end"]] + [r["end"] for r in runs if r.get("end")])

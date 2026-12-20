@@ -1151,7 +1151,7 @@ API_MACHINE = ("name", "label", "paused", "drains", "read", "stale", "count", "s
 # (taskq site eta), null when unknown; usage from WORKER_USAGE, the scheduler and recent GPU logs, null when unavailable
 API_WORKER_STATS = ("job", "state", "node", "elapsed", "left", "reason", "start_eta", "gpu", "tasks", "gpu_util", "gpu_used",
                     "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled")
-API_HELD = ("key", "why", "since")
+API_HELD = ("key", "why", "since", "stage_title")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
 # workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)
 # exp: its experiment (null: none); where: the machine it is on (null: nowhere yet); frac: 0..1 done; eta: estimated finish;

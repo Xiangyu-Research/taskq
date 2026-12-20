@@ -144,9 +144,15 @@ Plugins are found by filename under `~/.taskq/plugins/` and its direct subdirect
 | file | exports | purpose |
 |---|---|---|
 | `labels.py` | `PLAN_TITLES` | analysis titles for pushes and progress reports (`monitor/plain.py`; steps use their `label`) |
-| `readers/*.py` | `PROGRESS`, `INFO` | how to read progress and training settings (`queue/spec.py` reads them, standard library only) |
+| `readers/*.py` | `PROGRESS`, `INFO`, `workspace_progress` | how to read progress and training settings (`queue/spec.py` reads them, standard library only) |
 
 Merging tables with duplicate keys is an error.
+
+For workspace commands without a progress file or explicit reader or log, a trusted plugin can export
+`workspace_progress(directory, part_logs)`. It reads existing outputs in the workspace directory or the iterator of this
+task's part log paths. Return `None` for an unrecognized task, or a dictionary with integer `done`, positive integer
+`total` and `at` (Unix time of the observation). Optional `phase`, `started` and `initial` work like the progress file.
+The first valid observation wins. Keep reads bounded and never execute code from the workspace.
 
 A task without its own progress reader (a plain command) can still report progress: `run_task.sh` gives its command
 `TASKQ_PROGRESS` (`<out>/PROGRESS.json`). A command that writes `{"done": n, "total": m}` there (a temp file, then rename) gets a

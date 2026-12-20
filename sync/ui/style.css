@@ -351,6 +351,8 @@ nav.presets { margin-bottom:16px }
 .env-table { justify-content:start; column-gap:48px }
 .dialog-title { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 10px; min-width:0 }
 .dialog-title .task-name { margin-left:0 }
+.detail-dialog :is(.dialog-title strong,.task-name,dd .ref) { overflow-wrap:anywhere }
+.detail-dialog td:first-child .ref { display:inline-block; white-space:normal; overflow-wrap:anywhere; max-width:min(48vw,520px) }
 .detail-dialog > .route:has(> .task-name) { margin-top:-4px }
 .detail-dialog > .route > .task-name { margin-left:0 }
 .pipeline tr.current td { font-weight:600 }

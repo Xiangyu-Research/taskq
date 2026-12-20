@@ -235,7 +235,9 @@ def summary_doc(now, d, o, *, row=None, machine=None):
         machines.append(cut(P.API_MACHINE, dict(
             m, **info, read=epoch(m["read"]),
             jobs=dict(running=m["jobs"][0], queued=m["jobs"][1]) if m["jobs"] is not None else None,
-            held=[cut(P.API_HELD, dict(h, since=epoch(h["since"]))) for h in m["held"]],
+            held=[cut(P.API_HELD, dict(h, since=epoch(h["since"]),
+                                      stage_title=row(o["tasks"][h["key"]])["stage_title"] if h["key"] in o["tasks"] else None))
+                  for h in m["held"]],
             running=[row(t) for t in sorted(m["running"], key=lambda t: t["key"])])))
     steps = [dict(step=s, total=sum(c.values()), count=c) for s, c in o["steps"].items()]
     steps.sort(key=lambda x: (-x["total"], x["step"]))
@@ -405,21 +407,25 @@ def transfer_sample(d, job):
     return sample
 
 
-def named_jobs(records):
-    """Use the same queue generation as the task list. Old jobs retain their own label."""
+def name_records(records):
+    """Attach titles only to records from the current submission. Use unrounded timestamps."""
     import taskq
-    records = list(records)
-    keys = {j["key"] for j, _ in records if j.get("step") in P.TASK_TRANSFER_STEPS and j.get("key")}
+    keys = {r["key"] for r, _ in records if r.get("key")}
     if keys:
         try:
             tasks = {t["key"]: t for t in taskq.read_tasks(keys=keys)}
         except (OSError, ValueError, sqlite3.Error, taskq.IncompleteQueue):
-            return records
+            return
         titles = task_titles()
-        for j, _ in records:
+        for j, at in records:
             t = tasks.get(j.get("key"))
-            if t and j.get("step") in P.TASK_TRANSFER_STEPS and t.get("added") is not None and t["added"] <= j["started"]:
+            if t and t.get("added") is not None and t["added"] <= at:
                 j["stage_title"] = stage_name(titles, t)
+
+
+def named_jobs(records):
+    records = list(records)
+    name_records([(j, j["started"]) for j, _ in records if j.get("step") in P.TASK_TRANSFER_STEPS])
     return records
 
 
@@ -544,6 +550,7 @@ def activity(now, source=None, site=None, key=None, cursor=None):
             recent = recent[-10:]
             more = f"{recent[0]['t']}:{recent[0]['id']}"
         log = events.timeline(reversed(recent))
+        name_records([(e, r["t"]) for e, r in zip(log, reversed(recent))] + [(i, i["t"]) for i in ops])
         sources = [r[0] for r in db.execute("SELECT DISTINCT source FROM log ORDER BY source")]
         return cut(P.API_ACTIVITY, dict(head(now), checked=epoch(checked), switches=controls, intents=ops,
                                         problems=issues, events=log, sources=sources, automatic=automatic, next=more))

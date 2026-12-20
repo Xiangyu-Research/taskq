@@ -615,6 +615,7 @@ for n in range(13):
     events.add("demo", str(n), key=K[0], site="site-res", t=submitted + 2)
 events.add("demo", "old", key=K[0], site="site-res", t=submitted - 0.01)
 first = HA.activity(NOW, source="demo", key=K[0])
+ok("event links use the same title as the current task", all(e["stage_title"] == origin["title"] for e in first["events"]))
 second = HA.activity(NOW, source="demo", key=K[0], cursor=first["next"])
 ok("scoped cursor preserves same-time events and excludes previous submissions and global data",
    len(first["events"]) == 10 and not second["next"] and first["automatic"] is None

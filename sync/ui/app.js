@@ -210,19 +210,28 @@
   const stepNames = {train:"训练", training:"训练", eval:"评估", evaluation:"评估", score:"评分", predict:"预测",
     test:"测试", validate:"验证", inference:"推理", preprocess:"预处理", postprocess:"后处理"};
   const stepName = value => Object.hasOwn(stepNames,value) ? stepNames[value] : value?.replace(/^Step (\d+)$/, "第 $1 步");
+  // Workspace keys identify submissions in API calls and links, never display labels.
+  const shortGroup = path => path?.split("/").filter(Boolean).at(-1);
   function taskName(t) {
-    return t.stage_title || stepTitle(t.title) || t.key;
+    for (const name of [t.stage_title,stepTitle(t.title)]) {
+      if (name && name !== t.key && !name.startsWith("/") && !name.includes("/jobs/")) return name;
+    }
+    return t.key && !/[\\/@]/.test(t.key) ? t.key : "—";
+  }
+  function taskText(text, task) {
+    if (task?.key) text = text.replaceAll(task.key,() => taskName(task));
+    return text.replace(/(?:[\w.+-]+\/){2,}[\w.+-]+@\d+/gu,"—");
   }
   function identity(t) {
     const name = taskName(t);
-    const group = t.stage_title ? t.group?.split("/").filter(Boolean).at(-1) : t.group;
-    const sub = [t.phase || (!t.title && !t.stage_title && stepName(t.step)), group]
+    const group = t.phase || t.group?.includes("/") ? null : t.group;
+    const sub = [t.phase || (!t.title && !t.stage_title && stepName(shortGroup(t.step))), group]
       .filter(v => v && v !== name);
-    return h("a", {class:"identity", href:taskLink(t.key), title:t.key, "aria-label":name},
+    return h("a", {class:"identity", href:taskLink(t.key), title:name, "aria-label":name},
       h("strong", null, keyText(name)), sub.length ? h("small", null, sub.join(" · ")) : null);
   }
 
-  const progressValue = t => t.word === "done" ? 1 : Number.isFinite(t.frac) ? t.frac : null;
+  const progressValue = t => ["done","back"].includes(t.word) ? 1 : Number.isFinite(t.frac) ? t.frac : null;
   function progress(t, now) {
     const frac = progressValue(t);
     if (t.word === "done") return h("span",null,"100%");
@@ -343,7 +352,7 @@
     const machineIssues = d.machines.filter(m => m.paused || m.stale || m.held.length);
     const issues = d.attention.map(a => {
       const key = /^(?:idle|overdue):(.+)$/.exec(a.id)?.[1];
-      const text = alertText(a.text);
+      const text = taskText(alertText(a.text),key && (d.running.find(t => t.key === key) || {key}));
       return notice([key ? h("a", {href:taskLink(key)}, text) : text,
         a.since ? h("span", {class:"muted"}, " · 开始于 ", time(a.since, d.now)) : null]);
     });
@@ -523,7 +532,7 @@
       ...[...drains(m), m.stale && (m.read ? ["数据已过期，上次读取 ",time(m.read,d.now)] : "暂无报告"),
         m.count.unobserved && "部分任务状态待确认",m.count.stopping && "有任务正在停止",
         ...warnings.map(e=>e.name+" · "+said(e.state))].filter(Boolean).map(t=>notice(t)),
-      ...m.held.map(t=>notice(["暂缓执行 · ",taskRef(t.key)," · ",alertText(t.why)])),
+      ...m.held.map(t=>notice(["暂缓执行 · ",taskRef(t)," · ",taskText(alertText(t.why),t)])),
       ...(cluster ? (detailed ? [section("我的作业",m.worker_stats ? clusterJobs(m.worker_stats,d.now) : slurmTable(m.squeue)),
         m.worker_stats ? section("资源占用",clusterUse(m.worker_stats)) : null,
         section("任务",runningTasks(m,d.now))] : [empty("正在读取机器详情…")]) :
@@ -572,7 +581,7 @@
     const rows = [...m.running].sort((a,b) => compare(a.eta,b.eta));
     return rows.length ? resourceTable(["任务",cluster ? "作业" : "GPU","进度","开始","结束"],rows.map(t => {
       const frac = progressValue(t);
-      return [h("a",{class:"ref",href:taskLink(t.key),title:t.key},keyText(taskName(t))),job.get(t.key) || "—",
+      return [taskRef(t),job.get(t.key) || "—",
         frac == null ? "—" : h("span",{class:"line"},meter(frac),h("span",null,pct(frac))),
         relative(t.since,now),t.eta ? h("span",{class:"muted"},relative(t.eta,now)) : "—"];
     })) : empty("暂无运行中的任务");
@@ -671,7 +680,7 @@
     const total=mix.reduce((n,x)=>n+x.n,0);
     if (!total) return null;
     return section("各阶段等待中的任务",mix.slice(0,5).map(x=>h("div",{class:"mix"},
-      h("span",null,stepName(x.step)),meter(x.n/total),fmt(x.n))));
+      h("span",null,stepName(shortGroup(x.step))),meter(x.n/total),fmt(x.n))));
   }
 
   function Overview() {
@@ -798,7 +807,7 @@
 
     function order(a,b) {
       const read = t => f.sort === "word" ? legend.order.indexOf(t.word) : f.sort === "where" ? label(place(t)) :
-        f.sort === "frac" ? progressValue(t) : f.sort === "end" ? ends(t) : t[f.sort];
+        f.sort === "frac" ? progressValue(t) : f.sort === "end" ? ends(t) : f.sort === "key" ? taskName(t) : t[f.sort];
       if (f.sort) {
         const diff = compareOrder(read(a),read(b),f.dir);
         if (diff) return diff;
@@ -898,13 +907,13 @@
       case "store_unknown": return "无法核实存储端的任务结果";
       case "store_progress": return "存储端已有任务进度";
       case "planned": return "计划分配至 " + label(r.site);
-      case "workspace": return `等待 ${r.owner} 释放工作区 ${r.path}`;
-      case "mount": return `等待 ${r.owner} 释放挂载目录 ${r.path}`;
+      case "workspace": return "等待释放工作区";
+      case "mount": return "等待释放挂载目录";
       case "held": return `暂缓分发（${r.detail}）`;
-      case "failed_step": return `等待 ${r.path}，第 ${r.step} 步失败（已完成 ${r.done}/${r.total} 步，taskq show ${r.key}）`;
-      case "waiting": return `等待 ${r.path}（已完成 ${r.done}/${r.total} 步）`;
-      case "unqueued": return `等待 ${r.path}（已完成 ${r.done}/${r.total} 步，尚无步骤入队）`;
-      case "publishing": return `等待 ${r.path}（已完成 ${r.done}/${r.total} 步，待发布结果或移除最后一份执行端副本）`;
+      case "failed_step": return `等待 ${shortGroup(r.path)}，第 ${r.step} 步失败（已完成 ${r.done}/${r.total} 步）`;
+      case "waiting": return `等待 ${shortGroup(r.path)}（已完成 ${r.done}/${r.total} 步）`;
+      case "unqueued": return `等待 ${shortGroup(r.path)}（已完成 ${r.done}/${r.total} 步，尚无步骤入队）`;
+      case "publishing": return `等待 ${shortGroup(r.path)}（已完成 ${r.done}/${r.total} 步，待发布结果或移除最后一份执行端副本）`;
       case "dependencies": return r.items.map(placementReason).join("；");
       case "sites": return r.by_site.map(([n,reason])=>label(n)+" · "+placementReason(reason)).join("；");
       case "progress": return `${r.sites.map(label).join("、")} 上已有进度，但不在允许的执行位置中`;
@@ -912,15 +921,14 @@
       default: return r.code;
     }
   }
-  function guidance(action,key) {
+  function guidance(action) {
     return ({
-      resume:`运行 taskq resume ${key} 恢复任务。`,
+      resume:"任务已停止，可恢复。",
       wait_retry:"任务会自动重试。",
-      retry:`修复问题后运行 taskq retry ${key}。`,
-      check_inputs:`输入文件就绪后将自动启动。运行 taskq show ${key} --spec 查看所需文件。`,
+      retry:"修复问题后可重试。",
+      check_inputs:"输入文件就绪后将自动启动。",
       switches:"调度中心已暂停分发任务。运行 taskq switches 查看维护开关。",
-      check_skips:`所有候选机器都无法执行此任务。运行 taskq show ${key} --spec 查看原因，修复后运行 taskq retry ${key}。`,
-      nice:`运行 taskq nice <N> ${key}，调低 N 可提高任务优先级。`,
+      check_skips:"所有候选机器都无法执行此任务。",
       space:"请在候选机器上释放磁盘空间。"
     })[action];
   }
@@ -942,7 +950,7 @@
     for (const [n,at] of Object.entries(why.retry_at || {})) rows.push(["自动重试 · " + label(n),full(at)]);
     for (const [n,reason] of Object.entries(why.in_use || {})) rows.push(["暂留于 " + label(n),reason]);
     for (const s of why.switches || []) rows.push([[said(s.name),s.target,said(s.value)].filter(Boolean).join(" · "),s.why]);
-    for (const i of why.intents || []) rows.push(["进行中 · " + said(i.kind) + " #" + i.id,i.note || i.key]);
+    for (const i of why.intents || []) rows.push(["进行中 · " + said(i.kind) + " #" + i.id,i.note ? taskText(i.note,t) : taskName(i.key===t?.key ? t : i)]);
     const parts = [section("调度详情",facts(rows))];
     if (t?.word === "pending") {
       const reasons = p?.by_site || [];
@@ -973,7 +981,7 @@
     }
     const t=d.task, why=d.why, planned=d.pipeline?.nodes.find(n=>n.key===key);
     const word=t?.word || why.word || planned?.word, name=taskName(t || planned || {key});
-    const step=t?.phase || (t?.stage_title ? null : stepTitle(t?.title) || stepName(t?.step || planned?.step));
+    const step=t?.phase || (t?.stage_title ? null : stepName(shortGroup(t?.step || planned?.step)));
     const machine=t?.where || t?.last_site || planned?.last_site;
     const frac=t ? progressValue(t) : null;
     const end=t?.finished ?? (active.includes(word) && t?.eta ? t.eta : null);
@@ -985,10 +993,10 @@
     const explanation=pending ? reason : word==="ready" ? "已就绪，等待工作进程领取。" :
       word==="unobserved" ? "暂时无法确认执行状态。" :
       problemWords.includes(word) ? why.stopped || failure?.why || said(why.failure_class) : null;
-    const hint=guidance(why.action,/^[\w./-]+$/.test(key) ? key : "'"+key.replaceAll("'","'\\''")+"'");
+    const hint=guidance(why.action);
     dialog.replaceChildren(...[closeBar(keyText(name),dialog,step && step!==name ? h("span",{class:"task-name"},step) : null,state(word)),
       checkQueue(d),
-      explanation ? h("p",{class:"explanation"},explanation) : null,
+      explanation ? h("p",{class:"explanation"},taskText(explanation,t)) : null,
       sites.map(([n,r]) => h("p",{class:"explanation"},h("strong",null,label(n))," · ",placementReason(r))),
       hint ? h("p",{class:"hint"},hint) : null,
       resourceTable(["优先级","机器","进度","开始","结束","最近进展","加入"],[[t?.nice ?? "—",machine ? machineLink(machine) : "—",
@@ -996,7 +1004,7 @@
         relative(t?.since,d.now),end == null ? "—" : h("span",{class:t?.finished == null ? "muted" : null},relative(end,d.now)),
         relative(t?.last,d.now),relative(t?.added ?? d.execution?.added,d.now)]]),
       d.transfer ? section("传输",transferTable([transfer(d.transfer,{...d,transfers:[d.transfer]},"row")])) : null,
-      d.pipeline?.nodes.length ? contextPanel(d,key) : null,
+      contextPanel(d,key),
       d.jobs===null ? section("传输记录",empty("无法获取传输记录")) :
         d.jobs?.length ? section("传输记录",jobRows([...d.jobs].reverse(),d.now,drawTask)) : null,
       shownTask.feed?.view("事件"),
@@ -1014,7 +1022,7 @@
       shownTask.feed?.read();
     } catch (e) {
       if (shownTask.key !== key) return;
-      shownTask.error = e?.kind === "not_found" ? e.message || "未找到任务" : shownTask.doc ? null : "无法读取任务详情";
+      shownTask.error = e?.kind === "not_found" ? "未找到任务" : shownTask.doc ? null : "无法读取任务详情";
     }
     drawTask();
     shownTask.timer = setTimeout(readTask,EVERY);
@@ -1044,7 +1052,7 @@
 
   const durationText = seconds => seconds < 60 ? Math.ceil(Math.max(0,seconds)) + " 秒" : span(seconds);
 
-  const jobTask = j => j.stage_title || j.key?.split("/").slice(-2).join("/");
+  const jobTask = j => j.key || j.stage_title ? taskName(j) : null;
 
   const currentSample = (x, now) => x.clocked && Number.isFinite(x.last) && now - x.last <= 8 && x.last <= now + 2;
 
@@ -1104,7 +1112,7 @@
         copying ? "传输中" : ({preparing:"准备中",verifying:"校验中",finished:"已校验",waiting:"等待中"})[x.phase] || "等待中";
       return gridRow(source + " → " + destination,[
         ["状态",h("span",{class:over && x.state !== "done" || stalled ? "caution" : null},short)],
-        ["路线",[source," → ",destination],"lead"],["任务",h("span",{title:x.key},name)],
+        ["路线",[source," → ",destination],"lead"],["任务",h("span",{title:name},name)],
         ["核对",bar(checkedNow,checkedAll,fmt(checkedNow) + " / " + fmt(checkedAll) + " 项")],
         ["传输",bar(movedNow,movedAll,size(movedNow) + " / " + size(movedAll))],
         ["速度",average + size(moveRate) + "/s"],
@@ -1114,17 +1122,17 @@
         () => openTransfer(x,d));
     }
     const body = [
-      h("div",{class:"route"},h("h2",null,source," → ",destination,h("span",{class:"task-name",title:x.key},name)),
+      h("div",{class:"route"},h("h2",null,source," → ",destination,h("span",{class:"task-name",title:name},name)),
         trouble,over ? h("small",null,times()) : clock(h("small"),d.now,times)),
       twin("核对",checkedNow,checkedAll,fmt," 项",average + fmt(Math.round(checkRate)) + " 项/s"),
       twin("传输",movedNow,movedAll,size,"",average + size(moveRate) + "/s")];
     if (detail) {
       const left = x.check_total - x.checked, count = n => n == null ? "—" : fmt(n) + " 项", bytes = n => n == null ? "—" : size(n);
       const state = over ? (x.state ? historyResult(x) : phase) : stalled ? "进度已停止更新" : wait || phase || (copying ? "传输中" : "等待中");
-      body[0] = h("div",{class:"route"},h("span",{class:"task-name",title:x.key},name),trouble,
+      body[0] = h("div",{class:"route"},h("span",{class:"task-name",title:name},name),trouble,
         over ? h("small",null,times()) : clock(h("small"),d.now,times));
       return {title:source + " → " + destination, body:[...body,
-        facts([["状态",state],["类型",jobType(x)],["任务",x.key ? taskRef(x.key) : "—"],
+        facts([["状态",state],["类型",jobType(x)],["任务",x.key ? taskRef(x) : "—"],
           ["开始时间",tinyTime(x.started)],[over ? "结束时间" : "上次更新",tinyTime(over ? x.ended ?? x.last : x.last)],
           ["重试",x.round ? "第 " + x.round + " 次" : "无"]]),
         h("div",{class:"x-ends"},
@@ -1277,7 +1285,7 @@
     soft:"完成当前任务后停止", oom:"内存不足", killed:"进程被终止", error:"错误",
     expired:"已过期", move:"迁移", rm:"移除", remove:"移除", info:"提示", normal:"一般", urgent:"紧急",
   };
-  const taskRef = k => h("a",{class:"ref",href:taskLink(k)},keyText(k));
+  const taskRef = t => h("a",{class:"ref",href:taskLink(t.key)},keyText(taskName(t)));
   const checkQueue = d => !d.queue_ok ? notice("调度中心队列不可用，阶段状态和统计可能不完整。") : null;
   const tinyTime = t => t ? full(t) + ":" + pad(new Date(t * 1000).getSeconds()) : "—";
 
@@ -1295,11 +1303,16 @@
     return out;
   }
   function nodeLink(n, current=false) {
-    const title = n.title || stepName(n.step) || n.key;
-    return n.known ? h("a",{class:"ref" + (current ? " current" : ""),href:taskLink(n.key),title:n.key},title) : title;
+    const title = n.title || n.stage_title ? taskName(n) : stepName(shortGroup(n.step)) || "—";
+    return n.known ? h("a",{class:"ref" + (current ? " current" : ""),href:taskLink(n.key),title},title) : title;
   }
   function contextPanel(d,key) {
-    const steps = d.pipeline.nodes.filter(n => n.own);
+    const steps = (d.pipeline?.nodes || []).filter(n => n.own || n.known);
+    // Completed submissions can outlive their plan. Use only this submission's recorded history.
+    if (!steps.length && d.task && d.execution?.changes?.length) {
+      const changes = [...d.execution.changes].reverse().map(c => ({...c,site:c.site === d.hub ? null : c.site}));
+      steps.push({...d.task,title:taskName(d.task),known:true,device:d.execution.device,changes});
+    }
     const at = steps.findIndex(n => n.key === key);
     if (at < 0) return null;
     const rows = [];
@@ -1427,10 +1440,10 @@
     const set = k => v => { location.hash=link("activity",{...query,cursor:null,[k]:v}); };
     return {root,need:()=>["activity",query],paint(d){
       document.title="事件";
-      const issues=(d.problems||[]).map(p=>h("div",{class:"issue"},h("strong",null,p.id),h("small",null,
-        [p.active ? "未解决" : "已记录",said(p.level),p.since ? "开始于 "+full(p.since) : ""].filter(Boolean).join(" · ")),h("p",null,alertText(p.text))));
-      const ops=(d.intents||[]).map(i=>h("div",{class:"issue"},h("strong",null,said(i.kind)+" #"+i.id+" "),taskRef(i.key),
-        h("p",null,i.note),h("small",null,tinyTime(i.t)," · ",i.by,i.deadline ? " · 截止时间 "+full(i.deadline) : "")));
+      const issues=(d.problems||[]).map(p=>h("div",{class:"issue"},h("strong",null,taskText(p.id)),h("small",null,
+        [p.active ? "未解决" : "已记录",said(p.level),p.since ? "开始于 "+full(p.since) : ""].filter(Boolean).join(" · ")),h("p",null,taskText(alertText(p.text)))));
+      const ops=(d.intents||[]).map(i=>h("div",{class:"issue"},h("strong",null,said(i.kind)+" #"+i.id+" "),taskRef(i),
+        h("p",null,taskText(i.note || "",i)),h("small",null,tinyTime(i.t)," · ",i.by,i.deadline ? " · 截止时间 "+full(i.deadline) : "")));
       const controls=(d.switches||[]).map(x=>h("div",{class:"issue"},h("strong",null,[said(x.name),x.target,said(x.value)].filter(Boolean).join(" · ")),
         h("p",null,x.why),h("small",null,"开始于 "+tinyTime(x.t),x.until ? " · 结束于 "+full(x.until) : " · 长期有效",x.by ? " · "+x.by : "")));
       const select=(k,text,opts)=>choice(text,[["",text],...opts],query[k] || "",set(k));
@@ -1442,7 +1455,7 @@
         groups["调度状态"]=()=>[h("p",null,"阶段自动调度 · ",d.automatic ? "开启" : "关闭"),controls,ops];
         if(issues.length)groups["问题记录"]=()=>issues;
       }
-      const scope=[query.key?.split("/").slice(-2).join("/"), label(query.site),query.source && said(query.source)].filter(Boolean);
+      const scope=[query.key && taskName(d.events.find(e=>e.key===query.key) || query), label(query.site),query.source && said(query.source)].filter(Boolean);
       root.replaceChildren(backLink("#"),heading("事件",scope.join(" · ") || (query.cursor ? "更早的事件" : "最近 10 条"),moreFilters(filters)),
         d.events.length ? eventList(d.events,d.now) : empty("没有匹配的事件"),
         disclosure("activity",groups,[d.next ? jump(link("activity",{...query,cursor:d.next}),"更早的事件 →") : null]));
@@ -1468,17 +1481,17 @@
   function eventList(events,now) {
     return h("ol",{class:"timeline"},events.map(e=>{
       const text=eventText(e) || "";
-      const title=e.key?.split("/").slice(-2).join("/");
-      const line=e.key ? text.replaceAll(e.key,title) : text;
+      const title=taskName(e);
+      const line=taskText(text,e);
       const id=e.id;
       const message=line.length>100 ? h("details",{open:id!=null && history.state?.event===id,
         ontoggle:ev=>{if(ev.target.isConnected && (ev.target.open || history.state?.event===id))
           remember({event:ev.target.open ? id : null});}},
-        h("summary",null,line.slice(0,72)+"…"),h("p",null,text)) : h("p",null,line);
+        h("summary",null,line.slice(0,72)+"…"),h("p",null,line)) : h("p",null,line);
       return h("li",null,
         h("div",null,h("strong",null,[said(e.source),said(e.kind),label(e.site)].filter(Boolean).join(" · ")),
           e.at ? h("small",null,time(e.at,now)) : null),
-        h("div",null,e.key ? h("a",{href:taskLink(e.key),title:e.key},title) : null,message));
+        h("div",null,e.key ? h("a",{href:taskLink(e.key),title},title) : null,message));
     }));
   }
 

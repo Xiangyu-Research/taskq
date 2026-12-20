@@ -134,6 +134,21 @@ pf, pc = os.path.join(cd, proto.PROGRESS_FILE), os.path.join(gr, proto.PROGRESS_
 c0 = S.collect([cs], gr)["tasks"]["guest/c"]
 ok("collect: command without a progress file -> its log runs as before, no progress, no cache entry",
    len(c0["runs"]) == 1 and c0["runs"][0]["epochs_done"] == 0 and "guest/c" not in S.progress_cache(gr))
+ws = dict(cs, ws="/workspace", log=None)
+S.load_readers({"sample": """
+def workspace_progress(directory, part_logs):
+    return dict(done=4, total=10, at=1200, initial=2, started=1000, phase="evaluation")
+"""})
+S.WORKSPACE_PROGRESS[:0] = [lambda *_: 1 / 0, lambda *_: dict(done=11, total=10, at=1200)]
+sample = S.collect([ws], gr)["tasks"]["guest/c"]
+ok("workspace reader supplies progress and ETA after failed and invalid readers",
+   sample["runs"][0]["phase"] == "evaluation" and S.progress_of(sample)["frac"] == 0.4
+   and S.progress_of(sample)["eta"] == 1800)
+ok("only workspace commands without explicit readers or logs use the fallback",
+   all(not S.task_runs(x, gr, cd, {}) for x in (dict(ws, ws=None), dict(ws, progress="progress_json"), dict(ws, log="absent"))))
+open(pf, "w").write('{"done": 0, "total": 9}')
+ok("an explicit progress file wins even at zero", S.task_runs(ws, gr, cd, {})[0]["total"] == 9)
+S.WORKSPACE_PROGRESS.clear()
 t1 = time.time() - 1200
 open(pf, "w").write('{"done": 2, "total": 10}')
 os.utime(pf, (t1, t1))
