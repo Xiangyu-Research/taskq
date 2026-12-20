@@ -80,7 +80,6 @@
     clearTimeout(S.timer);
     S.timer = S.pending = S.detail = null;
     S.docs = {};
-    $("reading").textContent = "";
     S.scroll = {};
     S.noRetry = true;
     for (const {controller} of S.requests) controller.abort();
@@ -944,13 +943,6 @@
     return Number((b / 1000 ** k).toFixed(k ? 2 : 0)) + " " + ["B","KB","MB","GB","TB"][k];
   }
 
-  function backupStatus(d) {
-    return (d?.backups || []).map(b => h("p", {class:"backup-status"},
-      h("strong", null, (d.labels[b.machine] || b.machine) + " 备份 · " + said(b.state)),
-      h("small", null, b.success ? "上次成功时间 " + full(b.success) : "近期没有成功记录",
-        b.state !== "running" && b.next > d.now ? clock(h("span"),d.now,at => b.next > at ? [" · 下次最早运行时间 ",time(b.next,at)] : "") : null)));
-  }
-
   function jobLog(id, log, active, record) {
     return h("div", {class:"job-log"},
       h("div", {class:"section-title"}, h("strong",null,"近期日志"), log ? copyButton(log,"复制日志","job-log:" + record) : null),
@@ -958,28 +950,9 @@
         h("small",null,active ? "正在等待日志输出…" : "暂无日志输出"));
   }
 
-  const transferColumns = ["来源 → 目标","任务","传输进度","预计剩余"];
   const durationText = seconds => seconds < 60 ? Math.ceil(Math.max(0,seconds)) + " 秒" : span(seconds);
 
   const jobTask = j => j.stage_title || j.key?.split("/").slice(-2).join("/");
-
-  function transferSummary(x,d,{wait,fraction,finish,phase}) {
-    const name = jobTask(x) || jobType(x);
-    const comparing = !wait && fraction == null && x.scanned != null && x.checked != null && ["checking","scanning"].includes(x.phase);
-    const progress = comparing ? h("span",{class:"x-counts"},
-      h(x.phase==="scanning" ? "strong" : "small",null,label(x.source)," 扫描 ",fmt(x.scanned)," 项"),
-      h(x.phase==="checking" ? "strong" : "small",null,label(x.destination),x.step !== "backup" && x.sent > 0 ? " 复核 " : " 核对 ",fmt(x.checked)," 项")) : phase;
-    const cells=[
-      h("strong",null,label(x.source)," → ",label(x.destination)),
-      h("span",{class:"x-task",title:name},name),
-      wait || (fraction!=null ? [pct(fraction),meter(fraction)] : progress),
-      finish ? clock(h("span"),d.now,at=>finish>at ? durationText(finish-at) : "等待更新") :
-        wait ? "" : fraction!=null ? phase || "测速中…" : (["copying","scanning","checking"].includes(x.phase)) && x.total==null ? "总量待定" : ""
-    ];
-    return h("summary",{class:"x-grid"},
-      cells.map(value=>h("span",{class:"x-cell"},value)),
-      h("span",{class:"x-toggle","aria-hidden":"true"}));
-  }
 
   const currentSample = (x, now) => x.clocked && Number.isFinite(x.last) && now - x.last <= 8 && x.last <= now + 2;
 
@@ -993,32 +966,28 @@
     const scanning = x.scanned != null && x.total == null && (x.phase === "scanning" || (copying && current && !x.speed && !x.sent));
     const recheck = x.step !== "backup" && x.phase === "checking" && x.sent > 0;
     const checked = x.checked == null ? "等待核对" : (recheck ? "已复核 " : "已核对 ") + fmt(x.checked) + " 项";
-    const phase = x.phase === "checking" ? destination + " " + checked :
-      scanning ? source + " 已扫描 " + fmt(x.scanned) + " 项" :
-      copying && current && x.total == null ? (x.sent > 0 ? "已传 " + size(x.sent) : "准备传输") :
+    const scanned = x.scanned == null ? "等待扫描" : "已扫描 " + fmt(x.scanned) + " 项";
+    const phase = x.phase === "checking" ? (mini ? destination + " " + checked : recheck ? "复核中" : "核对中") :
+      scanning ? (mini ? source + " " + scanned : "扫描中") :
+      copying && current && x.total == null ? (!x.sent ? "准备传输" : mini ? "已传 " + size(x.sent) : "传输中") :
       copying ? (!current ? "等待进度更新" : x.round ? "第 " + x.round + " 次重试" : "") :
       ({preparing:"准备中",verifying:"正在校验",finished:"已校验",failed:"失败",waiting:"等待中"})[x.phase] || "正在等待进度";
-    const queued = d.transfers.filter(y => y.id !== x.id && y.channel && y.channel === x.channel && y.waiting === "transfer").length;
     // The channel is known for a tunnel wait, but parallel jobs on the same
     // machine do not identify a holder of a different staging/priority lock.
     const wait = x.waiting === "staging" ? "正在等待输入文件就绪" :
       x.waiting === "foreground" ? "文件传输暂停，优先传输任务数据" : x.waiting === "transfer" ?
       "正在等待传输通道" + (x.channel ? " · " + (d.labels[x.channel] || x.channel) : "") : "";
     const rate = copying && current && !wait ? x.speed ?? x.average : null;
-    const speed = rate != null ? size(rate) + "/s" : copying && current ? "测速中…" : "—";
+    const speed = rate != null ? size(rate) + "/s" : copying && current && !wait ? "测速中…" : "—";
     const finish = fraction != null && rate > 0 && x.total > x.moved ? x.last + (x.total-x.moved)/rate : null;
     const transferEta = at => {
       const left = finish - at;
       if (!finish || left <= 0) return phase || (x.moved >= x.total ? "等待校验" : "无法估算完成时间");
       return ["预计完成时间 ", time(finish,at), " · 剩余 " + durationText(left)];
     };
-    const reading = [
-      wait ? h("p",{class:"hint"},wait) : fraction != null ? [h("div", {class:"volume"}, "传输进度", h("span",null,size(x.moved) + " / " + size(x.total)),
-        h("b",null,pct(fraction))), meter(fraction)] : null,
-      !wait && fraction != null ? h("small",{class:"transfer-eta"},clock(h("span"),d.now,transferEta), queued ? " · " + queued + " 个等待中" : "") : null,
-    ];
+    const name = jobTask(x) || jobType(x);
     if (mini) return h("a",{class:"transfer mini",href:"#transfers"},
-      h("div",{class:"route"},h("strong",null,jobTask(x) || jobType(x)),h("small",null,d.labels[x.source] || x.source," → ",d.labels[x.destination] || x.destination)),
+      h("div",{class:"route"},h("strong",null,name),h("small",null,source," → ",destination)),
       wait || (fraction==null ? phase : [
         h("div",{class:"line"},meter(fraction),pct(fraction)),clock(h("small"),d.now,transferEta)]));
 
@@ -1027,17 +996,23 @@
       extra ? h("small",null,extra) : null);
     const remaining = x.check_total - x.checked;
     const ends = h("div",{class:"x-ends"},
-      endpoint(source,"源端", x.scanned == null ? "等待扫描" : "已扫描 " + fmt(x.scanned) + " 项",
+      endpoint(source,"源端",scanned,
         x.sent != null ? "已传出 " + size(x.sent) : null, x.reused > 0 ? "复用核对记录 " + fmt(x.reused) + " 项" : null),
       endpoint(destination,"目标端",checked, x.confirmed != null ? "已接收并校验 " + size(x.confirmed) : null,
         remaining > 0 ? (recheck ? "待复核 " : "当前待核对 ") + fmt(remaining) + " 项" : null));
     const details = [["当前速度",speed],["作业开始时间",x.started ? time(x.started,d.now) : "—"],
       ["上次更新",x.last ? x.clocked ? time(x.last,d.now) : "源端时间未验证" : "—"]];
-    return h("details",{class:"transfer panel","data-job":x.id,"data-generation":x.record},
-      transferSummary(x,d,{wait,fraction,finish,phase}),
-      h("div",{class:"x-detail"},h("strong",null,jobLabel(x)),reading,ends,facts(details),
-        h("div",{class:"tools"},x.key ? h("a",{class:"jump",href:taskLink(x.key),title:x.key},"查看任务") : null,
-          jump(jobLink(x,1),"作业 #"+x.id+" 日志"))));
+    const queued = d.transfers.filter(y => y.id !== x.id && y.channel && y.channel === x.channel && y.waiting === "transfer").length;
+    const status = wait || (fraction == null ? phase : "");
+    return h("section",{class:"transfer panel"},
+      h("div",{class:"route"},h("h2",null,x.key ? h("a",{href:taskLink(x.key),title:x.key},name) : name),
+        status ? h("small",null,status) : null),
+      !wait && fraction != null ? [
+        h("div",{class:"volume"},"传输进度",h("span",null,size(x.moved) + " / " + size(x.total)),h("b",null,pct(fraction))),
+        meter(fraction),
+        h("small",{class:"transfer-eta"},clock(h("span"),d.now,transferEta),queued ? " · " + queued + " 个等待中" : "")
+      ] : null,
+      ends,facts(details));
   }
 
   const historyResult = x => x.state==="done" ? "已完成" : said(x.state) + (x.rc ? "（退出码 "+x.rc+"）" : "");
@@ -1065,25 +1040,20 @@
   }
 
   function Transfers() {
-    const live=h("div"), backups=h("details",{class:"x-backups"});
-    const root=h("div",{class:"transfers narrow"},live,backups,
+    const live=h("div");
+    const root=h("div",{class:"transfers narrow"},live,
       h("div",{class:"tools"},jump("#jobs?scope=transfers","传输历史")));
     return {root,need:()=>["transfers"],paint(d){
       document.title="传输";
-      const heading=h("div",{class:"x-grid x-head","aria-hidden":"true"},transferColumns.map(name=>h("span",null,name)));
       // The API keeps jobs in creation order, even when the channel changes hands.
-      const rows=d.transfers.map(x=>transfer(x,d,false));
-      live.replaceChildren(...(rows.length ? [heading,...rows] : [empty("暂无正在进行的传输")]));
-      backups.hidden=!d.backups?.length;
-      backups.replaceChildren(h("summary",null,"备份计划"),...backupStatus(d));
+      live.replaceChildren(...(d.transfers.length ? d.transfers.map(x=>transfer(x,d,false)) : [empty("暂无正在进行的传输")]));
     }};
   }
-
 
   const heading = (title, subtitle, action) => h("div",{class:"page-heading"},
     h("div",null,h("h1",null,title),subtitle ? h("p",{class:"muted"},subtitle) : null),action);
   const machineLink = name => name ? name===legend.hub ? label(name) : jump(link("machine",{name}),label(name)) : null;
-  const jobLink = (j,log) => link("job",{job:j.id,record:j.record,log});
+  const jobLink = j => link("job",{job:j.id,record:j.record});
   const jobTypes = {relay_stage:"输入文件分发",relay_fetch:"结果回传",env_build:"环境构建",
     backup:"备份"};
   function jobLabel(j) {
@@ -1395,13 +1365,8 @@
     try {
       const focus=document.activeElement;
       const ref=view.root.contains?.(focus) && focusTarget(focus);
-      const opened=view.root.querySelectorAll("details.transfer[open]");
-      const generations=new Set(Array.from(opened,x=>x.dataset.generation));
       learn(d);
       view.paint({...d, now});
-      for (const row of view.root.querySelectorAll("details.transfer")) {
-        if (generations.has(row.dataset.generation) || view.returning && history.state?.transfers?.includes(row.dataset.generation)) row.open=true;
-      }
       if (ref && !focus.isConnected) restoreFocus(view.root,ref);
       if (view.returning) {
         window.scrollTo(0,S.scroll[location.hash]||0);
@@ -1420,8 +1385,7 @@
 
   function focusTarget(el) {
     if(!el) return null;
-    return el.getAttribute("href") || el.getAttribute("aria-label") ||
-      el.closest(".transfer")?.dataset.generation || el.textContent;
+    return el.getAttribute("href") || el.getAttribute("aria-label") || el.textContent;
   }
 
   function restoreFocus(root,target) {
@@ -1450,11 +1414,9 @@
     document.title = {overview:"概览",tasks:"任务",task:"任务详情",jobs:"作业",job:"作业详情",
       machines:"机器",machine:"机器详情",transfers:"传输",activity:"事件"}[name];
     view.setAttribute("aria-label", document.title);
-    $("reading").textContent = "";
     if (had) {
       try {
         paint(S.view, {...had,stale:true,age:had.age + (performance.now() - had.received) / 1000});
-        $("reading").textContent = "正在核对上次读数…";
       } catch {
         delete S.docs[id];
         S.view.root.replaceChildren();
@@ -1500,13 +1462,9 @@
       if (["task","job","activity"].includes(view.name)) S.detail = id;
       S.docs[id] = d;
       view.stale = d.stale;
-      const stamp = new Date(d.now * 1000);
-      $("reading").textContent = (d.stale ? "刷新延迟 · 上次数据 " : "数据时间 ") +
-        [stamp.getHours(), stamp.getMinutes(), stamp.getSeconds()].map(pad).join(":") + " · " + durationText(d.age) + "前";
       S.error = null;
     } catch (e) {
       if (seq !== S.seq) return;
-      $("reading").textContent = "";
       if (e.kind === "not_found") delete S.docs[id];
       if (e.partial || (view.name === "transfers" && S.docs[id])) {
         const previous = S.docs[id];
@@ -1543,12 +1501,13 @@
 
   function banner() {
     const e = S.error, b = $("banner"), act = $("banner-act");
-    if (!e) {
-      b.hidden = true;
-      return;
-    }
     const had = S.view && S.docs[docId(S.view.need())];
-    if (e.kind === "signed_out") {
+    b.hidden = !e && !had?.stale;
+    if (b.hidden) return;
+    act.hidden = !e;
+    if (!e) {
+      $("banner-text").textContent = "刷新延迟，当前显示的是 " + full(had.now) + " 的数据。";
+    } else if (e.kind === "signed_out") {
       $("banner-text").textContent = "登录已失效，页面无法继续刷新。";
       act.textContent = "重新登录";
       act.onclick = () => location.reload();
@@ -1565,7 +1524,6 @@
       act.textContent = "重试";
       act.onclick = reload;
     }
-    b.hidden = false;
   }
 
   document.querySelector(".skip").onclick = e => { e.preventDefault(); $("view").focus(); };
@@ -1580,8 +1538,7 @@
   document.addEventListener("click",e=>{
     const a=e.target.closest("a[href^='#']");
     if(!a || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || S.signedOut) return;
-    remember({focus:a.getAttribute("href"),
-      transfers:Array.from(document.querySelectorAll("details.transfer[open]"),row=>row.dataset.generation)});
+    remember({focus:a.getAttribute("href")});
   });
   window.addEventListener("hashchange", e => {
     if (S.signedOut) return;

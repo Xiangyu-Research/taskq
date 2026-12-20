@@ -234,7 +234,11 @@ function seed(f) {
   const report = f.transfer(checking,siteLabels,false).textContent;
   assert.match(report,/源端 · box已扫描 12,345 项已传出 20 B复用核对记录 12,000 项/);
   assert.match(report,/目标端 · First已核对 222 项已接收并校验 17 B当前待核对 123 项/);
-  assert.doesNotMatch(report,/%|预计完成时间/);
+  assert.match(report,/核对中/);
+  assert.doesNotMatch(report,/%|预计完成时间|总量待定/);
+  const paused = f.transfer({...checking,phase:"copying",waiting:"foreground"},siteLabels,false).textContent;
+  assert.match(paused,/暂停.*已扫描 12,345 项.*已核对 222 项/);
+  assert.doesNotMatch(paused,/传输中|测速中|B\/s|预计完成时间/);
   assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/等待扫描.*等待核对/);
   const anchor = f.scrollAnchor(["old a","old b","retain c","retain d","retain e"],2);
   assert.equal(f.locateAnchor(["old b","retain c","retain d","retain e","new f"],anchor),1);

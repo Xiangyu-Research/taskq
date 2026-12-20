@@ -35,7 +35,6 @@ header { border-bottom:1px solid var(--edge) }
 .secondary,select,.search,.more,.banner button { border:1px solid var(--edge); padding:6px 10px; font-size:13px }
 .icon-btn { width:34px; height:34px; justify-content:center }
 .icon-btn:hover,.secondary:hover,.more:hover,select:hover,.metric:hover { background:var(--wash) }
-#reading { display:block; text-align:right; margin-top:8px; font-variant-numeric:tabular-nums }
 #view { padding:10px 0 48px }
 .notice,.banner { background:var(--wash); border-left:3px solid var(--ink); padding:9px 12px; display:flex; align-items:center; gap:10px; margin-bottom:10px; overflow-wrap:anywhere }
 .banner { margin:14px 0 0 }
@@ -89,7 +88,6 @@ summary { padding:6px 0 12px }
 .mini > small,.transfer-eta { margin-top:6px }
 .transfer-eta { color:var(--ink); font-size:14px }
 .transfer-eta time { font-weight:600 }
-.backup-status { padding:12px 10px; border-top:1px solid var(--line); font-size:13px; overflow-wrap:anywhere }
 .controls { display:flex; flex-direction:column; gap:12px; margin-bottom:10px }
 .search { flex:1; min-width:0 }
 .search input { width:100%; font-size:14px }
@@ -116,28 +114,17 @@ dd { font-weight:500; overflow-wrap:anywhere }
 .hint,pre { background:var(--wash); margin-top:10px; padding:10px; overflow-wrap:anywhere }
 .hint strong { margin-right:10px }
 pre { font:13px/1.5 ui-monospace,monospace }
-.x-grid {
-  display:grid; grid-template-columns:1.1fr 1.5fr 1.2fr .8fr 14px;
-  gap:14px; align-items:center; padding:12px 10px; font-size:14px; list-style:none;
-}
-.x-head { padding-block:0 8px; font-size:13px; color:var(--muted) }
-.transfer.panel { border-top:1px solid var(--line) }
-.transfer summary::-webkit-details-marker { display:none }
-.transfer summary:hover,.transfer[open] summary { background:var(--wash); text-decoration:none }
-.x-cell { min-width:0; overflow-wrap:anywhere }
-.x-grid > :nth-child(n+4) { text-align:right }
-.x-cell .meter { margin-top:4px; height:3px }
-.x-task { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; line-height:1.25 }
-.x-toggle { justify-self:end; width:7px; height:7px; margin-right:3px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(-45deg) }
-[open] .x-toggle { transform:rotate(45deg) }
-.x-detail { padding:14px 10px 18px }
-.x-counts { display:grid; gap:2px }
+.transfer.panel { padding:12px 0 6px }
+.transfer.panel + .transfer { border-top:1px solid var(--edge) }
+.transfer.panel .route { flex-wrap:wrap }
+.transfer.panel h2 a:hover { text-decoration:underline }
+.transfer.panel .route small { white-space:normal }
 .x-ends { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin:14px 0 4px; padding:12px 0; border-block:1px solid var(--line) }
 .x-ends > div { display:grid; gap:4px; align-content:start; overflow-wrap:anywhere }
-.x-ends span { font-size:14px }
-.x-detail p { overflow-wrap:anywhere; margin-top:8px }
-.x-backups { border-top:1px solid var(--line); font-size:13px; color:var(--muted) }
-.x-backups summary { padding:10px }
+.x-ends > div > * { word-break:keep-all; text-wrap:balance }
+@media(max-width:370px) {
+  .x-ends { font-size:13px }
+}
 .job-log { margin-top:8px }
 .job-log .section-title { min-height:0; padding-bottom:6px }
 .job-log pre { margin:0; max-height:17em; overflow:auto; tab-size:4 }
@@ -178,7 +165,7 @@ pre { font:13px/1.5 ui-monospace,monospace }
   .timeline li div { display:flex; gap:10px; flex-wrap:wrap }
   .timeline small { margin-left:auto }
   .notice,.banner,.route { flex-wrap:wrap }
-  .machine > a,.mini,.backup-status { padding-inline:4px }
+  .machine > a,.mini { padding-inline:4px }
   .metric time,.estimate time { white-space:normal }
   small { font-size:12px }
 }
@@ -317,8 +304,6 @@ nav.presets { margin-bottom:16px }
 .update .line { flex:1; min-width:95px }
 .update .estimate { margin-left:auto }
 .back { width:fit-content }
-.x-grid .x-cell { min-width:0 }
-.x-detail .tools { margin-top:10px }
 .collection .toolbar { display:flex }
 .collection .search { flex:1 1 155px }
 @media(max-width:960px) {
@@ -329,12 +314,8 @@ nav.presets { margin-bottom:16px }
   .tabs { justify-content:space-between; gap:0 }
   .tools { gap:0 16px }
   .tools button,.tools .jump,.filter-options summary { min-height:44px }
-  .x-head { display:none }
-  .x-grid { grid-template-columns:1fr 1fr 12px; gap:8px; padding:12px 4px }
-  .x-grid .x-cell { font-size:13px }
-  .x-toggle { grid-column:3; grid-row:1 }
-  .x-cell:nth-child(2) { text-align:right }
-  .x-grid .x-cell:nth-child(4) { grid-column:2/4 }
+  .transfer.panel .facts { grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px }
+  .x-ends { gap:8px }
   .task-row .update { display:block }
   .update .estimate { display:block; margin-top:4px }
 }

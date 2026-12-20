@@ -46,7 +46,7 @@ async function test() {
   response = Promise.resolve(reply(old, {etag: '"safe"'}));
   await reload();
   assert.equal(S.docs.summary.etag, '"safe"');
-  assert.match(nodes.get("reading").textContent, /数据时间.*0 秒前/);
+  assert.equal(nodes.has("reading"), false);
   assert.equal(nodes.has("updated"), false);
   response = Promise.resolve(reply({...old, now: old.now + 300, failPaint: true}, {etag: '"unpaintable"'}));
   await reload();
