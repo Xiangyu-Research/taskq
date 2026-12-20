@@ -462,6 +462,17 @@ PYTHON
 """
 
 
+def transfer_reusable(name, tag, job):
+    """Verify the exact CPU job is still running with time for another transfer."""
+    import common as C
+    if not re.fullmatch(r"io-[0-9a-f]{32}", tag) or not re.fullmatch(r"[0-9]+", job):
+        return False
+    rc, out, _ = C.run_on(name, f'squeue -h -u "$USER" -n {tag} -o "%i %T %L"', timeout=30)
+    rows = [line.split() for line in out.splitlines()]
+    return not rc and any(len(r) == 3 and r[:2] == [job, "RUNNING"] and
+                          (r[2] == "UNLIMITED" or (dur(r[2]) or 0) > proto.XFER_MIN_LEFT) for r in rows)
+
+
 @contextmanager
 def transfer_submit(name, config):
     """sbatch outlives the login command. The key never appears in argv or the Slurm script."""
@@ -485,12 +496,13 @@ def transfer_submit(name, config):
         if not confirmed:
             raise RuntimeError(f"{name}: transfer submission not confirmed ({rc}): {err[-300:]}")
         yield job, present
-    finally:
-        # The batch cleans up on exit. An abandoned pending job must not
-        # consume the slot later. Match both the exact submission and name.
+    except BaseException:
+        # Successful connection already removed config. Only an interrupted
+        # submission needs login-node cleanup, never delay a clean handoff.
         cancel = f"scancel --state=PENDING --name={tag} {job} || :; " if confirmed else ""
         C.run_on(name, f"if test -f {path}/config; then {cancel}"
                  f"unlink {path}/config; rmdir {path}; fi", timeout=30)
+        raise
 
 
 def env_launch(name, m, minutes):

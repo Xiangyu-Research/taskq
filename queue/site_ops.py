@@ -54,8 +54,9 @@ def lock(R):
 # ---------------- inputs ----------------
 class FileCount:
     """Report completed file operations on the existing stderr channel."""
-    def __init__(self, total=None):
+    def __init__(self, total=None, *, cache=None):
         self.count, self.total = 0, total
+        self.cache = cache
         self.report()
 
     def step(self):
@@ -69,13 +70,16 @@ class FileCount:
             row = dict(phase="scanning", scanned=self.count)
         else:
             row = dict(phase="checking", checked=self.count, check_total=self.total)
+        if self.cache is not None:
+            row["reused"] = self.cache.reused
         if __name__ == "__main__":
             print(proto.XFER_MARK + json.dumps(row), file=sys.stderr, flush=True)
 
 
-def absent(data, files):
+def absent(data, files, *, cache=None):
     """Coarse disk timestamps are sufficient only inside a versioned shared cache."""
-    count = FileCount(len(files))
+    import mounted
+    count = FileCount(len(files), cache=cache)
     missing = []
     for rel, size, mt, *hashes in files:
         path = os.path.join(data, rel_ok(rel))
@@ -83,10 +87,13 @@ def absent(data, files):
             st = os.lstat(path)
             match = (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
                      and W.same([st.st_size, st.st_mtime_ns], [size, mt])
-                     and (not hashes or not hashes[0] or C.sha256(path) == hashes[0]))
+                     and (not hashes or not hashes[0] or
+                          mounted.fingerprint(path, [st.st_size, st.st_mtime_ns], st=st, cache=cache) == hashes[0]))
         except FileNotFoundError:
             match = False
         if not match:
+            if cache is not None:
+                cache.current.pop(path, None)
             missing.append(rel)
         count.step()
     count.report()
@@ -195,13 +202,16 @@ def op_prepare_copy(a):
                     raise Bad(f"unexpected mount type: {r}")
                 if r in dirs:
                     inspect(r)
-        missing = absent(data, payload)
+        cache = mounted.Verified(R, out)
+        cache.load()
+        missing = absent(data, payload, cache=cache)
         free = shutil.disk_usage(data).free
         if existing and (busy := busy_copies(a, missing)):
             return dict(busy=busy)
         if repair and any(C.under(r, out) and os.path.lexists(os.path.join(data, r)) for r in missing):
             raise Bad("refusing to replace a changed private file")
         if missing:
+            cache.save()
             return dict(missing=missing, free=free)
         for d in sorted(dirs):
             path = os.path.join(data, d)
@@ -222,6 +232,7 @@ def op_prepare_copy(a):
         for r in targets:
             if not os.path.exists(os.path.join(data, r)):
                 raise Bad(f"dangling or cyclic workspace link: {r}")
+        cache.save()
         return dict(missing=[], free=free, private_bytes=C.du([os.path.join(data, out)])[0])
 
 
@@ -230,8 +241,10 @@ def op_list(A):
     import mounted
     data, out = sub(root(), "data"), rel_ok(A["out"], 2)
     try:
-        count = FileCount()
-        items, dirs, links = mounted.inventory(data, out, A["rw_targets"], progress=count.step)
+        cache = mounted.Verified(root(), out)
+        cache.load()
+        count = FileCount(cache=cache)
+        items, dirs, links = mounted.inventory(data, out, A["rw_targets"], progress=count.step, cache=cache)
         marker = rel_ok(A["marker"])
         done = W.complete(os.path.join(data, out), marker)
     except (ValueError, OSError) as e:
@@ -247,6 +260,7 @@ def op_list(A):
         items.append([os.path.relpath(p, data), *meta, mounted.fingerprint(p, meta)])
         count.step()
     count.report()
+    cache.save()
     return dict(done=done, items=items, links=links, mounted_dirs=dirs)
 
 
@@ -254,6 +268,8 @@ def remove(data, rel, *, shared=None):
     """Remove an entire copy, never following the mounted directory or its contents through symlinks."""
     if not proto.copy_root(rel, shared=shared):
         raise Bad(f"bad path: {rel}")
+    import mounted
+    mounted.Verified(root(), rel).discard()
     try:
         fd = os.open(os.path.join(data, proto.WS_COPIES), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -595,9 +611,12 @@ def reach(name):
 def op_inventory(A):
     import mounted
     try:
-        count = FileCount()
-        result = mounted.export(A["spec"], store_dir(A), progress=count.step)
+        cache = mounted.Verified(root(), A["spec"]["ws"])
+        cache.load()
+        count = FileCount(cache=cache)
+        result = mounted.export(A["spec"], store_dir(A), progress=count.step, cache=cache)
         count.report()
+        cache.save()
         return result
     except (OSError, ValueError) as e:
         raise Bad(str(e)) from None

@@ -637,7 +637,7 @@
     const filters = h("div", {class:"filters"});
     const presets = h("div",{class:"presets",role:"group","aria-label":"快捷视图"});
     const views = [
-      ["全部",[]],["运行中",active,"eta"],["等待中",waiting,"rank"],
+      ["全部",[]],["运行中",active,"eta"],["等待中",waiting,"rank"],["待分配",["pending"],"rank"],
       ["最近完成",["done"],"finished","desc"],["最近添加",[],"added","desc"],
       ["需关注",[...problemWords,"overdue","unobserved"]],
     ];
@@ -735,7 +735,7 @@
         if (dateField) return dateCell(t);
         if (active.includes(t.word)) return [progress(t,doc.now),t.eta>doc.now ? eta(t,doc.now) : null];
         if (t.finished) return time(t.finished,doc.now);
-        if (t.rank) return "排队第 "+fmt(t.rank)+" 位";
+        if (waiting.includes(t.word) && t.rank) return "排队第 "+fmt(t.rank)+" 位";
         return t.frac!=null ? progress(t,doc.now) : t.note || "";
       };
       body.replaceChildren(headers,...rows.slice(0,limit).map(t=>h("div",{class:layout},

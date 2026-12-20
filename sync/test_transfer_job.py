@@ -40,6 +40,7 @@ for args in ("--gres=gpu:1", "-p gpu-part", "--wrap=echo", "--output=other", "--
 fixture.ok("transfer jobs reject GPU and script overrides", True)
 
 children = []
+waiters = []
 with patch.object(J.C, "run_on", return_value=(143, "", "")) as fail:
     try:
         with J.scope(site):
@@ -141,15 +142,51 @@ try:
         assert counts == {"scanned": 2, "checked": 2, "reused": 0} and audit["same"] == 2
         fixture.ok("signed peer checks and delivers before scan EOF, then checks every indexed file from scratch", True)
         fixture.ok("one allocation across scan, send, fetch and backup", len(children) == 1)
+        # A real second Hub process registers before this one gives up its slot.
+        # It has no way to submit a job, and must use the signed channel.
+        waiter = subprocess.Popen([sys.executable, "-c", """
+import sys
+from unittest.mock import patch
+sys.path[:0] = ["queue", "sites", "sync"]
+import transfer_job as J
+site, expected, options = sys.argv[1:]
+J.cfg.mtab().MACHINES[site].update(transfer_job=options, agent=True)
+def status(name, cmd, timeout):
+    assert name == site and cmd.startswith("squeue ") and expected in cmd, cmd
+    return 0, "42 RUNNING 01:00:00", ""
+with patch.object(J.C, "run_on", side_effect=status), J.scope(site):
+    assert J.current(site) == expected
+    assert J.run_on(site, "echo next", 30)[:2] == (0, "next\\n")
+""", site, address, entry["transfer_job"]])
+        waiters.append(waiter)
+        deadline = time.monotonic() + 10
+        while True:
+            probe = J.C.flock(T.lock_path(site) + ".slot.waiting", wait=False)
+            if probe is None:
+                break
+            probe.close()
+            assert waiter.poll() is None and time.monotonic() < deadline
+            time.sleep(.02)
+    assert waiter.wait(timeout=30) == 0
+    fixture.ok("queued foreground transfers share a single CPU job across Hub processes", len(children) == 1)
     assert not J.current(site) and not box.mailboxes(d)
     assert children[0].wait(timeout=10) == 0
+    for row in ("42 RUNNING 00:02:00", "42 COMPLETING 01:00:00", "41 RUNNING 01:00:00", "42 RUNNING unknown"):
+        with patch.object(J.C, "run_on", return_value=(0, row, "")):
+            assert not slurm.transfer_reusable(site, address, "42")
+    fixture.ok("unconfirmed, expiring and different allocations cannot be reused", True)
     abandoned = "io-" + "a"*32
     box.make_key(d, abandoned)
     Path(box.mailbox(d, abandoned, J.proto.XFER_OWNER)).write_text(site)
+    handoff = Path(box.mailbox(d, abandoned, J.proto.XFER_HANDOFF))
+    handoff.touch()
+    box.Box(d).prune()
+    assert box.read_key(d, abandoned)
+    os.utime(handoff, (1, 1))
     box.Box(d).prune()
     fixture.ok("controller exit revokes access, orphan sweep removes unlocked mailboxes", not box.mailboxes(d))
 finally:
-    for child in children:
+    for child in children + waiters:
         if child.poll() is None:
             child.terminate()
             child.wait(timeout=5)

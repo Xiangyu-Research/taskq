@@ -593,8 +593,8 @@ SUMMARY_PACE = 7 * 24 * 3600  # finish estimate: the pace is the running task-ho
 SUMMARY_DIRS = 12  # most rows workspace steps take in taskq status's Progress (queue/taskstate.py dir_rows: the biggest is split first)
 # Task status codes in display order. Text output and overview v2 render their labels.
 TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", ready="ready",
-                  back="done, coming back", failed="failed", missing="missing inputs", stopping="stopping", stopped="stopped", bad="spec unreadable",
-                  pending="pending", done="done", unobserved="current state unavailable")
+                  back="done, coming back", pending="pending", failed="failed", missing="missing inputs", stopping="stopping",
+                  stopped="stopped", bad="spec unreadable", done="done", unobserved="current state unavailable")
 TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have no total; overview total, progress, eta)
 
 # ---------------- alerts (problem ids in health.py; plain.py explains them by kind) ----------------
@@ -858,6 +858,9 @@ ENV_BUILD = "env_build"    # step of the hub job taskq site env MACHINE --build 
 BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)
 # One complete store sample on stderr. The Hub job keeps only the latest sample, separately from its human log.
 XFER_OWNER = "transfer.owner"  # held by the process owning a temporary compute mailbox
+XFER_HANDOFF = "transfer.next"  # short-lived receipt between queued foreground controllers
+XFER_HANDOFF_TTL = 30
+XFER_MIN_LEFT = 10 * 60  # minimum remaining CPU allocation time for a queued transfer
 XFER_MARK = "@@taskq-transfer "
 XFER_SAMPLE = 1  # seconds between local byte samples, independent of remote process polling
 XFER_COUNTS = ("scanned", "checked", "check_total", "reused")

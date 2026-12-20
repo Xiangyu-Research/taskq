@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import tempfile
+from contextlib import suppress
 
 import common as C
 import proto as P
@@ -60,11 +61,63 @@ def validate(mounts, root, data):
         seen.append(m)
 
 
-def fingerprint(path, meta):
-    digest = C.sha256(path)
-    st = os.lstat(path)
+def version(st):
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+class Verified:
+    """Local evidence only. Never send inode identities or trust the other endpoint's cache."""
+    def __init__(self, root, scope):
+        name = hashlib.sha256(os.fsencode(scope)).hexdigest()
+        self.path = os.path.join(root, P.ROOT["state"], "verified", name)
+        self.previous, self.current = {}, {}
+        self.reused = 0
+
+    def discard(self):
+        with suppress(OSError):
+            os.unlink(self.path)
+
+    def load(self, *, readonly=False):
+        # Consume the last complete index before work starts. A crash leaves no
+        # partial evidence for a retry. Concurrent readers can only lose hits.
+        try:
+            with open(self.path, "rb", opener=C.open_log) as f:
+                if not readonly:
+                    os.unlink(self.path)
+                checksum = f.readline(65)
+                body = f.read()
+            if checksum == hashlib.sha256(body).hexdigest().encode() + b"\n":
+                rows = json.loads(body)
+                if isinstance(rows, dict):
+                    self.previous = rows
+        except (OSError, ValueError):
+            pass
+
+    def save(self):
+        if self.current:
+            body = json.dumps(self.current, separators=(",", ":")).encode()
+            with suppress(OSError):
+                C.atomic_write(self.path, hashlib.sha256(body).hexdigest().encode() + b"\n" + body, mode=0o600)
+
+
+def fingerprint(path, meta, *, st=None, cache=None):
+    st = st or os.lstat(path)
     if not stat.S_ISREG(st.st_mode) or [st.st_size, st.st_mtime_ns] != meta:
         raise ValueError(f"file changed during inventory: {path}")
+    stamp = version(st)
+    # A coarse change time cannot distinguish a same-size rewrite with restored mtime.
+    if cache is not None and st.st_ctime_ns % P.MTIME_RES:
+        row = cache.current.get(path, cache.previous.get(path))
+        if isinstance(row, list) and row[:-1] == stamp and isinstance(row[-1], str) and len(row[-1]) == 64:
+            cache.current[path] = row
+            cache.reused += 1
+            return row[-1]
+    digest = C.sha256(path)
+    after = os.lstat(path)
+    if not stat.S_ISREG(after.st_mode) or version(after) != stamp:
+        raise ValueError(f"file changed during inventory: {path}")
+    if cache is not None:
+        cache.current[path] = stamp + [digest]
     return digest
 
 
@@ -95,14 +148,14 @@ def check_links(links):
             raise ValueError(f"cyclic writable link: {rel}")
 
 
-def tree(path, *, hashes=True, retry=False, progress=None, found=None):
+def tree(path, *, hashes=True, retry=False, progress=None, found=None, cache=None):
     """Inventory one writable mount. Missing roots are distinct from empty directories."""
     files, dirs, links = {}, [], {}
     def visit(p, suffix):
         st = os.lstat(p)
         if stat.S_ISREG(st.st_mode):
             meta = [st.st_size, st.st_mtime_ns]
-            files[suffix] = meta + [fingerprint(p, meta)] if hashes else meta
+            files[suffix] = meta + [fingerprint(p, meta, st=st, cache=cache)] if hashes else meta
             if found:
                 found(suffix, files[suffix])
             if progress:
@@ -170,7 +223,7 @@ def readonly(src, *, progress=None):
     return f"{P.WS_COPIES}/input-{digest.hexdigest()}", members, dirs
 
 
-def export(spec, data, *, inputs=readonly, measure=False, progress=None):
+def export(spec, data, *, inputs=readonly, measure=False, progress=None, cache=None):
     """One inventory supplies cache keys, transfer metadata, the budget and the writable baseline."""
     import ws
     mounted, out, root = config(spec), spec["out"], spec["ws"]
@@ -195,16 +248,16 @@ def export(spec, data, *, inputs=readonly, measure=False, progress=None):
             if src in cache_keys:
                 links.append([target, cache_keys[src]])
                 continue
-            cache, members, ds = inputs(src, progress=progress) if progress else inputs(src)
-            cache_keys[src] = cache
-            if cache not in shared:
-                shared[cache] = sum(row[1] for row in members)
+            key, members, ds = inputs(src, progress=progress) if progress else inputs(src)
+            cache_keys[src] = key
+            if key not in shared:
+                shared[key] = sum(row[1] for row in members)
                 if not measure:
-                    dirs.update(join(cache, d) for d in ds)
-                    files.extend([join(cache, r), n, mt, path, None, ct] for r, n, mt, path, ct in members)
-            links.append([target, cache])
+                    dirs.update(join(key, d) for d in ds)
+                    files.extend([join(key, r), n, mt, path, None, ct] for r, n, mt, path, ct in members)
+            links.append([target, key])
             continue
-        fs, ds, ls = tree(src, hashes=not measure, progress=progress)
+        fs, ds, ls = tree(src, hashes=not measure, progress=progress, cache=cache)
         private += sum(v[0] for v in fs.values())
         if measure:
             continue
@@ -234,7 +287,7 @@ def check_copy(ex, mounts):
             raise ValueError(f"incomplete writable mount: {target}")
 
 
-def inventory(data, out, targets, *, progress=None):
+def inventory(data, out, targets, *, progress=None, cache=None):
     """Executor listing. Never traverse scratch or a shared input, even after a failure."""
     top = os.path.join(data, out)
     if not os.path.isdir(top) or os.path.islink(top):
@@ -243,7 +296,7 @@ def inventory(data, out, targets, *, progress=None):
     for t in targets:
         if not t or C.rel_under(t) != t or W.via_link(top, t):
             raise ValueError(f"invalid writable target {t}")
-        fs, ds, ls = tree(join(top, t), progress=progress)
+        fs, ds, ls = tree(join(top, t), progress=progress, cache=cache)
         base = join(out, t)
         files.extend([join(base, n), *v] for n, v in fs.items())
         dirs.extend(join(base, d) for d in ds)
@@ -424,7 +477,7 @@ def publish(a, data, sp, tunnel, ops):
 
     def confirm():
         """Verify the published tree, including deletions, links, empty directories and both log copies."""
-        writable = {t: tree(src) for t, src in rw.items()}
+        writable = {t: tree(src, cache=cache) for t, src in rw.items()}
         final = flatten(out, writable)
         if final.keys() != wanted.keys() or any(not matches(v, wanted[r]) for r, v in final.items()):
             raise ValueError("published files differ from the verified inventory")
@@ -457,6 +510,7 @@ def publish(a, data, sp, tunnel, ops):
 
     journal = join(meta, "publishing.tmp.json")
     retry = bool(sent.get("publishing"))
+    cache = Verified(ops.root(), root)
     previous_commit = sent.get("published") or {}
     if retry or previous_commit.get("receipt") == proof or previous_commit.get("marker") or marker_stamp():
         with ops.lock(ops.root()):
@@ -469,6 +523,7 @@ def publish(a, data, sp, tunnel, ops):
             if not retry and previous_commit.get("receipt") == proof:
                 if stamp != previous_commit["marker"]:
                     raise ValueError("published completion marker changed")
+                cache.load(readonly=True)
                 confirm()
                 return dict(files=0, links=0, deleted=[], receipt=proof)
             if previous_commit.get("marker"):
@@ -483,7 +538,11 @@ def publish(a, data, sp, tunnel, ops):
                 sent["writable"] = confirm()
                 commit(stamp)
                 return dict(files=0, links=0, deleted=[], receipt=proof)
-    count = ops.FileCount(len(want))
+    if retry:
+        cache.discard()
+    else:
+        cache.load()
+    count = ops.FileCount(len(want), cache=cache)
     current, incoming = {}, {}
 
     def select(emit):
@@ -501,7 +560,7 @@ def publish(a, data, sp, tunnel, ops):
 
         for t, src in rw.items():
             prefix = join(out, t)
-            current[t] = tree(src, retry=retry, found=lambda rel, v: compare(join(prefix, rel), v))
+            current[t] = tree(src, retry=retry, cache=cache, found=lambda rel, v: compare(join(prefix, rel), v))
         for r in list(unseen):
             compare(r, None)
         count.report()
@@ -514,7 +573,7 @@ def publish(a, data, sp, tunnel, ops):
                 raise ValueError("unexpected Store completion marker")
             old, old_dirs = set(), set()
             for tgt, src in rw.items():
-                observed = tree(src, retry=retry)
+                observed = tree(src, retry=retry, cache=cache)
                 if current[tgt] != observed:
                     raise ValueError(f"writable source changed during sync: {src}")
                 fs, ds, ls = observed
@@ -539,12 +598,16 @@ def publish(a, data, sp, tunnel, ops):
             new = {targets[r] for r in (*want, *links)}
             gone = sorted(old - new)
             for path in gone:
+                cache.current.pop(path, None)
                 os.unlink(path)
             for path in sorted(old_dirs - new_dirs, key=len, reverse=True):
                 os.rmdir(path)
             for path in sorted(new_dirs, key=len):
                 os.makedirs(path, exist_ok=True)
             for r in (*incoming, *links):
+                # Even a replacement with identical metadata needs a fresh digest.
+                cache.current.pop(targets[r], None)
+                cache.previous.pop(targets[r], None)
                 install(inbox, r, targets[r], links.get(r), journal, proof)
             for r in logs:
                 for path in log_paths(r):
@@ -560,4 +623,5 @@ def publish(a, data, sp, tunnel, ops):
             if bool(stamp) != success:
                 raise ValueError("completion marker changed during publication")
             commit(stamp)
+            cache.save()
     return dict(files=len(incoming), links=len(links), deleted=gone, receipt=proof)

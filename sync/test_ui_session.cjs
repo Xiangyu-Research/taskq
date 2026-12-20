@@ -175,7 +175,19 @@ function seed(f) {
   assert.match(panels.textContent,/空闲槽位未知/);
   assert.match(panels.textContent,/3 个运行，8 个排队/);
   assert.doesNotMatch(panels.textContent,/空闲$|空闲槽位 [0-9]/);
-  f.learn({words:[["ready","ready"],["pending","pending"],["done","done"]]});
+  f.learn({words:["ready","pending","stopped","done"].map(w=>[w,w])});
+  const queue = {now:1,queue_ok:true,tasks:[
+    ...Array.from({length:820},(_,i)=>({word:"stopped",key:"held-"+i,rank:i+27})),
+    {word:"pending",key:"wait-later",rank:12},{word:"pending",key:"wait-first",rank:3},
+  ]};
+  const all = f.Tasks(new URLSearchParams());
+  all.paint(queue);
+  assert.match(all.root.textContent,/wait-first.*排队第 3 位.*wait-later.*held-0/);
+  assert.doesNotMatch(all.root.textContent,/排队第 27 位/);
+  const pendingOnly = f.Tasks(new URLSearchParams("word=pending&sort=rank"));
+  pendingOnly.paint(queue);
+  assert.match(pendingOnly.root.textContent,/匹配 2 .*wait-first.*wait-later/);
+  assert.doesNotMatch(pendingOnly.root.textContent,/held-0/);
   for (const [params,tasks,expected] of [
     ["", [], /无法确认任务/],
     ["", [{word:"ready",key:"only-observed"}], /已知 1 个任务/],

@@ -748,13 +748,26 @@ eligible immediately, with its own receipt and retry. Active requests and memory
 HTTP frames can carry several already available small files. No operation waits to fill a frame.
 Publication still requires a complete verified inbox and an unchanged assignment.
 
+TaskQ lists every writable mount on each check, including links, empty directories
+and deletions. Each endpoint keeps its own SHA-256 index in `state/verified`.
+A digest is reusable only at the same path with matching device, inode, size,
+mtime and ctime in nanoseconds. Whole-second ctimes force a fresh read. Incoming
+files are checked in the inbox and again after installation. Missing or damaged
+indexes and interrupted publications trigger a fresh read. These indexes assume
+the filesystem reports metadata changes reliably. The assignment baseline and
+publication receipt remain separate from the disposable index.
+
 On Slurm sites with shared storage and outbound HTTPS from compute nodes, set
 `transfer_job` to CPU-only sbatch options (partition, qos, cpus, memory, time, account).
 This requires an Agent and the Store on the Hub. The login Agent submits a separate
 batch job. Its temporary command channel uses the same signed Agent protocol and
-expires with the transfer. No transfer command falls back to the login node.
+expires when the foreground queue empties. No transfer command falls back to the login node.
 One allocation covers input inspection, push and verification, or result listing
-and pull. Each nightly backup uses one allocation per remote site across all
+and pull. If another foreground transfer is already waiting for the same site,
+it can take over the allocation after a successful transfer. The Hub checks the
+job ID, site configuration, signed channel and remaining time (over ten minutes).
+An unsuccessful handoff starts a fresh allocation. There is no idle wait for new work.
+Each nightly backup uses one allocation per remote site across all
 directories. Allow one submission slot per site for foreground I/O
 and one more for a simultaneous backup. Waiting for an allocation does not
 hold the data transfer lock. Ordinary scheduler commands keep using the login Agent.

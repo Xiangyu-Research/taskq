@@ -69,9 +69,34 @@ req = request("failed-1")
 first = publish(req)
 assert first["deleted"] == [str(local / "old")] and (local / "link").read_text() == "one"
 replay(req, first["receipt"])
-second = publish(dict(req, partial="failed-2"))
+with patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
+    second = publish(dict(req, partial="failed-2"))
+    assert not any(Path(c.args[0]) == local / "first" for c in digest.call_args_list)
 assert first["receipt"] != second["receipt"] and not (root / marker).exists()
 fixture.passed("a retried partial publish neither transfers nor rewrites, each failure has its own proof")
+
+index = Path(M.Verified(remote, root).path)
+index.write_text("truncated")
+with patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
+    publish(dict(req, partial="failed-3"))
+    assert sum(Path(c.args[0]) == local / "first" for c in digest.call_args_list) == 1
+fixture.passed("a damaged index triggers a full read once, then the locked scans reuse its evidence")
+
+def edit_while_fetching(*args, **kw):
+    pull(*args, **kw)
+    path = local / "first"
+    st = path.stat()
+    path.write_text("two")
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+with raises(ValueError, "changed during sync"):
+    publish(dict(req, partial="failed-4"), edit_while_fetching)
+assert not index.exists() and (local / "first").read_text() == "two"
+with raises(ValueError, "changed outside"):
+    publish(dict(req, partial="failed-4"))
+shutil.copy2(files / "first", local / "first")
+fixture.passed("same-size edits with restored mtime during or before transfer block publication and discard the index")
 
 fixture.write(files / "second", "two")
 req = request("stopped-3")
@@ -111,8 +136,11 @@ with raises(ValueError, "changed outside"):
     publish(req)
 assert extra.read_text() == "user" and not part.exists()
 extra.unlink()
-with patch.object(M.os, "replace", cross_device):
+with patch.object(M.os, "replace", cross_device), patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
     publish(req)
+    paths = [Path(c.args[0]) for c in digest.call_args_list]
+    assert local / "first" in paths and local / "second" in paths
+    assert any(root in path.parents and path.name == "second" for path in paths)
 assert (local / "second").read_text() == "two"
 fixture.passed("interrupted cross-volume publication recovers only its exact temporary inode")
 

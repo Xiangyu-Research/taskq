@@ -354,13 +354,14 @@ class Box:
         resident = False
         for m in machines:
             root = mailbox(self.d, m)
-            # A transfer mailbox belongs to a single controller. Also revoke it
-            # after a crash or SIGKILL, when its exclusive lock is released.
+            # One controller at a time. Allow a bounded gap for a queued
+            # successor, but still reap the mailbox if the successor dies.
             if re.fullmatch(r"io-[0-9a-f]{32}", m):
                 try:
                     with open(os.path.join(root, P.XFER_OWNER)) as owner:
                         fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        if owner.read():
+                        handoff = age(os.path.join(root, P.XFER_HANDOFF))
+                        if owner.read() and not (handoff is not None and 0 <= handoff < P.XFER_HANDOFF_TTL):
                             shutil.rmtree(root, ignore_errors=True)
                             continue
                 except OSError:

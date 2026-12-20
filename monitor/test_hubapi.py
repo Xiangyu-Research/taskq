@@ -99,6 +99,8 @@ ok("summary: version, when it was made and the last pass in seconds, the hub, ev
    s["version"] == P.API_VERSION and s["now"] == int(NOW.timestamp()) and s["checked"] == HA.epoch("2026-10-16 11:35:00")
    and s["hub"] == "hub" and s["labels"]["site-slurm"] == "Slurm" and s["window"] == P.SUMMARY_WINDOW and s["queue_ok"] is True, s)
 ok("summary: the words in display order, each with its text", s["words"] == [list(x) for x in P.TASK_WORDS.items()])
+order = [w for w, _ in s["words"]]
+ok("pending work stays above stopped history", order.index("ready") < order.index("pending") < order.index("stopped"))
 A = {a["id"]: a for a in s["attention"]}
 ok("attention: a problem with since in seconds and the ids sharing its cause, an overdue task, an executor without news",
    [tuple(a) for a in s["attention"]] == [P.API_ATTENTION] * len(A) and A["site:x"]["since"] == HA.epoch("2026-10-16 09:00:00")

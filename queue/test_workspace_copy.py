@@ -37,6 +37,11 @@ with patch.object(SO.FileCount, "report", autospec=True, side_effect=lambda c: s
     ex = SO.op_inventory(dict(spec=spec, data=str(data)))
     assert emit.call_args.args[0].count == len(ex["files"])
 mounted.check_copy(ex, mounts)
+with patch.object(SO.C, "sha256", wraps=SO.C.sha256) as digest:
+    reverse = dict(spec, params=dict(mounted=dict(mounts=mounts[::-1], virtual=False)))
+    assert SO.op_inventory(dict(spec=reverse, data=str(data)))["writable"] == ex["writable"]
+    assert [Path(c.args[0]) for c in digest.call_args_list] == [workspace / "plain"]
+fixture.passed("a read-only mount before a writable mount preserves the Store digest index")
 request = dict(key=key, out=out, dirs=ex["dirs"], shared=ex["shared"], links=ex["links"], rw_links=ex["rw_links"],
                rw_targets=["rw"], files=[[r, n, m, h] for r, n, m, _, h, _ in ex["files"]])
 dest = data / out
@@ -52,7 +57,16 @@ assert set(SO.op_prepare_copy(request)["missing"]) == expected and not dest.exis
 for r, _, _, src, *_ in ex["files"]:
     (data / r).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, data / r)
-assert not SO.op_prepare_copy(request)["missing"]
+missing = dest / "rw/x"
+missing.unlink()
+assert SO.op_prepare_copy(request)["missing"] == [out + "/rw/x"]
+shutil.copy2(source / "x", missing)
+with patch.object(SO.C, "sha256", wraps=SO.C.sha256) as digest:
+    assert not SO.op_prepare_copy(request)["missing"]
+    assert [Path(c.args[0]) for c in digest.call_args_list] == [missing]
+    listing = SO.op_list(dict(out=out, key=key, marker=".taskq/done/1", rw_targets=["rw"]))
+    assert len(listing["items"]) == 2 and digest.call_count == 1
+fixture.passed("only the new file is hashed after transfer and the result scan reuses verified writable inputs")
 assert os.readlink(dest / "rw/ref") == "alias/../x" and (dest / "rw/ref").read_text() == "inner"
 fixture.passed("writable links retain the original text and resolve symlink components before parent components")
 for dest_text in ("../../outside", "/etc", "ref", "alias/../../../outside", "alias/../.."):
