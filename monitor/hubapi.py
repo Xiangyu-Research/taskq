@@ -370,10 +370,9 @@ def transfer_row(d, j, ref):
     if receiving is None:
         receiving = j.get("step") == "relay_fetch"
     source, destination = (channel, host) if receiving else (host, channel)
-    fields = {k: sample.get(k) for k in P.XFER_FIELDS if k not in ("traffic", "receiving", "channel")}
-    for k in ("last", "batch_started"):
-        fields[k] = epoch(fields[k])
-    return cut(P.API_TRANSFER, dict(job_row(j, ref), **fields, sent=sample.get("sent"), batches=sample.get("batches", 0),
+    fields = {k: sample.get(k) for k in P.XFER_FIELDS if k not in ("traffic", "receiving", "channel", "stream_started")}
+    fields["last"] = epoch(fields["last"])
+    return cut(P.API_TRANSFER, dict(job_row(j, ref), **fields, sent=sample.get("sent"), scanned=sample.get("scanned"),
                                          clocked=bool(sample), channel=channel,
                                          source=source, destination=destination))
 

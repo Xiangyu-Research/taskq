@@ -309,7 +309,7 @@ def update(jid, row):
 
 def frame(channel, began, receiving=False, total=2_000_000_000, **changes):
     row = dict(channel=channel, phase="copying", receiving=receiving, round=0, total=total, moved=0, speed=None,
-               traffic=0, average=None, last=began, batch_started=began, waiting=None)
+               traffic=0, average=None, last=began, stream_started=began, waiting=None)
     return dict(row, **changes)
 
 
@@ -317,17 +317,17 @@ before_rollback = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc).timestamp()
 with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as stream, patch.object(
         tunnel.time, "time", side_effect=[before_rollback - 600, before_rollback - 600, before_rollback - 400,
                                          before_rollback, before_rollback + 1800]), patch.object(
-        tunnel.time, "monotonic", side_effect=[0, 0, 200, 200, 600, 2400]):
+        tunnel.time, "monotonic", side_effect=[0, 0, 200, 600, 2400]):
     progress = tunnel.Progress("site-res", False, 2_000_000_000)
-    progress.begin(1, 2_000_000_000, 8)
+    progress.sample(8)
     progress.sample(200_000_008)
     progress.sample(500_000_008)
     for line in stream.getvalue().splitlines():
         update(11, json.loads(line[len(P.XFER_MARK):]))
     q = J.read_json(J.path(JD, 11, "xfer"))
     ok("absolute time and monotonic speed survive DST rollback and include earlier traffic",
-       (q["batch_started"], q["last"], q["speed"], q["average"], q["sent"]) ==
-       (before_rollback - 600, before_rollback + 1800, 166666, 227272, 500000008), q)
+       (q["stream_started"], q["last"], q["speed"], q["average"], q["sent"]) ==
+       (before_rollback - 600, before_rollback + 1800, 166666, 208333, 500000008), q)
 
 LOG = "backup of /srv/a to site-slurm:/st/a\nremote at login01: download\n"
 fake_job(1, P.BACKUP, "site-slurm", LOG)
@@ -356,11 +356,10 @@ ok("a transfer: its job's id, name, step, machine, label and start", (b["name"],
    == (f"{P.BACKUP}:site-slurm", P.BACKUP, "site-slurm", f"{P.BACKUP} of site-slurm", 1_800_000_000), b)
 ok("the latest complete sample survives delayed or malformed events",
    (b["moved"], b["total"], b["last"]) == (4_200_000_000, 12_500_000_000, 1_800_000_630), b)
-ok("speed: between the last two progress lines; average: since the batch started", (b["speed"], b["average"])
+ok("rolling speed and average since transfer start", (b["speed"], b["average"])
    == (50_000_000, 35_000_000), b)
-ok("sent: the batches finished plus what the one under way moved; batches: how many finished", (b["sent"], b["batches"])
-   == (24_200_000_000, 1), b)
-ok("a batch with no progress line yet: nothing moved, its size, no speed",
+ok("duplicate and delayed receipts do not inflate job traffic", b["sent"] == 24_200_000_000, b)
+ok("a transfer with no progress line yet: nothing moved, its size, no speed",
    (X[3]["moved"], X[3]["total"], X[3]["speed"], X[3]["average"], X[3]["sent"]) == (0, 1_500_000_000, None, None, 0), X[3])
 ok("a job with no log yet: nothing known", all(X[5][k] is None for k in ("moved", "total", "speed", "average", "last")) and X[5]["sent"] is None, X[5])
 ok("transfer polling never includes logs or past transfers", "history" not in x and "log" not in b

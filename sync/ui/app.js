@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const API = "api/v9/", SPEAKS = 9, LIVE = 1500, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
+  const API = "api/v10/", SPEAKS = 10, LIVE = 1500, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
   const $ = id => document.getElementById(id);
   const legend = {words: {}, order: [], labels: {}};
   const S = {view: null, docs: {}, error: null, timer: null, seq: 0, pending: null, noRetry: false, scroll: {},
@@ -958,7 +958,7 @@
         h("small",null,active ? "正在等待日志输出…" : "暂无日志输出"));
   }
 
-  const transferColumns = ["来源 → 目标","任务","本批进度","预计剩余"];
+  const transferColumns = ["来源 → 目标","任务","传输进度","预计剩余"];
   const durationText = seconds => seconds < 60 ? Math.ceil(Math.max(0,seconds)) + " 秒" : span(seconds);
 
   function transferSummary(x,d,{wait,fraction,finish,phase}) {
@@ -969,7 +969,7 @@
       h("span",{class:"x-task",title:key},short),
       wait || (fraction!=null ? [pct(fraction),meter(fraction)] : phase),
       finish ? clock(h("span"),d.now,at=>finish>at ? durationText(finish-at) : "等待更新") :
-        wait ? "" : fraction!=null ? phase || "测速中…" : ""
+        wait ? "" : fraction!=null ? phase || "测速中…" : (x.phase==="copying" || x.phase==="scanning") && x.total==null ? "总量待定" : ""
     ];
     return h("summary",{class:"x-grid"},
       cells.map(value=>h("span",{class:"x-cell"},value)),
@@ -983,8 +983,9 @@
       ? Math.min(1,x.moved/x.total) : null;
     const copying = x.phase === "copying";
     const current = !d.stale && currentSample(x,d.now);
-    const phase = copying ? (!current ? "等待进度更新" : x.round ? "第 " + x.round + " 次重试" : "") :
-      ({preparing:"准备中",verifying:"正在校验",finished:"本批已校验",failed:"本批失败",waiting:"等待中"})[x.phase] || "正在等待进度";
+    const scanning = x.scanned != null && x.total == null && (x.phase === "scanning" || (copying && current && !x.speed));
+    const phase = scanning ? "已扫描 " + fmt(x.scanned) + " 项" : copying && current && x.total == null ? (x.sent > 0 ? "已传 " + size(x.sent) : "扫描中") : copying ? (!current ? "等待进度更新" : x.round ? "第 " + x.round + " 次重试" : "") :
+      ({preparing:"准备中",verifying:"正在校验",finished:"已校验",failed:"失败",waiting:"等待中"})[x.phase] || "正在等待进度";
     const queued = d.transfers.filter(y => y.id !== x.id && y.channel && y.channel === x.channel && y.waiting === "transfer").length;
     // The channel is known for a tunnel wait, but parallel jobs on the same
     // machine do not identify a holder of a different staging/priority lock.
@@ -994,23 +995,23 @@
     const rate = copying && current && !wait ? x.speed ?? x.average : null;
     const speed = rate != null ? size(rate) + "/s" : copying && current ? "测速中…" : "—";
     const finish = fraction != null && rate > 0 && x.total > x.moved ? x.last + (x.total-x.moved)/rate : null;
-    const batchEta = at => {
+    const transferEta = at => {
       const left = finish - at;
-      if (left <= 0) return phase || (x.moved >= x.total ? "等待本批校验" : "无法估算本批完成时间");
-      return ["本批预计完成时间 ", time(finish,at), " · 剩余 " + durationText(left)];
+      if (!finish || left <= 0) return phase || (x.moved >= x.total ? "等待校验" : "无法估算完成时间");
+      return ["预计完成时间 ", time(finish,at), " · 剩余 " + durationText(left)];
     };
     const reading = [
-      wait ? h("p",{class:"hint"},wait) : fraction != null ? [h("div", {class:"batch"}, `第 ${x.batches + 1} 批`, h("span",null,size(x.moved) + " / " + size(x.total)),
-        h("b",null,pct(fraction))), meter(fraction)] : h("p",{class:"muted"},phase || "正在等待批次进度"),
-      !wait && fraction != null ? h("small",{class:"batch-eta"},clock(h("span"),d.now,batchEta), queued ? " · " + queued + " 个等待中" : "") : null,
+      wait ? h("p",{class:"hint"},wait) : fraction != null ? [h("div", {class:"volume"}, "传输进度", h("span",null,size(x.moved) + " / " + size(x.total)),
+        h("b",null,pct(fraction))), meter(fraction)] : h("p",{class:"muted"},phase || "正在等待进度"),
+      !wait && fraction != null ? h("small",{class:"transfer-eta"},clock(h("span"),d.now,transferEta), queued ? " · " + queued + " 个等待中" : "") : null,
     ];
     if (mini) return h("a",{class:"transfer mini",href:"#transfers"},
       h("div",{class:"route"},h("strong",null,x.key || jobType(x)),h("small",null,d.labels[x.source] || x.source," → ",d.labels[x.destination] || x.destination)),
       wait || (fraction==null ? phase : [
-        h("div",{class:"line"},meter(fraction),pct(fraction)),clock(h("small"),d.now,batchEta)]));
+        h("div",{class:"line"},meter(fraction),pct(fraction)),clock(h("small"),d.now,transferEta)]));
 
     const details = [["当前速度",speed],["累计传输",size(x.sent)],
-      ["批次开始时间",x.batch_started ? time(x.batch_started,d.now) : "—"],
+      ...(x.scanned != null ? [["已扫描",fmt(x.scanned) + " 项"]] : []),
       ["作业开始时间",x.started ? time(x.started,d.now) : "—"],["上次读取时间",x.last ? x.clocked ? time(x.last,d.now) : "源端时间未验证" : "—"]];
     return h("details",{class:"transfer panel","data-job":x.id,"data-generation":x.record},
       transferSummary(x,d,{wait,fraction,finish,phase}),

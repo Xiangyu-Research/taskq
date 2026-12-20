@@ -69,7 +69,7 @@ const response = (status, body = null, headers = {}) => ({
   json:async () => body,
 });
 function seed(f) {
-  const old = {task:{key:"private-fixture"},age:2,etag:"fixture",now:1,version:9};
+  const old = {task:{key:"private-fixture"},age:2,etag:"fixture",now:1,version:10};
   const root = new Element();
   root.append("private-fixture payload");
   f.S.view = {root,name:"task",stale:false,need:() => ["task",{key:"private-fixture"}]};
@@ -82,7 +82,7 @@ function seed(f) {
   const f = init((url,o) => {
     if (url.endsWith("transfers")) {
       waitingSignal = o.signal;
-      return new Promise(resolve => { o.signal.addEventListener("abort", () => resolve(response(200,{version:9,now:1}))); });
+      return new Promise(resolve => { o.signal.addEventListener("abort", () => resolve(response(200,{version:10,now:1}))); });
     }
     return Promise.resolve(response(401));
   });
@@ -148,7 +148,7 @@ function seed(f) {
   assert.match(timed.el("banner-text").textContent,/当前显示的是/);
 
   const body = init(async () => {
-    const headers = response(200, {version:9, now:1});
+    const headers = response(200, {version:10, now:1});
     headers.json = () => new Promise(() => {});
     return headers;
   });
@@ -217,15 +217,18 @@ function seed(f) {
   const blocked = {...stageJob,channel:"one",waiting:"staging",total:null,sent:0};
   const holder = {...stageJob,id:7,channel:"one",waiting:null,total:100};
   assert.doesNotMatch(f.transfer(blocked,{...siteLabels,transfers:[blocked,holder]},true).textContent,/#7/);
-  const active = {...holder,phase:"copying",last:10,clocked:true,batches:0,moved:20,speed:2,sent:20};
+  const active = {...holder,phase:"copying",last:10,clocked:true,moved:20,speed:2,sent:20};
   const mini = (x,d=siteLabels) => f.transfer(x,d,true).textContent;
   assert.match(mini(active),/20%.*剩余 40 秒/);
   for (const d of [{...siteLabels,stale:true},{...siteLabels,now:19}]) {
     assert.match(mini(active,d),/等待进度更新/);
-    assert.doesNotMatch(mini(active,d),/B\/s|本批预计完成时间/);
+    assert.doesNotMatch(mini(active,d),/B\/s|预计完成时间/);
   }
-  assert.match(mini({...active,phase:"finished",batches:1}),/本批已校验/);
-  assert.doesNotMatch(mini({...active,phase:"finished",batches:1}),/第 2 批/);
+  assert.match(mini({...active,phase:"finished"}),/已校验/);
+  const discovery = {...active,total:null,phase:"scanning",scanned:12345};
+  assert.match(mini(discovery),/已扫描 12,345 项/);
+  assert.doesNotMatch(mini(discovery),/%|预计完成时间/);
+  assert.match(mini({...discovery,phase:"copying"}),/已传 20 B/);
   assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/累计传输—/);
   const anchor = f.scrollAnchor(["old a","old b","retain c","retain d","retain e"],2);
   assert.equal(f.locateAnchor(["old b","retain c","retain d","retain e","new f"],anchor),1);
@@ -279,7 +282,7 @@ function seed(f) {
   await pendingRead;
   assert.equal(common.S.pending,null);
 
-  const draw = init(async () => response(200,{task:{key:"but-unrenderable"},version:9,now:9},{ETag:"must-not-be-used"}));
+  const draw = init(async () => response(200,{task:{key:"but-unrenderable"},version:10,now:9},{ETag:"must-not-be-used"}));
   const good = seed(draw);
   draw.S.view.paint = doc => {
     draw.S.view.root.replaceChildren(doc.task.key);

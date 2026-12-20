@@ -728,11 +728,12 @@ operations is at the top of site_ops.py.
   of the backup schedule. Until the next successful copy, the store may hold the only copy of new results.
   When a container is the store, set its `backup_host` to the machine sharing that mount.
   The store validates sources and destinations before copying. Missing, nested, conflicting or unsafe roots fail the job.
-  A paused or unreachable machine delays the batch. Remote sources transfer in batches through the store.
+  A paused or unreachable machine delays the backup. Remote sources stream through the store.
   The hub runs a job per target every `BACKUP_EVERY`. A manual stop stays in job history and waits for the next interval. Unexpected failures still alert. A source scan still runs each time. An index on the store lets
   unchanged files skip destination checks until `BACKUP_VERIFY_EVERY`. Run `taskq internal backup <machine> --full`
   to check destination sizes and mtimes immediately, for example after restoring a disk. This does not compare file hashes.
-  The transfer uses `BACKUP_LIST` entries per check and adaptive batches capped at `BACKUP_FILES` files and `BACKUP_BATCH` bytes (except a larger single file) per push. Each batch yields to queued task transfers. Missing source files leave the existing destination intact. Links to copied paths
+  The store scans up to `INVENTORY_LIMIT` entries per listing, queues changed files as they are discovered
+  and removes staged files once the destination confirms them. Missing source files leave the existing destination intact. Links to copied paths
   point to the copy. Deleting a source file leaves its backup intact.
 
 #### Transfer
@@ -744,7 +745,7 @@ batch job. Its temporary command channel uses the same signed Agent protocol and
 expires with the transfer. No transfer command falls back to the login node.
 One allocation covers input inspection, push and verification, or result listing
 and pull. Each nightly backup uses one allocation per remote site across all
-directories and batches. Allow one submission slot per site for foreground I/O
+directories. Allow one submission slot per site for foreground I/O
 and one more for a simultaneous backup. Waiting for an allocation does not
 hold the data transfer lock. Ordinary scheduler commands keep using the login Agent.
 
@@ -868,8 +869,8 @@ The read-only console at `<public address>/ui/` shares its status documents with
   Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`), 4 (`not_found`), or 5 (`failed`: the queue could not be read to confirm whether the task exists).
-- **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v9/` reports the API
-  version and who is signed in. `GET /ui/api/v9/<document>?<parameter>=<value>` returns a document. When the console is enabled,
+- **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v10/` reports the API
+  version and who is signed in. `GET /ui/api/v10/<document>?<parameter>=<value>` returns a document. When the console is enabled,
   each scheduling and progress pass publishes `summary` and `tasks` together in `tunnel_srv/serve.queue`. Both use the same
   queue, executor readings and store observations. The gateway checks the live project, grant epoch, API version, window boundaries and snapshot age before
   serving either one. Conditional requests with a matching ETag return 304.
@@ -1076,7 +1077,9 @@ separately. External scheduler delays, new jobs and changes to capacity can shif
 Task input aliases with identical source identity and version cross the network once and become independent
 local copies. Directories stay whole and existing workspace links keep their own targets.
 
-Task transfers take priority at the next backup batch boundary. Background batches adapt to measured
-throughput, targeting a minute with at most 2 GB or 2,000 files. One larger file travels intact.
-A missing source leaves the destination copy in place. An interrupted audit can reuse acknowledged
-pages until the verification interval expires. A forced audit checks all pages again.
+All transfers use one continuous queue per peer and tree. The receiver verifies and replaces each file
+independently. Small files share bounded HTTP bodies over persistent connections. The store checks the
+foreground lock before releasing more backup work. A task can start while previously issued files finish.
+Interrupted backups reuse confirmed file signatures until the verification interval expires.
+A forced audit checks all entries. During discovery the console shows entries scanned and bytes transferred.
+It estimates completion only when the remaining volume is known, using a rolling ten-second rate.

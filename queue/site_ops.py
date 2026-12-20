@@ -666,7 +666,7 @@ def op_facts(A):
 
 
 def backup_sources(_, paths):
-    """Sent to the source before copying any of the batch."""
+    """Validate all sources before copying."""
     import os
     for path in paths:
         if os.path.realpath(path) == "/" or not os.path.isdir(path):
@@ -694,7 +694,7 @@ def backup_destinations(top, paths):
 
 
 def op_backup(A):
-    """Copy a batch via the store. Only links within one source machine can refer to each other."""
+    """Mirror each source via the store. Only links within one source machine can refer to each other."""
     import cfg
     import schema
     M = cfg.mtab()
@@ -732,16 +732,19 @@ def copy_trees(target, into, groups, host, cache, full):
     except (OSError, ValueError, RuntimeError) as e:
         raise Bad(str(e)) from None
     out, errs = [], []
+    scanned, remaining = 0, sum(map(len, groups.values()))
     for name, paths in groups.items():
         moved = {p: os.path.join(into, rel) for p, rel in paths.items()}
         for here, there in moved.items():
+            remaining -= 1
             label = f"{name}:{here}"
             print(f"backup of {label} to {target}:{there}", file=sys.stderr, flush=True)
             digest = hashlib.sha256(json.dumps([name, here, target, there]).encode()).hexdigest()
             index = os.path.join(cache, digest + ".json") if cacheable else None
             try:
                 r = T.mirror(target, here, there, moved, source=None if name == host else name,
-                             index=index, full=full or paths[here] in missing)
+                             index=index, full=full or paths[here] in missing, scanned=scanned, final=not remaining)
+                scanned += r["files"] + r["same"] + r["links"]
             except (OSError, ValueError, RuntimeError) as e:
                 errs.append(f"{label}: {e}")
                 continue

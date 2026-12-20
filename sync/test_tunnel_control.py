@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import sqlite3
 import tempfile
 import time
 from types import SimpleNamespace
@@ -28,7 +29,6 @@ def main(argv):
     plan=json.loads(pathlib.Path(argv[1]).read_text())
     if plan.get("fail"):
         raise RuntimeError("fixture worker stopped")
-    pathlib.Path("results.jsonl").write_text(''.join(json.dumps([item[0], 'a' * 32]) + '\n' for item in plan['files']))
     return 0
 """
 
@@ -46,6 +46,7 @@ def independent_staging(tmp):
     assert a != b and a.parent == b.parent == root
     a.write_text("unused")
     b.write_text("result")
+    first.parts.add(dest.name)
     first.clear_parts()
     assert not a.exists() and b.read_text() == "result" and dest.read_text() == "old"
     with T.owned_parent(str(root), dest.name) as (fd, leaf):
@@ -147,7 +148,7 @@ def main():
         sibling.mkdir(parents=True)
         record = sibling / "note.txt"
         record.write_text("unrelated fixture data")
-        serve = SimpleNamespace(ensure=lambda: None, poll=lambda: None, moved=0, last=time.time(), progress=T.Progress("fixture", False, 13))
+        serve = SimpleNamespace(end=T.threading.Event(), ensure=lambda: None, poll=lambda: None, moved=0, last=time.time(), progress=T.Progress("fixture", False, 13))
         fault = ""
         starts = []
         observed = []
@@ -172,7 +173,7 @@ def main():
                             launch = json.loads((current / "launch.json").read_text())
                             assert launch["pid"] == int((current / "worker").read_text())
                             (current / "fixture-go").touch()
-            if fault == "replaced" and "results.jsonl" in cmd:
+            if fault == "replaced" and "tail -n 20" in cmd:
                 wd, = (d for d in sibling.parent.iterdir() if d != sibling)
                 wd.rename(root / "moved")
                 wd.mkdir()
@@ -184,7 +185,7 @@ def main():
               patch.object(T, "STALL", 10), patch.object(T, "transfer_event")):
             files = [["report with tab\t and section 分.txt", 10], ["ordinary-file.txt", 3]]
             reply = T.run_remote("fixture", "_fetch", {"files": files}, serve)
-            assert reply == {row[0]: "a" * 32 for row in files} and "run" in observed and observed[-1] == "done", (reply, observed)
+            assert reply is None and "run" in observed and observed[-1] == "done", (reply, observed)
             assert list(sibling.parent.iterdir()) == [sibling] and record.read_text() == "unrelated fixture data"
             fixture.passed("a normal transfer survives an apostrophe, spaces and Unicode in its root and login banners")
             fault = "lost"
@@ -221,21 +222,16 @@ def main():
             else:
                 raise AssertionError("duplicate frames must not authorize cleanup")
             fixture.passed("ambiguous framing does not produce a verified control result")
-            for invalid in ([["not-planned", "="]], [["ordinary-file.txt", "="], ["ordinary-file.txt", "="]]):
-                try:
-                    T.receipt_rows(invalid, files)
-                except RuntimeError:
-                    pass
-                else:
-                    raise AssertionError("unexpected or repeated transfer acknowledgement")
-            assert T.receipt_rows([["ordinary-file.txt", "="]], files) == {"ordinary-file.txt": "="}
-            try:
-                T.receipt_rows([["ordinary-file.txt", "="]], files, allow_skip=False)
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("a forced transfer cannot silently skip files")
-            fixture.passed("structured receipts round-trip exact names and reject unknown or repeated acknowledgements")
+            with tempfile.TemporaryDirectory() as d:
+                stream = T.Stream("fixture", d, d, True)
+                stream.serve = SimpleNamespace(acks=T.deque([[5, "unlisted", "="], [1, "r", "="], [2, "r", "="]]),
+                                                sent={}, done={})
+                stream.pending["r"] = ((0, 0), T.ROUNDS, 2)
+                stream.db = sqlite3.connect(":memory:")
+                stream.db.execute("CREATE TABLE work(id)")
+                assert stream.drain() == [("r", False)]
+                stream.db.close()
+            fixture.passed("unknown and stale acknowledgements are ignored and forced copies cannot skip")
 
 
 if __name__ == "__main__":

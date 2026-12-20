@@ -5,7 +5,7 @@ Cloudflare tunnel from here. The other side opens the connection and runs no ser
 chunks (Cloudflare caps one request at 100 MB). A configured compute job handles remote file operations.
 A file already at the target with the source's size and mtime is skipped without reading; any other file is written to
 <name>.tunnelpart, checked by size and MD5, flushed, renamed into place and given the source's mtime. Transfers for one
-machine run one at a time; different machines share one file server process.
+machine share one server. Foreground transfers take priority over backups.
 
   taskq copy [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST   a file or a tree by relative path (taskq copy --help)
   tunnel.py push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
@@ -13,6 +13,8 @@ machine run one at a time; different machines share one file server process.
   tunnel.py check <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
 mirror (store operation backup) copies a whole tree the same way, symlinks as symlinks, and deletes nothing at the target.
 """
+import contextvars
+import io
 import fcntl
 import fnmatch
 import hashlib
@@ -37,7 +39,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from itertools import islice
-from contextlib import contextmanager, nullcontext, suppress
+from collections import deque
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # scheduler code root
@@ -59,12 +62,11 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{16,}")
 UA = {"User-Agent": "xfer/1"}
 MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # file server protocol (this file runs on both sides; the other side gets it from the transfer process each run):
-# a session's token travels in TOKEN_HEADER, never in the URL (paths are /<relpath>, only those in the session's list;
-# /<relpath>?md5 answers the MD5 of the bytes last sent of it in full);
+# The token travels in TOKEN_HEADER. File data and checksums share a framed body.
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 26  # 26: reclaim temporary transfer mailboxes, hub API 9
+SERVER_VERSION = 27  # 27: continuous file streams, hub API 10
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -94,18 +96,15 @@ def transfer_event(**fields):
 
 
 class Progress:
-    """One batch, including all retry rounds. Only body bytes count, including on disk copies."""
+    """One continuous stream including retries. Only body bytes count, including on disk copies."""
 
     def __init__(self, channel, receiving, total):
         self.channel, self.receiving = channel, receiving
-        self.batch_started, self.traffic = time.time(), 0
-        self.begin(0, total, 0)
-
-    def begin(self, number, total, base):
-        self.number, self.total, self.base = number, total, base
+        self.stream_started, self.traffic = time.time(), 0
+        self.number, self.total, self.confirmed = 0, total, 0
         self.start = self.previous = time.monotonic()
-        self.traffic = self.previous_bytes = base
-        self.sample(base, "preparing")
+        self.window = deque([(self.start, 0)])
+        self.sample(0, "preparing")
 
     def sample(self, traffic, phase="copying"):
         import proto
@@ -114,24 +113,37 @@ class Progress:
         delta = now - self.previous
         if phase == "copying" and delta < proto.XFER_SAMPLE:
             return
-        moved = traffic - self.base
+        while len(self.window) > 1 and self.window[1][0] <= now - 10:
+            self.window.popleft()
+        then, previous = self.window[0]
+        self.window.append((now, traffic))
+        # On retry a fresh body is traffic but does not complete a second file.
+        moved = self.confirmed if self.number else traffic
+        if self.total is not None:
+            moved = min(moved, self.total)
         measuring = phase == "copying" and delta > 0
         transfer_event(channel=self.channel, receiving=self.receiving, phase=phase, round=self.number, waiting=None,
-                       last=time.time(), batch_started=self.batch_started, total=self.total, moved=moved, traffic=traffic,
-                       speed=int((traffic - self.previous_bytes) / delta) if measuring else None,
-                       average=int(moved / (now - self.start)) if measuring else None)
-        self.previous, self.previous_bytes = now, traffic
+                       last=time.time(), stream_started=self.stream_started, total=self.total, moved=moved, traffic=traffic,
+                       speed=int((traffic - previous) / (now - then)) if measuring else None,
+                       average=int(traffic / (now - self.start)) if measuring else None)
+        self.previous = now
 
     @contextmanager
     def watch(self, serve):
-        """The only receipt reader while SSH is in flight. Join it before inspecting final receipts."""
+        """Read acknowledgements independently of the remote status poll."""
         import proto
         stop = threading.Event()
 
         def read():
-            while not stop.wait(proto.XFER_SAMPLE):
+            while not stop.wait(min(.1, proto.XFER_SAMPLE)):
                 serve.poll()
-                self.sample(serve.moved)
+                if getattr(serve, "waiting", False):
+                    now = time.monotonic()
+                    if now - self.previous >= proto.XFER_SAMPLE:
+                        self.previous = now
+                        transfer_event(channel=self.channel, phase="waiting", waiting="foreground", last=time.time())
+                else:
+                    self.sample(serve.moved)
 
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
@@ -225,10 +237,14 @@ def owned_parent(root, rel, create=False):
     try:
         nodes = rel.split("/")
         for component in nodes[:-1]:
-            if create:
+            try:
+                next_fd = os.open(component, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
                 with suppress(FileExistsError):
                     os.mkdir(component, dir_fd=fd)
-            next_fd = os.open(component, flags, dir_fd=fd)
+                next_fd = os.open(component, flags, dir_fd=fd)
             os.close(fd)
             fd = next_fd
         yield fd, nodes[-1]
@@ -286,11 +302,9 @@ def clear_owned_part(root, rel, owner):
 # ---------------- file server on this machine ----------------
 # All transfers share one file server process on bind (_serve): the first transfer starts it, another starts it again if
 # it died, and it exits after IDLE seconds without sessions (never while a hub run is up: that one alone starts it then).
-# Each transfer is a session:
-# <server dir>/<token>.json holds the list, src / dst and the transfer process pid (the server drops sessions whose pid
-# is gone); progress (bytes moved, MD5 of sent files, whether received files match) is appended to <token>.out, which
-# the transfer process reads. Once the server has exited, any local account can listen on bind: a transfer process
-# first makes sure the server there is ours (probe), and never hands a session to another.
+# The client owns a locked .json descriptor, a SQLite manifest of outstanding files
+# and an append-only .out receipt log. The server can restart without losing these.
+# A challenge proves the listener belongs to this account before sharing a token.
 
 def url_ok(url):
     """The file server's public address (the store's transfer, TUNNEL_URL): https, since session tokens and files
@@ -370,27 +384,88 @@ def alive(pid):
         return True
 
 
+# A bounded wire frame amortizes HTTP overhead. Each member is still checked,
+# committed and acknowledged independently. A large download streams by itself.
+OUTSTANDING = 4096
+FRAME = 4 << 20
+MEMBERS = 128
+HEADER = 1 << 20
+
+
+def exact(inp, n):
+    data = inp.read(n)
+    if len(data) != n:
+        raise IOError("truncated transfer")
+    return data
+
+
+def source_matches(st, row):
+    return (stat.S_ISREG(st.st_mode) and (st.st_size, st.st_mtime_ns) == tuple(row[:2])
+            and (len(row) < 4 or st.st_ctime_ns == row[3]))
+
+
+def receive_file(root, rel, size, mtime, mode, inp, owner, *, corrupt=False):
+    """Consume one frame member even when its destination is unwritable."""
+    part = part_path(os.path.basename(rel), owner)
+    left = size + 16
+    try:
+        with owned_parent(root, rel, create=True) as (fd, leaf):
+            staging = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+            try:
+                with os.fdopen(staging, "wb") as out:
+                    for _, data in read_chunks(inp.read, size):
+                        left -= len(data)
+                        out.write(data)
+                digest = exact(inp, 16)
+                left -= 16
+                if left or corrupt or digest.hex() != digest_at(fd, part):
+                    raise IOError("MD5 is not that of the bytes sent")
+                place_at(fd, part, leaf, mode, mtime)
+                return digest.hex()
+            finally:
+                clear_at(fd, part)
+    except OSError:
+        for _, data in read_chunks(inp.read, left):
+            pass
+        raise
+
+
+def work_db(path):
+    import sqlite3
+    return sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=rw", uri=True, timeout=30)
+
+
 class Served:
     """One session inside the server process."""
 
     def __init__(self, path, d):
-        self.files = {r: tuple(v) for r, v in d["files"].items()}
-        transfer_names(self.files)
         self.path = path
+        self.gate, self.db = d.get("gate"), path[:-5] + ".db"
         self.owner = os.path.basename(path)[:-len(".json")]
         self.part_locks = tuple(threading.Lock() for _ in range(64))
         self.src, self.dst, self.chunk = d.get("src"), d.get("dst"), d.get("chunk", CHUNK)
         self.out = path[:-len(".json")] + ".out"
         self.lock = threading.Lock()
-        self.pending, self.flushed, self.sent = 0, time.time(), {}
+        self.pending, self.flushed = 0, time.time()
 
-        self.committed = {}
+        self.committed, self.parts = {}, set()
         if self.dst:
+            if os.path.exists(self.db):
+                with closing(work_db(self.db)) as db:
+                    self.parts.update(r for r, in db.execute("SELECT rel FROM work WHERE rel IS NOT NULL"))
             with open(self.out) as events:
                 for line in events:
                     kind, rel, value = json.loads(line)
                     if kind == "D":
                         self.committed[rel] = value
+
+    def lookup(self, names):
+        with closing(work_db(self.db)) as db:
+            rows = db.execute("SELECT rel,meta FROM work WHERE rel IN (" + ",".join("?" for _ in names) + ")", names)
+            files = {r: json.loads(meta) for r, meta in rows}
+        if len(files) != len(names):
+            raise KeyError("unlisted file")
+        return files
 
     def active(self):
         """The client holds this lock even across file server restarts."""
@@ -408,7 +483,7 @@ class Served:
 
     def clear_parts(self):
         if self.dst:
-            for rel in self.files:
+            for rel in self.parts.copy():
                 lock = self.part_lock(rel)
                 if lock.acquire(blocking=False):
                     try:
@@ -486,7 +561,7 @@ class Registry:
                     n += 1
                     continue
                 if s:
-                    for ext in (".json", ".out"):
+                    for ext in (".json", ".out", ".db", ".db-journal"):
                         try:
                             os.unlink(os.path.join(self.d, t + ext))
                         except FileNotFoundError:
@@ -533,7 +608,7 @@ def handler(reg, key, box=None, web=None):
             p = urllib.parse.urlsplit(self.path)
             if not p.path.startswith("/"):
                 return None, None, None
-            return reg.get(self.headers.get(TOKEN_HEADER) or ""), urllib.parse.unquote(p.path[1:]), urllib.parse.parse_qs(p.query)
+            return reg.get(self.headers.get(TOKEN_HEADER) or ""), urllib.parse.unquote(p.path[1:]), urllib.parse.parse_qs(p.query, keep_blank_values=True)
 
         def routed(self, method):
             """A request for the agents' mailboxes or the web side, told by its path, is answered there (True). One carrying a
@@ -556,37 +631,106 @@ def handler(reg, key, box=None, web=None):
                 return
             if self.path == "/" and TOKEN_HEADER not in self.headers:
                 if web and CHALLENGE_HEADER not in self.headers and web.front(self):
-                    return  # a browser at the public address, sent on to the console
+                    return
                 n = self.headers.get(CHALLENGE_HEADER) or ""
                 return self.reply(200, f"ok {2 * SERVER_VERSION + int(web is not None)} {proof(key, n)}".encode() if NONCE_RE.fullmatch(n) else b"ok")
             S, rel, q = self.session()
-            if S is not None and rel == "":
-                return self.reply(200, b"ok")  # the transfer process checks that the server knows this session
-            if S is None or S.src is None or rel not in S.files:
+            if S is None or rel:
                 return self.reply(404)
-            if "md5" in q:
-                return self.reply(200, S.sent[rel].encode()) if rel in S.sent else self.reply(404)
-            size = S.files[rel][0]
-            h, n = hashlib.md5(), 0
-            try:
-                stream = open(os.path.join(S.src, rel), "rb")
-            except FileNotFoundError:
-                return self.reply(410)
-            with stream as f:
+            if "after" not in q:
+                return self.reply(200, b"ok")
+            if not re.fullmatch("[0-9]{1,18}", q["after"][0]):
+                return self.reply(400)
+            after = int(q["after"][0])
+            with open(S.gate, "a") if S.gate else nullcontext() as gate, closing(work_db(S.db)) as db:
+                for _ in range(10):
+                    if not os.path.exists(S.path):
+                        return self.reply(410)
+                    try:
+                        if gate:
+                            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        S.emit("W", 1, time.time())
+                        return self.reply(200, b"[]")
+                    if gate:
+                        fcntl.flock(gate, fcntl.LOCK_UN)
+                    rows = db.execute("SELECT id,rel,meta FROM work WHERE id>? ORDER BY id LIMIT 512", (after,)).fetchall()
+                    if rows:
+                        if gate:
+                            S.emit("W", 0, time.time())
+                        return self.reply(200, json.dumps([[i, r, json.loads(m)] for i, r, m in rows]).encode())
+                    time.sleep(.1)
+            self.reply(200, b"[]")
+
+        def frames(self, S, q):
+            """Requests can only address the owner's manifest, never arbitrary paths."""
+            n = int(self.headers.get("Content-Length", -1))
+            if not 0 < n <= HEADER + FRAME:
+                raise ValueError
+            head = self.rfile.readline(min(n, HEADER))
+            if not head.endswith(b"\n"):
+                raise ValueError
+            items = json.loads(head)
+            if not isinstance(items, list) or not 0 < len(items) <= MEMBERS:
+                raise ValueError
+            if "ack" in q and n == len(head):
+                if any(not isinstance(row, list) or len(row) != 3 or type(row[0]) is not int or not isinstance(row[1], str)
+                       or not isinstance(row[2], str) or not re.fullmatch(r"[0-9a-f]{32}|=|-", row[2]) for row in items):
+                    raise ValueError
+                S.emit("A", items, time.time())
+                return self.reply(200)
+            if S.src and "read" in q and n == len(head):
+                transfer_names(items)
+                files = S.lookup(items)
                 self.send_response(200)
-                self.send_header("Content-Length", str(size))
+                self.send_header("Content-Length", str(sum(files[r][0] + 16 for r in items)))
                 self.send_header("Cache-Control", NO_CACHE)
+                self.send_header("Content-Type", "application/octet-stream")
                 self.end_headers()
-                for n, b in read_chunks(f.read, size):
-                    h.update(b)
-                    if n == size:
-                        S.sent[rel] = h.hexdigest()  # before the last bytes go out: the receiver asks right after them
-                    self.wfile.write(b)
-                    S.touch(len(b))
+                for rel in items:
+                    row = files[rel]
+                    h = hashlib.md5()
+                    try:
+                        with open(os.path.join(S.src, rel), "rb") as f:
+                            if not source_matches(os.fstat(f.fileno()), row):
+                                raise IOError("source changed")
+                            for _, data in read_chunks(f.read, row[0]):
+                                h.update(data)
+                                self.wfile.write(data)
+                                S.touch(len(data))
+                            if f.tell() != row[0] or not source_matches(os.fstat(f.fileno()), row):
+                                raise IOError("source changed")
+                    except OSError:
+                        self.close_connection = True
+                        return
+                    S.emit("S", rel, h.hexdigest())
+                    self.wfile.write(h.digest())
+                S.touch(0, flush=True)
+                return
+            if not S.dst or "write" not in q:
+                raise ValueError
+            transfer_names(r for r, mode in items)
+            files = S.lookup([r for r, mode in items])
+            if n != len(head) + sum(files[r][0] + 16 for r, mode in items) or n - len(head) > min(FRAME, S.chunk):
+                raise ValueError
+            payload = io.BytesIO(exact(self.rfile, n - len(head)))
+            for r, mode in items:
+                size, mtime = files[r][:2]
+                with S.part_lock(r):
+                    if not os.path.exists(S.path):
+                        return self.reply(410)
+                    if r in S.committed:
+                        payload.seek(size + 16, 1)
+                        continue
+                    try:
+                        digest = receive_file(S.dst, r, size, mtime, int(mode), payload, S.owner)
+                    except OSError:
+                        continue
+                    S.touch(size)
+                    S.committed[r] = [digest, mode]
+                    S.emit("D", r, S.committed[r])
             S.touch(0, flush=True)
-            if n == size:
-                S.sent[rel] = h.hexdigest()
-                S.emit("S", rel, S.sent[rel])
+            self.reply(200)
 
         def do_HEAD(self):
             if not self.routed("HEAD"):
@@ -602,7 +746,14 @@ def handler(reg, key, box=None, web=None):
             if self.routed(method):
                 return
             S, rel, q = self.session()
-            if S is None or S.dst is None or rel not in S.files:
+            try:
+                if S is not None and method == "POST" and not rel:
+                    return self.frames(S, q)
+                if S is None or S.dst is None:
+                    raise KeyError
+                self.row = S.lookup([rel])[rel]
+            except (KeyError, TypeError, ValueError):
+                self.close_connection = True
                 return self.reply(404)
             with S.part_lock(rel):
                 if not os.path.isfile(S.path):
@@ -622,7 +773,7 @@ def handler(reg, key, box=None, web=None):
 
         def receive_in(self, S, rel, q, method, directory, leaf):
             part = part_path(leaf, S.owner)
-            size, mtime = S.files[rel]
+            size, mtime = self.row[:2]
             if method == "POST":
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 try:
@@ -644,6 +795,7 @@ def handler(reg, key, box=None, web=None):
                 place_at(directory, part, leaf, mode, mtime)
                 S.emit("D", rel, receipt)
                 S.committed[rel] = receipt
+                S.parts.discard(rel)
                 return self.reply(200)
             if rel in S.committed:
                 self.close_connection = True
@@ -652,6 +804,7 @@ def handler(reg, key, box=None, web=None):
             off = int((q.get("off") or ["-1"])[0])
             if n < 0 or (size > 0 and n == 0) or off < 0 or off + n > size or n > S.chunk:
                 return self.reply(400)
+            S.parts.add(rel)
             fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
             try:
                 got = 0
@@ -794,10 +947,10 @@ def ensure_server(bind, d, key, start=None):
 class Session:
     """One transfer's session on the shared file server (transfer-process side)."""
 
-    def __init__(self, files, src=None, dst=None):
+    def __init__(self, files, src=None, dst=None, gate=None):
         self.token = secrets.token_urlsafe(24)
         transfer_names(files)
-        self.files, self.src, self.dst = files, src, dst
+        self.src, self.dst = src, dst
         self.sent, self.done, self.moved, self.last, self.off = {}, {}, 0, time.time(), 0
         self.url, self.bind = url(), bind()
         if not url_ok(self.url):
@@ -809,7 +962,12 @@ class Session:
         self.owner = os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w")
         try:
             fcntl.flock(self.owner, fcntl.LOCK_EX)
-            json.dump(dict(files=files, src=src and os.path.abspath(src), dst=dst and os.path.abspath(dst), chunk=CHUNK), self.owner)
+            import sqlite3
+            with closing(sqlite3.connect(self.base + ".db")) as db, db:
+                db.execute("CREATE TABLE work(id INTEGER PRIMARY KEY, rel TEXT UNIQUE, meta TEXT)")
+                db.executemany("INSERT INTO work(rel,meta) VALUES(?,?)", ((r, json.dumps(row)) for r, row in files.items()))
+            self.acks, self.waiting, self.end = deque(), False, threading.Event()
+            json.dump(dict(gate=gate, src=src and os.path.abspath(src), dst=dst and os.path.abspath(dst), chunk=CHUNK), self.owner)
             self.owner.flush()
             os.close(os.open(self.base + ".out", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             os.replace(tmp, self.base + ".json")
@@ -849,7 +1007,13 @@ class Session:
                         break  # another process has not written a complete receipt yet
                     k, a, c = json.loads(line)
                     if k == "M":
+                        self.waiting = False
                         self.moved, self.last = self.moved + a, max(self.last, c)
+                    elif k == "A":
+                        self.last = c
+                        self.acks.extend(a)
+                    elif k == "W":
+                        self.waiting, self.last = bool(a), c
                     elif k == "S":
                         self.sent[a] = c
                     elif k == "D":
@@ -859,7 +1023,7 @@ class Session:
             return
 
     def close(self):
-        for ext in (".json", ".out"):
+        for ext in (".json", ".out", ".db", ".db-journal"):
             try:
                 os.unlink(self.base + ext)
             except FileNotFoundError:
@@ -957,21 +1121,6 @@ def started(pid):
 def remote_identity_source():
     import proto
     return f"BOOT_PATH = {proto.BOOT_ID!r}\n" + REMOTE_IDENTITY
-
-
-def receipt_rows(rows, planned, *, allow_skip=True):
-    """Never accept a duplicate, unknown or unverified acknowledgement."""
-    if not isinstance(rows, list):
-        raise RuntimeError("invalid file acknowledgement")
-    expected = {row[0] for row in planned}
-    received = {}
-    for row in rows:
-        if (not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str)
-                or row[0] not in expected or row[0] in received or not isinstance(row[1], str)
-                or not (allow_skip and row[1] == "=" or re.fullmatch(r"[0-9a-f]{32}", row[1]))):
-            raise RuntimeError("invalid, unexpected or repeated file acknowledgement")
-        received[row[0]] = row[1]
-    return received
 
 
 def status_cmd(wd):
@@ -1079,7 +1228,8 @@ def run_remote(name, mode, plan, serve):
         status = status_cmd(wd)
         seen, where, wait = time.time(), "", 2
         while True:
-            time.sleep(min(wait, POLL))
+            if serve.end.wait(min(wait, POLL)):
+                time.sleep(min(.2, POLL))
             wait = min(2 * wait, POLL)
             try:
                 state, progress = transfer_state(peer(name, status))
@@ -1095,7 +1245,7 @@ def run_remote(name, mode, plan, serve):
             serve.ensure()
             if time.time() - seen > STALL:
                 raise RuntimeError(f"cannot reach {name} for {STALL // 60} minutes")
-            if time.time() - serve.last > STALL:
+            if time.time() - serve.last > STALL and not getattr(serve, "idle", False):
                 raise RuntimeError(f"no data through the tunnel for {STALL // 60} minutes")
     try:
         if state != "done":
@@ -1103,26 +1253,10 @@ def run_remote(name, mode, plan, serve):
             raise RuntimeError(f"remote transfer process {state}: {detail}")
         serve.ensure()
         serve.poll()
-        read = f"""import json, os, sys
-os.chdir(sys.argv[1])
-def lines(name, prefix=''):
- try:
-  with open(name, encoding='utf-8') as f: return [line.rstrip('\\n') for line in f if line.startswith(prefix)]
- except FileNotFoundError: return []
-print({CONTROL_MARK!r} + json.dumps([lines('results.jsonl'), lines('log', 'failed')]))
-"""
-        try:
-            result = control_reply(peer(name, f"python3 -c {shlex.quote(read)} {shlex.quote(wd)}"))
-            if (not isinstance(result, list) or len(result) != 2
-                    or any(not isinstance(values, list) or any(not isinstance(v, str) for v in values) for values in result)):
-                return {}
-            rows, failures = result
-            for line in failures:
+        detail = peer(name, f"tail -n 20 -- {shlex.quote(os.path.join(wd, 'log'))}", check=False)
+        for line in detail.splitlines():
+            if line.startswith("failed "):
                 log(line)
-            return receipt_rows([json.loads(line) for line in rows], plan.get("files") or [],
-                                allow_skip=plan.get("resolution", MTIME_RES) is not None)
-        except (ValueError, RuntimeError):
-            return {}
     finally:
         cleanup = """import os, shutil, stat, sys
 base, wd, dev, ino = sys.argv[1:]
@@ -1236,61 +1370,22 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
             if not files:
                 return []
         total = sum(v[0] for v in files.values())
-        serve = Session(files, src=src) if sending else Session(files, dst=dst)
+        log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB {direction} {name}:{root}")
+        t0 = time.monotonic()
+        stream = Stream(name, src, dst, sending, total, resolution)
+        bad = []
         try:
-            serve.progress = Progress(name, not sending, total)
-            plan = dict(base=serve.open(), token=serve.token, root=root, npar=NPAR, resolution=resolution, chunk=CHUNK, background=background)
-            log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB {direction} {name}:{root}")
-            t0 = time.monotonic()
-            bad = rounds(name, serve, plan)
-            serve.progress.sample(serve.moved, "failed" if bad else "finished")
-        except (OSError, RuntimeError):
-            serve.progress.sample(serve.moved, "failed")
-            raise
+            for r, row in files.items():
+                if len(stream.pending) >= OUTSTANDING:
+                    bad.extend(rel for rel, ok in stream.drain(True) if not ok)
+                stream.put(r, row)
+            while stream.pending:
+                bad.extend(rel for rel, ok in stream.drain(True) if not ok)
         finally:
-            serve.close()
-            if not sending:
-                for r in files:
-                    clear_owned_part(dst, r, serve.token)
-    log(transfer_summary(files, bad, serve.moved, time.monotonic() - t0))
-    return bad
-
-
-def rounds(name, serve, plan):
-    """Retry only incomplete files. A pull uses local receipts, a push checks the remote MD5 or skip acknowledgement."""
-    files = serve.files
-    mode, got = ("_fetch", serve.sent) if serve.src is not None else ("_send", serve.done)
-    bad = list(files)
-    for k in range(ROUNDS + 1):
-        if k and plan.get("background") and serve.src:
-            if any(not os.path.isfile(os.path.join(serve.src, r)) for r in bad):
-                break
-        if k:
-            log(f"retry {len(bad)} missing (round {k})")
-        serve.poll()
-        for r in bad:
-            got.pop(r, None)
-        plan.update(round=k, files=[[r, *files[r]] for r in bad])
-        try:
-            if k:
-                serve.progress.begin(k, sum(files[r][0] for r in bad), serve.moved)
-            res, stop = run_remote(name, mode, plan, serve), False
-        except RuntimeError as e:
-            if not k:
-                raise
-            log(f"retry failed ({e}), not retrying again")
-            res, stop = {}, True
-        serve.poll()
-        if serve.src is None:
-            bad = [r for r in bad if not got.get(r)]
-        else:
-            bad = [r for r in bad if not (
-                (res.get(r) == "=" and plan.get("resolution") is not None)
-                or (r in res and res[r] != "=" and res[r] == (got.get(r) or md5_of(os.path.join(serve.src, r))))
-            )]
-        if not bad or stop:
-            break
-    return bad
+            stream.close()
+        stream.serve.progress.sample(stream.serve.moved, "failed" if bad else "finished")
+        log(transfer_summary(files, bad, stream.serve.moved, time.monotonic() - t0))
+        return bad
 
 
 def push(name, src, dst, rels, *, link=True, resolution=MTIME_RES):
@@ -1484,19 +1579,125 @@ def relink(target, rel, dst, moved):
     return target
 
 
-def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False):
-    """Non-deleting tree backup. The store owns the index and relays remote sources a batch at a time.
-    Lock each destination through acknowledgement. Interrupted writes force a destination check next time."""
-    import proto
+class Stream:
+    """A growing manifest with one worker per peer. Only outstanding files are addressable."""
+    def __init__(self, name, src, dst, sending, total=None, resolution=None):
+        self.total, self.resolution, self.serial = total, resolution, 0
+        self.name, self.src, self.dst, self.sending = name, src, dst, sending
+        self.pending, self.queued, self.used = {}, [], 0
+        self.serve = None
 
+    def start(self):
+        gate = os.path.abspath(lock_path(self.name) + ".foreground")
+        os.makedirs(os.path.dirname(gate), exist_ok=True)
+        background = self.total is None
+        s = self.serve = Session({}, src=self.src if self.sending else None, dst=None if self.sending else self.dst, gate=gate if background else None)
+        s.progress = Progress(self.name, not self.sending, self.total)
+        try:
+            plan = dict(base=s.open(), token=s.token, root=self.dst if self.sending else self.src,
+                        npar=NPAR, resolution=self.resolution, chunk=CHUNK, background=background)
+            if background:
+                log(f"continuous tunnel transfer {'to' if self.sending else 'from'} {self.name}:{plan['root']}")
+            self.db = work_db(s.base + ".db")
+            self.pool = ThreadPoolExecutor(1)
+            self.worker = self.pool.submit(contextvars.copy_context().run, run_remote, self.name,
+                                           "_fetch" if self.sending else "_send", plan, s)
+        except BaseException:
+            s.close()
+            self.serve = None
+            raise
+
+    def put(self, rel, row, retries=0):
+        if not self.serve:
+            self.start()
+        if not self.pending:
+            self.serve.last, self.serve.idle = time.time(), False
+        self.serial += 1
+        self.queued.append((self.serial, rel, json.dumps(row)))
+        self.pending[rel] = row, retries, self.serial
+        self.used += row[0]
+        if len(self.queued) >= MEMBERS:
+            self.flush()
+
+    def flush(self):
+        if self.queued:
+            with self.db:
+                self.db.executemany("INSERT INTO work VALUES(?,?,?)", self.queued)
+            self.queued.clear()
+
+    def drain(self, wait=False):
+        """Only the producer retires work, after matching both sides' receipts."""
+        self.flush()
+        s = self.serve
+        while self.pending and not s.acks and wait:
+            if self.worker.done():
+                self.worker.result()
+                raise RuntimeError(f"{self.name} stopped before confirming all files")
+            time.sleep(.05)
+        released, results, retrying = [], [], []
+        while s and s.acks:
+            i, r, digest = s.acks.popleft()
+            if r not in self.pending or self.pending[r][2] != i:
+                continue
+            row, retries, _ = self.pending.pop(r)
+            self.used -= row[0]
+            released.append((i,))
+            if not self.sending and not s.done.get(r):
+                clear_owned_part(self.dst, r, s.token)
+            if self.sending:
+                expected = s.sent.pop(r, None)
+                ok = digest == expected or (digest == "=" and self.resolution is not None)
+            else:
+                ok = bool(s.done.pop(r, False))
+            if ok and digest == "=" and s.progress.total is not None:
+                s.progress.total -= row[0]
+            elif ok:
+                s.progress.confirmed += row[0]
+            if not ok and retries < ROUNDS and (not self.sending or os.path.isfile(os.path.join(self.src, r))):
+                retrying.append((r, row, retries + 1))
+            else:
+                results.append((r, ok))
+        if released:
+            with self.db:
+                self.db.executemany("DELETE FROM work WHERE id=?", released)
+            if retrying:
+                number = max(item[2] for item in retrying)
+                s.progress.number = max(s.progress.number, number)
+                log(f"retry {len(retrying)} missing (round {number})")
+                for item in retrying:
+                    self.put(*item)
+                self.flush()
+        if s and not self.pending:
+            s.idle = True
+        return results
+
+    def close(self):
+        if self.serve:
+            try:
+                with self.db:
+                    self.db.execute("INSERT INTO work VALUES(?,NULL,'null')", (self.serial + 1,))
+                self.serve.end.set()
+                self.worker.result()
+            finally:
+                self.db.close()
+                self.pool.shutdown()
+                self.serve.close()
+                if not self.sending:
+                    for r in self.pending:
+                        clear_owned_part(self.dst, r, self.serve.token)
+
+
+def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, scanned=0, final=True):
+    """A checked index is published only on success. Resume individual verified files."""
+    import proto
     index = os.fspath(index) if index else None
     src, dst = os.path.normpath(src), os.path.normpath(dst)
     if index and not source and core().inside(index, src):
         raise RuntimeError("backup index must be outside the source tree")
     with core().flock(index + ".lock") if index else nullcontext():
         identity = [source, src, name, dst]
-        dirty, completed = None, set()
         old, checked, now = None, None, time.time()
+        completed = {}
         if index:
             try:
                 with open(index) as f:
@@ -1506,30 +1707,41 @@ def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False):
             except (FileNotFoundError, ValueError):
                 pass
             dirty = index + ".dirty"
-            fresh = isinstance(checked, (int, float)) and 0 <= now - checked < proto.BACKUP_VERIFY_EVERY
             interrupted = os.path.exists(dirty)
+            fresh = isinstance(checked, (int, float)) and 0 <= now - checked < proto.BACKUP_VERIFY_EVERY
             if interrupted and not full:
                 try:
                     with open(dirty) as f:
-                        since = float(f.readline())
-                        if 0 <= now - since < proto.BACKUP_VERIFY_EVERY:
-                            completed = set(f.read().splitlines())
-                except ValueError:  # legacy empty marker or incomplete write
+                        tree, since = json.loads(f.readline())
+                        if tree == identity and 0 <= now - since < proto.BACKUP_VERIFY_EVERY:
+                            for line in f:
+                                r, row = json.loads(line)
+                                completed[r] = row
+                except (TypeError, ValueError):
                     pass
             full = full or not fresh or interrupted
             if not completed:
-                core().atomic_write(dirty, f"{now}\n", mode=0o600)
+                core().atomic_write(dirty, json.dumps([identity, now]) + "\n", mode=0o600)
+            else:
+                # Discard any torn last line before appending new confirmations.
+                with open(dirty, "r+b") as f:
+                    f.seek(-1, os.SEEK_END)
+                    if f.read() != b"\n":
+                        f.seek(0)
+                        for line in f:
+                            if not line.endswith(b"\n"):
+                                f.truncate(f.tell() - len(line))
         else:
             full = True
         current = {} if index else None
         try:
-            out = _mirror(name, src, dst, moved or {}, source, old, current, full, dirty, completed)
+            with open(dirty, "a") if index else nullcontext() as journal:
+                out = _mirror(name, src, dst, moved or {}, source, old, current, full, journal, completed, scanned, final)
             if not index:
                 del out["cached"]
                 return out
             out["full"] = full
             if not out["bad"]:
-                # Entries left in old were changed or removed since the previous scan.
                 if full or old or len(current) != out["cached"]:
                     saved = dict(tree=identity, checked=now if full else checked, entries=current)
                     core().atomic_write(index, json.dumps(saved, separators=(",", ":")), mode=0o600)
@@ -1539,124 +1751,84 @@ def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False):
             raise RuntimeError(f"backup of {src}: {e}") from e
 
 
-def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed):
+def _mirror(name, src, dst, moved, source, old, current, full, journal, completed, scanned=0, final=True):
     import proto
     out = dict(files=0, bytes=0, links=0, same=0, cached=0, bad=[])
-    # A no-ssh agent may share the host without sharing the store's container mounts.
     agent = bool(machines().MACHINES.get(name, {}).get("agent") and name != machines().whoami())
-
     pending = [""]
+    staging = proto.path("tmp", "backup") if source else None
+    if staging:
+        os.makedirs(staging, exist_ok=True)
 
-    def read(rels=None):
-        # Do not send the whole outstanding directory stack back on each remote page.
-        n = proto.BACKUP_LIST
+    def confirm(r, row):
+        if journal:
+            journal.write(json.dumps([r, row], separators=(",", ":")) + "\n")
+
+    def read():
+        n = proto.INVENTORY_LIMIT
         if not source:
-            return scan(src, rels, pending=pending, limit=n)[1]
-        dirs = []
-        if rels is None:
-            dirs = pending[-n:]
-            del pending[-n:]
-        rest, page = remote(source, scan, src, rels, False, dirs, n, timeout=1800, force_remote=True)
+            return scan(src, pending=pending, limit=n)[1]
+        dirs = pending[-n:]
+        del pending[-n:]
+        rest, page = remote(source, scan, src, None, False, dirs, n, timeout=1800, force_remote=True)
         pending.extend(rest)
         return page
 
-    batch, replacing = {}, set()
-    size, throughput_limit, count = 0, proto.BACKUP_BATCH, proto.BACKUP_FILES
-    staging = proto.path("tmp", "backup") if source else None
-    if staging is not None:
-        os.makedirs(staging, exist_ok=True)
-    space_limit = shutil.disk_usage(staging).free if staging is not None else proto.BACKUP_BATCH
-
-    def still_present():
-        seen = read(list(batch))
-        for r in list(batch):
-            if r not in seen:
+    def finish(r, ok):
+        row = inflight.pop(r)
+        path = os.path.join(here, r)
+        if source:
+            os.unlink(path)
+        else:
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
                 log(f"backup source gone, keeping any existing copy: {r}")
-                del batch[r]
-                replacing.discard(r)
                 if current is not None:
                     current.pop(r, None)
-            elif seen[r] != batch[r]:
+                return
+            if not source_matches(st, (row[0], row[1], row[3], row[2])):
                 raise RuntimeError(f"backup source changed during transfer: {r}")
+        out["files"] += 1
+        out["bytes"] += row[0]
+        if ok:
+            confirm(r, row)
+        else:
+            out["bad"].append(r)
 
-    def send_one():
-        nonlocal size, throughput_limit, count
-        if not batch:
-            return
-        still_present()
-        size = sum(v[0] for v in batch.values())
-        if not batch:
-            return
-        started = time.monotonic()
-        with tempfile.TemporaryDirectory(dir=staging) if source else nullcontext(src) as here:
-            if source:
-                files = {r: v[:2] for r, v in batch.items()}
-                failed = transfer(source, src, here, files, sending=False, resolution=1, force_remote=True, background=True)
-                still_present()
-                for r in failed:
-                    if r in batch:
-                        raise RuntimeError(f"{source}: failed to stage {r}")
-            files = {r: (v[0], v[1], v[3]) for r, v in batch.items()}
-            # Remote sources already have a private staged snapshot. For mutable local replacements
-            # also pin the digest before transfer so a concurrent rewrite cannot displace a good backup.
-            for r in replacing:
-                try:
-                    files[r] += (md5_of(os.path.join(here, r)),)
-                except FileNotFoundError:
-                    files.pop(r)
-            if len(files) != len(batch):
-                still_present()
-                if files.keys() != batch.keys():
-                    raise RuntimeError("backup source changed during checksumming")
-            failed = transfer(name, here, dst, files, sending=True, resolution=None, force_remote=agent, background=True)
-            still_present()
-            out["bad"] += [r for r in failed if r in batch]
-        elapsed = max(time.monotonic() - started, 1)
-        ratio = proto.BACKUP_SECONDS / elapsed
-        effective = min(throughput_limit, space_limit)
-        if size >= effective or elapsed >= proto.BACKUP_SECONDS or size >= effective // 2:
-            throughput_limit = min(proto.BACKUP_BATCH, max(1, int(size * ratio)))
-        if len(batch) >= count or elapsed >= proto.BACKUP_SECONDS:
-            count = min(proto.BACKUP_FILES, max(1, int(len(batch) * ratio)))
-        out["files"] += len(batch)
-        out["bytes"] += sum(v[0] for v in batch.values())
-        batch.clear()
-        replacing.clear()
-        size = 0
+    def send(r):
+        size, mtime, ctime, mode = inflight[r]
+        path = os.path.join(here, r)
+        if source:
+            ctime = os.lstat(path).st_ctime_ns
+        if shared:
+            try:
+                planned = (size, mtime, mode, md5_of(path))
+            except FileNotFoundError:
+                finish(r, False)
+                return
+            finish(r, not transfer(name, here, dst, {r: planned}, sending=True, resolution=None, background=True))
+        else:
+            writer.put(r, (size, mtime, mode, ctime))
 
-    def send():
-        nonlocal batch, size, space_limit
-        if staging is None:
-            send_one()
-            return
-        remaining = batch
-        while remaining:
-            space_limit = shutil.disk_usage(staging).free
-            batch, used = {}, 0
-            for path, row in remaining.items():
-                if used + row[0] > space_limit:
-                    if not batch:
-                        raise RuntimeError(f"not enough free space at {staging} to relay {path} ({row[0]} bytes)")
-                    break
-                batch[path] = row
-                used += row[0]
-            for path in batch:
-                del remaining[path]
-            send_one()
-        batch, size = {}, 0
-        space_limit = shutil.disk_usage(staging).free
+    def advance(wait=False):
+        if reader:
+            for r, ok in reader.drain(wait and not writer.pending):
+                if not ok:
+                    _, found = remote(source, scan, src, [r], False, [], 1, force_remote=True)
+                    if r not in found:
+                        inflight.pop(r)
+                        if current is not None:
+                            current.pop(r, None)
+                        continue
+                    raise RuntimeError(f"{source}: failed to stage {r}")
+                send(r)
+        for r, ok in writer.drain(wait and bool(writer.pending)):
+            finish(r, ok)
+        if journal:
+            journal.flush()
 
     def compare(changed):
-        nonlocal size
-        # Only reuse acknowledged pages of a recent interrupted audit, with identical
-        # source signatures, rewritten links and endpoints. Forced audits start empty.
-        if full and dirty:
-            page = json.dumps([source, src, name, dst, changed], sort_keys=True)
-            digest = hashlib.sha256(page.encode()).hexdigest()
-            if digest in completed:
-                out["cached"] += len(changed)
-                out["same"] += sum(not isinstance(v, str) for v in changed.values())
-                return
         _, there = remote(name, scan, dst, list(changed), True, timeout=1800, force_remote=agent)
         links = {}
         for r, v in changed.items():
@@ -1668,42 +1840,57 @@ def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed)
                   and had[0] == v[0] and had[1] // MTIME_RES == v[1] // MTIME_RES):
                 out["same"] += 1
             else:
-                if size + v[0] > min(throughput_limit, space_limit) or len(batch) >= min(count, proto.BACKUP_LIST):
-                    send()
-                batch[r] = v
-                if not source and had is not None:
-                    replacing.add(r)
-                size += v[0]
+                while len(inflight) >= OUTSTANDING:
+                    advance(True)
+                if reader:
+                    while v[0] + reader.used > shutil.disk_usage(staging).free:
+                        if not inflight:
+                            raise RuntimeError(f"not enough free space at {staging} to relay {r} ({v[0]} bytes)")
+                        advance(True)
+                inflight[r] = v
+                if reader:
+                    reader.put(r, (v[0], v[1], v[3], v[2]))
+                else:
+                    send(r)
         if links:
             out["bad"] += remote(name, put_links, dst, links, timeout=1800, force_remote=agent)
             out["links"] += len(links)
-        if full and dirty:
-            send()
-            if not out["bad"] and changed.keys() <= current.keys():
-                with open(dirty, "a") as journal:
-                    journal.write(digest + "\n")
 
-    changed = {}
-    while pending:
-        for r, v in read().items():
-            if not r or os.path.isabs(r) or ".." in r.split("/") or any(c in r for c in "\t\r\n"):
-                raise RuntimeError(f"unsafe backup path: {r!r}")
-            if isinstance(v, str):
-                v = relink(v, r, dst, moved)
-            if not full and v == old.get(r):
-                current[r] = old.pop(r)
-                out["cached"] += 1
-                out["same"] += int(not isinstance(v, str))
-                continue
-            if current is not None:
-                current[r] = v
-            changed[r] = v
-            if len(changed) == proto.BACKUP_LIST:
+    shared = not agent and local(name)
+    inflight = {}
+    with tempfile.TemporaryDirectory(dir=staging) if source else nullcontext(src) as here, ExitStack() as stack:
+        reader = Stream(source, src, here, False) if source else None
+        writer = Stream(name, here, dst, True)
+        stack.callback(writer.close)
+        if reader:
+            stack.callback(reader.close)
+        transfer_event(channel=name, phase="scanning", last=time.time(), scanned=scanned)
+        while pending:
+            changed = {}
+            page = read()
+            scanned += len(page)
+            for r, v in page.items():
+                if not r or os.path.isabs(r) or ".." in r.split("/") or any(c in r for c in "\t\r\n"):
+                    raise RuntimeError(f"unsafe backup path: {r!r}")
+                if isinstance(v, str):
+                    v = relink(v, r, dst, moved)
+                if (not full and v == old.get(r)) or v == completed.pop(r, None):
+                    current[r] = v
+                    out["cached"] += 1
+                    out["same"] += int(not isinstance(v, str))
+                    continue
+                if current is not None:
+                    current[r] = v
+                changed[r] = v
+            if changed:
+                transfer_names(changed)
                 compare(changed)
-                changed.clear()
-    if changed:
-        compare(changed)
-    send()
+            advance()
+            transfer_event(channel=name, phase="scanning", last=time.time(), scanned=scanned)
+        if final and not source and writer.serve:
+            writer.serve.progress.total = out["bytes"] + sum(row[0] for row in inflight.values())
+        while inflight:
+            advance(True)
     return out
 
 
@@ -1723,7 +1910,7 @@ def retry(plan, request):
 
 
 def visit_bounded(items, visit, workers):
-    """Retain at most two batches of work, processing fast completions ahead of slow files."""
+    """Bound queued work, processing fast completions ahead of slow files."""
     work = iter(items)
     with ThreadPoolExecutor(workers) as pool:
         pending = {pool.submit(visit, item) for item in islice(work, workers * 2)}
@@ -1735,147 +1922,190 @@ def visit_bounded(items, visit, workers):
             pending.update(pool.submit(visit, item) for item in islice(work, slots))
 
 
-def copy_batch(plan, copy_one):
-    """A transfer round visits every requested file, reporting test-injected loss as an unacknowledged file."""
-    drop = set((os.environ.get("TUNNEL_TEST_DROP") or "").split(",")) if not plan.get("round") else set()
-
-    def one(item):
-        if item[0] in drop:
-            print(f"failed {item[0]}: test", flush=True)
-        else:
-            copy_one(item)
-
-    visit_bounded(plan["files"], one, plan.get("npar", NPAR))
-    print("complete", flush=True)
-
-
-def remote_fetch(plan):
-    """Report '=' for an existing match, otherwise install only fully verified downloads."""
-    transfer_names(row[0] for row in plan["files"])
-    root = home_path(plan["root"])
-    lock = threading.Lock()
-    bad = os.environ.get("TUNNEL_TEST_BADMD5")
-
-    def curl(rel, query, output=None):
-        cfg = {"url": plan["base"] + "/" + urllib.parse.quote(rel) + "?" + query, "user-agent": UA["User-Agent"]}
+class Wire:
+    """One reusable HTTP connection per worker thread, shared by both directions."""
+    def __init__(self, plan):
+        self.plan, self.local = plan, threading.local()
+        self.failed = threading.Event()
+        self.base = urllib.parse.urlsplit(plan["base"])
+        self.headers = dict(UA)
         if plan.get("token"):
-            cfg["header"] = f"{TOKEN_HEADER}: {plan['token']}"
-        cfg = "".join(f'{k} = "{v.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"\n' for k, v in cfg.items())
-        p = subprocess.run(["curl", "-sSf", "--speed-limit", "1024", "--speed-time", "180", "-K", "-"],
-                           input=cfg, text=True, stdout=output if output is not None else subprocess.PIPE, stderr=subprocess.PIPE)
-        if p.returncode == 22 and "410" in p.stderr:
-            raise FileNotFoundError(rel)
-        p.check_returncode()
-        return p.stdout  # address and token stay out of the process list
+            self.headers[TOKEN_HEADER] = plan["token"]
 
-    def one(item):
-        rel, size, mtime, mode, *expected = item
-        try:
-            with owned_parent(root, rel, create=True) as (fd, leaf):
-                if matches_at(fd, leaf, size, mtime, plan.get("resolution", MTIME_RES)):
-                    digest = "="
-                else:
-                    part = part_path(leaf, RUN)
-
-                    def get():
-                        clear_at(fd, part)
-                        part_fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                          0o600, dir_fd=fd)
-                        with os.fdopen(part_fd, "wb") as stream:
-                            curl(rel, "r=" + RUN, stream)
-                        n = file_at(fd, part).st_size
-                        if n != size:
-                            raise IOError(f"received only {n} / {size} bytes")
-                        return digest_at(fd, part), curl(rel, "md5=1").strip()
-
-                    try:
-                        digest, sent = retry(plan, get)
-                        if rel == bad:
-                            digest = "0" * 32
-                        if expected and digest != expected[0]:
-                            print(f"failed {rel}: changed while copying", flush=True)
-                            return
-                        if digest != sent:
-                            print(f"failed {rel}: MD5 {digest} is not that of the bytes sent ({sent})", flush=True)
-                            return
-                        place_at(fd, part, leaf, mode, mtime)
-                    finally:
-                        clear_at(fd, part)
-        except (OSError, subprocess.CalledProcessError) as e:
-            print(f"failed {rel}: {getattr(e, 'stderr', '') or e}", flush=True)
-            return
-        with lock:
-            out.write(json.dumps([rel, digest]) + "\n")
-            out.flush()
-
-    with open("results.jsonl", "a", encoding="utf-8") as out:
-        copy_batch(plan, one)
-
-
-def remote_send(plan):
-    transfer_names(row[0] for row in plan["files"])
-    chunk = upload_chunk(plan.get("chunk"))
-    root = home_path(plan["root"])
-    base = urllib.parse.urlsplit(plan["base"])
-    bad = os.environ.get("TUNNEL_TEST_BADMD5")
-    local = threading.local()
-
-    headers = {"User-Agent": UA["User-Agent"]}
-    if plan.get("token"):
-        headers[TOKEN_HEADER] = plan["token"]
-
-    def req(method, path, f=None, off=0, n=0, h=None):
-        def body(hh):
-            f.seek(off)
-            count = 0
-            for count, block in read_chunks(f.read, n):
-                hh.update(block)
-                yield block
-            if count != n:
-                raise IOError("file shrank")
-
-        def request():
-            c = getattr(local, "c", None)
+    def request(self, path, data=b"", method="POST", consume=None, length=None):
+        def attempt():
+            c = getattr(self.local, "c", None)
             if c is None:
-                cls = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
-                c = local.c = cls(base.netloc, timeout=300)
+                cls = http.client.HTTPSConnection if self.base.scheme == "https" else http.client.HTTPConnection
+                c = self.local.c = cls(self.base.netloc, timeout=300)
             try:
-                hh = h.copy() if h else None
-                c.request(method, base.path + "/" + path, body(hh) if f else None, {**headers, "Content-Length": str(n)})
-                r = c.getresponse()
-                r.read()
-                return r.status, hh
+                size = len(data) if length is None else length
+                c.request(method, self.base.path + "/" + path, data() if callable(data) else data,
+                          {**self.headers, "Content-Length": str(size), "Accept-Encoding": "identity"})
+                response = c.getresponse()
+                if response.status != 200:
+                    if response.status in (403, 404, 410):
+                        raise FileNotFoundError("transfer session closed or file unavailable")
+                    raise IOError(f"transfer HTTP {response.status}")
+                return consume(response) if consume else response.read()
             except Exception:
-                local.c = None
+                self.local.c = None
                 c.close()
                 raise
+        # Discovery and confirmation have no later file-level fallback.
+        control = path.startswith(("?ack", "?after="))
+        return retry({} if control else self.plan, attempt)
 
-        return retry(plan, request)
 
-    def one(item):
-        rel, size, mtime = item
-        p = os.path.join(root, rel)
-        try:
-            st = os.stat(p)
-            if (st.st_size, st.st_mtime_ns) != (size, mtime):
-                raise IOError(f"changed since it was listed (size {st.st_size}, mtime {st.st_mtime_ns}; list has {size}, {mtime})")
-            h, off = hashlib.md5(), 0
-            with open(p, "rb") as f:
+def frames(rows, limit):
+    """Coalesce nearby small files without delaying large ones or reading their bodies."""
+    pending, size, header = [], 0, 0
+    for row in rows:
+        n, width = row[1] + 16, len(json.dumps(row[0])) + 32
+        if n > min(1 << 20, limit):
+            yield [row]
+            continue
+        if pending and (size + n > limit or len(pending) >= MEMBERS or header + width > HEADER):
+            yield pending
+            pending, size, header = [], 0, 0
+        pending.append(row)
+        size += n
+        header += width
+    if pending:
+        yield pending
+
+
+def work(wire, limit):
+    """Read ahead bounded metadata only. The owner can keep discovering files."""
+    drop = set((os.environ.get("TUNNEL_TEST_DROP") or "").split(","))
+    after = 0
+    while not wire.failed.is_set():
+        page = json.loads(wire.request(f"?after={after}", method="GET"))
+        if not page:
+            time.sleep(.25)
+            continue
+        after = page[-1][0]
+        rows = [[r, *v] for i, r, v in page if r is not None]
+        ids = {r: i for i, r, v in page}
+        transfer_names(row[0] for row in rows)
+        for group in frames(rows, limit):
+            omitted = drop.intersection(row[0] for row in group)
+            drop.difference_update(omitted)
+            for rel in omitted:
+                print(f"failed {rel}: test", flush=True)
+            yield group, omitted, ids
+        if page[-1][1] is None:
+            return
+
+
+def remote_copy(plan, fetching):
+    root = home_path(plan["root"])
+    limit = FRAME if fetching else min(FRAME, upload_chunk(plan.get("chunk")))
+    wire = Wire(plan)
+    bad = os.environ.get("TUNNEL_TEST_BADMD5")
+
+    def download(rows, receipts):
+        todo = []
+        for row in rows:
+            rel, size, mtime, mode, *_ = row
+            resolution = plan.get("resolution", MTIME_RES)
+            if resolution is not None:
+                try:
+                    with owned_parent(root, rel) as (fd, leaf):
+                        if matches_at(fd, leaf, size, mtime, resolution):
+                            receipts[rel] = "="
+                            continue
+                except FileNotFoundError:
+                    pass
+            todo.append(row)
+        if not todo:
+            return
+
+        def receive(response):
+            for rel, size, mtime, mode, *_ in todo:
+                try:
+                    receipts[rel] = receive_file(root, rel, size, mtime, mode, response, RUN, corrupt=rel == bad)
+                except OSError as e:
+                    print(f"failed {rel}: {e}", flush=True)
+            if response.read(1):
+                raise IOError("excess transfer bytes")
+
+        wire.request("?read", json.dumps([r[0] for r in todo]).encode() + b"\n", consume=receive)
+
+    def upload(rows):
+        if len(rows) == 1 and rows[0][1] + 16 > limit:
+            rel, size, mtime, *_ = rows[0]
+            path = urllib.parse.quote(rel)
+            with open(os.path.join(root, rel), "rb") as f:
+                st = os.fstat(f.fileno())
+                if not source_matches(st, rows[0][1:]):
+                    raise IOError("changed since it was listed")
+                h, off = hashlib.md5(), 0
+                def body():
+                    nonlocal updated
+                    updated = h.copy()
+                    f.seek(off)
+                    for _, block in read_chunks(f.read, n):
+                        updated.update(block)
+                        yield block
+                    if f.tell() != off + n:
+                        raise IOError("file shrank")
                 while True:
-                    n = min(chunk, size - off)
-                    code, h = req("PUT", urllib.parse.quote(rel) + f"?off={off}", f, off, n, h)
-                    if code != 200:
-                        raise IOError(f"chunk {off // chunk + 1} failed ({code})")
+                    updated = None
+                    n = min(plan["chunk"], size - off)
+                    wire.request(path + f"?off={off}", body, "PUT", length=n)
+                    h = updated
                     off += n
                     if off >= size:
                         break
-            q = urllib.parse.urlencode(dict(md5="0" * 32 if rel == bad else h.hexdigest(), mtime=st.st_mtime_ns, mode=st.st_mode & MODE_BITS))
-            if req("POST", urllib.parse.quote(rel) + "?" + q)[0] != 200:
-                raise IOError("checksum mismatch")
-        except Exception as e:
-            print(f"failed {rel}: {e}", flush=True)
+                if not source_matches(os.fstat(f.fileno()), rows[0][1:]):
+                    raise IOError("changed during upload")
+                query = dict(md5="0"*32 if rel == bad else h.hexdigest(), mtime=mtime, mode=st.st_mode & MODE_BITS)
+                wire.request(path + "?" + urllib.parse.urlencode(query))
+            return
+        header, data = [], bytearray()
+        for rel, size, mtime, *extra in rows:
+            try:
+                with open(os.path.join(root, rel), "rb") as f:
+                    st = os.fstat(f.fileno())
+                    if not source_matches(st, (size, mtime, *extra)):
+                        raise IOError("changed since it was listed")
+                    b = exact(f, size)
+                    if not source_matches(os.fstat(f.fileno()), (size, mtime, *extra)):
+                        raise IOError("changed during upload")
+            except OSError as e:
+                print(f"failed {rel}: {e}", flush=True)
+                continue
+            header.append([rel, st.st_mode & MODE_BITS])
+            data.extend(b)
+            data.extend(bytes(16) if rel == bad else hashlib.md5(b).digest())
+        if header:
+            wire.request("?write", json.dumps(header).encode() + b"\n" + data)
 
-    copy_batch(plan, one)
+    def exchange(item):
+        group, drop, ids = item
+        rows = [row for row in group if row[0] not in drop]
+        receipts = {}
+        try:
+            if rows and fetching:
+                download(rows, receipts)
+            elif rows:
+                upload(rows)
+        except (OSError, http.client.HTTPException) as e:
+            print(f"failed {rows[0][0]}: {e}", flush=True)
+        ack = [[ids[row[0]], row[0], receipts.get(row[0], "-")] for row in group]
+        wire.request("?ack", json.dumps(ack).encode() + b"\n")
+
+    def copy(item):
+        try:
+            exchange(item)
+        except Exception:
+            # Stop reading work even if the owner is awaiting this acknowledgement.
+            wire.failed.set()
+            raise
+
+    visit_bounded(work(wire, limit), copy, plan.get("npar", NPAR))
+    print("complete", flush=True)
 
 
 # ---------------- taskq copy ----------------
@@ -1971,7 +2201,7 @@ def main(argv):
         print(f"at {os.uname().nodename}: {'download' if cmd == '_fetch' else 'upload'}", flush=True)
         with open(a[0]) as f:
             plan = json.load(f)
-        (remote_fetch if cmd == "_fetch" else remote_send)(plan)
+        remote_copy(plan, cmd == "_fetch")
         return 0
     if cmd in ("push", "pull", "check") and len(a) == 4:
         M = machines()

@@ -158,7 +158,7 @@ for invalid in ("/", "//", "relative", "hub:" + link, "/other/" + os.path.basena
             pass
         else:
             raise AssertionError(invalid)
-        ok(f"invalid backup path {invalid}: refuse the whole batch before transfer", not mods.called)
+        ok(f"invalid backup path {invalid}: refuse the whole backup before transfer", not mods.called)
 
 for items in (["site-res:/a", "site-res:/a/b"], ["hub:/x", "/srv/hub"], ["site-res:/x", "site-res:/x/"]):
     ok(f"overlap or collision: {items}", paths(items)[1])
@@ -218,7 +218,7 @@ with patch.object(tunnel, "local", return_value=True), patch.object(tunnel, "loc
         for thread in threads:
             if thread.ident:
                 thread.join(8)
-ok("shared filesystem copies use the transfer lock and prioritize queued foreground fetch over the next batch",
+ok("shared filesystem copies use the transfer lock and prioritize queued foreground fetch over the next backup",
    order == ["first-backup", "foreground-fetch", "next-backup"] and not errors, (order, errors))
 ok("matched local copies never remove a different copy's temporary file",
    foreign_part.read_text() == "different copy's partial" and (target / "result").read_text() == "ok" and
@@ -226,6 +226,29 @@ ok("matched local copies never remove a different copy's temporary file",
 foreign_part.unlink()
 
 from types import SimpleNamespace  # noqa: E402
+
+class LocalStream:
+    """Replace just the HTTP peer. Exercise the real producer, staging and disk checks."""
+    def __init__(self, name, src, dst, sending):
+        self.src, self.dst, self.sending = src, dst, sending
+        self.used, self.pending, self.serve = 0, {}, None
+
+    def put(self, rel, row):
+        self.used += row[0]
+        self.pending[rel] = row
+
+    def drain(self, wait=False):
+        if not self.pending:
+            return []
+        files = {r: row[:3] for r, row in self.pending.items()}
+        bad = tunnel.local_copy(self.src, self.dst, files, resolution=None)
+        self.pending.clear()
+        self.used = 0
+        return [(r, r not in bad) for r in files]
+
+    def close(self):
+        pass
+
 
 def simulate_relay_space(caps, files):
     source_site = "site-res"
@@ -240,21 +263,28 @@ def simulate_relay_space(caps, files):
         if name != source_site:
             return [], {}
         return [], {k: v for k, v in files.items() if rels is None or k in rels}
-    def transfer(name, src, dst, files, *, sending, **kwargs):
-        if not sending:
-            pulled.append(tuple(files))
-            assert sum(row[0] for row in files.values()) <= cap
-        return []
-    with patch.object(tunnel, "remote", side_effect=inventory), patch.object(tunnel, "transfer", side_effect=transfer), \
-            patch.object(tunnel.shutil, "disk_usage", side_effect=usage), patch.object(tunnel.time, "monotonic", return_value=10):
-        result = tunnel._mirror(BK, "/fixture/source", "/fixture/backup", {}, source_site, None, None, True, None, set())
+    class SpaceStream(LocalStream):
+        def drain(self, wait=False):
+            if not self.sending and self.pending:
+                pulled.append(tuple(self.pending))
+                assert self.used <= cap
+                for r in self.pending:
+                    (Path(self.dst) / r).touch()
+            done = [(r, True) for r in self.pending]
+            self.pending.clear()
+            self.used = 0
+            return done
+
+    with patch.object(tunnel, "remote", side_effect=inventory), patch.object(tunnel, "Stream", SpaceStream), \
+            patch.object(tunnel.shutil, "disk_usage", side_effect=usage):
+        result = tunnel._mirror(BK, "/fixture/source", "/fixture/backup", {}, source_site, None, None, True, None, {})
     return result, pulled
 
 mb = 10**6
 dataset = {k: [200 * mb, 1, 2, 0o600] for k in ("a", "b", "c")}
 for caps in ([300 * mb], [500 * mb, 250 * mb]):
     result, copied = simulate_relay_space(caps, dataset)
-    ok("backup sizes follow current staging space despite throughput adaptation and a sudden space drop",
+    ok("relay respects staging space even when free space drops",
        result["files"] == 3 and not result["bad"] and copied == [("a",), ("b",), ("c",)], copied)
 try:
     simulate_relay_space([100 * mb], dataset)
@@ -279,20 +309,14 @@ def remote(name, fn, top, *args, force_remote=False, **kw):
     if fn == site_ops.backup_destinations:
         import hashlib
         lock = account / "backup-index" / (hashlib.sha256(name.encode()).hexdigest() + ".lock")
-        assert site_ops.C.flock(str(lock), wait=False) is None, "destination preflight must hold the batch lock"
+        assert site_ops.C.flock(str(lock), wait=False) is None, "destination preflight must hold the destination lock"
     if name == "site-res":
         assert force_remote, "non-store sources may not share the store's file system"
     return fn(top, *args)
 
 
-def transfer(name, src, dst, files, **kw):
-    if name == "site-res":
-        assert kw["force_remote"]
-    return tunnel.local_copy(src, dst, files, resolution=kw["resolution"])
-
-
 def copy(items, full=False):
-    with patch.object(tunnel, "remote", remote), patch.object(tunnel, "transfer", transfer), \
+    with patch.object(tunnel, "remote", remote), patch.object(tunnel, "Stream", LocalStream), \
             patch.dict(os.environ, TASKQ_STATE=str(account)), redirect_stderr(io.StringIO()):
         return site_ops.op_backup(dict(paths=items, to=BK, into=str(dest), full=full))
 

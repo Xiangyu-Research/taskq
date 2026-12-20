@@ -49,7 +49,7 @@ os.makedirs(HOME)
 FAKE = os.path.join(T, "fake_ssh")
 with open(FAKE, "w") as f:
     f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nshift\n[ -n "$TUNNEL_TEST_SSH_SLEEP" ] && sleep "$TUNNEL_TEST_SSH_SLEEP"\n'
-            'if [[ -e "$HOME/no_receipt" && "$*" == *results.jsonl* ]]; then echo ===; exit; fi\ncd "$HOME" && exec bash -c "$*"\n')
+            'cd "$HOME" && exec bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
 HOST, HOST2 = "plainhost", "plainhost2"  # machines with no root (like a backup machine; sitecustomize adds them to the machine table in child processes)
 with open(os.path.join(T, "sitecustomize.py"), "w") as f:
@@ -109,7 +109,7 @@ def check_rounds(direction, copy, source, dest, missed):
     shutil.rmtree(dest)
     r = copy(dict(ENV, TUNNEL_TEST_DROP=f"a/x.bin,{missed}"))
     ok(f"{direction}: retry only the two missed on the first round, no partials once finished",
-       r.returncode == 0 and tree(dest) == sorted(FILES) and same(source, dest, FILES) and "retry 2 missing (round 1)" in r.stdout
+       r.returncode == 0 and tree(dest) == sorted(FILES) and same(source, dest, FILES) and "missing (round 1)" in r.stdout
        and "round 2" not in r.stdout and (direction != "push" or "4 files match" in r.stdout))
 
 # push: hub → "the other side"
@@ -120,7 +120,7 @@ lst = os.path.join(T, "list")
 open(lst, "w").write("\n".join(FILES) + "\n")
 r = run("push", HOST, src, "st/pushed", lst, env=dict(ENV, TASKQ_STATE=os.path.join(T, "hub-only")))
 dst = os.path.join(HOME, "st/pushed")
-ok("push exit code 0", r.returncode == 0)
+ok("push exit code 0", r.returncode == 0, r.stdout + r.stderr)
 ok("push content and mtime match", same(src, dst, FILES))
 ok("push keeps the mode", os.stat(os.path.join(dst, "a/b/y.bin")).st_mode & 0o777 == 0o600)
 ok("push: no .tunnelpart left, work dir there deleted", not any(p.endswith(".tunnelpart") for p in tree(dst)) and not os.listdir(RWD))
@@ -159,23 +159,38 @@ check_rounds("push", lambda e: run("push", HOST, src, "st/pushed", lst, env=e), 
 # copied halfway: a transfer stopped while a/x.bin is coming (here its download stalls halfway, then the transfer process and the
 # other side's process are killed) leaves that file only as .tunnelpart, every file at its own name complete; the next run
 # completes it and leaves the files already there as they are
-STOP_BIN, STOP_PIDS = os.path.join(T, "stop_bin"), os.path.join(T, "stop_pids")
-os.makedirs(STOP_BIN)
-with open(os.path.join(STOP_BIN, "curl"), "w") as f:
-    f.write("""#!/bin/bash
-cfg=$(cat)
-if [[ "$cfg" == *'/a/x.bin?r='* ]]; then
-  head -c 1000000 /dev/zero
-  echo "$PPID $$" > STOP_PIDS
-  exec sleep 60
-fi
-exec REAL_CURL "$@" <<< "$cfg"
-""".replace("STOP_PIDS", STOP_PIDS).replace("REAL_CURL", shutil.which("curl")))
-os.chmod(os.path.join(STOP_BIN, "curl"), 0o755)
+STOP_PIDS = os.path.join(T, "stop_pids")
+with open(os.path.join(T, "sitecustomize.py"), "a") as f:
+    f.write("""
+import os
+if os.path.isfile(os.path.expanduser('~/no_receipt')):
+    import http.client, json
+    send = http.client.HTTPConnection.request
+    def drop_ack(self, method, path, body=None, headers=None, **kw):
+        if path.endswith('?ack'):
+            body = json.dumps([[i,r,'-'] for i,r,_ in json.loads(body)]).encode() + bytes([10])
+            headers['Content-Length'] = str(len(body))
+        return send(self, method, path, body, headers or {}, **kw)
+    http.client.HTTPConnection.request = drop_ack
+if os.environ.get('STALL_DOWNLOAD'):
+    import http.client, time
+    original = http.client.HTTPResponse.read
+    def pause(self, amt=None):
+        if amt == 1 << 20 and not getattr(self, 'halt', False):
+            data = original(self, 1000000)
+            self.halt = True
+            return data
+        if getattr(self, 'halt', False):
+            with open(os.environ['STALL_DOWNLOAD'], 'w') as record:
+                print(os.getpid(), file=record)
+            time.sleep(60)
+        return original(self, amt)
+    http.client.HTTPResponse.read = pause
+""")
 shutil.rmtree(dst)
 rest = [f for f in FILES if f != "a/x.bin"]
 p = subprocess.Popen([sys.executable, os.path.join(HERE, "tunnel.py"), "push", HOST, src, "st/pushed", lst],
-                     env=dict(ENV, PATH=STOP_BIN + ":" + ENV["PATH"]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                     env=dict(ENV, STALL_DOWNLOAD=STOP_PIDS), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 for _ in range(600):
     if os.path.exists(STOP_PIDS) and all(os.path.exists(os.path.join(dst, f)) for f in rest):
         break
@@ -298,6 +313,8 @@ mwd, mroot = os.path.join(T, "mask_wd"), os.path.join(T, "masked")
 os.makedirs(mwd)
 xs = os.stat(os.path.join(src, "a/x.bin"))
 sv = tunnel.Session({"a/x.bin": (xs.st_size, xs.st_mtime_ns, 0o6755)}, src=src)
+with tunnel.closing(tunnel.work_db(sv.base + ".db")) as db, db:
+    db.execute("INSERT INTO work(rel,meta) VALUES(NULL,'null')")
 with open(os.path.join(mwd, "plan.json"), "w") as f:
     json.dump(dict(base=sv.open(), token=sv.token, root=mroot, npar=1, files=[["a/x.bin", xs.st_size, xs.st_mtime_ns, 0o6755]]), f)
 r = subprocess.run([sys.executable, os.path.join(HERE, "tunnel.py"), "_fetch", "plan.json"], env=ENV, cwd=mwd, capture_output=True, text=True)
@@ -307,18 +324,15 @@ ok("_fetch: the plan's mode 0o6755 is placed as 0o755, content right (the token 
 
 sv = tunnel.Session({"a/x.bin": (xs.st_size, xs.st_mtime_ns, 0o644)}, src=src)
 url, tok = sv.open(), sv.token
-md5_path = "/a/x.bin?md5=1"
-before = code("GET", md5_path, token=tok)
-with request("GET", "/a/x.bin?r=" + tunnel.RUN, token=tok) as gr:
-    gb, gcc = gr.read(), gr.headers["Cache-Control"]
-with request("GET", md5_path, token=tok) as sent:
-    ok("?md5: 404 before the file was sent in full, then the MD5 of the bytes sent",
-       before == 404 and sent.read().decode() == hashlib.md5(gb).hexdigest())
-with request("GET", "/nope.png", token=tok) as missing:
-    ncc = missing.headers["Cache-Control"] if missing.code == 404 else ""
+with request("POST", "/?read", b'["a/x.bin"]\n', tok) as gr:
+    payload, gcc = gr.read(), gr.headers["Cache-Control"]
+    gb = payload[:-16]
+    ok("the file digest follows its body without another request", payload[-16:] == hashlib.md5(gb).digest())
+ok("download rejects unlisted, repeated and noncanonical paths before streaming",
+   all(code("POST", "/?read", json.dumps(files).encode() + b"\n", tok) == 404
+       for files in [["nope.png"], ["a/x.bin"]*2, ["../a/x.bin"]]))
 sv.close()
-ok("downloads say no-store (a CDN must not answer one transfer's file from another's cache); the per-run query is ignored by the server",
-   gb == open(os.path.join(src, "a/x.bin"), "rb").read() and "no-store" in gcc and "no-store" in ncc and len(tunnel.RUN) == 16)
+ok("download frames say no-store", gb == open(os.path.join(src, "a/x.bin"), "rb").read() and "no-store" in gcc)
 
 # taskq copy: one side is <machine or ssh name>:<path>; a file or a tree by relative path through push / pull
 CP = {"sub1/a.nii.gz": 1000, "sub1/b.txt": 20, "sub2/c.nii.gz": 3000, "sub2/cache": 5, "cache/d.nii.gz": 40, "logs/x.log": 7, "top.json": 2}
@@ -420,7 +434,7 @@ bk = os.path.join(HOME, "st", "bk")
 bdst = os.path.join(bk, "BT")
 moved = {bsrc: bdst, bws: os.path.join(bk, "WS")}
 MIRROR = ("import json, sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import proto, tunnel; "
-          "proto.BACKUP_LIST = int(sys.argv[3]); print('@@MIRROR ' + json.dumps(tunnel.mirror(*sys.argv[4:7], **json.loads(sys.argv[7]))))")
+          "proto.INVENTORY_LIMIT = int(sys.argv[3]); print('@@MIRROR ' + json.dumps(tunnel.mirror(*sys.argv[4:7], **json.loads(sys.argv[7]))))")
 
 
 def mirror(src=bsrc, dst=bdst, n=1000, env=ENV, host=HOST, **options):
@@ -436,9 +450,9 @@ def links(root):
 
 BFILES = ["a/x.bin", "b/y.txt", "top.json", "z.bin"]
 r, res = mirror(n=2)
-ok("mirror: every file copied with its mtime, in several listings and pushes (BACKUP_LIST 2)", res is not None and same(bsrc, bdst, BFILES)
+ok("mirror: every file copied with its mtime, one stream spans several listings", res is not None and same(bsrc, bdst, BFILES)
    and dict(res, bad=None) == dict(files=4, bytes=300_015, links=6, same=0, bad=None) and res["bad"] == []
-   and r.stdout.count("tunnel transfer of") == 2, r.stdout + r.stderr)
+   and r.stdout.count("continuous tunnel transfer") == 1, r.stdout + r.stderr)
 ok("mirror: symlinks stay symlinks; an absolute one into a copied dir points into its copy, relative to the link; any other stays as it is",
    links(bdst) == {"l_in": "a/x.bin", "c/l_ws": "../../WS/w.txt", "l_out": outside, "l_rel": "a/x.bin", "l_dangling": "nosuch", "ldir": "a"},
    links(bdst))
@@ -494,7 +508,7 @@ ok("site_ops.py backup: reuse the moved tree, copy the sibling and keep destinat
    and same(bws, str(migrated.parent / "WS"), ["w.txt"]) and (migrated / "b/y.txt").is_file()
    and (migrated / "only_there.txt").read_text() == "keep" and (migrated / "c/l_ws").is_file(), r.stdout + r.stderr)
 r = site_backup(os.path.join(T, "nosuch"), bws)
-ok("site_ops.py backup: a missing directory fails the batch before copying",
+ok("site_ops.py backup: a missing directory fails the backup before copying",
    r.returncode != 0 and "nosuch is not a dir here" in r.stderr and "@@JSON" not in r.stdout, r.stdout + r.stderr)
 
 
@@ -614,12 +628,12 @@ with patch.object(tunnel, "LOCK", T + "/priority"):
         assert not admitted.wait(0.1)
     worker.join(3)
     ok("a waiting backup resumes after the foreground transfer", admitted.is_set())
-# A completed page of a full audit survives interruption. A forced audit ignores it.
+# A confirmed file in a full audit survives interruption. A forced audit ignores it.
 one, two = Path(T) / "resume-src", Path(T) / "resume-dst"
 make(one, {"p": 7, "q": 8})
 resume = dict(name="hub", src=one, dst=two, index=T + "/resume.json")
 destination_read = tunnel.remote
-with patch.object(proto, "BACKUP_LIST", 1):
+with patch.object(proto, "INVENTORY_LIMIT", 1):
     with patch.object(tunnel, "remote", side_effect=[(None, {}), KeyboardInterrupt()]):
         try:
             tunnel.mirror(**resume)
@@ -628,7 +642,7 @@ with patch.object(proto, "BACKUP_LIST", 1):
             pass
     with patch.object(tunnel, "remote", wraps=destination_read) as listing:
         result = tunnel.mirror(**resume)
-        ok("resume checks only the unacknowledged page", listing.call_count == 1 and result["cached"] == 1
+        ok("resume checks only the unacknowledged file", listing.call_count == 1 and result["cached"] == 1
            and same(one, two, ["p", "q"]))
         ok("forced audit rechecks both pages", not tunnel.mirror(**resume, full=True)["cached"] and listing.call_count == 3)
 
@@ -696,18 +710,10 @@ with open(os.path.join(wdp, "log"), "w") as f:
     f.write("at node1: download\ncomplete\nfailed a/x: test\n")
 st = subprocess.run(["bash", "-c", tunnel.status_cmd(wdp)], env=ENV, capture_output=True, text=True).stdout.splitlines()
 ok("transfer status reads back the remote 'at' line", st[-1] == "@@TQ_TUNNEL_PROGRESS at node1: download")
-planp = os.path.join(T, "proto_plan.json")
-with open(planp, "w") as f:
-    json.dump(dict(root=T, base="http://127.0.0.1:1", files=[["a/x", 1, 1, 420]], npar=1, chunk=1 << 20), f)
-r = subprocess.run([sys.executable, os.path.join(HERE, "tunnel.py"), "_fetch", planp],
-                   env=dict(ENV, TUNNEL_TEST_DROP="a/x"), cwd=T, capture_output=True, text=True)
-ok("_fetch prints at/complete/failed in English", r.returncode == 0 and r.stdout.startswith(f"at {os.uname().nodename}: download\n")
-   and "failed a/x: test" in r.stdout and r.stdout.rstrip().endswith("complete"))
-with open(planp, "w") as f:
-    json.dump(dict(root=T, base="http://127.0.0.1:1", files=[], npar=1, chunk=1 << 20), f)
-r = subprocess.run([sys.executable, os.path.join(HERE, "tunnel.py"), "_send", planp], env=ENV, cwd=T, capture_output=True, text=True)
-ok("_send prints at/complete in English", r.returncode == 0 and r.stdout.startswith(f"at {os.uname().nodename}: upload\n")
-   and r.stdout.rstrip().endswith("complete"))
+ok("wire frames group small files and stream large files independently",
+   [len(group) for group in tunnel.frames([("a", 2), ("big", 1 << 27), ("b", 3)], 1024)] == [1, 2])
+ok("wire frames bound metadata for zero-length members",
+   [len(group) for group in tunnel.frames([(str(i), 0) for i in range(129)], 1024*1024)] == [128, 1])
 
 # different machines transfer at once, the same machine queues, a dead server is fine (the fake ssh takes 0.2 s per command, so a transfer takes seconds)
 SLOW = dict(ENV, TUNNEL_TEST_SSH_SLEEP="0.2")

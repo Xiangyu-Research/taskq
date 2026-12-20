@@ -27,7 +27,7 @@ small { display:block; font-size:13px }
 .icon { flex:none; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
 .wrap { width:calc(100% - 56px); max-width:1140px; margin:auto }
 header { border-bottom:1px solid var(--edge) }
-.tabs,.tabs a,.icon-btn,.jump,.section-title,.route,.batch,.search,.toolbar,.filters,.matches { display:flex; align-items:center; gap:8px }
+.tabs,.tabs a,.icon-btn,.jump,.section-title,.route,.volume,.search,.toolbar,.filters,.matches { display:flex; align-items:center; gap:8px }
 .tabs { min-height:46px; justify-content:space-between; align-items:stretch }
 .tabs a { justify-content:center; border-bottom:2px solid transparent }
 .tabs a[aria-current] { font-weight:600; border-color:var(--ink) }
@@ -84,11 +84,11 @@ summary { padding:6px 0 12px }
 .mini .route { flex-wrap:wrap }
 .route { font-size:14px; overflow-wrap:anywhere }
 .route small { white-space:nowrap }
-.batch { font-size:13px; margin:12px 0 6px }
-.batch span { margin-left:auto }
-.mini > small,.batch-eta { margin-top:6px }
-.batch-eta { color:var(--ink); font-size:14px }
-.batch-eta time { font-weight:600 }
+.volume { font-size:13px; margin:12px 0 6px }
+.volume span { margin-left:auto }
+.mini > small,.transfer-eta { margin-top:6px }
+.transfer-eta { color:var(--ink); font-size:14px }
+.transfer-eta time { font-weight:600 }
 .backup-status { padding:12px 10px; border-top:1px solid var(--line); font-size:13px; overflow-wrap:anywhere }
 .controls { display:flex; flex-direction:column; gap:12px; margin-bottom:10px }
 .search { flex:1; min-width:0 }

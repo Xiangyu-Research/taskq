@@ -121,7 +121,7 @@ Names apply only to that submission and leave the queue and submitted files unch
 - **概览** highlights issues and current work. Use **查作业** for Hub job records and **看事件** for the event log.
 - **任务** shows progress, waiting reasons or failures. Open a task for its next step and expand logs or configuration as needed.
 - **机器** shows current work and capacity. Expand a machine to inspect GPU or Slurm resources, workers and environments.
-- **传输** shows active batches. Open one for details or use the history to inspect a retained job.
+- **传输** shows continuous transfer progress. Open one for details or use the history to inspect a retained job.
 
 New submissions record `TASKQ_BY` (defaults to `user@host`). Set it to a distinct name for each agent that shares an account.
 Automatic stages are attributed to TaskQ. Historical submissions without a recorded caller have no submitter label.

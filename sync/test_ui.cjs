@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { chromium, webkit } = require("playwright");
 const path = require("node:path");
 const now = 1800000000;
-const base = { version:9, now, checked: now - 30, queue_ok: true, labels: { one: "First", two: "Second" },
+const base = { version:10, now, checked: now - 30, queue_ok: true, labels: { one: "First", two: "Second" },
   words: ["overdue", "running", "ready", "failed", "pending", "done"].map(w => [w, w]) };
 const running = [
   { key: "train/small", step: "train", exp: "sun", where: "one", word: "running", frac: 0.45, eta: now + 90000 },
@@ -32,7 +32,7 @@ summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,ava
 Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
   resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]}});
 const backups = [{machine:"two",state:"done",success:now-600,next:now+600}];
-const transfer = { id:7, record:"777777777777777777777777", source:"store", destination:"one", started:now-600, batch_started:now-120, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:1, phase:"copying", last:now-2, clocked:true,
+const transfer = { id:7, record:"777777777777777777777777", source:"store", destination:"one", started:now-600, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, speed:1, phase:"copying", last:now-2, clocked:true,
   log:"reading files\n".repeat(35) + "transferred <b>50</b> bytes" };
 
 async function test(browser) {
@@ -54,7 +54,7 @@ async function test(browser) {
         "Content-Security-Policy":"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:"
       }});
     }
-    assert.equal(url.pathname,"/ui/api/v9/"+filename);
+    assert.equal(url.pathname,"/ui/api/v10/"+filename);
     requests.push(filename);
     if (filename === deny) return bare ? r.fulfill({status:404, body:""}) : r.fulfill({status:401, body:""});
     if (hang && filename === "task") { held = r; return; }
@@ -126,7 +126,7 @@ async function test(browser) {
       assert.equal(await p.locator(".transfer.panel pre").count(),0);
       const current = await p.locator(selector).first().innerText();
       assert.match(current,expected);
-      assert.doesNotMatch(current,/本批预计完成时间|1 B\/s/);
+      assert.doesNotMatch(current,/预计完成时间|1 B\/s/);
       return;
     }
     assert.equal(await original.evaluate(n => n.isConnected),true,"the cached row stays mounted");
@@ -157,7 +157,7 @@ async function test(browser) {
   assert.match(await text(".metrics"), /未完成\s+2/);
   assert.match(await text(".metrics"), /预计剩余时间\s+3 分钟[\s\S]*已估算 1 \/ 2 个阶段/);
   assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
-  assert.match(await text(".mini"), /本批预计完成时间 .*剩余 2 分钟/);
+  assert.match(await text(".mini"), /预计完成时间 .*剩余 2 分钟/);
   assert.equal(await p.locator(".backup-status").count(),0);
   assert.equal(await p.locator("html").getAttribute("lang"),"zh-CN");
   assert.deepEqual(await p.locator("header a").allTextContents(),["概览","任务","机器","传输"]);
@@ -377,7 +377,7 @@ async function test(browser) {
   transfers = [transfer,
     {id:8,record:"888888888888888888888888", name:"stage:one", key:"runs/worker/train", step:"relay_stage", source:"store", destination:"one", to:"one", channel:"one", waiting:"transfer",sent:0},
     {id:9,record:"999999999999999999999999", name:"fetch:two", key:"a/very/long/parent/experiment/score", step:"relay_fetch", source:"two", destination:"store",
-      to:"two", total:12e9, moved:3e9, sent:3e9, batches:0, speed:30e6, phase:"copying", last:now, clocked:true, batch_started:now-100}];
+      to:"two", total:12e9, moved:3e9, sent:3e9, speed:30e6, phase:"copying", last:now, clocked:true}];
   await p.click('[data-view="transfers"]');
   await p.waitForSelector(".transfer.panel");
   await ready();
@@ -398,7 +398,7 @@ async function test(browser) {
   await first.click();
   await active.nth(2).locator("summary").press("Enter");
   assert.match(await text(".transfers"),/正在等待传输通道 · First/);
-  assert.match(await text(".transfers"),/本批预计完成时间 .*剩余 2 分钟/);
+  assert.match(await text(".transfers"),/预计完成时间 .*剩余 2 分钟/);
   assert.equal(await p.locator(".transfers pre").count(),0);
   await agePage("transfers",".transfer.panel", /剩余 2 分钟/, 4);
   await agePage("transfers",".transfer.panel", /等待进度更新/, 9);

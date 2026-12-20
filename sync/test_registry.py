@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory() as d:
         client.owner.flush()
         open(client.base + ".out", "w").close()
         entry = reg.get(client.token)
-        entry.sent["fixture"] = "computed-locally"
+        entry.committed["fixture"] = "computed-locally"
         return client, entry
 
     early, keep = opened()
@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory() as d:
         client.close()  # no later request to this token
         assert reg.prune() == 1 and ref() is None
     fixture.ok("normal closes release registry references without dropping a live transfer's accumulated digest",
-               reg.cache == {early.token: keep} and keep.sent == {"fixture": "computed-locally"})
+               reg.cache == {early.token: keep} and keep.committed == {"fixture": "computed-locally"})
 
     previous = os.listdir(d)
     late, alive = opened()
@@ -109,6 +109,10 @@ class FakeConnection:
 
     def request(self, method, path, body, headers):
         self.path = path.partition("?")[0]
+        self.payload = b""
+        if method == "GET":
+            import json
+            self.payload = json.dumps([[i,r,[n,m]] for i,(r,n,m) in enumerate(files,1)]+[[5,None,None]]).encode()
         if method == "PUT":
             size = sum(len(part) for part in body)
             assert int(headers["Content-Length"]) == size
@@ -118,7 +122,7 @@ class FakeConnection:
         return self
 
     def read(self):
-        return b""
+        return self.payload
 
     status = 200
 
@@ -136,12 +140,12 @@ with tempfile.TemporaryDirectory() as d:
         with patch.object(tunnel.http.client, "HTTPConnection", FakeConnection):
             for bad in (0, -1, True, "4"):
                 try:
-                    tunnel.remote_send(dict(plan, chunk=bad))
+                    tunnel.remote_copy(dict(plan, chunk=bad), False)
                 except RuntimeError as e:
                     fixture.ok("invalid chunk size is rejected before any transfer calls", "positive integer" in str(e) and not calls)
                 else:
                     fixture.ok("invalid chunk size is rejected before any transfer calls", False)
-            tunnel.remote_send(plan)
+            tunnel.remote_copy(plan, False)
         fixture.ok("empty, one-byte, one-chunk and split files have exactly the expected write sizes",
                    calls == {"/size-0": [0], "/size-1": [1], "/size-4": [4], "/size-5": [4, 1]})
     finally:
@@ -155,14 +159,15 @@ skipped = tunnel.transfer_summary(sizes, [], 0, 1)
 fixture.ok("a fully skipped transfer has zero measured body traffic",
            "2 files match (5.00 GB)" in skipped and "0.00 GB sent" in skipped and "average 0.0 MB/s" in skipped)
 with patch.object(tunnel, "transfer_event") as emit:
-    with patch.object(tunnel.time, "monotonic", side_effect=[0, 0, 10, 10, 20]):
+    with patch.object(tunnel.time, "monotonic", side_effect=[0, 0, 10, 20]):
         progress = tunnel.Progress("fixture", True, 4_000_000_000)
-        progress.begin(1, 2_000_000_000, 4_000_000_000)
+        progress.sample(4_000_000_000)
+        progress.number, progress.confirmed = 1, 1_000_000_000
         progress.sample(5_000_000_000)
     event = emit.call_args.kwargs
-    fixture.ok("retry speed and current progress exclude earlier rounds, cumulative traffic includes them",
+    fixture.ok("only confirmed files advance progress on retry, actual traffic still informs speed",
                event["round"] == 1 and event["traffic"] == 5_000_000_000 and event["moved"] == 1_000_000_000
-               and event["total"] == 2_000_000_000 and event["average"] == event["speed"] == 100_000_000)
+               and event["total"] == 4_000_000_000 and event["average"] == 250_000_000 and event["speed"] == 100_000_000)
 
 import proto  # noqa: E402
 ready = threading.Event()

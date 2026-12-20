@@ -6,7 +6,6 @@ protocol with a private, single-use mailbox. No second machine registration.
 import contextlib
 import contextvars
 import fcntl
-import json
 import os
 import re
 import secrets
@@ -55,7 +54,7 @@ def scope(name, *, borrow=None, background=False):
             if not submit or not entry.get("agent") or M.whoami() != M.store():
                 raise RuntimeError(f"{name}: transfer_job needs a Slurm Agent and a local Store")
             # Reserve at most one foreground slot per account. A queued backup
-            # does not own this slot or the existing per-batch transfer lock.
+            # leaves the foreground slot free.
             if not background:
                 stack.enter_context(C.flock(sync().tunnel().lock_path(name) + ".slot"))
             address = stack.enter_context(allocation(name, submit))

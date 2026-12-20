@@ -73,7 +73,7 @@ def write_json(p, o):
 
 
 def transfer_update(event):
-    """Single writer in the Hub job. Accumulate batch counters as job totals, independently of log rotation."""
+    """Single writer in the Hub job. Fold cumulative byte samples from concurrent peers into a job total."""
     target = os.environ.get("TASKQ_XFER")
     if not target:
         return
@@ -88,24 +88,36 @@ def transfer_update(event):
         row = {k: event.get(k) for k in P.XFER_FIELDS}
         if type(row["last"]) not in (int, float) or not 0 < row["last"] < 1e11:
             return
-        if phase == "waiting":
+        scanned = old.get("scanned")
+        if phase == "scanning":
+            scanned = event["scanned"]
+            if type(scanned) is not int or scanned < 0:
+                return
+            if old.get("phase") == "copying" and old.get("speed") and row["last"] - old["last"] < 2:
+                write_json(filename, dict(old, scanned=scanned))
+                return
+        elif phase == "waiting":
             if row["waiting"] not in ("staging", "foreground", "transfer"):
                 return
-        elif phase != "preparing" or row["batch_started"] is not None:
-            if (type(row["batch_started"]) not in (float, int) or not 0 < row["batch_started"] < 1e11
-                    or any(type(row[k]) is not int or row[k] < 0 for k in ("moved", "total", "traffic", "round"))
-                    or any(row[k] is not None and (type(row[k]) is not int or row[k] < 0) for k in ("speed", "average"))
+        elif phase != "preparing" or row["stream_started"] is not None:
+            if (type(row["stream_started"]) not in (float, int) or not 0 < row["stream_started"] < 1e11
+                    or any(type(row[k]) is not int or row[k] < 0 for k in ("moved", "traffic", "round"))
+                    or any(row[k] is not None and (type(row[k]) is not int or row[k] < 0) for k in ("total", "speed", "average"))
                     or row["moved"] > row["traffic"] or type(row["receiving"]) is not bool):
                 return
-        same = row["batch_started"] is not None and old.get("batch_started") == row["batch_started"]
-        sent, batches = old.get("sent"), old.get("batches", 0)
-        if row["batch_started"] is not None:
-            previous = old["traffic"] if same else 0
-            if same and (row["traffic"] < previous or row["round"] < old["round"] or old["phase"] in ("finished", "failed")):
+        streams, sent = old.get("streams", {}), old.get("sent")
+        if row["stream_started"] is not None:
+            key = str(row["stream_started"])
+            previous, number, closed = streams.get(key, (0, 0, False))
+            if closed or row["traffic"] < previous or row["round"] < number:
                 return
+            streams[key] = (row["traffic"], row["round"], phase in ("finished", "failed"))
             sent = (sent or 0) + row["traffic"] - previous
-            batches += phase == "finished"
-        write_json(filename, dict(row, started=started, sent=sent, batches=batches))
+        if scanned is not None and row["total"] is not None:
+            prior = sent - row["traffic"]
+            row["total"] += prior
+            row["moved"] += prior
+        write_json(filename, dict(row, started=started, sent=sent, streams=streams, scanned=scanned))
     except (OSError, TypeError, ValueError, KeyError, AttributeError):
         pass  # progress reporting cannot interrupt the command or its diagnostics
 

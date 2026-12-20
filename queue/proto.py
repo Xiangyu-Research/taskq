@@ -857,16 +857,13 @@ def switch_live(name, row, now):
 TASK_TRANSFER_STEPS = frozenset(("relay_stage", "relay_fetch"))
 ENV_BUILD = "env_build"    # step of the hub job taskq site env MACHINE --build starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
 BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)
-BACKUP_LIST = 20000        # files and links per listing of the backup machine during a backup
-BACKUP_BATCH = 2 * 10 ** 9  # cap per background push, except an individual larger file
-BACKUP_FILES = 2000
-BACKUP_SECONDS = 60  # adapt the next batch to measured throughput
+INVENTORY_LIMIT = 20000        # files and links per listing of the backup machine during a backup
 # One complete store sample on stderr. The Hub job keeps only the latest sample, separately from its human log.
 XFER_OWNER = "transfer.owner"  # held by the process owning a temporary compute mailbox
 XFER_MARK = "@@taskq-transfer "
 XFER_SAMPLE = 1  # seconds between local byte samples, independent of remote process polling
-XFER_PHASES = ("waiting", "preparing", "copying", "verifying", "finished", "failed")
-XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "last", "batch_started", "traffic")
+XFER_PHASES = ("scanning", "waiting", "preparing", "copying", "verifying", "finished", "failed")
+XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "last", "stream_started", "traffic")
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env prints them) ----------------
 ENV_STATE = dict(
@@ -1050,7 +1047,7 @@ PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each
 # monitor/hubapi.py); the file service passes them on over HTTP to the people the front proxy signed in (sync/web.py), for the
 # console page (sync/ui/). A document depends only on its name and parameters, never on who asks, and is read from what the hub
 # has on disk (as of the last pass); making one connects to no machine. Nothing over HTTP changes the hub.
-API_VERSION = 9               # in the path and in every document; fields are add-only, bump only when one changes or goes
+API_VERSION = 10              # in the path and in every document; fields are add-only, bump only when one changes or goes
 # GET UI_PREFIX + API_PATH -> API_HELLO; GET UI_PREFIX + API_PATH + <document>?<parameter>=<value>&... -> that document
 API_PATH = f"api/v{API_VERSION}/"
 API_LIVE = 1                  # seconds a live transfer document may be reused
@@ -1152,14 +1149,12 @@ API_JOB_PAGE = API_BASE + ("job", "log")
 API_ACTIVITY = API_BASE + ("checked", "switches", "intents", "problems", "events", "sources", "automatic", "next")
 API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups")
 # id, name, step, to (the machine it is for), label (what it does, in words): its hub job's; started: when the job started;
-# moved / total: actual and planned bytes of the current round; speed and average: bytes/s since the previous sample
-# and the round start. last: absolute sample time. sent: observed job traffic including retries, null before sampling.
-# batches: number of verified batches. phase describes this batch only; round starts at 0.
+# moved / total: useful progress when known. A growing inventory has no total yet.
+# speed is a rolling rate and sent counts all observed traffic, including retries.
 API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started", "record")
 # key: associated task, if any. source and destination: machine IDs for the current leg.
-# batch_started: verified start of this transfer batch, excluding time waiting for a channel (null when unknown).
-API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "batches", "waiting", "channel", "clocked",
-                                   "key", "source", "destination", "batch_started", "phase", "round")
+API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "scanned", "waiting", "channel", "clocked",
+                                   "key", "source", "destination", "phase", "round")
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
 UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each pass
