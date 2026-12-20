@@ -120,6 +120,20 @@ detail_machines = {m["name"]: m for m in HA.summary(NOW, d, machine="site-slurm"
 ok("only expanded machine details include nodes and workers",
    sl["squeue"] is None and detail_machines["site-slurm"]["squeue"] == relay["site-slurm"]["squeue"]
    and detail_machines["site-res"]["workers"] is None and pu["free_slots"] == 2)
+usage = dict(worker="1", host="n1", gpus="0", tasks=[LATE], sampled=int(NOW.timestamp()) - 30, ends=int(NOW.timestamp()) + 7200,
+             gpu_util=90, gpu_used=1000, gpu_total=8000, cpu=50.0, cpus=8, mem_used=2048, mem_limit=4096)
+with patch("slurm_eta.latest", return_value={"2": int(NOW.timestamp()) + 3600}):
+    stats = HA.worker_stats("site-slurm", dict(relay["site-slurm"], worker_usage=[usage]), NOW)
+ok("Slurm jobs: squeue rows joined with their worker's usage report, the time left from its end, a queued job's predicted start",
+   [tuple(x) for x in stats] == [P.API_WORKER_STATS] * 2
+   and {k: stats[0][k] for k in ("job", "state", "node", "elapsed", "left", "tasks", "gpu_util", "mem_used")}
+   == dict(job="1", state="RUNNING", node="n1", elapsed=660, left=7200, tasks=[LATE], gpu_util=90, mem_used=2048)
+   and {k: stats[1][k] for k in ("job", "state", "reason", "start_eta", "tasks", "cpu")}
+   == dict(job="2", state="PENDING", reason="(Priority)", start_eta=int(NOW.timestamp()) + 3600, tasks=[], cpu=None), stats)
+resident_stats = HA.worker_stats("site-res", dict(time=NOW.timestamp(), worker_usage=[dict(usage, worker="site-res/gpu0", ends=None)]), NOW)
+ok("resident workers: one row per usage report, with its GPUs and tasks; nothing read gives none",
+   [(x["job"], x["gpu"], x["tasks"], x["left"]) for x in resident_stats] == [("site-res/gpu0", "0", [LATE], None)]
+   and HA.worker_stats("site-res", dict(time=NOW.timestamp()), NOW) is None)
 ok("an unreadable queue cannot advertise free slots",
    all(m["free_slots"] is None for m in HA.summary(NOW, dict(d, queue=None))["machines"]))
 env_snap = dict(environments={"ws-fixture": dict(state="ok", variant="cu128"), "legacy": "ok"})
@@ -597,7 +611,9 @@ with D.tx(c):
     c.executemany("INSERT INTO progress(key,added,t,state,site) VALUES(?,?,?,?,?)", [
         ("recent", 1, 10, "claimed", "site-res"), ("recent", 1, 15, "done", "hub"), ("recent", 1, 20, "done", "hub"),
         ("recent", 2, 40, "done", "hub"), ("repeat", 1, 1, "claimed", "site-res"), ("repeat", 1, 3, "done", "hub"),
-        ("repeat", 1, 10, "free", "hub"), ("repeat", 1, 21, "done", "hub")])
+        ("repeat", 1, 10, "free", "hub"), ("repeat", 1, 21, "done", "hub"),
+        ("broke", 1, 5, "claimed", "site-res"), ("broke", 1, 8, "failed", "hub"), ("broke", 1, 9, "failed", "hub"),
+        ("halted", 1, 5, "claimed", "site-res"), ("halted", 1, 6, "stopped", "hub")])
     D.set_meta(c, "ws:/work/parent", dict(steps=[dict(key=f"work/parent@{i}", params={}, plan_id="abc") for i in range(1, 4)], needs={}))
     D.set_meta(c, "ws:/work/demo", dict(steps=[dict(key="work/demo@1", params={"name":"Run"}),
                                                dict(key="work/demo@2", params={"name":"Report"})],
@@ -606,6 +622,9 @@ times = HA.task_times(c, {k: dict(added=1, word="done") for k in ("recent", "rep
 ok("completion time ignores repeated done, first observation and superseded results",
    times == {"recent": (15, "site-res"), "repeat": (21, "site-res")}
    and HA.task_times(c, {"recent": dict(added=2, word="done")})["recent"] == (None, None))
+ok("failed and stopped tasks get the time they ended and their last executor; running ones get none",
+   HA.task_times(c, dict(broke=dict(added=1, word="failed"), halted=dict(added=1, word="stopped"),
+                         recent=dict(added=1, word="running"))) == {"broke": (8, "site-res"), "halted": (6, "site-res")})
 
 
 def snapshot(at, added, word):
@@ -629,6 +648,16 @@ ok("the task list reads the same submission's finish time and last executor",
 recent = HA.summary(NOW, d)["recent"][0]
 ok("on-demand recent completions include the same executor and the window's transition time",
    recent["key"] == DONE and recent["last_site"] == finished["last_site"] and recent["finished"] == int(since))
+with D.tx(c):
+    c.executemany("INSERT INTO progress(key,added,t,state,site,data) VALUES(?,?,?,?,?,?)", [
+        ("work/demo@1", 7, t, s, site, json.dumps(dict(word=w))) for t, s, site, w in
+        [(1, "free", None, "pending"), (2, "claimed", "site-a", "running"), (3, "free", "hub", "pending"),
+         (4, "claimed", "site-b", "running"), (5, "done", "hub", "done")]])
+staged, _ = WF.detail(c, "work/demo@1", {"work/demo@1": dict(added=7)}, lambda k: None, full=True)
+ok("each own pipeline step lists its changes oldest first, with a machine only while the task is on it",
+   [(x["at"], x["site"], x["word"]) for x in staged["nodes"][1]["changes"]]
+   == [(1, None, "pending"), (2, "site-a", "running"), (3, None, "pending"), (4, "site-b", "running"), (5, None, "done")]
+   and staged["nodes"][0]["changes"] is None)
 nodes = {n["key"]: n for n in WF.pipeline(c, "work/demo@1", True)[0]}
 ok("workspace dependencies include the required final step and the previous step",
    nodes["work/demo@1"]["deps"] == ["work/parent@3"] and nodes["work/demo@2"]["deps"] == ["work/demo@1"])

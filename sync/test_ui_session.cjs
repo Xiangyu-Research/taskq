@@ -57,7 +57,7 @@ function init(handler, clipboard = {writeText:async () => {}}) {
     setTimeout(fn,ms) { const id = ++nextTimer; pending.set(id,[clock+ms,fn]); return id; },
     clearTimeout(id) { pending.delete(id); },
   });
-  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn, transfer, ongoing, historyResult, scrollAnchor, locateAnchor, copyButton, clearCopyFeedback};\n})();"), ctx);
+  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn, transfer, ongoing, historyResult, copyButton, clearCopyFeedback};\n})();"), ctx);
   return { ...ctx.fixture, document, history, el:id => document.getElementById(id), advance(ms) {
     clock += ms;
     for (const [id,[when,fn]] of [...pending]) if (when <= clock) { pending.delete(id); fn(); }
@@ -182,16 +182,15 @@ function seed(f) {
   ]};
   const all = f.Tasks(new URLSearchParams());
   all.paint(queue);
-  assert.match(all.root.textContent,/wait-first.*排队第 3 位.*wait-later.*held-0/);
-  assert.doesNotMatch(all.root.textContent,/排队第 27 位/);
+  assert.match(all.root.textContent,/wait-first.*wait-later.*held-0/);
+  assert.doesNotMatch(all.root.textContent,/排队第/);
   const pendingOnly = f.Tasks(new URLSearchParams("word=pending&sort=rank"));
   pendingOnly.paint(queue);
-  assert.match(pendingOnly.root.textContent,/匹配 2 .*wait-first.*wait-later/);
+  assert.match(pendingOnly.root.textContent,/wait-first.*wait-later/);
   assert.doesNotMatch(pendingOnly.root.textContent,/held-0/);
   for (const [params,tasks,expected] of [
     ["", [], /无法确认任务/],
-    ["", [{word:"ready",key:"only-observed"}], /已知 1 个任务/],
-    ["q=missing", [{word:"ready",key:"only-observed"}], /无法确认任务/],
+    ["", [{word:"ready",key:"only-observed"}], /only-observed/],
   ]) {
     const view = f.Tasks(new URLSearchParams(params));
     view.paint({now:1, queue_ok:false, tasks});
@@ -256,9 +255,6 @@ function seed(f) {
   assert.match(f.transfer({...checking,state:"done",ended:65},siteLabels,false).textContent,/用时 1 分钟 \/ 剩余 0 秒/);
   assert.match(f.transfer({...checking,state:"failed",rc:3,ended:65},siteLabels,false).textContent,/失败（退出码 3）用时 1 分钟 \/ 剩余 —/);
   assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/0 \/ 0 项.*0 B \/ 100 B/);
-  const anchor = f.scrollAnchor(["old a","old b","retain c","retain d","retain e"],2);
-  assert.equal(f.locateAnchor(["old b","retain c","retain d","retain e","new f"],anchor),1);
-  assert.equal(f.locateAnchor(["new f","new g"],anchor),-1);
   const delayedCopies = [];
   const c = init(async () => response(200), {writeText:v => new Promise((yes,no) => delayedCopies.push({yes,no,v}))});
   const one = c.copyButton("first","复制日志","active-record");

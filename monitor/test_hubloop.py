@@ -732,4 +732,18 @@ ok("taskq hub poke --wait while another pass holds the lock: waits for it, then 
    res == [0] and any("holds the lock" in x for x in logs3), (res, logs3))
 HL.cfg.hub_run = real_up
 
+t = time.time()
+predictor, _, plogs = new_loop(timers=("eta",))
+predictor.last_success = t
+with patch.object(HL.subprocess, "run") as run, patch.object(HL, "predicting", return_value=True):
+    run.return_value = HL.subprocess.CompletedProcess([], 1, "", "ssh: unreachable\n")
+    predictor.timers_due(t + 1)
+    predictor.eta.join(5)
+    predictor.timers_due(t + 2)
+    ok("a healthy hub predicts Slurm starts once per ETA_EVERY in the background and logs a failure",
+       run.call_count == 1 and run.call_args.args[0][-2:] == ["site", "eta"] and plogs[-1].endswith("ssh: unreachable"), plogs[-1:])
+    predictor.timers_due(t + 2 + P.ETA_EVERY)
+    predictor.eta.join(5)
+    ok("the next prediction runs after ETA_EVERY", run.call_count == 2)
+
 fixture.finish()

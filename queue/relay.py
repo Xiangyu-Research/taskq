@@ -1108,7 +1108,7 @@ def write_status(name, rs, st, *, view=None, observed=None):
     HS.put_site(name, dict(time=observed if observed is not None else time.time(), tasks=out, seglogs=segs, tails=tails,
                            tail_clipped=sorted(k for k in (rs.get("tail_clipped") or ()) if k in out), squeue=rs.get("squeue"),
                            resources=rs.get("resources"), free=rs.get("free"), worker_jobs=workers,
-                           environments=rs.get("environments"),
+                           environments=rs.get("environments"), worker_usage=rs.get("worker_usage"),
                            bundle=rs.get("bundle"), held=RT.refused(st, name, bundle=rs.get("bundle"))))
 
 

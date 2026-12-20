@@ -22,6 +22,7 @@ from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
 sys.path.insert(0, HERE)
 import db as D  # noqa: E402
 import proto as P  # noqa: E402
@@ -62,25 +63,27 @@ def head(now):
 
 
 def task_times(db, tasks):
-    """Batch the last completion and executor lookup for current done submissions."""
+    """Batch when each current ended submission (done, failed, missing, stopped, bad) entered that state, and its last executor."""
     import cfg
-    done = [(k, t["added"]) for k, t in tasks.items() if t["word"] == "done" and t["added"] is not None]
-    if not db or not done:
+    import taskstate as TS
+    ended = {w: s for s, w in TS.HUB_WORDS.items() if w in (TS.DONE, TS.FAILED, TS.MISSING, TS.STOPPED, TS.BAD)}
+    picked = [(k, t["added"], ended[t["word"]]) for k, t in tasks.items() if t["word"] in ended and t["added"] is not None]
+    if not db or not picked:
         return {}
     results = {}
     # Bind REAL values directly. A decimal JSON conversion can round an instance timestamp.
-    for i in range(0, len(done), 400):
-        batch = done[i:i+400]
-        marks = ",".join(["(?,?)"] * len(batch))
+    for i in range(0, len(picked), 300):
+        batch = picked[i:i+300]
+        marks = ",".join(["(?,?,?)"] * len(batch))
         rows = db.execute(f"""
-            WITH selected(key,added) AS (VALUES {marks})
+            WITH selected(key,added,state) AS (VALUES {marks})
             SELECT s.key,
-                (SELECT MIN(t) FROM progress WHERE key=s.key AND added=s.added AND state=? AND t>(
-                     SELECT MAX(t) FROM progress WHERE key=s.key AND added=s.added AND state IS NOT ?)),
+                (SELECT MIN(t) FROM progress WHERE key=s.key AND added=s.added AND state=s.state AND t>(
+                     SELECT MAX(t) FROM progress WHERE key=s.key AND added=s.added AND state IS NOT s.state)),
                 (SELECT site FROM progress WHERE key=s.key AND added=s.added AND site!=? AND state=?
                      ORDER BY t DESC LIMIT 1)
             FROM selected s""",
-            [v for item in batch for v in item] + [P.S_DONE, P.S_DONE, cfg.mtab().hub(), P.S_CLAIMED])
+            [v for item in batch for v in item] + [cfg.mtab().hub(), P.S_CLAIMED])
         results.update((k, (t, site)) for k, t, site in rows)
     return results
 
@@ -139,7 +142,42 @@ def index(now):
     return cut(P.API_INDEX, dict(version=P.API_VERSION, documents=docs))
 
 
-def machine_info(name, snapshot, stale, *, detail=False):
+def worker_stats(name, snapshot, now):
+    """API_WORKER_STATS rows: each Slurm job of this account with its worker's usage report, or each resident worker that
+    reported; None when neither was read."""
+    reports = {str(r["worker"]): r for r in snapshot.get("worker_usage") or ()
+               if isinstance(r, dict) and r.get("worker") is not None}
+    squeue = snapshot.get("squeue")
+    if squeue is None and not reports:
+        return None
+    t = now.timestamp()
+    read = snapshot["time"] if type(snapshot.get("time")) in (int, float) else t
+
+    def usage(r):
+        ends = r.get("ends")
+        return dict(gpu=r.get("gpus"), tasks=[k for k in r.get("tasks") or () if isinstance(k, str)],
+                    left=max(0, int(ends - t)) if type(ends) in (int, float) else None,
+                    **{k: r.get(k) for k in ("gpu_util", "gpu_used", "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled")})
+
+    rows = []
+    if squeue is None:
+        for job, r in sorted(reports.items()):
+            rows.append(dict(usage(r), job=job, state="RUNNING", node=r.get("host"), elapsed=None, reason=None, start_eta=None))
+        return [cut(P.API_WORKER_STATS, x) for x in rows]
+    import slurm_eta
+    starts = slurm_eta.latest(name, t) if any(j[2] == "PENDING" for j in squeue) else {}
+    for j in squeue:
+        job, state = str(j[0]), j[2]
+        running = state == "RUNNING"
+        elapsed = slurm_eta.dur(j[3]) if running else None
+        start = starts.get(job) if not running else None
+        rows.append(dict(usage(reports.get(job) or {}), job=job, state=state, node=j[5] if running else None,
+                         elapsed=None if elapsed is None else elapsed + max(0, int(t - read)),
+                         reason=j[5] if state == "PENDING" else None, start_eta=start if type(start) in (int, float) else None))
+    return [cut(P.API_WORKER_STATS, x) for x in rows]
+
+
+def machine_info(name, snapshot, stale, *, detail=False, now=None):
     import cfg
     M = cfg.mtab()
     env = (M.machine(name).get("envs") or {})
@@ -158,9 +196,11 @@ def machine_info(name, snapshot, stale, *, detail=False):
             state = observation["state"]
         environments.append(dict(name=k, state=state, variant=variant if isinstance(variant, str) else None))
     if not detail:
-        return dict(environments=environments, workers=None, worker_jobs=None, bundle=None, squeue=None, resources=None)
+        return dict(environments=environments, workers=None, worker_jobs=None, bundle=None, squeue=None, resources=None,
+                    worker_stats=None)
     workers = [{k: w.get(k) for k in ("id", "kind", "slots", "cpus", "gpu")} for w in M.workers(name)]
-    return dict(workers=workers, environments=environments, worker_jobs=snapshot.get("worker_jobs"), bundle=snapshot.get("bundle"))
+    return dict(workers=workers, environments=environments, worker_jobs=snapshot.get("worker_jobs"), bundle=snapshot.get("bundle"),
+                worker_stats=worker_stats(name, snapshot, now or datetime.now()))
 
 
 def summary(now, d=None, *, machine=None):
@@ -178,7 +218,7 @@ def summary_doc(now, d, o, *, row=None, machine=None):
         row = rower(d, completion_times({k: o["tasks"][k] for k in latest}))
     machines = []
     for m in o["machines"]:
-        info = machine_info(m["name"], d["relay"].get(m["name"]), m["stale"], detail=m["name"] == machine)
+        info = machine_info(m["name"], d["relay"].get(m["name"]), m["stale"], detail=m["name"] == machine, now=now)
         machines.append(cut(P.API_MACHINE, dict(
             m, **info, read=epoch(m["read"]),
             jobs=dict(running=m["jobs"][0], queued=m["jobs"][1]) if m["jobs"] is not None else None,

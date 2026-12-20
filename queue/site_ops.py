@@ -321,6 +321,26 @@ def op_queue(A):
     return dict(action=action, bundle=executing_bundle(), rows=rows)
 
 
+def worker_usage():
+    """Each worker's last usage report (proto.QUEUE["usage"]), at most WORKER_USAGE_FRESH old; unreadable ones are left out."""
+    import taskq
+    d = os.path.join(taskq.TQ, proto.QUEUE["usage"])
+    try:
+        names = [n for n in os.listdir(d) if n.endswith(".json")]
+    except OSError:
+        return []
+    out, now = [], time.time()
+    for n in sorted(names):
+        try:
+            with open(os.path.join(d, n)) as f:
+                r = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(r, dict) and type(r.get("sampled")) in (int, float) and now - r["sampled"] <= proto.WORKER_USAGE_FRESH:
+            out.append({k: r.get(k) for k in proto.WORKER_USAGE})
+    return out
+
+
 def local_status():
     import taskq
     try:
@@ -496,7 +516,7 @@ def op_status(A):
                 seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(data).st_dev,
                 overrides_digest=C.observed_controls(os.path.join(R, proto.ROOT["overrides"])),
                 envs_st=envs_st, now=int(time.time()), out_by_task=outputs_used(data, sp),
-                bundle=executing_bundle())
+                bundle=executing_bundle(), worker_usage=worker_usage())
 
 
 # ---------------- cleanup ----------------

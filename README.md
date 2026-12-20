@@ -111,17 +111,21 @@ An executor always reads the configuration packaged in its bundle.
 Open `/ui/` on the hub file service. The read-only console uses Simplified Chinese and follows the system light or dark theme.
 
 Set the pipeline `name` and optional step `name` to describe the work. The console shows those names and numbers multi-step pipelines.
-Search by name or key. Hover over a task to see its key or open the task to copy it.
+Hover over a task to see its key.
 
 To label an existing submission, put a JSON object in `task_titles.json` in the hub config directory.
 Use the exact key and unrounded `added` from `taskq hub get tasks`, for example
 `{"work/demo@1":{"added":1780000000.12345,"title":"Validate sample predictions"}}`.
 Names apply only to that submission and leave the queue and submitted files unchanged.
 
-- **概览** highlights issues and current work. Use **查作业** for Hub job records and **看事件** for the event log.
-- **任务** shows progress, waiting reasons or failures. Open a task for its next step and expand logs or configuration as needed.
-- **机器** shows current work and capacity. Expand a machine to inspect GPU or Slurm resources, workers and environments.
-- **传输** shows continuous transfer progress. Open one for details or use the history to inspect a retained job.
+Lists are tables; clicking a row opens its details over the page.
+
+- **概览** highlights issues and current work. Use **看事件** for the event log.
+- **任务** lists tasks by state (all, running, ready, pending, ended) with priority, machine, progress, start and end. A task's
+  details give its waiting reason or failure, its pipeline steps with the machines each ran on and for how long, its events and log.
+- **机器** lists machines with running and transferring tasks, capacity and GPU use. A machine's details show its GPUs, CPU and
+  memory, or for a Slurm cluster its jobs (with the predicted start of queued ones), what each running job uses, and its tasks.
+- **传输** lists ongoing transfers, then ended ones, with checking and copying progress, speed, time taken and time left.
 
 New submissions record `TASKQ_BY` (defaults to `user@host`). Set it to a distinct name for each agent that shares an account.
 Automatic stages are attributed to TaskQ. Historical submissions without a recorded caller have no submitter label.

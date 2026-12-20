@@ -171,7 +171,8 @@ class Worker:
         self.tag_each = False
         self.term_rc, self.term_why = 0, "its job was stopped"
         self.pad_base = gpu_pad.pad_base() if self.device == "gpu" else None
-        self.gpu_wait, self.gpu_samples = None, ()
+        self.gpu_wait, self.gpu_samples, self.gpu_mem = None, (), None
+        self.usage_due, self.usage_ticks, self.usage_at = 0, {}, None
         for name, default in proto.WORK_LIMITS.items():
             setattr(self, name, num("TASKQ_" + name, default))
         self.PATIENCE = num("TASKQ_PATIENCE", 0 if self.device == "cpu" else 1200)
@@ -502,6 +503,66 @@ class Worker:
 
     def finish(self):
         self.mon_stop.set()
+        try:
+            os.unlink(self.usage_file())
+        except OSError:
+            pass
+
+    # ---------- usage report (proto.QUEUE["usage"]) ----------
+    def usage_file(self):
+        return os.path.join(self.qdir, proto.QUEUE["usage"], proto.safe(self.W) + ".json")
+
+    def cpu_ticks(self):
+        """{pid: CPU ticks} of this worker, its descendants and its tasks' sessions, and their resident memory in bytes."""
+        stats = dict(C.proc_scan())
+        kids, sessions = {}, {r.sid for r in self.runs.values() if isinstance(r.sid, int) and r.sid > 1}
+        for p, st in stats.items():
+            kids.setdefault(int(st[1]), []).append(p)
+        roots = [os.getpid(), *(r.pid for r in self.runs.values())]
+        todo, mine = roots + [p for p, st in stats.items() if int(st[3]) in sessions], set()
+        while todo:
+            p = todo.pop()
+            if p not in mine:
+                mine.add(p)
+                todo.extend(kids.get(p, ()))
+        ticks, rss, page = {}, 0, os.sysconf("SC_PAGE_SIZE")
+        for p in mine:
+            if st := stats.get(p):
+                ticks[p] = int(st[11]) + int(st[12])
+                rss += int(st[21]) * page
+        return ticks, rss
+
+    def report_usage(self):
+        if time.monotonic() < self.usage_due:
+            return
+        self.usage_due = time.monotonic() + proto.WORKER_USAGE_EVERY
+        try:
+            ticks, rss = self.cpu_ticks()
+        except (OSError, ValueError, IndexError):
+            ticks, rss = None, None
+        now, cpu = time.time(), None
+        if ticks is not None and self.usage_at:
+            used = sum(t - self.usage_ticks.get(p, 0) for p, t in ticks.items() if t >= self.usage_ticks.get(p, 0))
+            cpu = round(100 * used / os.sysconf("SC_CLK_TCK") / max(now - self.usage_at, 1) / max(self.ncpu, 1), 1)
+        self.usage_ticks, self.usage_at = ticks or {}, now
+        recent = self.gpu_samples[-1][1] if self.gpu_samples else {}
+        report = dict(worker=self.W, host=self.host, gpus=os.environ.get("CUDA_VISIBLE_DEVICES") or None,
+                      tasks=sorted(r.key for r in self.runs.values() if not r.detached), sampled=int(now), ends=self.end or None,
+                      gpu_util=round(sum(recent.values()) / len(recent)) if recent else None,
+                      gpu_used=self.gpu_mem[0] if self.gpu_mem else None, gpu_total=self.gpu_mem[1] if self.gpu_mem else None,
+                      cpu=cpu, cpus=self.ncpu, mem_used=None if rss is None else rss // 2**20, mem_limit=self.mem_mb or None)
+        path = self.usage_file()
+        tmp = f"{path}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp, "w") as f:
+                json.dump({k: report[k] for k in proto.WORKER_USAGE}, f)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def terminate(self, runs, wait, forced_wait, complain):
         """A stopped wrapper is not proof that its training session is gone."""
@@ -612,15 +673,20 @@ class Worker:
             sampled = int(time.time())  # same second as a launch is not reliably after it
             rows = C.gpu_query(*self.nvsel, "--query-gpu=timestamp,index,memory.used,memory.total,utilization.gpu,uuid",
                                "--format=csv,noheader", timeout=5)
-            values = {}
+            values, mem = {}, [0, 0]
             for row in rows or ():
                 if len(row) != 6 or row[-1] in values:
-                    values = {}
+                    values, mem = {}, None
                     break
                 value = row[4].rstrip(" %")
                 if value.isdecimal() and int(value) <= 100:
                     values[row[-1]] = int(value)
+                try:
+                    mem = [a + int(b.split()[0]) for a, b in zip(mem, row[2:4])] if mem else None
+                except (ValueError, IndexError):
+                    mem = None
             self.gpu_samples = (*self.gpu_samples[-9:], (sampled, values))
+            self.gpu_mem = mem if rows and mem else None
             if rows:
                 try:
                     with open(self.gpucsv, "a") as f:
@@ -1062,6 +1128,7 @@ class Worker:
             drain.tick(self)
             self.retry_exits()
             self.watch_runs(time.time())
+            self.report_usage()
             if self.get_end and not self.end:
                 self.end = self.end_of()
             if first:

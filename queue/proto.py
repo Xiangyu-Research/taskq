@@ -147,7 +147,16 @@ QUEUE = dict(
     failtail="failtail",      # failtail/<safe key>: the end of the part log of the last failure (JSON, FAIL_TAIL_FIELDS)
     stopped="stopped",        # stopped/<safe key>: stopped tasks; running workers check every 5 seconds
     lock="lock",
+    usage="usage",            # usage/<safe worker>.json: what each running worker uses (WORKER_USAGE), removed when it ends
 )
+# a worker's usage/<safe worker>.json, rewritten every WORKER_USAGE_EVERY seconds. worker: its name (a Slurm job id, or the
+# resident worker's id); gpus: its CUDA_VISIBLE_DEVICES or null; tasks: the keys it runs; sampled: when written; ends: when its
+# job ends (null: unknown or never); gpu_util: mean % over its GPUs at the last sample; gpu_used / gpu_total, mem_used / mem_limit:
+# MiB; cpu: % of its cpus used by it and its tasks since the previous report
+WORKER_USAGE = ("worker", "host", "gpus", "tasks", "sampled", "ends", "gpu_util", "gpu_used", "gpu_total", "cpu", "cpus",
+                "mem_used", "mem_limit")
+WORKER_USAGE_EVERY = 60
+WORKER_USAGE_FRESH = 300      # an older report (its worker gone without removing it) is not shown
 CLAIM_INFO = "info"
 LOCK_OWNER = "owner"      # inside the queue lock dir (QUEUE["lock"]): one line host<TAB>pid<TAB>random token (taskq.py Lock)
 # fields of claims/<key>/info of a worker's claim (executor queue)
@@ -348,6 +357,9 @@ GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they h
 HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: drop input file lists no record names, compact the hub database, prune bundles
 BACKUP_EVERY = 24 * 3600     # a backup machine's backup_paths are copied there again this long after the last copy started
 HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
+ETA_EVERY = 30 * 60          # hub run predicts when each Slurm executor's queued jobs start (taskq site eta) this often
+ETA_TIMEOUT = 10 * 60        # a prediction run taking longer is stopped
+ETA_KEEP = 2 * ETA_EVERY     # an older prediction is not shown
 PROBLEM_KEEP = 24 * 3600     # a problem that went away is remembered this long: back within it, it is listed again but not pushed
                              # again (unless it got worse); back later it is a new problem (pushed again)
 PROBLEM_GONE_PASSES = 2      # a problem is gone once this many passes in a row did not find it; until then it stays listed as it was
@@ -355,7 +367,7 @@ PROBLEM_GONE_PASSES = 2      # a problem is gone once this many passes in a row 
 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
 TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN",
-           "PROGRESS_EVERY", "PROGRESS_GAP", "SITE_PROGRESS_TIMEOUT", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
+           "PROGRESS_EVERY", "PROGRESS_GAP", "SITE_PROGRESS_TIMEOUT", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "HEARTBEAT_EVERY", "ETA_EVERY", "ETA_TIMEOUT", "ETA_KEEP", "RETRY_WAITS",
            "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "MIN_LEFT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_LIVE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
@@ -1131,7 +1143,13 @@ API_ATTENTION = ("id", "text", "since", "more")
 # resources: optional executor observation (sites/resident.py or sites/slurm.py resources), free: disk bytes;
 # squeue: this account's [id, name, state, elapsed, QOS, nodes or pending reason] rows, null when unavailable
 API_MACHINE = ("name", "label", "paused", "drains", "read", "stale", "count", "slots", "free_slots", "jobs", "held", "running",
-               "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle")
+               "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle", "worker_stats")
+# worker_stats (only with summary?machine=): [API_WORKER_STATS] one per Slurm job of this account (squeue) or per resident worker
+# that reported its usage; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it
+# runs; elapsed / left: seconds run / until its time limit; reason: why it waits; start_eta: predicted start of a pending job
+# (taskq site eta), null when unknown; the rest is the worker's last WORKER_USAGE report, null without one
+API_WORKER_STATS = ("job", "state", "node", "elapsed", "left", "reason", "start_eta", "gpu", "tasks", "gpu_util", "gpu_used",
+                    "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled")
 API_HELD = ("key", "why", "since")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
 # workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)
@@ -1140,7 +1158,8 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # unfinished) and note are the hub queue's, null for a task not in it; note is null too for a claimed task (it would only say where)
 API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
             "title", "group", "stage_title", "added", "finished", "last_site")
-# added: precise queue entry time without rounding. finished: observed change into done, never inferred from first sight or an older entry.
+# added: precise queue entry time without rounding. finished: observed change into its ended word (done, failed, missing, stopped, bad),
+# never inferred from first sight or an older entry.
 # last_site: last claimed executor for a finished task in the task list, distinct from a current assignment.
 # stage_title: short display name for this queue entry, or null when unavailable.
 # title: a workspace step's "<label>, step i/n" (queue/ws.py), else null; group: the dir holding

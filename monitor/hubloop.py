@@ -29,7 +29,7 @@ import proto as P  # noqa: E402
 import hubstate as HS  # noqa: E402
 import push as PU  # noqa: E402
 
-TIMERS = ("progress", "git", "housekeep", "heartbeat")
+TIMERS = ("progress", "git", "housekeep", "heartbeat", "eta")
 HOUR = 3600
 WHY = {"cmd": "taskq {}", "poke": "taskq hub poke", "job": "hub job {} ended"}
 
@@ -241,6 +241,12 @@ def heartbeat():
         urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "taskq"}), timeout=10).read()
 
 
+def predicting():
+    """Whether any Slurm executor has a GPU partition for taskq site eta to read."""
+    table = cfg.mtab()
+    return any(((table.machine(n).get("jobs") or {}).get("gpu") or {}).get("partition") for n in table.names("slurm"))
+
+
 def pass_delay(fails):
     low, high = P.CRASH_BACKOFF
     return min(low * 2 ** min(fails - 1, 20), high)
@@ -255,7 +261,7 @@ class Loop:
         self.started, self.busy = now, 0.0
         self.pass_cmd = taskq("internal", "pass")
         self.dirty, self.wakes = {"start of taskq hub run": now}, {}
-        self.proc = self.git = None
+        self.proc = self.git = self.eta = None
         self.last_start = self.last_end = self.retry_at = 0.0
         self.last_success = self.lock_since = None
         self.waiting = {}
@@ -523,6 +529,11 @@ class Loop:
                 and self.due_timer("heartbeat", P.HEARTBEAT_EVERY, now)):
             self.timers["heartbeat"] = now
             threading.Thread(target=self._heartbeat, daemon=True).start()
+        if (healthy and not self.blocked() and (self.eta is None or not self.eta.is_alive())
+                and self.due_timer("eta", P.ETA_EVERY, now)):
+            self.timers["eta"] = now
+            self.eta = threading.Thread(target=self._eta, daemon=True)
+            self.eta.start()
         if self.git is not None and not self.git.is_alive():
             self.git = None
             self.git_done(now)
@@ -541,6 +552,17 @@ class Loop:
             heartbeat()
         except Exception as e:  # noqa: BLE001
             self.log(f"heartbeat failed: {e}")
+
+    def _eta(self):
+        try:
+            if not predicting():
+                return
+            r = subprocess.run(taskq("site", "eta"), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                               timeout=P.ETA_TIMEOUT, start_new_session=True)
+            if r.returncode:
+                self.log(f"taskq site eta failed: {(r.stderr.strip().splitlines() or [''])[-1][:300]}")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"taskq site eta failed: {e}")
 
     def stop_git(self):
         self.git_cancelled = True

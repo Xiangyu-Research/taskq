@@ -74,6 +74,13 @@ def progress(db, key, added):
     return [dict(at=int(t), site=site, word=word) for t, site, word in rows if word]
 
 
+def changes(db, key, added):
+    """Oldest first; a machine only while the task is on it, so the time between two machines reads as waiting."""
+    import taskstate as TS
+    placed = (TS.SENDING, TS.READY, TS.RUNNING, TS.OVERDUE, TS.BACK, TS.STOPPING, TS.UNOBSERVED)
+    return [dict(c, site=c["site"] if c["word"] in placed else None) for c in reversed(progress(db, key, added))]
+
+
 def detail(db, key, queue, row_for, *, full):
     nodes, linked = pipeline(db, key, full)
     origins = actors(db) if full and nodes else {}
@@ -91,7 +98,8 @@ def detail(db, key, queue, row_for, *, full):
         result.append(dict(key=k, own=n["own"], known=True, step=n["rule"],
                            title=row.get("stage_title") or stage_title(n["spec"]),
                            word=row.get("word") or "planned", where=row.get("where"), frac=row.get("frac"),
-                           device=n["spec"].get("device"), origin=origin, actor=actor, deps=n["deps"]))
+                           device=n["spec"].get("device"), origin=origin, actor=actor, deps=n["deps"],
+                           changes=changes(db, k, added) if full and n["own"] else None))
     return (dict(nodes=result, has_links=linked), selected) if selected else (None, {})
 
 

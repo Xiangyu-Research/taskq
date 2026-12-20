@@ -71,7 +71,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/check.py` | `test_check.py`, `test_example.py` |
 | `example/` | `test_example.py` |
 | `queue/taskq.py`, `queue/qstore.py` | `test_taskq.py`, `test_hubq.py`, `test_take.py`, `test_races.py`, `test_worker.sh`, `test_hubapi.py`, `test_ws.py` |
-| `queue/consume.py`, `queue/consumers/`, `queue/worker_start.sh` | `test_consume.sh`, `test_consume_oom.py`, `test_worker.sh`, `test_worker_code.sh`, `test_worker_gpu.py`, `test_worker_launch.py`, `test_worker_loop.py`, `test_worker_process.py`, `test_worker_resources.py`, `test_worker_stall.sh`, `test_worker_stop.sh` |
+| `queue/consume.py`, `queue/consumers/`, `queue/worker_start.sh` | `test_consume.sh`, `test_consume_oom.py`, `test_worker.sh`, `test_worker_code.sh`, `test_worker_gpu.py`, `test_worker_launch.py`, `test_worker_loop.py`, `test_worker_process.py`, `test_worker_resources.py`, `test_worker_stall.sh`, `test_worker_stop.sh`, `test_worker_usage.py` |
 | `queue/run_task.sh` | `test_run_task.sh`, `test_terminal_logs.sh`, `test_pipeline.py` |
 | `queue/gpu_pad.py`, `queue/gpu_pad_start.sh` | `test_gpu_pad.py`, `test_pad_room.py`, `test_gpu_pad_launcher.sh`; with a GPU also `test_gpu_pad_integration.sh` (`--gpu`) |
 | `queue/spec.py` | `test_spec.py` |
@@ -79,7 +79,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/ws.py` | `test_ws.py`, `test_health.py` |
 | `queue/refill.py`, `queue/budget.py` | `test_refill.py`, `test_budget.py`, `test_eligibility.py`, `test_relay.py`, `test_envs.py` |
 | `queue/relay.py`, `queue/relay_remote.py`, `queue/relay_transfer.py` | `test_relay.py`, `test_relay_pass.py`, `test_relay_retire.py`, `test_stage_recovery.py`, `test_take.py`, `test_idle_remove.py`, `test_races.py`, `test_bundle_paths.py` |
-| `queue/relay_store.py`, `queue/site_ops.py`, `queue/mounted.py` | `test_relay_store.py`, `test_workspace_copy.py`, `test_executor_edits.py`, `test_publication.py`, `test_relay.py` |
+| `queue/relay_store.py`, `queue/site_ops.py`, `queue/mounted.py` | `test_relay_store.py`, `test_workspace_copy.py`, `test_executor_edits.py`, `test_publication.py`, `test_relay.py`, `test_worker_usage.py` |
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
 | `queue/ws_files.py` | `test_ws_files.py`, `test_relay.py` |
 | `queue/switches.py`, `queue/consumers/drain.py` | `test_switches.py` |

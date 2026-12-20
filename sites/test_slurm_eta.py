@@ -116,6 +116,10 @@ pend2, _ = E.simulate(snap2)
 gone = E.record(d, raw2, snap2, pend2)
 ok("second record: the ended jobs are seen between the two snapshots",
    {g["user"] for g in gone} == {"alice"} and E.load_json(d, "ends", {})["100"]["end_before"] == later)
+site = next(iter(E.clusters()[key]["sites"]))
+ok("the latest prediction is read back for each executor of the cluster, and only while it is recent",
+   E.latest(site, later) == E.predictions(d)[-1]["pred"] and E.latest(site, later + proto.ETA_KEEP + 1) == {}
+   and E.latest("site-res", later) == {})
 rows = E.evaluate(E.load_json(d, "starts", {}), E.predictions(d))
 ok("the comparison pairs a start with the prediction made 1-48 h before", [(r[0], r[3] - r[2]) for r in rows] == [("200", 300)])
 ends = {str(i): dict(user="bob", start=H, limit_end=11 * H, end_after=10 * H, end_before=10 * H) for i in range(3)}

@@ -235,6 +235,8 @@ The loop's own timers (last runs in `<state>/hub-run.json`, carried across resta
   (`health:git`).
 - **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass drops input file lists no record names, compacts the hub database and prunes old bundles on the hub.
 - **heartbeat**, every `HEARTBEAT_EVERY` while passes succeed: fetch `TASKQ_HEARTBEAT` when the hub's deployment sets it.
+- **eta**, every `ETA_EVERY` while passes succeed and a Slurm executor has a GPU partition: run `taskq site eta` in the
+  background (stopped after `ETA_TIMEOUT`); the console shows its latest prediction for each queued job while it is younger than `ETA_KEEP`.
 
 The loop records faults in `hub-run.json` (`loop.alerts`). A failure that prevents a pass from starting can be
 reported independently, with repeated reports suppressed until recovery. Pushes follow `.taskq.toml`'s `quiet_hours` (hub time): in those hours only urgent problems are pushed, the
@@ -264,6 +266,9 @@ table). This file and `../README.md` refer to them by name.
 | `HOUSEKEEP_EVERY` | 24 h | daily upkeep: drop input file lists no record names, compact the hub database, prune bundles |
 | `BACKUP_EVERY` | 24 h | a backup machine's backup_paths are copied there again this long after the last copy started |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
+| `ETA_EVERY` | 30 min | hub run predicts when each Slurm executor's queued jobs start (taskq site eta) this often |
+| `ETA_TIMEOUT` | 10 min | a prediction run taking longer is stopped |
+| `ETA_KEEP` | 1 h | an older prediction is not shown |
 | `RETRY_WAITS` | 30 min, 90 min, 270 min | a failure of a class in RETRY_CLASSES is run again on its executor after each wait |
 | `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (resident.plan) |
 | `XFER_WAITS` | 0 s, 0 s | retry waits for a failed transfer of one claim since the last bundle change (relay_flow.History.status) |
@@ -311,7 +316,10 @@ table). This file and `../README.md` refer to them by name.
 
 The hub queue and each executor queue are the same kind of queue (`queue/taskq.py`): `tasks.jsonl` has one task per line (nice `nice`,
 arrival `order`, key, frozen `spec`, workspace metadata in `params`, and timestamp `added`, plus the protocol fields `recipe` and `exp`), `claims/<key>/` is a claim (heartbeat every `BEAT`, stale after `STALE_BEAT` without one), and
-there are records for failures, skips, missing inputs, releases and stops. Task states are in `proto.STATES`. The hub keeps the same
+there are records for failures, skips, missing inputs, releases and stops. Each running worker also rewrites `usage/<worker>.json`
+every `WORKER_USAGE_EVERY` seconds (`proto.WORKER_USAGE`: its tasks, its job's end, GPU, CPU and memory use) and removes it when it
+ends; the status operation hands the fresh ones to the hub, and the console's machine details join them with the Slurm job list.
+Task states are in `proto.STATES`. The hub keeps the same
 records in its database `taskq.db` instead of files (`queue/qstore.py`, tables `task`, `claim`, `mark`, `switch`, `intent`), each
 edit one transaction; executor queues stay files. Only the hub queue has a master switch (the `queue` row of `switch`); an executor's
 queue is always on (to stop a machine, `taskq drain`).
@@ -883,7 +891,9 @@ The read-only console at `<public address>/ui/` shares its status documents with
   the last successful store observations. The summary flags missing or stale observations after `SITE_FRESH`.
   Scheduling still checks the store directly. `index` lists the available documents and parameters.
   `summary` and `tasks` feed the main views. Use `summary machine=NAME` for detailed machine readings and
-  `task key=KEY` for a task. Add `detail=1` for execution, related jobs and diagnostics.
+  `task key=KEY` for a task. Add `detail=1` for execution, related jobs, diagnostics and each own pipeline step's changes of
+  state and machine (`changes`, oldest first). With `machine=NAME`, `worker_stats` joins the Slurm job list with the workers'
+  usage reports and `taskq site eta`'s latest predicted starts (`proto.API_WORKER_STATS`).
   `activity` returns ten events per page. Pass the response's `next` value as `cursor` with the same filters.
   `transfers` carries only active transfers and backup status. `jobs` lists retained Hub operations and
   `job job=ID record=RECORD` reads the matching job and its bounded log preview. Always pass the exact record
@@ -903,8 +913,8 @@ The read-only console at `<public address>/ui/` shares its status documents with
   A previous success up to `API_STALE` seconds old can stand in after `API_WAIT` seconds. `Age` reports the age of the
   answer in seconds. For live transfers the wait is `API_LIVE` and the maximum fallback age is `API_CACHE`.
   `X-Taskq-Stale: 1` flags a stale response, including a conditional 304. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`).
-- **Page** (`sync/ui/`) opens on current work and issues. Tasks, machines and transfers show their status first.
-  Open the corresponding details to inspect logs, allocations, environment builds or events. The browser
+- **Page** (`sync/ui/`) opens on current work and issues. Tasks, machines and transfers are tables; a row's details open
+  over the page (a `#task?key=` or `#machine?name=` link opens them over the list). The browser
   reads Hub observations only. Restricted Slurm accounts show personal allocations when node data is unavailable.
   Leave the page open for automatic refresh. A failed refresh keeps the last successful reading with a warning.
   Run `taskq self test test_ui.sh` to exercise the local fixtures. Set `TQTEST_NODE` to the Node executable

@@ -399,6 +399,28 @@ def predictions(d):
     return [json.loads(ln) for ln in open(p)] if os.path.exists(p) else []
 
 
+def latest(name, now):
+    """{job id: predicted start (null: not within the horizon)} from the last run covering this executor, at most
+    ETA_KEEP old; {} without one."""
+    for key in clusters((name,)):
+        try:
+            with open(os.path.join(cfg.state(proto.ETA, key), F["pred"]), "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                chunk = 1 << 16
+                while True:
+                    f.seek(max(0, size - chunk))
+                    lines = f.read().splitlines()
+                    if chunk >= size or len(lines) > 1:
+                        break
+                    chunk *= 4
+            last = json.loads(lines[-1]) if lines else None
+        except (OSError, ValueError):
+            continue
+        if isinstance(last, dict) and type(last.get("t")) in (int, float) and now - last["t"] <= proto.ETA_KEEP:
+            return dict(last.get("pred") or {})
+    return {}
+
+
 def evaluate(starts, preds):
     """For each started job with a prediction, the latest one made 1-48 hours before it started: (job, made at, predicted,
     actual, method)."""

@@ -15,7 +15,9 @@ Object.assign(tasks[3],{finished:now-130,added:now-300,last_site:"two"});
 Object.assign(tasks[4],{finished:now-260,added:now-1000,last_site:"one"});
 const flow = {name:"sun",kind:"Experiment",key:running[0].key,total:2,authors:["tester"],counts:{running:1,planned:1},current:["train"],machines:["one"]};
 const pipeline = {...flow,nodes:[
-  {...running[0],step:"training",own:true,known:true,scope:"source",deps:[],requires:[],origin:"submitted",actor:"tester"},
+  {...running[0],step:"training",own:true,known:true,scope:"source",deps:[],requires:[],origin:"submitted",actor:"tester",
+    changes:[{at:now-9000,word:"pending",site:null},{at:now-8000,word:"running",site:"two"},{at:now-5000,word:"pending",site:null},
+      {at:now-4000,word:"running",site:"one"}]},
   {key:"eval/small",word:"planned",step:"evaluation",own:true,known:true,scope:"each",root:flow.key,deps:[flow.key],requires:[flow.key]},
 ]};
 const buildJob = {id:41,step:"env_build",name:"build",state:"done",started:now-100,ended:now-10,
@@ -30,7 +32,11 @@ summary.machines[0].drains=[{target:"one/gpu0",why:"fixture maintenance",value:"
 summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,available:8*2**30,
   gpus:[0,1].map(index => ({index,name:"Example GPU",used:8192,total:16384,util:72,temperature:63}))};
 Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
-  resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]}});
+  resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]},
+  worker_stats:[{job:"100",state:"RUNNING",node:"node1",elapsed:7200,left:3600,reason:null,start_eta:null,gpu:null,tasks:[running[1].key],
+    gpu_util:81,gpu_used:12288,gpu_total:24576,cpu:50,cpus:8,mem_used:4096,mem_limit:16384,sampled:now-30},
+    {job:"101",state:"PENDING",node:null,elapsed:null,left:null,reason:"(Priority)",start_eta:now+7200,gpu:null,tasks:[],
+    gpu_util:null,gpu_used:null,gpu_total:null,cpu:null,cpus:null,mem_used:null,mem_limit:null,sampled:null}]});
 const backups = [{machine:"two",state:"done",success:now-600,next:now+600}];
 const transfer = { id:7, record:"777777777777777777777777", source:"store", destination:"one", started:now-600, step:"backup", name:"backup:one", label:"backup of store:/secret to First:/archive", channel:"one", to:"one", total:200, moved:50, sent:650, speed:1, phase:"copying", last:now-2, clocked:true,
   log:"reading files\n".repeat(35) + "transferred <b>50</b> bytes" };
@@ -57,7 +63,7 @@ async function test(browser) {
     assert.equal(url.pathname,"/ui/api/v10/"+filename);
     requests.push(filename);
     if (filename === deny) return bare ? r.fulfill({status:404, body:""}) : r.fulfill({status:401, body:""});
-    if (hang && filename === "task") { held = r; return; }
+    if (hang && filename === "tasks") { held = r; return; }
 
     if (filename === cachedPage) {
       assert.ok(r.request().headers()["if-none-match"]);
@@ -67,6 +73,8 @@ async function test(browser) {
       if (offline) return r.abort();
       // WebKit routing cannot synthesize a 304. It still sends the validator.
       if (browser.browserType() !== webkit && overview === summary && r.request().headers()["if-none-match"] === 'W/"initial"') return r.fulfill({status:304,headers:{Age:"5",ETag:'W/"initial"'}});
+      const machine = url.searchParams.get("machine");
+      if (machine) return r.fulfill({json:{...overview,machines:overview.machines.map(m => m.name === machine ? {...m,workers:[]} : m)}, headers:{Age:"0"}});
       return r.fulfill({json:overview, headers:overview === summary ? {Age:"0",ETag:'W/"initial"'} : {Age:"0"}});
     }
     if (filename === "transfers") return r.fulfill({json:{...base,transfers:transfers.map(({log,...j})=>j),backups}, headers:{Age:"0",ETag:'W/"transfers"'}});
@@ -126,8 +134,7 @@ async function test(browser) {
         assert.match(await text("#banner"), /刷新延迟/);
         assert.equal(await p.locator("#banner-act").isVisible(),false);
       }
-      assert.equal(await p.locator(".live .transfer.panel .route:visible").count(),3);
-      assert.equal(await p.locator(".transfer.panel pre").count(),0);
+      assert.equal(await liveCount(),3);
       const current = await p.locator(selector).first().innerText();
       assert.match(current,expected);
       assert.doesNotMatch(current,/预计完成时间|1 B\/s/);
@@ -136,6 +143,19 @@ async function test(browser) {
     assert.equal(await original.evaluate(n => n.isConnected),true,"the cached row stays mounted");
     assert.match(await original.innerText(),expected);
   }
+  // Transfer rows above the "已结束" heading are the ongoing ones.
+  const liveCount = () => p.evaluate(() => {
+    let n = 0;
+    for (const e of document.querySelector(".transfer-table")?.children || []) {
+      if (e.classList.contains("section-title") && /已结束/.test(e.textContent)) break;
+      if (e.classList.contains("grid-row") && !e.classList.contains("headings")) n++;
+    }
+    return n;
+  });
+  const rowsOf = sel => p.locator(sel + " .grid-row:not(.headings)");
+  const dialog = p.locator("dialog.detail-dialog");
+  const title = () => text("dialog .dialog-bar strong");
+  const closeDialog = async () => { await p.keyboard.press("Escape"); await dialog.waitFor({state:"hidden"}); };
   const fits = async width => {
     await p.setViewportSize({width,height:830});
     assert.equal(await p.evaluate(() => document.documentElement.scrollWidth),width,p.url());
@@ -146,7 +166,7 @@ async function test(browser) {
   await ready();
   await p.waitForSelector(".mini");
   assert.doesNotMatch(await text("body"),/数据时间/);
-  assert.deepEqual(requests.sort(), ["summary","transfers"]);
+  assert.deepEqual([...new Set(requests)].sort(), ["summary","transfers"]);
   assert.match(await text(".mini"), /First/);
   assert.doesNotMatch(await text(".overview"), /Progress by step/);
   assert.match(await text(".running"), /Verification/);
@@ -185,194 +205,108 @@ async function test(browser) {
   assert.equal(await text(".overview .failure-history"),"最近 24 小时有 2 个任务失败 · 当前无失败任务");
   overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:1,count:{failed:1}}]};
   await refresh();
-  await p.waitForSelector(".overview .notice .jump");
-  assert.equal(await text(".overview .notice > div"),"失败 1 个");
-  assert.equal(await p.locator(".overview .notice .jump").getAttribute("href"),"#tasks?word=failed");
+  await p.locator(".overview .notice").filter({hasText:"失败 1 个"}).waitFor();
   assert.equal(await text(".overview .failure-history"),"最近 24 小时有 2 个任务失败");
   overview = summary;
   await refresh();
   await p.waitForSelector(".overview .failure-history",{state:"detached"});
   assert.equal(await p.locator(".overview .notice").count(),0);
   for (const w of [320,390,768,1024,1440]) await fits(w);
+
+  // A task opens over the page it was clicked on, with everything at once.
   await p.click(".running .identity >> nth=0");
-  await p.waitForSelector(".task h1");
-  assert.equal(await text(".task h1"), running[1].key);
-  assert.doesNotMatch(await text(".task"),/配置匹配的机器|taskq show|latest line/);
-  await agePage("task",".task .detail", /开始运行时间[\s\S]*3 分钟[\s\S]*最近进展[\s\S]*2 分钟前/);
-  const detailRead=p.waitForResponse(r=>r.url().includes("detail=1"));
-  await p.click('[aria-label="调度详情"]');
-  await detailRead;
-  await p.waitForSelector(".answer .facts");
-  assert.match(await text(".task"),/调度详情[\s\S]*配置匹配的机器[\s\S]*First, Second/);
-  const beforePanels=requests.filter(n=>n==="task").length;
-  await p.click('[aria-label="任务记录"]');
-  await p.waitForSelector(".timeline");
-  assert.equal(await text(".timeline li:last-child p"),"<em>Event</em>");
-  assert.equal(await p.locator(".timeline em").count(),0);
-  await p.click('[aria-label="查看日志"]');
-  await p.waitForSelector(".task pre");
-  assert.equal(await text(".task pre"),"latest line");
-  assert.equal(requests.filter(n=>n==="task").length,beforePanels,"reusing a loaded detail document");
-  assert.equal(await p.locator(".timeline").count(),0);
-  unavailable = true;
-  await refresh();
-  await p.waitForSelector("#banner");
-  assert.match(await text("#banner"), /调度中心队列不可用.*当前显示的是/);
-  assert.equal(await text(".task h1"), running[1].key);
-  unavailable = false;
-  await p.waitForSelector("#banner", {state:"hidden",timeout:9000}); // automatic retry, no manual reload
-  assert.equal(await text(".task h1"), running[1].key);
-  assert.equal(await text(".task pre"),"latest line");
-  running[1].added+=0.2; // A different submission can arrive in the same second.
-  await refresh();
-  await p.waitForSelector(".task pre",{state:"detached"});
-  assert.equal(await p.locator(".task [aria-expanded=true]").count(),0);
+  await dialog.locator("pre").waitFor();
+  assert.match(p.url(),/\/ui\/(#)?$/);
+  assert.equal(await title(), running[1].key);
+  const taskText = await text("dialog");
+  assert.match(taskText,/Verification[\s\S]*优先级[\s\S]*机器[\s\S]*进度[\s\S]*Second[\s\S]*99\.8%[\s\S]*事件[\s\S]*日志/);
+  assert.equal(await text("dialog pre"),"latest line");
+  assert.doesNotMatch(taskText,/任务标识|调度详情|执行配置|stdout|\[object |undefined|NaN/);
+  await dialog.locator(".timeline").waitFor();
+  assert.match(await text("dialog .timeline"),/<test>/);
+  assert.equal(await p.locator("dialog .timeline em,dialog pre em").count(),0);
   await fits(320);
-  await p.click(".task > .jump");
-  await p.click(".machine:first-of-type > a");
-  await p.waitForSelector(".machine-detail .running");
-  assert.equal(await p.locator(".machine-detail table").count(),0);
-  assert.match(await text(".machine-detail"),/one\/gpu0.*完成当前任务后停止.*fixture maintenance/);
-  const resourceRead=p.waitForResponse(r=>r.url().includes("summary?machine=one"));
-  await p.click('[aria-label="设备资源"]');
-  await resourceRead;
-  await p.waitForSelector(".machine-detail table");
-  assert.match(await text(".machine-detail"),/CPU 使用率[\s\S]*23%[\s\S]*24 \/ 32 GiB[\s\S]*GPU 0[\s\S]*GPU 1/);
-  await fits(320);
-  await p.click(".machine-detail > .jump");
-  await p.click(".machine:nth-of-type(2) > a");
-  await p.click('[aria-label="资源与排队"]');
-  await p.waitForSelector(".machine-detail table");
-  assert.match(await text(".machine-detail"),/myuser[\s\S]*优先级[\s\S]*node1[\s\S]*部分分配/);
-  await agePage("summary",".machine-detail .run-row:not(.headings)", /2 分钟后/);
-  overview = {...summary, machines:[summary.machines[0],{...summary.machines[1],resources:{
-    user:"myuser",nodes:null,nodes_restricted:true,allocations:[["gpu06","11","32","128G","gres/gpu:a100:1"]]}}]};
-  await refresh();
-  await ready();
-  assert.match(await text(".machine-detail"),/Slurm 限制[\s\S]*gpu06[\s\S]*128G[\s\S]*gres\/gpu:a100:1/);
-  overview = summary;
-  await fits(390);
-  await p.click(".machine-detail .running .jump");
-  await p.waitForSelector(".task-row .identity");
-  assert.doesNotMatch(await text("body"),/数据时间/);
-  assert.deepEqual(await p.locator(".task-row .identity").evaluateAll(els=>els.map(e=>e.getAttribute("aria-label"))),[running[1].key,"run/1"]);
-  await agePage("tasks",".task-row:not(.headings)", /2 分钟后/);
-  await p.click(".matches > button");
-  await p.keyboard.press("/");
-  assert.equal(await p.evaluate(() => document.activeElement.id),"search");
-  assert.equal(await p.locator(".state-filter,.chips,.chip").count(),0);
-  await p.click('.presets [aria-label="运行中"]');
-  assert.equal(await p.locator(".task-row .state").first().innerText(),"运行中");
-  assert.equal(await p.locator(".task-row .identity").count(),2);
-  await p.click(".filter-options summary");
-  await p.selectOption('[aria-label="排序方式"]',"frac");
-  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[0].key);
-  await fits(1280);
-  await p.click('[aria-label="按此列排序：进度"]');
-  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[1].key);
-  await p.click(".matches > button");
-  await p.fill("#search","train");
-  assert.equal(await p.locator(".task-row .identity").count(),2);
-  await p.fill("#search","moon train");
-  assert.equal(await p.locator(".task-row .identity").count(),1);
-  await p.click(".task-row .identity");
-  await p.waitForSelector(".task h1");
-  await p.goBack();
-  await p.waitForSelector("#search");
-  assert.equal(await p.inputValue("#search"),"moon train");
-  await p.fill("#search","验证样本");
-  assert.equal(await text(".task-row .identity"),tasks[2].stage_title);
-  assert.equal(await p.locator(".task-row .identity").getAttribute("title"),tasks[2].key);
-  await p.click(".task-row .identity");
-  await p.waitForSelector(".task h1");
-  assert.equal(await text(".task h1"),tasks[2].stage_title);
-  await p.click('[aria-label="执行配置"]');
-  await p.waitForSelector(".answer");
-  assert.match(await text(".answer"),/任务标识[\s\S]*run\/0/);
-  await p.goBack();
-  await p.waitForSelector("#search");
-  await p.fill("#search","missing");
-  assert.match(await text(".results"),/没有匹配/);
-  await p.click(".matches > button");
-  assert.equal(await p.locator('[aria-label="全部步骤"]').count(),0);
-  await p.fill("#search","score");
-  await p.click(".more");
-  assert.equal(await p.locator(".task-row .identity").count(),205);
-  await p.click(".task-row:last-child .identity");
-  await p.waitForSelector(".task h1");
-  await p.click(".task > .jump");
-  await p.waitForSelector("#search");
-  assert.equal(await p.locator(".task-row .identity").count(),205);
-  assert.ok(await p.evaluate(() => window.scrollY > 1000));
-  await fits(390);
-  await p.fill("#search","");
-  await p.click('[aria-label="最近完成"]');
-  await p.waitForSelector(".dated .task-time");
-  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/1");
-  await fits(1280);
-  await p.click('[aria-label="按此列排序：完成时间"]');
-  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),tasks[2].stage_title);
-  await p.click('[aria-label="按此列排序：完成时间"]');
-  await p.selectOption('[aria-label="时间范围"]',"24");
-  assert.equal(await p.locator(".task-row .identity").count(),2);
-  await p.selectOption('[aria-label="全部机器"]',"one");
-  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/2");
-  await fits(320);
-  await p.click(".matches > button");
-  await p.click('[aria-label="最近添加"]');
-  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/1");
-  assert.equal(await p.locator('[data-view="workflows"]').count(),0);
-  await p.evaluate(key => { location.hash = "task?key="+encodeURIComponent(key); }, flow.key);
-  await p.waitForSelector(".task h1");
-  await p.click('[aria-label="流水线"]');
-  await p.waitForSelector(".lane .selected[data-state=running]");
-  assert.match(await text(".lane"),/训练[\s\S]*评估/);
-  assert.match(await text("#view"),/第 1 步，共 2 步 · tester/);
-  await p.click('.lane a[data-state="planned"]');
-  await p.waitForSelector(".task h1");
-  await p.click('[aria-label="流水线"]');
-  await p.waitForSelector(".lane .selected[data-state=planned]");
-  assert.match(await text("#view"),/第 2 步，共 2 步/);
-  await p.click('.lane a[data-state="running"]');
-  await p.waitForSelector(".task h1");
-  await p.click('[aria-label="流水线"]');
-  await p.waitForSelector(".lane .selected[data-state=running]");
-  await p.evaluate(() => { location.hash = "task?key=waiting"; });
-  await p.waitForSelector(".task .explanation");
-  await p.click('[aria-label="调度原因"]');
-  await p.waitForSelector(".answer .explanation");
-  assert.deepEqual(await p.locator(".answer .explanation").allTextContents(), ["First · 槽位已满","Second · 本轮无法连接或已关闭"]);
-  await p.evaluate(() => { location.hash = "task?key=limits"; });
-  await p.waitForSelector('.task .explanation:text("a: full; b 需要 16 个 CPU，仅有 8")');
-  assert.match(await text(".task .explanation"), /a: full; b 需要 128 MB 内存，仅有 64/);
-  await p.evaluate(() => { location.hash = "task?key=store"; });
-  await p.waitForSelector('.task .explanation:text("无法核实存储端的任务结果")');
-  await fits(390);
+  await p.setViewportSize({width:1280,height:830});
+  await p.click('dialog a[href^="#machine?"]');
+  await p.waitForFunction(() => document.querySelector("dialog .dialog-bar strong")?.textContent === "Second");
+  await closeDialog();
+
+  // Machines: one table, a row opens its details.
   await p.click('[data-view="machines"]');
   await ready();
-  assert.doesNotMatch(await text("body"),/数据时间/);
-  await p.waitForSelector(".machines .machine");
-  assert.equal(await p.locator(".machine").count(),2);
-  assert.match(await text(".machines"),/one\/gpu0.*fixture maintenance/);
-  assert.equal(await p.locator("#view .section-title,#view .env-list,#view .jump").count(),0);
-  assert.doesNotMatch(await text("#view"),/环境|analysis/);
-  await p.click(".machine:first-of-type > a");
-  await p.click('[aria-label="运行环境"]');
-  await p.waitForSelector(".env");
-  assert.match(await text(".env"),/analysis[\s\S]*已就绪/);
-  await p.click(".env");
-  await p.waitForSelector(".job-row");
-  assert.match(await text(".job-row"),/环境构建[\s\S]*已完成/);
-  await p.click(".job-row");
-  await p.waitForSelector('[aria-label="查看日志"]');
-  assert.equal(await p.locator(".job-log").count(),0);
-  await p.click('[aria-label="查看日志"]');
-  await p.waitForSelector(".job-log pre");
-  assert.match(await text(".job-log"),/build succeeded/);
+  await p.waitForSelector(".machine-table");
+  assert.equal(await rowsOf(".machine-table").count(),2);
+  assert.match(await text(".machine-table"),/机器[\s\S]*状态[\s\S]*容量[\s\S]*First[\s\S]*Second[\s\S]*运行 1 · 排队 1/);
+  const firstRead = p.waitForResponse(r => r.url().includes("summary?machine=one"));
+  await rowsOf(".machine-table").first().click();
+  await firstRead;
+  await dialog.locator("table").first().waitFor();
+  assert.equal(await title(),"First");
+  assert.match(await text("dialog"),/one\/gpu0 · 完成当前任务后停止/);
+  assert.doesNotMatch(await text("dialog"),/fixture maintenance/);
+  assert.match(await text("dialog"),/GPU 占用[\s\S]*GPU 0[\s\S]*8 \/ 16 GiB[\s\S]*72%[\s\S]*GPU 1[\s\S]*CPU 与内存[\s\S]*23%[\s\S]*24 \/ 32 GiB[\s\S]*任务[\s\S]*train\/small/);
+  assert.doesNotMatch(await text("dialog"),/机器事件|代码|上次读取/);
   await fits(320);
-  await p.click(".back");
-  await p.waitForSelector(".job-row");
-  assert.match(p.url(),/jobs\?type=env_build&machine=one/);
+  await p.setViewportSize({width:1280,height:830});
+  await closeDialog();
+  await rowsOf(".machine-table").nth(1).click();
+  await p.waitForFunction(() => /我的作业/.test(document.querySelector("dialog")?.innerText || ""));
+  assert.equal(await title(),"Second");
+  const cluster = await text("dialog");
+  assert.match(cluster,/我的作业[\s\S]*100[\s\S]*运行中[\s\S]*node1[\s\S]*2 小时[\s\S]*1 小时[\s\S]*101[\s\S]*排队 · 优先级[\s\S]*2 小时后/);
+  assert.match(cluster,/资源占用[\s\S]*CPU[\s\S]*内存[\s\S]*显存[\s\S]*GPU 利用率[\s\S]*4 \/ 8 核[\s\S]*4 \/ 16 GiB[\s\S]*12 \/ 24 GiB[\s\S]*81%/);
+  assert.match(cluster,/任务[\s\S]*作业[\s\S]*Verification|任务[\s\S]*作业[\s\S]*<b>/);
+  await closeDialog();
+
+  // Tasks: presets only, rows open the same details.
+  await p.click('[data-view="tasks"]');
+  await p.waitForSelector(".task-row .identity");
+  assert.equal(await p.locator("#search,.filter-options,.matches,select").count(),0);
+  await agePage("tasks",".task-row:not(.headings)", /2 分钟后|运行中/);
+  await p.click('.presets [aria-label="运行中"]');
+  assert.equal(await p.locator(".task-row:not(.headings) .identity").count(),2);
+  await p.click('[aria-label="按此列排序：进度"]');
+  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[0].key);
+  await p.click('[aria-label="按此列排序：进度"]');
+  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[1].key);
+  await p.click('.presets [aria-label="已结束"]');
+  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/1");
+  await p.click('.presets [aria-label="全部"]');
+  assert.equal(await p.locator(".task-row:not(.headings)").count(),200);
+  await p.click(".more");
+  assert.equal(await p.locator(".task-row:not(.headings)").count(),207);
+  await p.click('.presets [aria-label="已结束"]');
+  await p.locator(".task-row .identity").filter({hasText:tasks[2].stage_title}).click();
+  await p.waitForFunction(t => document.querySelector("dialog .dialog-bar strong")?.textContent === t, tasks[2].stage_title);
+  assert.match(p.url(),/#tasks/);
+  await closeDialog();
+
+  // Old links to a task or machine open it over the list.
+  await p.evaluate(key => { location.hash = "task?key="+encodeURIComponent(key); }, flow.key);
+  await dialog.locator("table.pipeline").waitFor();
+  assert.match(p.url(),/#tasks$/);
+  const pipe = await text("dialog table.pipeline");
+  assert.match(pipe,/步骤[\s\S]*状态[\s\S]*机器[\s\S]*用时[\s\S]*训练[\s\S]*2 台[\s\S]*Second[\s\S]*等待重新分配[\s\S]*First[\s\S]*评估/);
+  assert.doesNotMatch(await text("dialog"),/第 1 步|下游|上游/);
+  await dialog.locator('table.pipeline a').filter({hasText:"评估"}).click();
+  await p.waitForFunction(() => /评估|eval\/small/.test(document.querySelector("dialog .dialog-bar strong")?.textContent || ""));
+  await closeDialog();
+  await p.evaluate(() => { location.hash = "task?key=waiting"; });
+  await dialog.locator(".explanation").first().waitFor();
+  assert.deepEqual(await dialog.locator(".explanation").allTextContents(), ["暂无可用机器。","First · 槽位已满","Second · 本轮无法连接或已关闭"]);
+  await closeDialog();
+  await p.evaluate(() => { location.hash = "task?key=limits"; });
+  await p.waitForSelector('dialog .explanation:text("a: full; b 需要 16 个 CPU，仅有 8")');
+  assert.match(await text("dialog .explanation"), /a: full; b 需要 128 MB 内存，仅有 64/);
+  await closeDialog();
+  await p.evaluate(() => { location.hash = "task?key=store"; });
+  await p.waitForSelector('dialog .explanation:text("无法核实存储端的任务结果")');
+  await closeDialog();
+  await p.evaluate(() => { location.hash = "machine?name=one"; });
+  await p.waitForFunction(() => document.querySelector("dialog .dialog-bar strong")?.textContent === "First");
+  assert.match(p.url(),/#machines$/);
+  await closeDialog();
+
   await p.click('[data-view="overview"]');
   await p.click('[href="#activity"]');
   await p.waitForSelector(".timeline");
@@ -382,76 +316,41 @@ async function test(browser) {
   await p.waitForSelector('[aria-label="全部来源"]');
   assert.equal(await p.locator('option[value="relay"]').innerText(),"任务中转");
   await fits(390);
+
+  // Transfers: one table, ongoing first, then the ended ones; a row opens its details.
   transfers = [transfer,
     {id:8,record:"888888888888888888888888", name:"stage:one", key:"runs/worker/train", stage_title:"训练 · 精调 · 折 3",label:"staging for runs/worker/train to First", step:"relay_stage", source:"store", destination:"one", to:"one", channel:"one", waiting:"transfer",sent:0},
     {id:9,record:"999999999999999999999999", name:"fetch:two", key:"a/very/long/parent/experiment/score", step:"relay_fetch", source:"two", destination:"store",
       to:"two", scanned:500, checked:400, check_total:400, total:12e9, moved:3e9, sent:3e9, confirmed:2e9, speed:30e6, phase:"copying", last:now, clocked:true},
     {id:10,record:"101010101010101010101010", name:"fetch:one", key:"runs/broken", step:"relay_fetch", source:"one", destination:"store", to:"one", phase:"failed", last:now, clocked:true}];
+  await p.setViewportSize({width:1280,height:830});
   await p.click('[data-view="transfers"]');
-  await p.waitForSelector(".live .transfer.panel");
+  await p.waitForSelector(".transfer-table");
   await ready();
-  const active = p.locator(".live .transfer.panel");
-  assert.doesNotMatch(await text("body"),/数据时间/);
-  assert.equal(await active.count(),3);
-  assert.equal(await p.locator(".transfers details,.transfers pre").count(),0);
-  assert.equal(await p.locator(".transfers a.transfer.panel[href^='#job?']").count(),4);
-  assert.doesNotMatch(await text(".transfers"),/备份计划|作业 #|secret|archive|总量待定/);
-  for (const width of [320,390,768,960,1024,1140,1440]) {
-    await fits(width);
-    assert.equal(await p.locator(".live .transfer .route:visible").count(),3);
-  }
-  assert.match(await active.first().innerText(),/store → First[\s\S]*备份[\s\S]*剩余 2 分钟[\s\S]*核对[\s\S]*项\/s[\s\S]*传输[\s\S]*50 B \/ 200 B[\s\S]*1 B\/s/);
-  assert.match(await active.nth(1).innerText(),/store → First[\s\S]*训练 · 精调 · 折 3[\s\S]*剩余 —[\s\S]*0 B\/s/);
-  assert.match(await active.nth(2).innerText(),/experiment\/score[\s\S]*3 GB \/ 12 GB[\s\S]*30 MB\/s/);
-  const bars = active.nth(2).locator(".twin");
-  assert.match(await bars.nth(0).innerText(),/核对[\s\S]*400 \/ 400 项/);
-  assert.match(await bars.nth(1).innerText(),/传输[\s\S]*3 GB \/ 12 GB/);
-  assert.doesNotMatch(await active.nth(1).innerText(),/runs\/worker/);
-  assert.equal(await active.nth(1).getAttribute("href"),"#job?job=8&record=888888888888888888888888");
-  assert.equal(await active.nth(1).locator('a').count(),0);
-  assert.doesNotMatch(await text(".transfers"),/等待传输通道|核对中|传输中/);
-  assert.match(await text(".transfers"),/剩余 2 分钟/);
-  assert.doesNotMatch(await text(".transfers"),/传输进度|预计完成时间|\d%|当前速度|作业开始时间|上次更新/);
-  assert.equal(await p.locator(".transfers pre").count(),0);
-  await agePage("transfers",".live .transfer.panel", /剩余 2 分钟/, 4);
-  await agePage("transfers",".live .transfer.panel", /剩余 —/, 9);
-  await agePage("transfers",".live .transfer.panel", /剩余 —/);
-  assert.doesNotMatch(await text(".transfers"),/\[object |undefined|NaN/);
-  await fits(320);
-  // Direct links to job logs remain usable outside the transfer view.
-  await p.evaluate(record => { location.hash = "#job?job=7&record="+record+"&log=1"; }, transfer.record);
-  const log=p.locator(".job-log pre");
-  await log.waitFor();
-  assert.match(await log.innerText(),/transferred <b>50<\/b> bytes/);
-  assert.equal(await log.locator("b").count(),0);
-  assert.ok(await log.evaluate(el=>el.scrollTop>0));
-  await log.evaluate(el=>{el.scrollTop=17});
-  transfers[0]={...transfer,log:transfer.log+"\nmore output"};
-  await refresh();
-  await p.waitForSelector('.job-log pre:text("more output")');
-  assert.equal(await log.evaluate(el=>el.scrollTop),17);
-  await p.click(".back");
-  await p.waitForSelector(".live .transfer.panel .twin");
-  assert.equal(await active.count(),3);
+  await p.waitForFunction(() => /已结束/.test(document.querySelector(".transfer-table")?.innerText || ""));
+  assert.equal(await liveCount(),3);
+  const table = await text(".transfer-table");
+  assert.match(table,/正在传输[\s\S]*状态[\s\S]*路线[\s\S]*任务[\s\S]*核对[\s\S]*传输[\s\S]*速度[\s\S]*用时[\s\S]*剩余/);
+  assert.match(table,/store → First[\s\S]*50 B \/ 200 B[\s\S]*1 B\/s[\s\S]*2 分钟/);
+  assert.match(table,/训练 · 精调 · 折 3/);
+  assert.match(table,/3 GB \/ 12 GB[\s\S]*30 MB\/s/);
+  assert.match(table,/已结束[\s\S]*runs\/broken|已结束[\s\S]*broken/);
+  assert.doesNotMatch(table,/备份计划|作业 #|secret|archive|\[object |undefined|NaN/);
+  assert.equal(await p.locator(".transfers a[href^='#job']").count(),0);
+  for (const width of [320,390,768,1024,1440]) await fits(width);
+  await agePage("transfers",".transfer-table", /2 分钟/, 4);
+  await agePage("transfers",".transfer-table", /—/, 9);
+  await agePage("transfers",".transfer-table", /—/);
+  await rowsOf(".transfer-table").first().click();
+  await dialog.waitFor();
+  assert.equal(await title(),"store → First");
+  assert.match(await text("dialog"),/核对[\s\S]*传输[\s\S]*50 B \/ 200 B/);
+  assert.equal(await p.locator("dialog pre").count(),0);
+  await closeDialog();
   transfers=[];
   history.unshift({id:7,record:"717171717171717171717171",step:transfer.step,to:transfer.to,name:transfer.name,state:"done",started:now-20,ended:now});
   ended = [{...transfer,...history[0],phase:"finished"}];
-  await p.waitForSelector(".transfers .live .empty",{timeout:9000});
-  await p.waitForSelector(".ended .transfer.panel >> text=200 B / 200 B",{timeout:9000});
-  assert.match(await text(".transfers"),/正在传输[\s\S]*暂无正在进行的传输[\s\S]*已结束[\s\S]*用时 20 秒 \/ 剩余 0 秒[\s\S]*200 B \/ 200 B/);
-  assert.doesNotMatch(await text(".transfers"),/备份计划|下次最早运行时间|传输历史/);
-  assert.equal(await p.locator('.transfers [href^="#jobs"]').count(),0);
-  unavailable=true;
-  await p.locator(".ended .transfer.panel").first().click();
-  await p.locator("#banner").filter({hasText:"无法读取作业记录"}).waitFor();
-  unavailable=false;
-  await p.click("#banner-act");
-  await p.click('[aria-label="查看日志"]');
-  await log.waitFor();
-  assert.match(await log.innerText(),/job 7/);
-  await fits(320);
-  await p.click(".back");
-  await p.waitForSelector(".ended .transfer.panel");
+  await p.waitForFunction(() => /暂无正在进行的传输[\s\S]*已结束[\s\S]*200 B \/ 200 B/.test(document.querySelector(".transfer-table")?.innerText || ""),null,{timeout:9000});
   ended.push(...Array.from({length:9}, (_, i) => ({...ended[0],id:100+i,ended:now-i-1})));
   const reopen = async () => {
     await p.click('[data-view="overview"]');
@@ -459,13 +358,13 @@ async function test(browser) {
     await p.click('[data-view="transfers"]');
   };
   await reopen();
-  await p.waitForSelector(".ended .more");
-  assert.equal(await p.locator(".ended .transfer.panel").count(),5);
-  await p.click(".ended .more");
-  assert.equal(await p.locator(".ended .transfer.panel").count(),10);
+  await p.waitForSelector(".transfers .more");
+  assert.equal(await rowsOf(".transfer-table").count(),5);
+  await p.click(".transfers .more");
+  assert.equal(await rowsOf(".transfer-table").count(),10);
   ended=[];
   await reopen();
-  await p.waitForSelector(".ended .empty");
+  await p.waitForFunction(() => /暂无已结束的传输/.test(document.querySelector(".transfer-table")?.innerText || ""));
   overview = {...summary,queue_ok:false,attention:[{id:"overdue:"+running[0].key,text:"Delayed",more:[]}]};
   await p.click('[data-view="overview"]');
   await p.waitForSelector(".notice");
@@ -487,11 +386,11 @@ async function test(browser) {
   await p.waitForSelector(".notice");
   assert.match(await text(".notice"), /已过期/);
   await p.goto("https://test.invalid/ui/#task?key=unknown");
-  await p.waitForSelector(".task .empty");
-  assert.match(await text(".task"),/未找到该任务/);
-  await p.goto("https://test.invalid/ui/#task?key=" + encodeURIComponent(running[0].key));
+  await p.waitForSelector("dialog .empty");
+  assert.match(await text("dialog"),/No such task|未找到/);
+  await p.goto("https://test.invalid/ui/#tasks");
   await ready();
-  assert.match(await text(".task"), /train\/small/);
+  assert.match(await text(".tasks"), /train\/small/);
   await p.clock.install();
   hang = true;
   await refresh();
@@ -500,10 +399,10 @@ async function test(browser) {
   await p.waitForSelector("#banner");
   assert.match(await text("#banner"), /超时.*当前显示的是/);
   assert.equal(await p.locator("#view").getAttribute("aria-busy"), "false");
-  assert.match(await text(".task"), /train\/small/);
+  assert.match(await text(".tasks"), /train\/small/);
   await held?.abort().catch(() => {});
   hang = false;
-  deny = "task";
+  deny = "tasks";
   await refresh();
   await p.locator("#banner").filter({hasText:"重新登录"}).waitFor();
   assert.match(await text("#banner"), /重新登录/);
@@ -524,7 +423,7 @@ async function test(browser) {
   assert.equal(await p.title(), "登录已失效");
   assert.doesNotMatch(await text("#view"), /train\/small|传输历史/);
   assert.deepEqual(errors,[]);
-  console.log("PASS: overview, filters, navigation, details, transfers, refresh failures, empty queue and responsive layout");
+  console.log("PASS: overview, task, machine and transfer tables with their details over the page, refresh failures, empty queue and responsive layout");
 }
 
 (async () => {
