@@ -901,6 +901,30 @@ def test_assign():
 
         one = [mtask(K2, "free", None, nice=3)]
         free = (rtask(K, "free"), rtask(K5, "free"))
+        four = (K, K2, K3, K5)
+        occupied = [mtask(k, order=i) for i, k in enumerate(four)]
+        filled = RS(*(rtask(k, "free") for k in four))
+        assert run(occupied, {NAME: (filled, keymap(*four))})[0][NAME] == [("withdraw", K5), ("withdraw", K3)]
+        staging = S0(occupied[:3], [hjob("relay_stage", K3, "running")])
+        placed = dict(rs=RS(rtask(K, "free"), rtask(K2, "free")), st=keymap(K, K2))
+        assert ops(assign(staging, {NAME: placed})[0][NAME]) == [("withdraw", K2)]
+        ok("four ready copies shrink to two without new candidates and an in-flight stage reserves its slot")
+        with mpatch(NAME, ready=1):
+            assert swap(one, *free) == {NAME: [("withdraw", K5)]}
+            assert swap([], *free, tasks={K5: dict(resumable=True)}) == {NAME: [("withdraw", K)]}
+            assert swap([], *free, tasks={k: dict(resumable=True) for k in (K, K5)}) == {NAME: [("rhold", K5)]}
+            assert swap([], rtask(K, "claimed", "9"), free[1]) == {NAME: []}
+            mt = [mtask(K, order=1), mtask(K5, order=2)]
+            assert run(mt, {NAME: (RS(*free), st2)})[0] == {NAME: [("withdraw", K5)]}
+            site = context(NAME, dict(rs=RS(free[0], rtask(K5, "stopped")), st=st2, acts=[dict(op="rresume", key=K5)]))
+            snap = dict(relay.index_queue(S0(mt)), st=st2)
+            assert not relay.assign(snap, {NAME: site}, dry=True)[0][NAME] and not site["acts"]
+            site = context(NAME, dict(rs=RS(rtask(K, "claimed", "9"), rtask(K5, "stopped")), st=st2, acts=[dict(op="rresume", key=K5)]))
+            relay.assign(snap, {NAME: site}, dry=True)
+            assert ops(site["acts"]) == [("rresume", K5)]
+        with mpatch(NAME, ready=0):
+            assert swap(one, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
+        ok("a lower ready limit reclaims excess idle copies in priority order, protects progress and gates resumes and swaps")
         swapped = {NAME: [("take", K2, K5)]}
         assert swap(one, *free) == swapped
         assert swap(one, rtask(K, "claimed", "1"), free[1]) == {NAME: [("take", K2)]}

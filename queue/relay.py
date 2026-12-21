@@ -399,7 +399,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
         # Keep partial output acknowledgements separate from successful publication.
         # A failed step retains its original claim; never let a retry race the pull.
         mounted = (k or {}).get("frozen", {}).get("store", {}).get("params", {}).get("mounted")
-        if mounted and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"]):
+        held = ast == proto.S_STOPPED and tstate == proto.S_CLAIMED and ready_hold(a)
+        if mounted and not held and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"]):
             generation = at if at is not None else a.get("note") or a.get("added", since)
             sync = f"{ast}-{generation}"
             if k.get("synced_failure") != sync:
@@ -653,6 +654,58 @@ def held_all(ctxs):
     return refill.holders({n: c["view"] for n, c in ctxs.items() if c.get("rs") is not None})
 
 
+def ready_hold(remote):
+    return (remote.get("stopped") or "").endswith(" " + proto.READY_HOLD)
+
+
+def limit_ready(name, site, c, s, now, back):
+    """Reconcile a lower limit or newly released workers before admitting more work."""
+    if all(room >= 0 for room in site.room.values()):
+        return []
+    mine = s["assigned"].get(name, {})
+    transferring = {j["key"] for j in s["jobs_by_site"].get(name, ())
+                    if j.get("step") in proto.TASK_TRANSFER_STEPS and running(j)}
+    returning = {a["key"] for a in back}
+    admissions = ("rresume", "forget", STAGE.op, RESTAGE.op)
+    pending = {a["key"] for a in c["acts"] if a["op"] in admissions and not a.get("verify")}
+    defer, actions = set(), []
+    for kind, room in site.room.items():
+        if room >= 0:
+            continue
+        idle = {row["key"] for row in site.idle.get(kind, ())}
+        choices = []
+        for key, t in mine.items():
+            if t["state"] != proto.S_CLAIMED or refill.kind_of(t.get("spec") or {}) != kind:
+                continue
+            if key in returning:
+                room += 1
+                continue
+            if key in transferring:
+                continue
+            # Postpone new admissions first. Preserve progress on the executor
+            # if even the released tasks alone exceed the configured limit.
+            if key in pending:
+                op = "defer"
+            elif key in idle:
+                op = "withdraw"
+            elif retractable(t, c, name, now):
+                op = "rhold"
+            else:
+                continue
+            choices.append((op, t))
+        order = {"defer": 0, "withdraw": 1, "rhold": 2}
+        choices.sort(key=lambda pair: (order[pair[0]], -pair[1]["nice"], -pair[1]["order"]))
+        for op, t in choices[:max(0, -room)]:
+            key = t["key"]
+            if op == "defer":
+                defer.add(key)
+            else:
+                actions.append(dict(op=op, key=key, why=f"{kind} ready limit on {M.label(name)}"))
+    if defer:
+        c["acts"] = [a for a in c["acts"] if a["key"] not in defer or a["op"] not in admissions]
+    return actions
+
+
 def candidates(s, ctxs, held, now, decisions):
     """Preserve priority when acquiring workspace and mount ownership, then place in that order."""
     st, hub_jobs = s["st"], (s.get("jobs") or {}).get(M.hub()) or ()
@@ -743,6 +796,7 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     stuck.update(problems)
     for n, site in sites.items():
         out[n].extend(back.get(n, ()))
+        out[n].extend(limit_ready(n, site, ctxs[n], s, now, back.get(n, ())))
         if n in builds:
             envs = sorted(builds[n])
             out[n].append(dict(op="envbuild", key=" ".join(envs), envs=envs))
@@ -916,6 +970,8 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             done = f"{key} on {L} set to nice {action['nice']}"
         elif op == "rresume":
             cmd, args, done = "resume", dict(stopped=action["stopped"]), f"resumed {key} on {L}"
+        elif op == "rhold":
+            cmd, args, done = "hold", dict(idle=action["idle"]), f"held {key} on {L} for the ready limit"
         else:
             cmd, args, done = "stop", {}, f"stopped {key} on {L}"
         reply = RM.edit(name, cmd, key, added=action["added"], **args)
@@ -1049,7 +1105,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                         msgs.append(f"started the build of {k} on {L} for the tasks that need it ({M.hub()} job {jid})")
                 except jobs.Busy:
                     msgs.append(f"an env build for {L} is running; {k} waits for it")
-            elif op in ("forget", "rstop", "rresume", "rnice"):
+            elif op in ("forget", "rstop", "rhold", "rresume", "rnice"):
                 msgs.append(remote_edit(a))
         except RT.Unconfirmed as e:
             if unavailable is not None:
@@ -1070,6 +1126,8 @@ def lease_view(a, token, now):
     """The common executor lease projection for both status and targeted progress reads."""
     state = proto.S_CLAIMED if a["state"] == proto.S_DONE and proto.worker_holds(a, now) else a["state"]
     row = dict(state=state, worker=a.get("worker"), since=a.get("since"))
+    if state == proto.S_STOPPED and ready_hold(a):
+        row["ready_hold"] = True
     for field in ("worker_held", "control_error", "idle_since"):
         if field in a:
             row[field] = a[field]
@@ -1690,11 +1748,13 @@ def finish(s, name, c, more, why, dry):
     wanted = []
     for a in acts + more:
         key = a["key"]
-        if a["op"] in ("drop", "rstop", "rresume", "rnice", "forget"):
+        if a["op"] in ("drop", "rstop", "rhold", "rresume", "rnice", "forget"):
             remote = c.get("rt", {}).get(key, {})
             a = dict(a, added=remote.get("added"))
             if a["op"] == "rresume":
                 a["stopped"] = remote.get("stopped")
+            elif a["op"] == "rhold":
+                a["idle"] = (remote["added"], remote["state"])
         if a["op"] == "drop" and (k := keys.get(key)) is not None:
             a = dict(a, placement=Placement.of(k), gone=key not in c["rt"])
         elif a["op"] in ("take", "stage") and key not in keys:
@@ -1721,7 +1781,7 @@ def finish(s, name, c, more, why, dry):
                 f"{L}: would {sdesc}" if sdesc else f"{L}: submitting no jobs ({swhy})"] + notes, stuck
     unavailable = set()
     msgs = c["messages"] = notes + execute(name, wanted, s, stuck=stuck, unavailable=unavailable)
-    changed = {"rstop", "rresume", "forget", "drop", "withdraw"}
+    changed = {"rstop", "rhold", "rresume", "forget", "drop", "withdraw"}
     reread = rs is not None and name not in unavailable and any(a["op"] in changed or a.get("swap") for a in wanted)
     if reread:
         wse = c.get("wse", ())

@@ -186,7 +186,9 @@ class Site:
         if isinstance(build, Why):
             return build
         swaps = []
-        if self.room[kind] <= 0:
+        if self.room[kind] < 0:
+            return Why("full", dict(code="full"))
+        if self.room[kind] == 0:
             swaps = [x for x in self.idle.get(kind, ()) if x["nice"] > task["nice"]]
             if not swaps:
                 return Why("full", dict(code="full"))

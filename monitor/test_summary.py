@@ -76,6 +76,9 @@ ok("words: running / being sent / ready / done, coming back / failed / pending /
 for raw, expected in [("busy", TS.RUNNING), ("input", TS.MISSING), ("bad", TS.BAD), ("stopped", TS.STOPPED)]:
     rows = TS.compute([q(WAIT, "claimed", "site-res")], {"site-res": {"time": NOW.timestamp(), "tasks": {WAIT: dict(state=raw, claim_token=WAIT)}}}, NOW)
     ok(f"an executor reporting {raw} is not shown as ready", rows[WAIT]["word"] == expected)
+held = dict(state="stopped", claim_token=WAIT, ready_hold=True)
+rows = TS.compute([q(WAIT, "claimed", "site-res")], {"site-res": {"time": NOW.timestamp(), "tasks": {WAIT: held}}}, NOW)
+ok("a capacity hold is pending on its executor", rows[WAIT]["word"] == TS.PENDING and rows[WAIT]["where"] == "site-res")
 ok("only submitted steps are counted", keys[20] not in T and keys[21] not in T)
 _q2 = dict(queue, tasks=queue["tasks"] + [dict(q(keys[22], "claimed"), host="hubhost"), q(keys[23], "busy")])
 _T2 = SU.build(dict(d, queue=_q2), NOW)["tasks"]

@@ -57,6 +57,16 @@ assert taskq.fail_tail(key) is None
 fixture.passed("the executor rechecks its submission, stop and exact failure under lock")
 
 store = taskq.ST()
+assert RM.edit(site, "hold", key, idle=(added, "stale")).status == "refused"
+assert RM.edit(site, "hold", key, idle=(added, "free")).status == "ok"
+row = site_ops.local_status()["tasks"][0]
+assert row["state"] == "stopped" and row["stopped"].endswith(" " + taskq.proto.READY_HOLD)
+assert RM.edit(site, "resume", key, added=added, stopped=row["stopped"]).status == "ok"
+assert store.claim_new(key, {"worker": "123", "beat": 1})
+assert RM.edit(site, "hold", key, idle=(added, "free")).status == "refused"
+assert not taskq.stopped_info(key)
+store.claim_drop(key)
+fixture.passed("a ready hold preserves the task and refuses a worker that claimed it after planning")
 store.put("inputs", key, "1234.5\tworker\tinput missing\n")
 assert store.claim_new(key, {"worker": "123", "beat": 1})
 assert RM.edit(site, "input-ok", key, added=added, input_since=1234.5).status == "refused"

@@ -1371,7 +1371,7 @@ def executor_edits(action, requests):
 
 def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=None, stopped=None, input_since=None):
     if idle is not None:
-        if action != "remove" or len(idle) != 2 or idle[1] not in proto.UNCLAIMED:
+        if action not in ("remove", "hold") or len(idle) != 2 or idle[1] not in proto.UNCLAIMED:
             raise ValueError("invalid idle check")
         added = idle[0]
     if not proto.valid_stamp(added):
@@ -1380,6 +1380,14 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
         rc = remove_keys([key], idle=idle, added=added)
         return dict(status={0: "ok", GONE: "absent", REFUSED: "refused"}[rc], added=added,
                     message="task not removed" if rc == REFUSED else "")
+    if action == "hold":
+        if idle is None:
+            raise ValueError("missing idle check")
+        previous = find_task(key)
+        if not proto.same_submission(previous, added):
+            return dict(status="refused", message="executor submission changed")
+        lease = _idle_lease(key)
+        observed = facts([dict(previous)]).get(key)
     with Lock():
         if not have_queue():
             raise DiskError("executor queue unavailable")
@@ -1396,6 +1404,11 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
                 raise ValueError(NICE_RANGE)
             task["nice"] = nice
             write_tasks(tasks)
+        elif action == "hold":
+            if task != previous or _idle_lease(key) != lease or state(task, observed)[0] != idle[1]:
+                return dict(status="refused", message="task no longer idle")
+            with queue_publish_fence():
+                write_stop(key, proto.READY_HOLD)
         elif action == "stop":
             if stopped_info(key, strict=True) is None:
                 with queue_publish_fence():

@@ -502,6 +502,7 @@ S_STOPPING, S_UNOBSERVED = "stopping", "unobserved"
 S_FAILED, S_INPUT, S_STOPPED, S_BAD, S_DONE = "failed", "input", "stopped", "bad", "done"
 assert {S_FREE, S_CLAIMED, S_BUSY, S_STALE, S_FAILED, S_INPUT, S_STOPPED, S_BAD, S_DONE} == set(STATES)
 UNCLAIMED = (S_FREE, S_STALE)  # unclaimed and claimable
+READY_HOLD = "waiting-for-ready-capacity"  # executor-only stop preserving a released task's progress
 
 # ---------------- exit codes ----------------
 EXIT = dict(

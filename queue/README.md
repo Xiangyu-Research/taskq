@@ -80,7 +80,10 @@ resident, slurm; see "Executor types"):
   task then gets its share of the job's cores and memory.
 
 A `~` in local paths such as `root`, `data`, `repo` is expanded on this machine; a leading `~` in a remote command is left for the other
-side to expand. An executor's `ready` (default 1) is how many unclaimed tasks with their data in place to keep there per worker kind.
+side to expand. An executor's `ready` (default 1) limits unclaimed tasks per worker kind. Each scheduling pass
+counts transfers in progress against the limit and returns excess unstarted tasks to the Hub, lowest priority
+first and newest first within a priority. If released tasks with progress alone exceed the limit, the executor
+holds the excess in place until capacity returns. Running tasks keep their claims.
 
 ### Project file
 

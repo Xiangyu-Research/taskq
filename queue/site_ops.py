@@ -433,6 +433,8 @@ def op_progress(added):
         if not s or row.get("control_error") or row.get("claim_confirmed") is False:
             continue
         item = {k: row[k] for k in ("added", "state", "worker", "worker_held", "since", "idle_since") if k in row}
+        if row["state"] == proto.S_STOPPED:
+            item["stopped"] = taskq.stopped_info(key, strict=True)
         if row.get("worker"):
             try:
                 item["runs"] = spec.task_runs(s, data, spec.out_dir(s, data), seen)
