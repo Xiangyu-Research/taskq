@@ -80,10 +80,12 @@ resident, slurm; see "Executor types"):
   task then gets its share of the job's cores and memory.
 
 A `~` in local paths such as `root`, `data`, `repo` is expanded on this machine; a leading `~` in a remote command is left for the other
-side to expand. An executor's `ready` (default 1) limits unclaimed tasks per worker kind. Each scheduling pass
-counts transfers in progress against the limit and returns excess unstarted tasks to the Hub, lowest priority
-first and newest first within a priority. If released tasks with progress alone exceed the limit, the executor
-holds the excess in place until capacity returns. Running tasks keep their claims.
+side to expand. An executor's `ready` (default 1) limits unclaimed tasks per worker kind.
+Each pass reserves slots for transfers in progress and ranks new tasks, retries and resumptions together by
+`nice` (lower first). Higher priorities can replace any number of idle tasks. Equal priorities keep their
+slots. When the limit shrinks, the lowest priorities yield first, preferring to keep progress and then older
+entries within a priority. Unstarted tasks return to the Hub. Copies with progress wait on their executor
+without consuming a ready slot, keeping their files and disk reservations. Running tasks keep their claims.
 
 ### Project file
 
@@ -593,13 +595,13 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      configured environments. A task needing one uninterrupted allocation must fit with a minute for worker startup.
      A move pins the target. Existing progress pins the task to its holders unless the move requests `--restart`.
      If every remaining executor skipped the task, the hub reports `tqblocked`.
-   - Prefer a ready environment, then a free slot, then machine order. `Site.fit` needs an undrained matching worker,
+   - Prefer a ready environment, then a free slot, then the lowest-priority idle task, then machine order. `Site.fit` needs an undrained matching worker,
      a queue that accepts the spec and room under `ready` for this worker kind. A missing workspace environment can
-     trigger a build. A higher-priority task can displace an idle task without progress. The executor rechecks the
-     original task's identity, idle state and progress before removing it.
+     trigger a build. Before reusing a slot, the Hub requires the executor to confirm that the same idle copy
+     was held or safely removed. A worker that claimed the copy in the meantime prevents the replacement.
    - `queue/budget.py` reserves inputs and remaining output on each physical disk, keeping at least the second `budget`
      value free. Executors sharing the disk count shared inputs once per executor. Pending staging delays new placements
-     on that disk. Only the direct replacement can use a displaced task's output allowance. Before sending data,
+     on that disk. Only the direct replacement can use a removed task's output allowance. Before sending data,
      staging checks free space again against the actual missing files.
 4. **Do** (`finish`). Recheck the task instance and requested change before assigning it or editing the executor queue.
    Before starting workers, check that claimable executor tasks still have matching hub assignments. Each executor type

@@ -26,7 +26,8 @@ fixture.passed("only an exact assignment with no pending fetch can be released")
 
 tasks = [dict(taskq.find_task(k), assigned=site, claim_token="first") for k in (old, other)]
 snapshot = dict(taskq={"hub": dict(tasks=[*tasks, taskq.find_task(new)])})
-swap = dict(op="take", key=new, nice=1, swap=old, placement=R.Placement("first", 2), idle=(1, "free"),
+swap = dict(op="take", key=new, nice=1, swap=old,
+            victim=dict(op="withdraw", key=old, placement=R.Placement("first", 2), idle=(1, "free")),
             expected=taskq.take_plan(taskq.find_task(new)))
 later = dict(op="release", key=other, why="finished")
 unavailable = set()
@@ -43,6 +44,22 @@ with patch.object(R.RT, "drop_remote", return_value="refused"):
     R.execute(site, [swap, later], snapshot)
 assert taskq.claim_info(old) and taskq.ST().no_claim(other) and taskq.ST().no_claim(new)
 fixture.passed("unknown withdrawal freezes this site's edits, refusal leaves independent edits eligible")
+
+
+hold = dict(swap, victim=dict(swap["victim"], op="rhold"))
+for status in ("refused", "unknown", "ok"):
+    unavailable = set()
+    with (patch.object(R.RM, "edit", return_value=R.RM.Edit(status)) as edit,
+          patch.object(R.RT, "drop_remote") as drop, patch.object(jobs, "add", return_value=1) as add):
+        messages = R.execute(site, [hold], snapshot, unavailable=unavailable)
+        edit.assert_called_once_with(site, "hold", old, idle=(1, "free"))
+        drop.assert_not_called()
+        assert add.call_count == int(status == "ok"), messages
+    assert unavailable == ({site} if status == "unknown" else set())
+    assert taskq.claim_info(old)["token"] == "first"
+    assert taskq.ST().no_claim(new) == (status != "ok")
+assert taskq.release_assignment(site, new, taskq.claim_info(new)["token"]) is None
+fixture.passed("only a confirmed hold frees a slot and the original assignment survives")
 
 
 def replace(*args, **kwargs):

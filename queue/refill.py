@@ -140,15 +140,48 @@ def holders(fresh=None):
     return out
 
 
+class ReadyQueue:
+    """One worker kind. Fixed reservations and running work cannot be displaced.
+    Existing copies win ties. Every admission consumes a vacancy or one distinct victim.
+    """
+
+    def __init__(self, room, idle):
+        ranked = sorted(idle, key=lambda x: (x["nice"], not x.get("hold"), x.get("order", 0)), reverse=True)
+        excess = max(0, -room)
+        self.excess = ranked[:excess]
+        self.idle = ranked[excess:]
+        self.free = max(0, room)
+
+    def preference(self):
+        """Prefer free space, then replacing the lowest priority across sites."""
+        if self.free:
+            return (0, 0)
+        return (1, -self.idle[0]["nice"]) if self.idle else (2, 0)
+
+    def options(self, task):
+        if self.free:
+            return []
+        return [old for old in self.idle if old["nice"] > task["nice"]]
+
+    def admit(self, victim):
+        if victim is None:
+            assert self.free > 0
+            self.free -= 1
+            return {}
+        self.idle.remove(victim)
+        return dict(swap=victim["key"], hold=bool(victim.get("hold")))
+
+
 class Site:
     """Live observations and remaining capacity for one executor in one pass."""
 
     def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, refused=None, idle=None, busy=False, drained=None,
                  ws=None, reserved=0, staging=False):
-        self.name, self.room, self.ready, self.envs = name, dict(room), set(ready), set(envs)
+        self.name, self.ready, self.envs = name, set(ready), set(envs)
+        self.queues = {k: ReadyQueue(count, (idle or {}).get(k, ())) for k, count in room.items()}
         self.root, self.keep, self.busy, self.reserved = root, keep, busy, reserved
         self.staging_inputs = staging
-        self.refused, self.idle = refused or {}, dict(idle or {})
+        self.refused = refused or {}
         self.drained, self.ws = drained or {}, ws or {}
 
     def env_wait(self, missing, base_of):
@@ -172,11 +205,11 @@ class Site:
         why = dict(code="env_start" if todo else "env_building", envs=sorted(missing))
         return dict(op="envbuild", site=self.name, envs=todo, why=why)
 
-    def fit(self, task, workers, missing, disk, inventory, base_of):
+    def fit(self, task, workers, missing, disk, inventory, base_of, *, assigned):
         """Reject with a reason, request a build, or reserve one slot and the task's disk allowance."""
         sp = task["spec"]
         kind = kind_of(sp)
-        if kind not in self.room:
+        if kind not in self.queues:
             return Why("worker", dict(code="no_worker", device=kind))
         if all(w in self.drained for w in workers):
             return Why("drained", dict(code="drained", device=kind, detail=self.drained[workers[0]]))
@@ -185,13 +218,14 @@ class Site:
         build = self.env_wait(missing, base_of) if missing else None
         if isinstance(build, Why):
             return build
-        swaps = []
-        if self.room[kind] < 0:
+        queue = self.queues[kind]
+        swaps = queue.options(task)
+        if not queue.free and not swaps:
             return Why("full", dict(code="full"))
-        if self.room[kind] == 0:
-            swaps = [x for x in self.idle.get(kind, ()) if x["nice"] > task["nice"]]
-            if not swaps:
-                return Why("full", dict(code="full"))
+        if assigned:
+            # The existing copy already reserves disk. Only its original site
+            # may activate it, subject to the same worker and Ready checks.
+            return build or dict(op="admit", site=self.name, **queue.admit(swaps[0] if swaps else None))
         if disk.staging:
             return Why("disk", dict(code="staging"))
         files = inventory()
@@ -203,26 +237,20 @@ class Site:
         if build:
             return build
 
-        decision = dict(op="take", site=self.name)
         disk.reserve(quote, self.ready)
-        if quote.swap:
-            self.idle.pop(kind)  # one swap per kind per pass
-            decision["swap"] = quote.swap["key"]
-        else:
-            self.room[kind] -= 1
-        return decision
+        return dict(op="take", site=self.name, **queue.admit(quote.swap))
 
 
 def priority(t, held):
     return t["nice"], t["key"] not in held, t["order"]
 
 
-def choose(tasks, sites, held=None, only=None):
+def choose(tasks, sites, held=None, only=None, *, admissions=None):
     """One decision per task in priority order. The caller excludes restarted copies from held before sorting."""
     import budget
     import mounted
     import ws
-    held, only = held or {}, only or {}
+    held, only, admissions = held or {}, only or {}, admissions or {}
     disks = budget.disks(sites.values())
     # Only immutable input scans and configuration are shared across tasks.
     inputs = lru_cache(maxsize=32)(mounted.readonly)
@@ -238,7 +266,11 @@ def choose(tasks, sites, held=None, only=None):
         key, sp = task["key"], task["spec"]
         workers, rejected = static_options(sp, routes, base_of=base_of)
         opts = list(workers)
-        if move := only.get(key):
+        if assigned := admissions.get(key):
+            if assigned not in workers:
+                return failures([(assigned, rejected[assigned])])
+            opts = [assigned]
+        elif move := only.get(key):
             target = move["to"]
             if target not in workers:
                 reason = rejected.get(target) or Why("place", dict(code="unknown_site"))
@@ -274,9 +306,14 @@ def choose(tasks, sites, held=None, only=None):
         kind, envs = kind_of(sp), set(S.envs_of(sp))
         missing = {n: envs - sites[n].envs for n in candidates if n in sites}
         reasons = []
-        for n in sorted(missing, key=lambda n: (bool(missing[n]), sites[n].room.get(kind, 0) <= 0)):
+
+        def preference(n):
+            queue = sites[n].queues.get(kind)
+            return bool(missing[n]), queue.preference() if queue else (2, 0)
+
+        for n in sorted(missing, key=preference):
             site = sites[n]
-            result = site.fit(task, workers[n], missing[n], disks[site.root[0]], inventory, base_of)
+            result = site.fit(task, workers[n], missing[n], disks[site.root[0]], inventory, base_of, assigned=assigned is not None)
             if isinstance(result, Why):
                 reasons.append((n, result))
                 continue
@@ -293,7 +330,7 @@ def choose(tasks, sites, held=None, only=None):
         return wait(kinds.pop() if len(kinds) == 1 else "mixed", reasons=reasons)
 
     decisions = {}
-    for task in tasks:
+    for task in sorted(tasks, key=lambda t: priority(t, held)):
         try:
             decisions[task["key"]] = one(task)
         except Exception as e:  # noqa: BLE001  a bad spec must not stop the rest of the queue

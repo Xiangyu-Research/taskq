@@ -40,7 +40,7 @@ def ctq(key, nice=50, order=1, **sp):
 
 def pick(tasks, sites, **kw):
     ordered = sorted(tasks, key=lambda t: R.priority(t, kw.get("held", {})))
-    res = R.choose(ordered, {s.name: s for s in sites}, **kw)
+    res = R.choose(tasks, {s.name: s for s in sites}, **kw)
     assert list(res) == [t["key"] for t in ordered]
     return {k: d["site"] for k, d in res.items() if d["op"] == "take"}, res
 
@@ -175,9 +175,27 @@ got, res = pick([ctq("free")], [site("site-res", dict(gpu=0), idle=idle), site("
 ok("a free slot wins over swapping out an idle task on an earlier site",
    res["free"] == dict(op="take", site="site-slurm"))
 sp_ = site("site-res", dict(gpu=0), idle=idle)
-got, res = pick([ctq("w/1", nice=50), ctq("w/2", nice=50, order=2)], [sp_])
-ok("when full: a more important task swaps in for a prepared unclaimed one (one per kind per pass)", got == {"w/1": "site-res"}
-   and res["w/1"]["swap"] == "old/1" and "full" in summary(res["w/2"]))
+got, res = pick([ctq("w/3", nice=80), ctq("w/1", nice=50), ctq("w/2", nice=50, order=2)], [sp_])
+ok("two urgent jobs take distinct idle slots and a third waits",
+   got == {"w/1": "site-res", "w/2": "site-res"} and res["w/1"]["swap"] == "old/1"
+   and res["w/2"]["swap"] == "old/2" and "full" in summary(res["w/3"]))
+got, res = pick([ctq("urgent", nice=10)], [site("site-res", dict(gpu=0), idle=idle),
+                site("site-slurm", dict(gpu=0), idle={"gpu": [dict(key="last", nice=120, out=0, hold=True)]})])
+ok("among full sites the lowest priority yields first", res["urgent"]["swap"] == "last" and res["urgent"]["hold"])
+for cap in range(5):
+    for count in range(5):
+        existing = [dict(key=f"old/{i}", nice=v, hold=i % 2, out=0) for i, v in enumerate([60, 25, 80, 39][:count])]
+        waiting = [ctq(f"new/{i}", nice=v) for i, v in enumerate([39, 20, 60, 15])]
+        gpu = site("site-res", dict(gpu=cap-count), idle={"gpu": existing})
+        _, res = pick(waiting, [gpu], admissions={"new/1": "site-res", "new/2": "site-res"})
+        evicted = [t["key"] for t in gpu.queues["gpu"].excess] + [d["swap"] for d in res.values() if d.get("swap")]
+        winners = [t for t in existing if t["key"] not in evicted] + [t for t in waiting if res[t["key"]]["op"] in ("take", "admit")]
+        assert len(set(evicted)) == len(evicted)
+        assert sorted(t["nice"] for t in winners) == sorted(t["nice"] for t in existing + waiting)[:cap], (cap, count, res)
+ok("the best eligible priorities fill the limit across 25 mixtures of idle, returning and new tasks", True)
+_, res = pick([ctq("resume", place=["site-slurm"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))],
+              admissions={"resume": "site-res"})
+ok("a resume can neither bypass placement restrictions nor move an existing copy", res["resume"]["op"] == "wait")
 shared = (("fixture", "shared-preemption"), 40.0)
 candidate = ctq("swap/new", nice=10, out_gb=5, place=["site-res"])
 for name in ("site-res", "site-slurm"):
@@ -196,7 +214,8 @@ for first in (1, 20):
     candidates = {"gpu": [dict(key="swap/first", nice=100, out=first), dict(key="swap/next", nice=90, out=20)]}
     gpu = site("site-res", dict(gpu=0), root=shared, keep=10, reserved=30, idle=candidates)
     got, res = pick([ctq("swap/urgent", nice=0, out_gb=10), ctq("swap/later", nice=5, out_gb=1)], [gpu])
-    ok("urgent GPU job searches ordered idle candidates for the first feasible swap", got == {"swap/urgent": "site-res"}
+    ok("urgent GPU job searches ordered idle candidates for the first feasible swap", got == {"swap/urgent": "site-res", "swap/later": "site-res"}
+       and res["swap/later"]["swap"] != res["swap/urgent"]["swap"]
        and res["swap/urgent"]["swap"] == ("swap/first" if first == 20 else "swap/next"), (got, res))
 
 # Pending input bytes are not in free space yet; wait on the whole shared disk, never on a distinct disk.

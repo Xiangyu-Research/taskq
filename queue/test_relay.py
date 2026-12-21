@@ -883,17 +883,16 @@ def test_assign():
         ok("negative nice uses the same idle swap and ready capacity as every other task")
 
         late = [mtask(K2, "free", None, nice=6), mtask(K3, "free", None, nice=7)]
-        out, why, _ = run([mtask(K), mtask(K5, nice=6)] + late, {NAME: (RS(rtask(K, "stopped"), rtask(K5, "free")), st2)})
-        assert out == {NAME: []} and "full" in why[NAME], (out, why)
-        ok("stopped over there and about to resume also counts as reserved")
+        resume = dict(rs=RS(rtask(K, "stopped"), rtask(K5, "free")), st=st2, acts=[dict(op="rresume", key=K)])
+        out, _ = assign(S0([mtask(K), mtask(K5, nice=6)] + late), {NAME: resume})
+        assert ops(out[NAME]) == [("rresume", K)], out
         with mpatch(NAME, ready=1):
             retry = dict(rs=RS(rtask(K, "failed")), st=st, acts=[dict(op="forget", key=K)])
             out, _ = assign(S0([mtask(K), cands[0]]), {NAME: retry})
-            assert not out[NAME], out
-            retry["acts"].clear()
-            out, _ = assign(S0([mtask(K), cands[0]]), {NAME: retry})
             assert ops(out[NAME]) == [("take", K2)], out
-        ok("a planned retry reserves Ready capacity, an untouched failure does not")
+            out, _ = assign(S0([mtask(K, nice=1), cands[0]]), {NAME: retry})
+            assert ops(out[NAME]) == [("forget", K)], out
+        ok("resumes and retries compete with new work in priority order")
         def swap(waiting, *remote, **space):
             occupied = [mtask(K), mtask(K5, nice=6)]
             out, _, _ = run(occupied + waiting, {NAME: (RS(*remote, **space), st2)})
@@ -910,8 +909,8 @@ def test_assign():
         assert ops(assign(staging, {NAME: placed})[0][NAME]) == [("withdraw", K2)]
         ok("four ready copies shrink to two without new candidates and an in-flight stage reserves its slot")
         with mpatch(NAME, ready=1):
-            assert swap(one, *free) == {NAME: [("withdraw", K5)]}
-            assert swap([], *free, tasks={K5: dict(resumable=True)}) == {NAME: [("withdraw", K)]}
+            assert swap(one, *free) == {NAME: [("take", K2, K), ("withdraw", K5)]}
+            assert swap([], *free, tasks={K5: dict(resumable=True)}) == {NAME: [("rhold", K5)]}
             assert swap([], *free, tasks={k: dict(resumable=True) for k in (K, K5)}) == {NAME: [("rhold", K5)]}
             assert swap([], rtask(K, "claimed", "9"), free[1]) == {NAME: []}
             mt = [mtask(K, order=1), mtask(K5, order=2)]
@@ -920,8 +919,11 @@ def test_assign():
             snap = dict(relay.index_queue(S0(mt)), st=st2)
             assert not relay.assign(snap, {NAME: site}, dry=True)[0][NAME] and not site["acts"]
             site = context(NAME, dict(rs=RS(rtask(K, "claimed", "9"), rtask(K5, "stopped")), st=st2, acts=[dict(op="rresume", key=K5)]))
-            relay.assign(snap, {NAME: site}, dry=True)
-            assert ops(site["acts"]) == [("rresume", K5)]
+            out, _ = relay.assign(snap, {NAME: site}, dry=True)
+            assert ops(out[NAME]) == [("rresume", K5)] and not site["acts"]
+            site = dict(rs=RS(free[0], rtask(K5, "stopped")), st=st2, acts=[dict(op="rresume", key=K5)])
+            out, _ = assign(S0([mtask(K, nice=60), mtask(K5, nice=39)]), {NAME: site})
+            assert out[NAME][0]["op"] == "rresume" and out[NAME][0]["swap"] == K
         with mpatch(NAME, ready=0):
             assert swap(one, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
         ok("a lower ready limit reclaims excess idle copies in priority order, protects progress and gates resumes and swaps")
@@ -929,13 +931,19 @@ def test_assign():
         assert swap(one, *free) == swapped
         assert swap(one, rtask(K, "claimed", "1"), free[1]) == {NAME: [("take", K2)]}
         for f in (dict(runs=[dict(epochs_done=300)]), dict(resumable=True, runs=[])):  # half-done: hit the time limit and the worker released it
-            out = swap(one, *free, tasks={K5: f})
-            assert out == {NAME: [("take", K2, K)]}, (f, out)  # swap in the one without progress
-        assert swap(cands, *free) == swapped  # only one swap per kind per pass
+            site = dict(rs=RS(*free, tasks={K5: f}), st=st2)
+            out, _ = assign(S0([mtask(K), mtask(K5, nice=6)] + one), {NAME: site})
+            assert out[NAME][0]["swap"] == K5 and out[NAME][0]["hold"], (f, out)
+        assert swap(cands, *free) == {NAME: [("take", K2, K5), ("take", K3, K)]}
+        paused = dict(rs=RS(rtask(K, "stopped"), rtask(K5, "stopped")), st=st2,
+                      acts=[dict(op="rresume", key=k) for k in (K, K5)])
+        out, _ = assign(S0([mtask(K), mtask(K5)] + cands), {NAME: paused})
+        assert ops(out[NAME]) == [("take", K2), ("take", K3)]
+        assert swap(one, *free, free=55e9, tasks={K5: dict(ran=True), K: dict(ran=True)}) == {NAME: []}
         assert swap(late[:1], *free) == {NAME: []}
         assert swap(one, rtask(K, "free", "9"), rtask(K5, "free", "9")) == {NAME: []}
         assert swap(one, *free, free=45e9) == {NAME: []}
-        ok("full and a higher-priority hub task exists: release a staged unclaimed one (drop remotely first, then release) and swap it in; never swap a running or claimed one, the same nice, or one with progress (released at the time limit); no swap without room; one per kind per pass")
+        ok("idle copies yield to higher priority, preserving progress and its disk reservation")
 
         E1, E2 = "D7_f/ev/0", "D8_g/ev/0"
         ctask = lambda key, nice=3: dict(mtask(key, "free", None, nice=nice), spec=dict(mtask(key)["spec"], device="cpu"))  # noqa: E731
@@ -1063,7 +1071,8 @@ def test_drop_refused():
         assert [c.args[1] for c in cleanup.call_args_list] == ["states", "drop"] and K not in st["keys"][NAME]
         assert set(ST.cold_of(st, NAME)) == set(record(K)["shared"]), st.get("cold")
     original = mtask(K, claim_token="lease")
-    take = dict(op="take", key="replacement", nice=1, swap=K, expected={}, placement=relay.Placement("lease", 2), idle=(1, "free"))
+    take = dict(op="take", key="replacement", nice=1, swap=K, expected={},
+                victim=dict(op="withdraw", key=K, placement=relay.Placement("lease", 2), idle=(1, "free")))
     for refusal, err, count in (("still running", None, 0), (None, "lost", 1), (None, None, 2)):
         central = []
         with (patched(RT, check_claim=lambda *a: None, drop_remote=lambda *a, **kw: refusal),
@@ -1074,6 +1083,14 @@ def test_drop_refused():
     with patch.object(RT, "drop_remote") as drop, patched(relay.taskq, take=lambda *a, **kw: (1, "moved")):
         relay.execute(NAME, [take], S0([original]))
         drop.assert_not_called()
+    sequence = []
+    second = dict(take, key="next", swap="older", victim=dict(take["victim"], key="older"))
+    with (patched(RT, check_claim=lambda *a: None, drop_remote=lambda n, key, **kw: sequence.append(("drop", key))),
+          patched(relay.taskq, take=lambda *a, **kw: (0, ""), release_assignment=lambda *a: None)):
+        relay.execute(NAME, [take, second], S0([original, dict(original, key="older")]),
+                      run_add=lambda step, key, *a, **kw: sequence.append((step, key)))
+    assert sequence == [("drop", K), ("drop", "older"), ("relay_stage", "replacement"), ("relay_stage", "next")], sequence
+    ok("both idle slots are withdrawn before either transfer can take the staging lock")
     ok("a swap requires a current replacement, confirmed conditional withdrawal and successful release")
     ok("refusals retain leases, unknown replies suspend site edits, and confirmed removal allows retrying file cleanup")
 
