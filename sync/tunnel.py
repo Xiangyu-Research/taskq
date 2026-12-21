@@ -1436,6 +1436,10 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
 
     def report(force=False):
         nonlocal last_report
+        # Store publication reports its full inventory separately. Its selected
+        # downloads can be empty after prefetch and must not reset that scan.
+        if select:
+            return
         now = time.monotonic()
         if force or now - last_report >= 1:
             last_report = now

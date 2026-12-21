@@ -200,8 +200,10 @@ print({J.proto.JSON_MARK!r} + frame)
             original.unlink()
             inbox = meta / "confirmed"
             inbox.mkdir()
-            site_ops.fetch(T, site, str(home / "q/data"), str(inbox), {rel: row[1:]},
-                           lambda emit: emit(rel), prefetch=str(meta / tmp))
+            with patch.object(T, "transfer_event", wraps=T.transfer_event) as events:
+                site_ops.fetch(T, site, str(home / "q/data"), str(inbox), {rel: row[1:]},
+                               lambda emit: emit(rel), prefetch=str(meta / tmp))
+            assert not any("scanned" in call.kwargs for call in events.call_args_list)
             wait_file(inbox / rel)
         assert not (meta / tmp).exists()
         fixture.ok("early result files arrive during inventory and survive verified publication without a second download", True)
