@@ -104,6 +104,21 @@ for target, mode in (("site-res/gpu0", "soft"), ("site-res", "on")):
        machine["free_slots"] is None and len(machine["running"]) == 1 and machine["drains"][0]["value"] == mode
        and f"drain {target} (maintenance)" in V.summary(draining))
     _SW.drop("drain", target)
+_SW.put("drain", "site-res/gpu0", "on", why_="maintenance")
+try:
+    partial = dict(relay["site-res"], resources=dict(gpus=[
+        dict(index="0", util=100, used=32000, total=32768), dict(index="1", util=0, used=4096, total=32768)]),
+        worker_usage=[dict(worker="site-res-gpu1", gpu_util=92, gpu_used=6000, gpu_total=32768)])
+    for card, free in (("0", 2), ("1", 1)):
+        partial["tasks"] = {**relay["site-res"]["tasks"], RUN:dict(relay["site-res"]["tasks"][RUN], worker="site-res-gpu"+card)}
+        doc = HA.summary(NOW, dict(d, relay={**relay,"site-res":partial}), machine="site-res")
+        m = next(m for m in doc["machines"] if m["name"] == "site-res")
+        ok("only enabled workers supply capacity and GPU totals, even with work on card " + card,
+           (m["open_slots"], m["free_slots"], m["slots"]) == (2, free, 3)
+           and m["gpu"] == dict(util=92 if card == "1" else None, used=6000, total=32768)
+           and [g["enabled"] for g in m["resources"]["gpus"]] == [False, True])
+finally:
+    _SW.drop("drain", "site-res/gpu0")
 S = HA.summary(NOW, d)
 _ids = V.attention_lines(S, ids=True)
 ok("attention_lines: the same items for taskq status and taskq problems; with ids",
@@ -245,6 +260,18 @@ cold = SU.finish({"pending":mixed["pending"]}, [], NOW, [queued_step("pending","
 ok("forecast: an explicit duration can cover a new stage", cold["work"] == 2*H)
 ok("forecast: time outside the worker window does not consume work",
    SU.slot_end(("10:00","14:00"), t0, 0, 3*H) == 23*H)
+live = {"pending": dict(task("jobs/", TS.RUNNING, frac=.25), where="site-res", since=t0-H, last=t0-5*H)}
+declared = [queued_step("pending","fit-2",hours=4)]
+estimated, _ = SU.estimates(live, declared, NOW, runs=[])
+ok("a resumed task uses prior work but never the previous start time for a declared estimate",
+   estimated["pending"]["eta_source"] == "declared" and estimated["pending"]["eta"] == t0+2*H
+   and SU.finish(live, [], NOW, declared, [])["work"] == 2*H and live["pending"]["eta"] is None)
+live["pending"].update(eta=t0+300)
+ok("measured rate takes precedence over declared or historical estimates",
+   SU.finish(live, [historical], NOW, declared, [])["work"] == 300)
+live["pending"].update(eta=None, frac=1)
+ok("a completed phase does not restart an estimated duration",
+   SU.finish(live, [historical], NOW, declared, [])["unknown"] == 1)
 slurm_rows = [dict(key=k,spec=dict(device="gpu",place=["site-slurm"])) for k in sim]
 ok("forecast: parallel worker jobs expand the pool, queued jobs do not",
    SU.forecast(sim, slurm_rows, {}, [], {"a":100,"b":100},replicas={"site-slurm":2}) == (100,2,200))

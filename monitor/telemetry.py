@@ -8,6 +8,7 @@ import cfg
 import db as D
 import jobs
 import proto as P
+import switches
 
 M = cfg.mtab()
 CURSOR = "telemetry:cursor"
@@ -23,21 +24,83 @@ def mean(pairs):
     return round(total / weight, 2) if weight else None
 
 
-def utilization(name, site):
-    """Resident host or allocated Slurm workers. Missing metrics never contribute zeroes."""
+def enabled_workers(name, controls, at):
+    """Resident workers accepting new work, including between window changes and the next pass."""
+    blocked = {r["target"] for r in controls if r["name"] in ("pause", "drain")}
+    return [w for w in M.workers(name) if name not in blocked and f"{name}/{w['name']}" not in blocked
+            and switches.in_window(w.get("window"), at)]
+
+
+def worker_reports(site):
+    """Use the executor's observation time to check the age of each worker sample."""
+    at = site.get("time")
+    reports = {}
+    usage = site.get("worker_usage")
+    if not isinstance(usage, (list, tuple)):
+        return reports
+    for r in usage:
+        if not isinstance(r, dict) or not isinstance(r.get("worker"), (str, int)):
+            continue
+        sampled = r.get("sampled")
+        if type(sampled) in (int, float) and type(at) in (int, float) and sampled < at - P.WORKER_USAGE_FRESH:
+            continue
+        reports[str(r["worker"])] = r
+    return reports
+
+
+def resident_cards(name, reports, devices, inventory):
+    """Keep all physical cards for details, identifying the ones in current capacity.
+    A single-card worker reports that card directly. Never spread a multi-card total over separate devices.
+    """
+    direct = {str(w["gpu"]): reports[w["id"]] for w in M.workers(name, "gpu")
+              if w["id"] in reports and "," not in str(w["gpu"])}
+    cards = {}
+    for i, g in enumerate(inventory):
+        if isinstance(g, dict):
+            cards[str(g.get("index", i))] = dict(g, index=g.get("index", i))
+    for index, r in direct.items():
+        g = cards.get(index, dict(index=index))
+        values = {k: r["gpu_" + k] for k in ("util", "used", "total") if r.get("gpu_" + k) is not None}
+        if values:
+            cards[index] = dict(g, **values)
+    return [dict(g, enabled=index in devices) for index, g in cards.items()]
+
+
+def gpu_summary(samples):
+    """Use paired memory readings. Never count a missing component as zero."""
+    memory = [(s.get("used"), s.get("total")) for s in samples
+              if all(type(s.get(k)) in (int, float) and s[k] >= 0 for k in ("used", "total"))]
+    return dict(util=mean((s.get("util"), s.get("weight", 1)) for s in samples if s.get("active", True)),
+                used=sum(u for u, _ in memory) if memory else None, total=sum(t for _, t in memory) if memory else None)
+
+
+def usage(name, site, enabled):
+    """One set of readings for the machine table, details and historical samples."""
+    reports = worker_reports(site)
+    tasks = site.get("tasks")
+    if isinstance(tasks, dict):
+        busy = {str(t["worker"]) for t in tasks.values() if isinstance(t, dict) and t.get("worker")
+                and t.get("state") in (P.S_CLAIMED, P.S_BUSY)}
+    else:
+        busy = {key for key, report in reports.items() if report.get("tasks")}
     if M.resident(name):
-        r = site.get("resources") or {}
-        return mean([(r.get("cpu"), 1)]), mean((g.get("util"), 1) for g in r.get("gpus") or [])
-    reports = {str(w["worker"]): w for w in site.get("worker_usage") or [] if isinstance(w, dict) and w.get("worker")}
-    usage = site.get("job_usage") or {}
+        r = site.get("resources") if isinstance(site.get("resources"), dict) else {}
+        inventory = r.get("gpus") if isinstance(r.get("gpus"), list) else []
+        devices = {card: w["id"] for w in enabled if w["kind"] == "gpu" for card in str(w["gpu"]).split(",")}
+        cards = resident_cards(name, reports, devices, inventory)
+        # Count each busy device once, even when several tasks share its worker.
+        figures = gpu_summary([dict(g, active=devices[str(g["index"])] in busy) for g in cards if g["enabled"]])
+        return mean([(r.get("cpu"), 1)]), figures, cards
+    jobs = site.get("job_usage") if isinstance(site.get("job_usage"), dict) else {}
     active = {str(j[0]) for j in site["squeue"] if j[2] == "RUNNING"} if site.get("squeue") is not None else reports.keys()
     cpu, gpu = [], []
     for job in active:
         w = reports.get(job, {})
-        sample = w if w.get("cpu") is not None else usage.get(job, {})
+        sample = w if w.get("cpu") is not None or not isinstance(jobs.get(job), dict) else jobs[job]
         cpu.append((sample.get("cpu"), sample.get("cpus") or 1))
-        gpu.append((w.get("gpu_util"), len(str(w.get("gpus") or "").split(","))))
-    return mean(cpu), mean(gpu)
+        gpu.append(dict(active=job in busy, util=w.get("gpu_util"), used=w.get("gpu_used"), total=w.get("gpu_total"),
+                        weight=len(str(w.get("gpus") or "").split(","))))
+    return mean(cpu), gpu_summary(gpu), None
 
 
 def traffic(job, sample, seen):
@@ -68,11 +131,14 @@ def record(db, now, sites, hub_jobs, directory):
     previous = D.get_meta(db, CURSOR, {})
     cursor = dict(sites=dict(previous.get("sites", {})), jobs={}, since=previous.get("since", now))
     updates = defaultdict(list)
+    controls = switches.rows(now, db=db)
     for name, site in sites.items():
         at = site["time"]
         if not M.is_exec(name) or at <= cursor["sites"].get(name, 0) or abs(now - at) >= P.SITE_FRESH:
             continue
-        cpu, gpu = utilization(name, site)
+        enabled = enabled_workers(name, controls, at) if M.resident(name) else []
+        cpu, figures, _ = usage(name, site, enabled)
+        gpu = figures["util"]
         if cpu is not None or gpu is not None:
             updates[at].append(("usage", name, cpu, gpu))
         cursor["sites"][name] = at

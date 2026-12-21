@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const API = "api/v10/", SPEAKS = 10, LIVE = 1500, EVERY = 5000, GPU_EVERY = 30000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
+  const API = "api/v10/", SPEAKS = 10, LIVE = 1500, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
   const $ = id => document.getElementById(id);
   const legend = {words: {}, order: [], labels: {}};
   const S = {view: null, docs: {}, error: null, timer: null, seq: 0, pending: null, noRetry: false, scroll: {},
@@ -232,11 +232,28 @@
   }
 
   const progressValue = t => ["done","back"].includes(t.word) ? 1 : Number.isFinite(t.frac) ? t.frac : null;
-  function progress(t, now) {
+  function taskProgress(t) {
+    if (!t) return "—";
     const frac = progressValue(t);
-    if (t.word === "done") return h("span",null,"100%");
-    if (frac == null) return h("span", {class:"muted"}, t.since && active.includes(t.word) ? ["已运行 ",elapsed(t.since,now)] : "—");
-    return h("div", {class:"line", title:t.total ? `${t.epochs} / ${t.total}` : null}, meter(frac), pct(frac));
+    if (frac == null) {
+      if (!active.includes(t.word)) return "—";
+      return h("span",{class:"muted"},t.epochs > 0 ? "已完成 " + fmt(t.epochs) + " 项" : "未上报");
+    }
+    return h("span",{class:"line",title:t.total ? fmt(t.epochs) + " / " + fmt(t.total) : null},
+      meter(frac),h("span",null,pct(frac)));
+  }
+
+  const taskEnd = t => t.finished ?? (active.includes(t.word) ? t.eta : null);
+  function taskRemaining(t, now) {
+    if (!t || t.finished != null || !active.includes(t.word)) return relative(t?.finished,now);
+    if (!t.eta) {
+      const reason = t.frac === 1 ? "阶段完成" : t.frac != null ? "等待测速" : t.epochs > 0 ? "总量未知" : "暂无估算";
+      return h("span",{class:"muted"},reason);
+    }
+    const source = {history:"同类任务历史耗时",declared:"任务申报时长"}[t.eta_source];
+    const prefix = source ? t.eta_source === "history" ? "历史估算 " : "申报估算 " : "约 ";
+    return clock(h("time",{class:"muted",title:(source || "当前阶段进度") + " · 预计 " + full(t.eta)}),now,
+      at => t.eta > at ? prefix + span(t.eta - at) : "超出预计");
   }
   function choice(title, options, value, change) {
     return h("select", {"aria-label":title, onchange:e => change(e.target.value)},
@@ -308,8 +325,8 @@
       h("span", {class:"metric-name"}, title), h("strong", null, d.queue_ok ? value : "—"));
     const partial = f.unknown || f.stuck;
     const hint = "已估算 " + fmt(f.tasks || 0) + " 个任务，缺少估算 " + fmt(f.unknown || 0) + " 个，受阻 " + fmt(f.stuck || 0) + " 个";
-    const duration = f.eta > d.now ? span(f.eta - d.now) + (partial ? "（部分）" : "") :
-      f.tasks || f.unknown ? "未知" : f.stuck ? "受阻" : left ? "未知" : "已完成";
+    const duration = clock(h("span"),d.now,at => f.eta > at ? span(f.eta - at) + (partial ? "（部分）" : "") :
+      f.tasks || f.unknown ? "未知" : f.stuck ? "受阻" : left ? "未知" : "已完成");
     return h("section", {class:"panel metrics", "aria-label":"队列统计"},
       metric("运行中", fmt(sum(active)), underway),
       metric("已就绪", fmt(n.ready || 0), ["ready"]),
@@ -360,21 +377,24 @@
       x.value==="soft" ? "完成当前任务后停止" : "停止接收新任务",x.until ? "至 "+full(x.until) : null].filter(Boolean).join(" · "));
   }
 
-  // GPU use for the machine cards: each machine's resources, read in the background and kept for a while.
-  const gpuRead = new Map();
-  let gpuShown = [];
-  function gpuFigures(name) {
-    const read = gpuRead.get(name), r = read?.resources;
-    const jobs = read?.stats?.filter(j => j.gpu_util != null || j.gpu_used != null);
-    const gpus = r?.gpus?.length ? r.gpus : jobs?.length ? jobs.map(j => ({util:j.gpu_util, used:j.gpu_used, total:j.gpu_total})) : null;
-    const util = gpus?.filter(g => g.util != null) || [], mem = gpus?.filter(g => g.used != null && g.total) || [];
-    return {util:util.length ? Math.round(util.reduce((s,g) => s + g.util,0) / util.length) + "%" : "—",
-      memory:mem.length ? gib(mem.reduce((s,g) => s + g.used,0)) + " / " + gib(mem.reduce((s,g) => s + g.total,0)) + " GiB" : "—"};
+  function machineStatus(m, known) {
+    if (m.paused) return "已暂停";
+    if (m.stale) return "数据已过期";
+    if (!known || (m.slots && m.open_slots === null)) return "状态未知";
+    if (m.open_slots === 0 || m.drains?.some(x => x.target === m.name)) return "停止接单";
+    if (m.drains?.length || (m.open_slots != null && m.open_slots < m.slots)) return "部分停用";
+    if (m.count.unobserved || m.count.stopping || m.held?.length) return "待确认";
+    return "正常";
   }
-  function gpuCell(name, text, tag) {
-    const e = h(tag, {class:"gpu-use"}, text(name));
-    gpuShown.push([name,e,text]);
-    return e;
+
+  function capacity(m, known) {
+    if (m.scheduler === "slurm") return m.jobs && !m.stale && !m.paused ? `运行 ${m.jobs.running} · 排队 ${m.jobs.queued}` : "—";
+    if (!known || m.paused || m.open_slots === null) return "—";
+    const open = m.open_slots ?? m.slots;
+    if (open == null) return "—";
+    const free = m.free_slots != null ? "空闲 " + m.free_slots : null;
+    if (open !== m.slots) return [`开放 ${open} / ${m.slots}`,free].filter(Boolean).join(" · ");
+    return free ? free + " / " + open : "—";
   }
 
   // A list as aligned columns: every row shares the column widths, spare room goes evenly between columns.
@@ -395,45 +415,27 @@
   const bar = (done, all, text) => h("span",{class:"line"},meter(all > 0 ? Math.min(1,done / all) : 0),h("span",null,text));
 
   function machineTable(d) {
-    gpuShown = [];
-    readGpus(d);
     const rows = d.machines.map(m => {
       const known = d.queue_ok && !m.stale;
-      const status = m.paused ? "已暂停" : m.stale ? "数据已过期" : !d.queue_ok ? "状态未知" : "正常";
+      const status = machineStatus(m,known);
+      const gpu = !m.paused && !m.stale && m.gpu;
+      const util = gpu?.util != null ? Math.round(gpu.util) + "%" : "—";
       return gridRow(m.label,[["机器",h("strong",null,m.label),"lead"],["状态",status],
         ["运行中",known ? fmt(m.running.length) : "—"],
         ["已就绪",known ? fmt(m.count.ready || 0) : "—"],
-        ["容量",m.scheduler === "slurm" ? (m.jobs && !m.stale ? `运行 ${m.jobs.running} · 排队 ${m.jobs.queued}` : "—") :
-          m.free_slots == null ? "—" : `空闲 ${m.free_slots} / ${m.slots}`],
-        ["GPU 利用率",gpuCell(m.name,n => gpuFigures(n).util,"span")],
-        ["显存",gpuCell(m.name,n => gpuFigures(n).memory,"span")]],() => openMachine(m.name,d));
+        ["容量",capacity(m,known)],
+        ["GPU 利用率",util],
+        ["显存",gpu?.used != null && gpu.total ? gib(gpu.used) + " / " + gib(gpu.total) + " GiB" : "—"]],() => openMachine(m.name,d));
     });
     return rows.length ? gridTable("machine-table","repeat(7,max-content)",
       ["机器","状态","运行中","已就绪","容量","GPU 利用率","显存"],rows) : empty("尚未配置机器");
   }
-  function readGpus(d) {
-    const now = performance.now();
-    for (const m of d.machines) {
-      const was = gpuRead.get(m.name);
-      if (m.paused || (was && (was.reading || now - was.at < GPU_EVERY))) continue;
-      gpuRead.set(m.name,{...was, reading:true, at:now});
-      get("summary",{machine:m.name}).then(read => {
-        const r = read.machines?.find(x => x.name === m.name);
-        gpuRead.set(m.name,{resources:r?.resources ?? null, stats:r?.worker_stats ?? null, at:performance.now()});
-      }).catch(() => gpuRead.set(m.name,{...gpuRead.get(m.name), reading:false, at:performance.now()}))
-        .finally(() => gpuShown.forEach(([name,e,text]) => {
-          if (name === m.name) e.textContent = text(m.name);
-        }));
-    }
-  }
-
   function facts(rows) {
     return h("dl", {class:"facts"}, rows.map(([k,v]) => h("div", null, h("dt",null,k), h("dd",null,v ?? "—"))));
   }
 
   const section = (title, body, action) => h("section", {class:"panel detail"},
     h("div", {class:"section-title"}, h("h2", null, title), action), body);
-  const ratio = (a,b) => [a ?? "—", " / ", b ?? "—"];
   const gib = mb => mb == null ? "—" : fmt(Math.round(mb / 1024 * 10) / 10);
   function resourceTable(headings, rows) {
     return h("div", {class:"table-scroll"}, h("table", null,
@@ -518,7 +520,7 @@
     const warnings = (m.environments || []).filter(e=>!["ok","not spec-built","building"].includes(e.state));
     const scroll = dialog.scrollTop;
     dialog.replaceChildren(...[closeBar(m.label,dialog),
-      ...[...drains(m), m.stale && (m.read ? ["数据已过期，上次读取 ",time(m.read,d.now)] : "暂无报告"),
+      ...[m.paused && "已暂停", ...drains(m), m.stale && (m.read ? ["数据已过期，上次读取 ",time(m.read,d.now)] : "暂无报告"),
         m.count.unobserved && "部分任务状态待确认",m.count.stopping && "有任务正在停止",
         ...warnings.map(e=>e.name+" · "+said(e.state))].filter(Boolean).map(t=>notice(t)),
       ...m.held.map(t=>notice(["暂缓执行 · ",taskRef(t)," · ",taskText(alertText(t.why),t)])),
@@ -537,8 +539,6 @@
       const read = await get("summary",{machine:name});
       if (shownMachine.name !== name) return;
       shownMachine.doc = {...read, now:read.now + read.age};
-      const here = read.machines?.find(m => m.name === name);
-      gpuRead.set(name,{resources:here?.resources ?? null, stats:here?.worker_stats ?? null, at:performance.now()});
     } catch {
       if (shownMachine.name !== name) return;
     }
@@ -568,16 +568,13 @@
     const cluster = m.scheduler === "slurm";
     const job = new Map((m.worker_stats || []).flatMap(j => (j.tasks || []).map(k => [k,cluster ? j.job : j.gpu != null ? "GPU " + j.gpu : j.job])));
     const rows = [...m.running].sort((a,b) => compare(a.eta,b.eta));
-    return rows.length ? resourceTable(["任务",cluster ? "作业" : "GPU","进度","开始","结束"],rows.map(t => {
-      const frac = progressValue(t);
-      return [taskRef(t),job.get(t.key) || "—",
-        frac == null ? "—" : h("span",{class:"line"},meter(frac),h("span",null,pct(frac))),
-        relative(t.since,now),t.eta ? h("span",{class:"muted"},relative(t.eta,now)) : "—"];
-    })) : empty("暂无运行中的任务");
+    return rows.length ? resourceTable(["任务",cluster ? "作业" : "GPU","进度","开始","预计剩余"],rows.map(t =>
+      [taskRef(t),job.get(t.key) || "—",taskProgress(t),relative(t.since,now),taskRemaining(t,now)])) : empty("暂无运行中的任务");
   }
   function gpuUse(m) {
     const gpus = m.resources?.gpus;
-    return gpus?.length ? resourceTable(["GPU","型号","显存","利用率","温度"],gpus.map(g => ["GPU " + g.index,g.name,
+    return gpus?.length ? resourceTable(["GPU","调度","型号","显存","利用率","温度"],gpus.map(g => ["GPU " + g.index,
+      m.stale ? "未知" : m.paused ? "已暂停" : g.enabled == null ? "—" : g.enabled ? "开放" : "未开放",g.name,
       g.used != null ? [gib(g.used)," / ",gib(g.total)," GiB"] : "—",g.util != null ? g.util + "%" : "—",
       g.temperature != null ? g.temperature + " °C" : "—"])) : empty(gpus ? "这台机器没有 GPU" : "暂无 GPU 信息");
   }
@@ -597,40 +594,6 @@
       j.mem_used == null ? "—" : pair(gib(j.mem_used),gib(j.mem_limit),"GiB"),
       j.gpu_used == null ? "—" : pair(gib(j.gpu_used),gib(j.gpu_total),"GiB"),
       j.gpu_util != null ? j.gpu_util + "%" : "—"])) : empty("没有运行中的作业");
-  }
-
-  function resources(m, jobsShown = false) {
-    const r = m.resources || {}, cluster = m.scheduler === "slurm";
-    const info = [["可用磁盘空间",m.free != null ? size(m.free) : null]];
-    if (cluster) {
-      info.push(["Slurm 用户",r.user],["运行中的作业",m.jobs?.running],["排队中的作业",m.jobs?.queued]);
-    } else {
-      const ram = r.memory && r.available != null ? [gib((r.memory-r.available)/2**20)," / ",gib(r.memory/2**20)," GiB"] : null;
-      info.push(["CPU 使用率",r.cpu != null ? r.cpu + "%" : null],["逻辑 CPU 数",r.cpus],["已用内存",ram],
-        ["负载（1 / 5 / 15 分钟）",r.load?.map(x => x.toFixed(2)).join(" / ")],["工作进程槽位",m.slots]);
-    }
-    const panels = [];
-    if (cluster) {
-      if (!jobsShown) panels.push(section("我的作业", slurmTable(m.squeue)));
-      if (r.nodes_restricted) {
-        panels.push(section("我在各节点运行的作业", [
-          empty("Slurm 限制了对集群全部节点详情的访问。"),
-          r.allocations?.length ? resourceTable(["节点","作业","CPU 数量","最小内存","申请资源"],r.allocations) :
-            empty(r.allocations ? "没有运行中的作业" : "无法获取资源分配信息"),
-        ]));
-      } else panels.push(section("节点资源分配",r.nodes?.length ?
-        resourceTable(["节点","状态","GPU","CPU 数量","内存（GiB）","CPU 负载","分区","GPU 配置"],
-          r.nodes.map(n => [n.name,slurmState(n.state),ratio(n.gpu_alloc,n.gpus),ratio(n.cpu_alloc,n.cpus),
-            ratio(gib(n.mem_alloc),gib(n.memory)),n.load,n.partitions,n.gres])) : empty("暂无节点信息"),
-));
-    } else {
-      panels.push(section("GPU", r.gpus?.length ?
-        resourceTable(["设备","型号","使用率","显存占用（GiB）","温度"],r.gpus.map(g => [
-          "GPU " + g.index,g.name,g.util != null ? [meter(g.util / 100),g.util + "%"] : null,
-          ratio(gib(g.used),gib(g.total)),g.temperature != null ? g.temperature + " °C" : null])) :
-        empty(r.gpus ? "未检测到 GPU" : "暂无 GPU 信息")));
-    }
-    return [facts(info),...panels];
   }
 
   const empty = text => h("p", {class:"empty muted"}, text);
@@ -881,7 +844,6 @@
     const valid = states => states.filter(w => legend.order.includes(w));
     const matches = states => words.size === valid(states).length && valid(states).every(w => words.has(w));
     const place = t => t.where || t.last_site || null;
-    const ends = t => t.finished ?? (active.includes(t.word) && t.eta ? t.eta : null);
     function preset(states,sort="",dir="") {
       words.clear();
       for (const w of states) if (legend.order.includes(w)) words.add(w);
@@ -910,7 +872,7 @@
 
     function order(a,b) {
       const read = t => f.sort === "word" ? legend.order.indexOf(t.word) : f.sort === "where" ? label(place(t)) :
-        f.sort === "frac" ? progressValue(t) : f.sort === "end" ? ends(t) : f.sort === "key" ? taskName(t) : t[f.sort];
+        f.sort === "frac" ? progressValue(t) : f.sort === "end" ? taskEnd(t) : f.sort === "key" ? taskName(t) : t[f.sort];
       if (f.sort) {
         const diff = compareOrder(read(a),read(b),f.dir);
         if (diff) return diff;
@@ -930,20 +892,12 @@
         text, k === f.sort ? f.dir ? " ↓" : " ↑" : null);
       const layout = "task-row";
       const headers = h("div", {class:layout+" headings"},heading("nice","优先级"),heading("word","状态"),heading("key","任务"),
-        heading("where","机器"),heading("frac","进度"),heading("since","开始"),heading("end","结束"));
+        heading("where","机器"),heading("frac","进度"),heading("since","开始"),heading("end","预计剩余 / 结束"));
       const cell = (name, label, body, extra) => h("span",{class:"cell " + name,...extra},h("small",null,label),body);
-      const bar = t => {
-        const frac = progressValue(t);
-        return frac == null ? "—" : h("span",{class:"line",title:t.total ? `${t.epochs} / ${t.total}` : null},meter(frac),h("span",null,pct(frac)));
-      };
-      const end = t => {
-        const at = ends(t);
-        return at == null ? "—" : h("span",{class:t.finished == null ? "muted" : null},relative(at,doc.now));
-      };
       body.replaceChildren(headers,...rows.slice(0,limit).map(t=>h("div",{class:layout},
         cell("nice","优先级",t.nice ?? "—"),state(t.word),identity(t),cell("where","机器",place(t) ? label(place(t)) : "—"),
-        cell("progress","进度",bar(t)),
-        cell("since","开始",relative(t.since,doc.now)),cell("end","结束",end(t)))));
+        cell("progress","进度",taskProgress(t)),
+        cell("since","开始",relative(t.since,doc.now)),cell("end",active.includes(t.word) ? "剩余" : "结束",taskRemaining(t,doc.now)))));
       if (!rows.length) body.replaceChildren(empty(!doc.queue_ok ? "调度中心队列不可用，无法确认任务。" :
         doc.tasks.length ? "没有匹配的任务，请尝试清除筛选条件。" : "队列为空。"));
       more.hidden = rows.length <= limit;
@@ -1086,8 +1040,6 @@
     const word=t?.word || why.word || planned?.word, name=taskName(t || planned || {key});
     const step=t?.phase || (t?.stage_title ? null : stepName(shortGroup(t?.step || planned?.step)));
     const machine=t?.where || t?.last_site || planned?.last_site;
-    const frac=t ? progressValue(t) : null;
-    const end=t?.finished ?? (active.includes(word) && t?.eta ? t.eta : null);
     const failure=why.fail_tail, pending=word==="pending", p=why.placement;
     const sites=!p?.why && p?.by_site?.length>1 ? p.by_site : [];
     const reason=p?.why?.code==="dependencies" && d.pipeline?.has_links ? "等待上游任务完成。" :
@@ -1102,9 +1054,8 @@
       explanation ? h("p",{class:"explanation"},taskText(explanation,t)) : null,
       sites.map(([n,r]) => h("p",{class:"explanation"},h("strong",null,label(n))," · ",placementReason(r))),
       hint ? h("p",{class:"hint"},hint) : null,
-      resourceTable(["优先级","机器","进度","开始","结束","最近进展","加入"],[[t?.nice ?? "—",machine ? machineLink(machine) : "—",
-        frac == null ? "—" : h("span",{class:"line"},meter(frac),h("span",null,pct(frac))),
-        relative(t?.since,d.now),end == null ? "—" : h("span",{class:t?.finished == null ? "muted" : null},relative(end,d.now)),
+      resourceTable(["优先级","机器","进度","开始",active.includes(word) ? "预计剩余" : "结束","最近进展","加入"],
+        [[t?.nice ?? "—",machine ? machineLink(machine) : "—",taskProgress(t),relative(t?.since,d.now),taskRemaining(t,d.now),
         relative(t?.last,d.now),relative(t?.added ?? d.execution?.added,d.now)]]),
       d.transfer ? section("传输",transferTable([transfer(d.transfer,{...d,transfers:[d.transfer]},"row")])) : null,
       contextPanel(d,key),

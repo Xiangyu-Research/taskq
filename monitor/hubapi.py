@@ -128,6 +128,7 @@ def rower(d, times):
         name = stage_name(titles, x) if x else None
         return cut(P.API_TASK, dict(key=t["key"], exp=exp, step=t["step"],
                                     finished=epoch(finished), added=added, last_site=last_site,
+                                    eta_source=t.get("eta_source") or ("progress" if t["eta"] else None),
                                     stage_title=name, phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
                                     word=t["word"], where=t["where"],
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
@@ -146,8 +147,8 @@ def worker_stats(name, snapshot, now):
     """API_WORKER_STATS rows: each Slurm job of this account, or each resident worker that reported or holds tasks, with its
     worker's usage report, else what the executor read about the job (job_usage) and its GPU log; None when nothing was read."""
     import cfg
-    reports = {str(r["worker"]): r for r in snapshot.get("worker_usage") or ()
-               if isinstance(r, dict) and r.get("worker") is not None}
+    import telemetry
+    reports = telemetry.worker_reports(snapshot)
     jobs = snapshot.get("job_usage") if isinstance(snapshot.get("job_usage"), dict) else {}
     squeue = snapshot.get("squeue")
     held = {}
@@ -272,7 +273,7 @@ def tasks(now, d=None, rows=None):
     import summary as SU
     d = SU.read_local(now, history=False) if d is None else d
     if rows is None:
-        rows = SU.task_rows(d, now)
+        rows = SU.display_rows(d, now)
     row = rower(d, completion_times(rows))
     return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=SU.TS.queue_readable(d["queue"]), tasks=[row(t) for t in rows.values()]))
 
@@ -281,9 +282,9 @@ def snapshot(data, now, rows):
     """Build both Web documents from the same projected and formatted tasks."""
     import summary as SU
     data = SU.with_history(data, now)
-    listing = tasks(now, data, rows)
-    index = {t["key"]: t for t in listing["tasks"]}
     overview = SU.build(data, now, tasks=rows)
+    listing = tasks(now, data, overview["tasks"])
+    index = {t["key"]: t for t in listing["tasks"]}
     return summary_doc(now, data, overview, row=lambda t: index[t["key"]]), listing
 
 
@@ -322,7 +323,7 @@ def task(now, key, d=None, *, detail=None):
                 if (j["state"] == "running" and j.get("to") == current.get("assigned")
                         and P.same_claim(j, current.get("claim_token"))):
                     transfer = transfer_row(directory, j, ref)
-    rows = SU.task_rows(d, now)
+    rows = SU.display_rows(d, now)
     with D.reader() as db:
         if db is not None:
             db.execute("BEGIN")

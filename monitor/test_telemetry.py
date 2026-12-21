@@ -66,6 +66,32 @@ with patch.dict(W.M.MACHINES["site-slurm"]["jobs"]["gpu"], slots=2):
     record = overview.progress_record(row, task={"spec":{"device":"gpu"}})
 ok("persist the share used at run time even if the slot configuration later changes", record["data"]["gpu_share"] == .5)
 
+ok("broken optional diagnostics cannot hide capacity or the task list",
+   T.usage("site-res", dict(resources="bad", worker_usage=1), [])[1]["util"] is None)
+cards = [dict(index=0, util=100, used=4000, total=6000), dict(index=1, util=20, used=3000, total=7000)]
+sample_site = dict(time=at, resources=dict(gpus=cards), tasks={"a": dict(state="claimed", worker="site-res-gpu1")},
+                   worker_usage=[dict(worker="site-res-gpu1", sampled=at-P.WORKER_USAGE_FRESH-1, gpu_util=60)])
+only_one = T.enabled_workers("site-res", [dict(name="drain",target="site-res/gpu0")], at)
+ok("ignore stale worker metrics and exclude closed cards from both instantaneous and historical readings",
+   T.usage("site-res", sample_site, only_one)[1] == dict(util=20, used=3000, total=7000))
+opened = T.enabled_workers("site-res", [], at)
+ok("idle devices do not dilute utilization", T.usage("site-res", sample_site, opened)[1]["util"] == 20)
+sample_site["tasks"]["b"] = dict(state="claimed", worker="site-res-gpu0")
+sample_site["tasks"]["c"] = dict(state="claimed", worker="site-res-gpu0")
+ok("average by busy GPU, not by task", T.usage("site-res", sample_site, opened)[1]["util"] == 60)
+ok("no running task gives no GPU utilization", T.usage("site-res", dict(sample_site, tasks={}), opened)[1]["util"] is None)
+with patch.dict(T.M.MACHINES["site-res"]["workers"][1], window=("21:00","09:00")):
+    ok("a worker outside its window is excluded even before the drain is recorded",
+       T.enabled_workers("site-res", [], at) == only_one and len(T.enabled_workers("site-res", [], at+12*3600)) == 3)
+sample_site["tasks"] = {"x": dict(state="claimed", worker="a")}
+sample_site["squeue"] = [["a", "", "RUNNING"], ["b", "", "PENDING"]]
+sample_site["worker_usage"] = [dict(worker=job, gpu_util=util, gpu_used=100, gpu_total=1000)
+                               for job, util in (("a", 0), ("b", 40), ("c", 50))]
+ok("only running allocations supply cluster metrics, even with reports from previous jobs",
+   T.usage("site-slurm", sample_site, [])[1] == dict(util=0, used=100, total=1000))
+ok("GPU memory requires a matched numerator and denominator",
+   T.gpu_summary([dict(used=400),dict(total=900)]) == dict(util=None, used=None, total=None))
+
 live = dict(id=42, started=at-1000, state="running", step="relay_fetch", to="site-slurm")
 filename = jobs.path(directory, 42, "xfer")
 
@@ -77,8 +103,9 @@ def send(ago, start, n, receiving):
 
 
 def read(n):
-    return {"site-res":dict(time=at-n,resources=dict(cpu=20 if n else 0,gpus=[dict(util=40),dict(util=60)])),
-            "site-slurm":dict(time=at-n,worker_usage=[dict(worker="a",cpu=100,cpus=1,gpu_util=40),
+    sample_tasks = {i:dict(worker=f"site-res-gpu{i}",state="claimed") for i in range(2)}
+    return {"site-res":dict(time=at-n,tasks=sample_tasks,resources=dict(cpu=20 if n else 0,gpus=[dict(util=40),dict(util=60)])),
+            "site-slurm":dict(time=at-n,worker_usage=[dict(worker="a",tasks=["x"],cpu=100,cpus=1,gpu_util=40),
                                                     dict(worker="b",cpu=0,cpus=3,gpu_util=None)])}
 
 

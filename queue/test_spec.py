@@ -148,6 +148,8 @@ ok("only workspace commands without explicit readers or logs use the fallback",
    all(not S.task_runs(x, gr, cd, {}) for x in (dict(ws, ws=None), dict(ws, progress="progress_json"), dict(ws, log="absent"))))
 open(pf, "w").write('{"done": 0, "total": 9}')
 ok("an explicit progress file wins even at zero", S.task_runs(ws, gr, cd, {})[0]["total"] == 9)
+open(pf, "w").write('{"total": 8}')
+ok("an incomplete progress file cannot mask a valid workspace reader", S.task_runs(ws, gr, cd, {})[0]["total"] == 10)
 S.WORKSPACE_PROGRESS.clear()
 t1 = time.time() - 1200
 open(pf, "w").write('{"done": 2, "total": 10}')
@@ -184,6 +186,11 @@ os.utime(pf, (t1 + 300, t1 + 300))
 resume = S.collect([cs], gr)["tasks"]["guest/c"]
 ok("resume at 40%, gain 20% in 300 sec, remaining 600 sec", abs(S.progress_of(resume)["eta"] - t1 - 900) < 2)
 ok("progress predating the current claim gives no ETA", S.progress_of(dict(resume, since=t1+301))["eta"] is None)
+open(pf, "w").write(json.dumps(dict(done=70, total=100, phase="Prediction", started=int(t1), initial=40)))
+os.utime(pf, (t1 + 400, t1 + 400))
+after_restart = S.collect([cs], gr)["tasks"]["guest/c"]
+ok("a command keeping its previous start across a restart regains a current-claim rate",
+   abs(S.progress_of(dict(after_restart, since=t1+250))["eta"] - (t1+700)) < 2)
 old_tz = os.environ.get("TZ")
 before_rollback = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc).timestamp()
 try:
@@ -215,10 +222,12 @@ for _d in ("gone/a", "other/b"):
     open(os.path.join(gr, _d, proto.PROGRESS_FILE), "w").write('{"done": 1, "total": 5}')
 old_pts = dict(S.progress_cache(gr), **{"gone/a": [[time.time() - proto.PROGRESS_KEEP - 60, 1]], "other/b": [[time.time(), 3]],
                                         "other/d": [[time.time(), 3]]})
+old_pts["workspace"] = dict(workspace=True, points=[[time.time(), 1]])
 open(pc, "w").write(json.dumps(old_pts))
 open(pf, "w").write('{"done": 2, "total": 10}')
 S.collect([cs], gr)
 _pc = S.progress_cache(gr)
+ok("cache: workspace observations need no progress file to survive unrelated scans", "workspace" in _pc)
 ok("cache: entries of other callers kept while recent and their file is there; old ones, or whose file is gone, dropped",
    {"guest/c", "other/b"} <= set(_pc) and not {"gone/a", "other/d"} & set(_pc))
 open(pc, "w").write("{broken")

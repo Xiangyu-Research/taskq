@@ -180,7 +180,6 @@ pre { font:13px/1.5 ui-monospace,monospace }
   .task-row .where { grid-area:3/1 }
   .task-row .end { grid-area:3/2; text-align:right }
   .task-row :is(.nice,.since) { display:none }
-  .task-row .estimate::before { content:"预计完成 "; color:var(--muted) }
   .search input { font-size:16px }
   .filters select { padding:9px 4px }
   .facts { grid-template-columns:repeat(2,minmax(0,1fr)) }
@@ -353,6 +352,7 @@ nav.presets { margin-bottom:16px }
   .grid-row .cell > small { display:inline; margin-right:6px; color:var(--muted) }
   .grid-row .lead { grid-column:1/-1; order:-1; font-weight:600 }
   .grid-row .lead > small { display:none }
+  .machine-table .grid-row .cell { white-space:normal }
   .grid-row .cell:has(.line) { grid-column:1/-1; display:flex; align-items:center }
   .grid-row .cell:has(.line) .line { flex:1 }
 }

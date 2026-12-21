@@ -67,7 +67,9 @@ def task_line(doc, t, where=False):
     if t["frac"] is not None:
         bits.append(f"{100 * t['frac']:.0f}%")
     if t["eta"] and t["word"] == "running":
-        bits.append(f"done ~{when(t['eta'], now)}")
+        source = t.get("eta_source")
+        hint = f" ({source})" if source in ("history", "declared") else ""
+        bits.append(("done ~" + when(t["eta"], now) if t["eta"] > now else "past estimate") + hint)
     elif t["since"] and t["word"] in P.ACTIVE_WORDS and t["frac"] is None:
         bits.append(f"for {ago(now - t['since'])}")
     w = f"{label(doc, t['where']):<6} " if where and t["where"] else (" " * 7 if where else "")
@@ -81,8 +83,8 @@ def machine_head(doc, m):
     uncertain = not doc["queue_ok"] or m["stale"] or c("unobserved") or c("stopping")
     bits = [f"running {run}" if not uncertain else f"running ≥{run}" if run else "running unknown"]
     if m["free_slots"] is not None:
-        bits.append(f"free {m['free_slots']}/{m['slots']}")
-    elif m["slots"] is not None:
+        bits.append(f"free {m['free_slots']}/{m.get('open_slots') or m['slots']}")
+    elif m["slots"] is not None and m.get("open_slots") != 0:
         bits.append("capacity unknown")
     if m["jobs"] is not None and not m["stale"]:
         bits.append(f"jobs {m['jobs']['running']} running, {m['jobs']['queued']} queued")

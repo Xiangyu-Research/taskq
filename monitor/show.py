@@ -59,7 +59,6 @@ def gather(key, q=None, rows=None, *, detail=True):
     import relay_store as ST
     import switches
     import taskq
-    import taskstate as TS
     store = taskq.ST()
     has_db = store.db and store.exists()
     with store.read_snapshot() if has_db else nullcontext():
@@ -72,11 +71,13 @@ def gather(key, q=None, rows=None, *, detail=True):
         intents = [dict(id=r["id"], kind=r["kind"], key=key, note=r["note"], owns_stop=bool(r["args"].get("stop")))
                    for r in I.rows(store.conn() if has_db else None, key=key) if I.current(r, {key: x})]
     if rows is None:
-        rows = TS.observe([x], datetime.now())
+        import summary
+        now = datetime.now()
+        rows = summary.display_rows(summary.observations(dict(tasks=list(q))), now)
     row = rows[key]
     word = row["word"]
     out = dict(key=key, word=word, text=P.TASK_WORDS[word], where=row["where"], frac=row["frac"],
-               eta=row["eta"], queued=True)
+               eta=row["eta"], eta_source=row.get("eta_source") or ("progress" if row["eta"] else None), queued=True)
     sp = x.get("spec")
     places = []
     if not sp:
@@ -167,6 +168,8 @@ def show(o, *, detail=False):
     import reasons
     lines = [f"{o['key']}: {o['text']}" + (f" on {o['where']}" if o.get("where") else "")
              + (f", {round(o['frac'] * 100)}%" if o.get("frac") is not None else "") + (f", expected {hm(o['eta'])}" if o.get("eta") else "")]
+    if o.get("eta_source") in ("history", "declared"):
+        lines[0] += f" ({o['eta_source']})"
     if not detail:
         ft = o.get("fail_tail") or {}
         why = None

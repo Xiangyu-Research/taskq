@@ -444,9 +444,14 @@ def progress_json(fd, seen=None):
     keep); absent or unreadable -> None. tl_epoch holds [epoch seconds, done] samples."""
     p = os.path.join(fd, P.PROGRESS_FILE)
     try:
-        d = json.load(open(p))
-        done = max(0, int(d.get("done") or 0))
-        mt = os.path.getmtime(p)
+        with open(p) as f:
+            d = json.load(f)
+            mt = os.fstat(f.fileno()).st_mtime
+        if isinstance(d.get("done"), bool):
+            return None
+        done = int(d.get("done"))
+        if not 0 <= done < 2**63:
+            return None
     except (OSError, ValueError, OverflowError, TypeError, AttributeError):
         return None
     return progress_sample(d, done, mt, seen)
@@ -455,16 +460,18 @@ def progress_json(fd, seen=None):
 def progress_sample(d, done, mt, seen):
     """Apply the same time and rate rules to file and workspace observations."""
     total = d.get("total")
-    total = int(total) if isinstance(total, (float, int)) and 0 < total < 2**63 else None
+    total = int(total) if type(total) in (int, float) and 1 <= total < 2**63 else None
     phase = d["phase"][:100] if isinstance(d.get("phase"), str) else ""
     started, initial = d.get("started"), d.get("initial", 0)
-    if not (isinstance(started, (int, float)) and 0 < started <= mt and isinstance(initial, int) and 0 <= initial <= done):
+    if not (type(started) in (int, float) and 0 < started <= mt and type(initial) is int and 0 <= initial <= done):
         started, initial = None, 0
-    identity = [phase, total, started]
+    identity = [phase, total, started, initial] if started else [phase, total, None]
     prior = seen.get("points") if isinstance(seen, dict) and seen.get("stage") == identity else []
     pts = progress_points(prior, mt, done)
-    if started:
-        pts = [[started, initial], [mt, done]]
+    # Keep observations as well as the reported baseline. If the file survives a
+    # restart, eta_at can still measure a rate using only points in the new claim.
+    if started and pts[0] != [started, initial]:
+        pts.insert(0, [started, initial])
     end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mt))
     return dict(start=None, end=end, epochs_done=done, total=total, tl_epoch=pts, phase=phase), dict(stage=identity, points=pts)
 
@@ -658,7 +665,9 @@ def workspace_progress(s, root, fd, seen):
             done, total, at = sample["done"], sample["total"], sample["at"]
             if (type(done) is int and type(total) is int and 0 <= done <= total and 0 < total < 2**63
                     and type(at) in (int, float) and 0 < at < 1e11):
-                return progress_sample(sample, done, at, seen)
+                run, kept = progress_sample(sample, done, at, seen)
+                kept["workspace"] = True
+                return run, kept
         except Exception:  # An optional reader must not hide the task or its output markers.
             continue
     return None
@@ -691,7 +700,8 @@ def task_runs(s, root, fd, seen, pts=None):
 def progress_cache(root, seen=None, now=None, *, check_files=True):
     """PROGRESS_CACHE under the data dir root. Without now: read it -> {out dir relative to root: points} (absent or unreadable
     -> {}). With now (the same from this collect): save those, plus entries from seen not read this time whose progress file
-    is still there and whose last point is within PROGRESS_KEEP (another caller's tasks). With a deadline we only use
+    is still there and whose last point is within PROGRESS_KEEP (another caller's tasks). Workspace samples have
+    no required file, so their age alone determines retention. With a deadline we only use
     age, never re-reading a potentially stuck file just to prune the cache. Nothing left -> remove the file."""
     path = os.path.join(root, P.PROGRESS_CACHE)
     if now is None:
@@ -704,7 +714,8 @@ def progress_cache(root, seen=None, now=None, *, check_files=True):
     cut = time.time() - P.PROGRESS_KEEP
     try:
         keep = dict({k: v for k, v in (seen or {}).items() if (good_points(v) or [[0]])[-1][0] >= cut
-                     and (not check_files or os.path.isfile(os.path.join(root, k, P.PROGRESS_FILE)))}, **now)
+                     and (not check_files or (isinstance(v, dict) and v.get("workspace"))
+                          or os.path.isfile(os.path.join(root, k, P.PROGRESS_FILE)))}, **now)
         if keep == (seen or {}):
             return None
         if keep:

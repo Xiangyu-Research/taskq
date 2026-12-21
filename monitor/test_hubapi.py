@@ -164,6 +164,21 @@ ok("a running task: the fields of API_TASK, word by name, progress, times in sec
    tuple(r) == P.API_TASK and r["key"] == RUN and r["word"] == "running" and r["where"] == "site-res" and r["frac"] == 0.5
    and r["eta"] > s["now"] and r["since"] == int(since) and r["last"] == s["now"] and (r["epochs"], r["total"]) == (500, 1000)
    and (r["nice"], r["rank"], r["note"]) == (5, 1, None), r)
+no_rate = dict(relay["site-res"], tasks={RUN: dict(train(0), runs=[]), WAIT: relay["site-res"]["tasks"][WAIT]})
+observed = dict(d, relay={**relay, "site-res":no_rate}, runs=[
+    dict(key=DONE, added=10, start=since-18000, end=since, done=True, site="site-res", cut=False)])
+listing = HA.tasks(NOW, observed)
+summary = HA.summary(NOW, observed)
+page = HA.task(NOW, RUN, observed)
+estimates = [next(t for t in rows if t["key"] == RUN) for rows in (listing["tasks"], summary["running"],
+             next(m["running"] for m in summary["machines"] if m["name"] == "site-res"), [page["task"]])]
+ok("history fills missing estimates consistently without inventing measured progress",
+   all(t["eta"] == since+18000 and t["eta_source"] == "history" and t["frac"] is None for t in estimates)
+   and page["why"]["eta"] == since+18000 and r["eta_source"] == "progress")
+expired = HA.summary(NOW, dict(observed, runs=[dict(observed["runs"][0], start=since-60)]))
+ok("an expired fallback never raises a measured overdue warning",
+   next(t for t in expired["running"] if t["key"] == RUN)["word"] == "running"
+   and not any(a["id"] == "overdue:" + RUN for a in expired["attention"]))
 ok("overdue tasks are listed with the running ones of their machine", [t["word"] for t in sl["running"]] == ["overdue"])
 ok("running tasks include jobs on the hub outside executor lists", RUN in {
     t["key"] for t in HA.summary(NOW, dict(d, queue=dict(tasks=[q(RUN, "busy")])))["running"]})

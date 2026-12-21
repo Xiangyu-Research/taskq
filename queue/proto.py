@@ -1146,11 +1146,13 @@ API_ATTENTION = ("id", "text", "since", "more")
 # count: {word: tasks there} without zeros; slots: slots of its resident workers (null: it has none); jobs: {running, queued}
 # at its scheduler (null: it has none); held: [API_HELD] tasks its queue refused (its bundle cannot read their spec), handed back
 # until it switches bundles; running: [API_TASK] running or overdue there
+# open_slots: resident slots accepting work after windows and drains. gpu: utilization and paired MiB totals
+# for enabled devices or running allocations. The detailed host inventory includes excluded devices too.
 # free_slots: null when unknown. Detailed observations are available only for the requested machine.
 # resources: optional executor observation (sites/resident.py or sites/slurm.py resources), free: disk bytes;
 # squeue: this account's [id, name, state, elapsed, QOS, nodes or pending reason] rows, null when unavailable
 API_MACHINE = ("name", "label", "paused", "drains", "read", "stale", "count", "slots", "free_slots", "jobs", "held", "running",
-               "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle", "worker_stats")
+               "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle", "worker_stats", "open_slots", "gpu")
 # worker_stats (only with summary?machine=): [API_WORKER_STATS] one per Slurm job of this account (squeue) or per resident worker
 # that reported or holds tasks; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it
 # runs; elapsed / left: seconds run / until its time limit; reason: why it waits; start_eta: predicted start of a pending job
@@ -1164,7 +1166,8 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
 # unfinished) and note are the hub queue's, null for a task not in it; note is null too for a claimed task (it would only say where)
 API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
-            "title", "group", "stage_title", "added", "finished", "last_site")
+            "title", "group", "stage_title", "added", "finished", "last_site", "eta_source")
+# eta_source: progress (current rate), history (comparable completed tasks), declared (hours), or null.
 # added: precise queue entry time without rounding. finished: observed change into its ended word (done, failed, missing, stopped, bad),
 # never inferred from first sight or an older entry.
 # last_site: last claimed executor for a finished task in the task list, distinct from a current assignment.

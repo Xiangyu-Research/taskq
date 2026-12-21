@@ -57,7 +57,7 @@ function init(handler, clipboard = {writeText:async () => {}}) {
     setTimeout(fn,ms) { const id = ++nextTimer; pending.set(id,[clock+ms,fn]); return id; },
     clearTimeout(id) { pending.delete(id); },
   });
-  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, compareOrder, cleanTaskWords, machineTable, Tasks, learn, transfer, ongoing, historyResult, copyButton, clearCopyFeedback};\n})();"), ctx);
+  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, taskProgress, taskRemaining, compareOrder, cleanTaskWords, machineTable, Tasks, learn, transfer, ongoing, historyResult, copyButton, clearCopyFeedback};\n})();"), ctx);
   return { ...ctx.fixture, document, history, el:id => document.getElementById(id), advance(ms) {
     clock += ms;
     for (const [id,[when,fn]] of [...pending]) if (when <= clock) { pending.delete(id); fn(); }
@@ -166,6 +166,30 @@ function seed(f) {
   assert.equal(f.cleanTaskWords(words, ["ready","pending","done"]), true);
   assert.deepEqual([...words], ["ready","pending"]);
   assert.equal(f.cleanTaskWords(words, ["ready","pending","done"]), false);
+
+  const liveTask = {word:"running",since:100,eta:null,frac:null};
+  const left = (values,at=200) => {
+    const cell = f.taskRemaining({...liveTask,...values},at);
+    return cell.textContent ?? cell;
+  };
+  assert.equal(f.taskProgress(liveTask).textContent,"未上报");
+  assert.equal(left({}),"暂无估算");
+  assert.equal(left({epochs:6}),"总量未知");
+  assert.equal(left({frac:0}),"等待测速");
+  assert.equal(left({frac:1}),"阶段完成");
+  assert.equal(left({eta:320,eta_source:"progress"}),"约 2 分钟");
+  assert.equal(left({eta:320,eta_source:"history"}),"历史估算 2 分钟");
+  assert.equal(left({eta:320,eta_source:"declared"}),"申报估算 2 分钟");
+  assert.equal(left({eta:320},321),"超出预计");
+  assert.equal(left({word:"done",finished:80}),"2 分钟前");
+  assert.equal(left({word:"pending"}),"—");
+  const partial = {name:"one",label:"one",running:[liveTask],count:{running:1},held:[],
+    slots:2,open_slots:1,free_slots:0,drains:[{target:"one/gpu0"}],gpu:{util:99,used:6144,total:32768,devices:["1"]}};
+  const table = changes => f.machineTable({queue_ok:true,machines:[{...partial,...changes}]}).textContent;
+  assert.match(table({}),/部分停用.*开放 1 \/ 2 · 空闲 0GPU 利用率99%显存6 \/ 32 GiB/);
+  assert.match(table({gpu:{devices:[]}}),/GPU 利用率—/);
+  assert.match(table({open_slots:0,free_slots:null,gpu:null}),/停止接单.*开放 0 \/ 2/);
+  for (const state of [{paused:"maintenance"},{stale:true}]) assert.doesNotMatch(table(state),/99%|GiB|空闲/);
 
   const panels = f.machineTable({now:1,queue_ok:false,machines:[
     {name:"one",label:"fixture",running:[],slots:3,count:{},held:[]},

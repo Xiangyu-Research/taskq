@@ -34,6 +34,7 @@ import switches  # noqa: E402
 import taskstate as TS  # noqa: E402
 import views  # noqa: E402
 import workload  # noqa: E402
+import telemetry  # noqa: E402
 
 
 # ---------------- reading ----------------
@@ -190,8 +191,9 @@ def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, repl
         live = w in P.ACTIVE_WORDS
         if live and where in workers:
             # A running job still occupies its slot even if new assignments are now ineligible.
-            candidates = {where: [w["name"] for w in workers[where] if w["kind"] == refill.kind_of(sp)
-                                  and refill.worker_fit(w, sp)[0]]}
+            assigned = [worker["name"] for worker in workers[where] if worker["id"] == t.get("worker")]
+            candidates = {where: assigned or [worker["name"] for worker in workers[where]
+                                              if worker["kind"] == refill.kind_of(sp) and refill.worker_fit(worker, sp)[0]]}
         else:
             candidates = refill.static_options(sp, options)[0]
         for n, fits in candidates.items():
@@ -225,10 +227,62 @@ def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, repl
     return max(pace, max(ends, default=0)), len(ends), work
 
 
-def finish(tasks, runs, now, queue, moves, *, replicas=None):
-    """Estimate only compatible work. A changed queue must not change the identity of a timing sample."""
+def estimates(tasks, queue, now, runs):
+    """Attach estimates to copies and return the same durations for the queue simulation."""
     t0 = now.timestamp()
     groups, typical, speeds = workload.timings(tasks, queue, runs)
+    rows = tasks.copy()
+    durations = {}
+    for row in queue:
+        key = row["key"]
+        t = tasks.get(key)
+        if not t or t["word"] in (*BLOCKED, TS.DONE, TS.BACK, TS.UNOBSERVED, TS.STOPPING):
+            continue
+        group = groups[key]
+        seconds = speeds.get((group, t.get("where")), typical.get(group))
+        source = "history" if seconds else "declared"
+        seconds = seconds or ((row.get("spec") or {}).get("hours") or 0) * 3600
+        if t["word"] not in P.ACTIVE_WORDS:
+            if seconds:
+                durations[key] = seconds
+            continue
+        if t["eta"]:
+            if t["eta"] > t0:
+                durations[key] = t["eta"] - t0
+            continue
+        if not seconds or t["frac"] == 1:
+            continue
+        remaining = seconds * (1 - (t["frac"] or 0))
+        since = t.get("since")
+        if since and since <= t0:
+            # Anchor to the observation, never to page refresh. Old work on a
+            # resumed task reduces the amount left, not the current run's speed.
+            at = max(since, t.get("last") or 0)
+            eta = at + remaining
+            rows[key] = dict(t, eta=eta, eta_source=source)
+            if eta > t0:
+                durations[key] = eta - t0
+        else:
+            durations[key] = remaining
+    return rows, (groups, speeds, durations)
+
+
+def display_rows(d, now):
+    """Standalone lists and details need timing history only when a live estimate is missing."""
+    rows = task_rows(d, now)
+    if not any(t["word"] == TS.RUNNING and t["since"] and not t["eta"] and t["frac"] != 1 for t in rows.values()):
+        return rows
+    runs = d.get("runs")
+    if runs is None:
+        with D.reader() as db:
+            runs, _ = events.runs(db, now.timestamp() - P.SUMMARY_RUNS)
+    return estimates(rows, d["queue"]["tasks"], now, runs)[0]
+
+
+def finish(tasks, runs, now, queue, moves, *, replicas=None, timing=None):
+    """Use the same remaining work as the task rows, plus slot and transfer scheduling."""
+    t0 = now.timestamp()
+    groups, speeds, durations = timing or estimates(tasks, queue, now, runs=runs)[1]
     busy = 0.0
     for r in runs:
         t = tasks.get(r["key"])
@@ -238,33 +292,29 @@ def finish(tasks, runs, now, queue, moves, *, replicas=None):
                 continue
             end = t0
         busy += max(0.0, min(end, t0) - max(r["start"], t0 - P.SUMMARY_PACE))
-    hours = {r["key"]: (r.get("spec") or {}).get("hours") for r in queue}
-    durations = {}
-    left = stuck = 0
-    for key, t in tasks.items():
-        w = t["word"]
-        if w == TS.DONE:
-            continue
-        if w in BLOCKED:
-            stuck += 1
-            continue
-        left += 1
-        if w in (TS.BACK, TS.UNOBSERVED, TS.STOPPING):
-            continue
-        live = w in P.ACTIVE_WORDS
-        if live and t["eta"] and t["eta"] > t0:
-            durations[key] = t["eta"] - t0
-        else:
-            group = groups[key]
-            seconds = speeds.get((group, t.get("where")), typical.get(group)) or (hours.get(key) or 0) * 3600
-            if seconds:
-                durations[key] = seconds * (1 - ((t["frac"] or 0) if live else 0))
-            elif live and t.get("since") and 0 < (t.get("frac") or 0) < 1 and t["since"] < t0:
-                durations[key] = (t0 - t["since"]) * (1 - t["frac"]) / t["frac"]
+    stuck = sum(t["word"] in BLOCKED for t in tasks.values())
+    left = sum(t["word"] != TS.DONE for t in tasks.values()) - stuck
     occupied = allocated_slots(runs, tasks, t0, replicas)
     delay, n, work = forecast(tasks, queue, speeds, moves, durations, groups=groups, now=t0, replicas=replicas, occupied=occupied)
     return dict(eta=t0 + delay if delay else None, work=round(work),
                 pace=round(busy * 86400 / P.SUMMARY_PACE), over=P.SUMMARY_PACE, tasks=n, unknown=left - n, stuck=stuck)
+
+
+def capacity(name, enabled, running, known):
+    """Count open slots separately from running tasks on workers finishing a drain."""
+    if enabled is None:
+        return None, None
+    opened = sum(w["slots"] for w in enabled)
+    if not known or not opened:
+        return opened, None
+    busy = Counter(t.get("worker") for t in running)
+    workers = M.workers(name)
+    if busy.keys() <= {w["id"] for w in workers}:
+        return opened, sum(max(0, w["slots"] - busy[w["id"]]) for w in enabled)
+    # Older reports may not name the worker. Only a fully open site is unambiguous.
+    if len(enabled) == len(workers) and len(running) <= opened:
+        return opened, opened - len(running)
+    return opened, None
 
 
 def build(d, now, *, tasks=None):
@@ -276,14 +326,13 @@ def build(d, now, *, tasks=None):
     queue_ok = TS.queue_readable(q)
     if tasks is None:
         tasks = task_rows(dict(d, relay=relay), now)
+    tasks, timing = estimates(tasks, (q or {}).get("tasks") or [], now, runs=d.get("runs") or [])
     by_machine = defaultdict(list)
     for t in tasks.values():
         if t["where"]:
             by_machine[t["where"]].append(t)
     machines = []
     attention, by_cause = [], {}
-    # A drain can affect one worker only. With no reliable per-worker occupancy
-    # summary, never present an unschedulable slot as free.
     try:
         controls = switches.rows(now.timestamp())
     except (sqlite3.Error, OSError, ValueError):
@@ -335,13 +384,20 @@ def build(d, now, *, tasks=None):
         squeue = r.get("squeue")
         jobs = [j[2] for j in squeue or []]
         stale = TS.stale_observation(r, now)
-        known = queue_ok and controls is not None and not (
-            stale or n in pauses or drains[n] or count[TS.UNOBSERVED] or count[TS.STOPPING])
         running = [t for t in mine if t["word"] in P.ACTIVE_WORDS]
+        known = queue_ok and controls is not None and not (stale or n in pauses or count[TS.UNOBSERVED] or count[TS.STOPPING])
+        enabled = telemetry.enabled_workers(n, controls, now.timestamp()) if slots and controls is not None else None
+        open_slots, free_slots = capacity(n, enabled, running, known)
+        resources = r.get("resources") if isinstance(r.get("resources"), dict) else None
+        gpu = None
+        if not stale and n not in pauses and controls is not None:
+            _, gpu, cards = telemetry.usage(n, r, enabled or [])
+            if cards:
+                resources = dict(resources or {}, gpus=cards)
         machines.append(dict(name=n, label=M.label(n), paused=pauses.get(n), drains=drains[n], read=r.get("time"), age=age if r else None,
-                             stale=stale, free_slots=slots - len(running) if known and slots and slots >= len(running) else None,
+                             stale=stale, free_slots=free_slots, open_slots=open_slots, gpu=gpu,
                              count=count, slots=slots, scheduler=M.MACHINES[n].get("scheduler"),
-                             resources=r.get("resources"), free=r.get("free"), squeue=squeue,
+                             resources=resources, free=r.get("free"), squeue=squeue,
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None,
                              held=[dict(key=k, why=held_why(h, now), since=h.get("since")) for k, h in sorted(held.items())],
                              running=running))
@@ -367,12 +423,12 @@ def build(d, now, *, tasks=None):
         if m["scheduler"] == "slurm" and not m["stale"]:
             # squeue includes other jobs of this account. Only observed workers supply capacity.
             workers = {str(t["worker"]) for t in m["running"] if t.get("worker")}
-            workers.update(str(w["worker"]) for w in relay[m["name"]].get("worker_usage") or () if isinstance(w, dict) and w.get("worker"))
+            workers.update(telemetry.worker_reports(relay[m["name"]]))
             replicas[m["name"]] = len(workers)
     return dict(now=now, checked=d["checked"], queue_ok=queue_ok, attention=attention, machines=machines,
                 controls_until=min((r["until"] for r in controls or () if r["until"]), default=None),
                 tasks=tasks, steps=steps, soon=soon, completed=completed, done=len(completed), failed=len(failed),
-                finish=finish(tasks, d.get("runs") or [], now, (q or {}).get("tasks") or [], d.get("moves") or [], replicas=replicas))
+                finish=finish(tasks, d.get("runs") or [], now, (q or {}).get("tasks") or [], d.get("moves") or [], replicas=replicas, timing=timing))
 
 
 def main(argv):

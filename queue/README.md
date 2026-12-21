@@ -936,7 +936,7 @@ The read-only console at `<public address>/ui/` shares its status documents with
   is counted towards GPU hours, split by slots on a shared GPU, with the current executor configuration as a fallback for
   older samples. A task contributes at completion. The chart shows the opening balance, cumulative totals and interval gains.
   The Hub saves resource samples and traffic independently of open browsers. It keeps minute buckets for 26 hours and
-  hourly aggregates for 368 days. Resident machines report host utilization, Slurm reports allocated workers. Means exclude
+  hourly aggregates for 368 days. Resident machines report host CPU and enabled GPUs. Slurm reports allocated workers. Means exclude
   absent observations. Traffic counts observed bytes including retries, with earlier jobs assigned to their last recorded
   time and direction. Average bandwidth divides bytes by the whole selected period, including idle time.
 - **Text** (`monitor/views.py`): what `taskq status` (with `--all` or `<words>`) and `taskq problems` print, drawn
@@ -1120,6 +1120,17 @@ Historical copies may supply progress for unassigned work. They never replace an
 Older samples with no provable submission retain a null `added`. For a dispatched step, the executor's
 completion marker starts result collection. The Hub waits for verified publication before reporting success
 or advancing dependent steps.
+
+Task rows use the current rate first (`eta_source=progress`). With insufficient samples, a running task
+can use the median duration of comparable completed work (`history`) or its submitted hours (`declared`).
+The fallback applies the outstanding fraction at the latest observation or current start, whichever is later.
+Time passing never creates a progress percentage. Only a measured estimate can trigger an overdue alert.
+Expired estimates and completed phases awaiting a new report leave the outstanding time unknown.
+
+For resident machines, `slots` is configured capacity, `open_slots` excludes paused or drained workers and
+workers outside their window, and `free_slots` counts unoccupied open slots when ownership is known.
+The machine table and utilization history average only GPUs running tasks, counting each device once. Machine details retain the
+physical inventory and mark each device's eligibility. Slurm aggregates cover running allocations.
 
 The finish forecast uses historical stage runtimes, assignment restrictions, worker slots and observed
 transfer durations. It covers tasks already in the queue. Missing baselines and blocked tasks are shown

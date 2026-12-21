@@ -29,10 +29,11 @@ const summary = { ...base, attention: [], running, machines: running.map(t => ({
 })), steps:[{step:"train",total:2,count:{running:2}}, {step:"score",total:205,count:{done:204,ready:1}}],
   recent:[tasks[3],tasks[4]],completions:[0,0,0,0,0,0,0,0,0,1,0,2],
   finish:{tasks:1,unknown:1,over:604800,eta:now+180}, soon:[running[1]], window:86400, done:3,failed:0 };
+Object.assign(summary.machines[0],{slots:2,open_slots:1,free_slots:0,gpu:{util:72,used:8192,total:16384}});
 summary.machines[0].environments=[{name:"analysis",state:"ok"}];
 summary.machines[0].drains=[{target:"one/gpu0",why:"fixture maintenance",value:"soft",until:null}];
 summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,available:8*2**30,
-  gpus:[0,1].map(index => ({index,name:"Example GPU",used:8192,total:16384,util:72,temperature:63}))};
+  gpus:[0,1].map(index => ({index,enabled:index===1,name:"Example GPU",used:8192,total:16384,util:72,temperature:63}))};
 Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
   resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]},
   worker_stats:[{job:"100",state:"RUNNING",node:"node1",elapsed:7200,left:3600,reason:null,start_eta:null,gpu:null,tasks:[running[1].key],
@@ -268,6 +269,8 @@ async function test(browser) {
   assert.match(await text(".machine-table"),/已就绪/);
   assert.doesNotMatch(await text(".machine-table"),/传输中/);
   assert.match(await text(".machine-table"),/机器[\s\S]*状态[\s\S]*容量[\s\S]*First[\s\S]*Second[\s\S]*运行 1 · 排队 1/);
+  assert.match(await text(".machine-table"),/部分停用[\s\S]*开放 1 \/ 2 · 空闲 0[\s\S]*72%[\s\S]*8 \/ 16 GiB/);
+  for (const width of [320,390,768,1024,1440]) await fits(width);
   const firstRead = p.waitForResponse(r => r.url().includes("summary?machine=one"));
   await rowsOf(".machine-table").first().click();
   await firstRead;
@@ -276,6 +279,7 @@ async function test(browser) {
   assert.match(await text("dialog"),/one\/gpu0 · 完成当前任务后停止/);
   assert.doesNotMatch(await text("dialog"),/fixture maintenance/);
   assert.match(await text("dialog"),/GPU 占用[\s\S]*GPU 0[\s\S]*8 \/ 16 GiB[\s\S]*72%[\s\S]*GPU 1[\s\S]*CPU 与内存[\s\S]*23%[\s\S]*24 \/ 32 GiB[\s\S]*任务[\s\S]*小样本训练/);
+  assert.match(await text("dialog"),/GPU 0[\s\S]*未开放[\s\S]*GPU 1[\s\S]*开放[\s\S]*预计剩余/);
   assert.doesNotMatch(await text("dialog"),/机器事件|代码|上次读取/);
   await fits(320);
   await p.setViewportSize({width:1280,height:830});
@@ -293,7 +297,8 @@ async function test(browser) {
   await p.click('[data-view="tasks"]');
   await p.waitForSelector(".task-row .identity");
   assert.equal(await p.locator("#search,.filter-options,.matches,select").count(),0);
-  await agePage("tasks",".task-row:not(.headings)", /2 分钟后|运行中/);
+  assert.match(await text(".tasks"),/预计剩余 \/ 结束[\s\S]*约 3 分钟/);
+  await agePage("tasks",".task-row:not(.headings)", /约 2 分钟|运行中/);
   await p.click('.presets [aria-label="已就绪"]');
   assert.equal(await text(".task-row .state"),"已就绪");
   await p.click('.presets [aria-label="运行中"]');
