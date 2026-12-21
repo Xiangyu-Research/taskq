@@ -5,6 +5,7 @@ short job that ends before the reservation and leaves a held job alone; recorded
 with earlier predictions; main reads through a fake remote call, keeps everything in the state dir and prints the report."""
 import contextlib
 import datetime as dt
+import gzip
 import io
 import os
 import shutil
@@ -132,6 +133,59 @@ s4 = E.parse(RAW)
 E.est_ends(s4, _e2)
 ok("an ended job recorded with no end time (EndTime=Unknown) is skipped, not a crash",
    next(j for j in s4["jobs"] if j["id"] == "101")["est_end"] == NOW - H + 0.9 * 6 * H)
+
+# Queued jobs: learn elapsed seconds even when historical limits differ.
+history = {str(i): dict(user="me", start=H, limit_end=(i + 5) * H, end_after=H + elapsed - 60, end_before=H + elapsed + 60)
+           for i, elapsed in enumerate((600, 1800, 3 * H))}
+s5 = E.parse(RAW)
+E.est_ends(s5, history)
+jobs = {j["id"]: j for j in E.simulate(s5)[0]}
+ok("the next job gets the user's GPUs after the median duration, not the requested limit",
+   jobs["200"]["est_duration"] == 1800 and jobs["200"]["limit"] == 10 * H
+   and jobs["203"]["sim_start"] == NOW + 2 * H + 1800)
+ok("unrelated users do not inherit this history", "est_duration" not in jobs["202"])
+
+matched = {"m" + k: dict(r, limit_end=11 * H, end_after=3 * H, end_before=3 * H) for k, r in history.items()}
+s5 = E.parse(RAW)
+E.est_ends(s5, {**history, **matched})
+ok("three runs with the requested limit take precedence over the user's other runs",
+   next(j for j in s5["jobs"] if j["id"] == "200")["est_duration"] == 2 * H)
+
+for first_seen in (NOW, NOW + H):
+    s6 = E.parse(RAW)
+    E.est_ends(s6, {**history, "2": dict(history["2"], end_before=first_seen)})
+    ok(f"fewer than three prior records retain the limit (third seen at {first_seen})",
+       "est_duration" not in next(j for j in s6["jobs"] if j["id"] == "200"))
+
+s7 = E.parse(RAW)
+E.est_ends(s7, {k: dict(r, user="dave") for k, r in history.items()})
+jobs = {j["id"]: j for j in E.simulate(s7)[0]}
+ok("a short estimate cannot backfill a long request across a reservation",
+   jobs["202"]["est_duration"] == 1800 and jobs["202"]["sim_start"] >= NOW + 2 * H)
+
+s8 = E.parse(RAW)
+E.est_ends(s8, {k: dict(r, user="carol", end_after=H, end_before=NOW - 1) for k, r in history.items()})
+ok("a sparse history cannot extend a queued job past its own time limit",
+   next(j for j in s8["jobs"] if j["id"] == "201")["est_duration"] == H)
+
+# The first two jobs finished entirely between polls. The third also appears in ends.json.
+short = [f"JobId={i} UserId=me(1) JobState=COMPLETED RunTime=00:{minutes}:00 TimeLimit=10:00:00"
+         for i, minutes in enumerate((10, 20, 30))]
+for t, lines in [(NOW - H, short[:2]), (NOW, short)]:
+    raw = snapshot(t, lines, [], [])
+    with gzip.open(os.path.join(d, proto.ETA_FILES["raw"], f"{t}.txt.gz"), "wt") as f:
+        f.write(raw)
+exact = E.completed_runs(d)
+ok("repeated terminal jobs keep the first observation and live history excludes the current snapshot",
+   exact["0"][0] == NOW - H and set(E.completed_runs(d, NOW)) == {"0", "1"})
+s9 = E.parse(RAW)
+E.est_ends(s9, {}, exact)
+ok("a later final RunTime cannot train an earlier prediction",
+   "est_duration" not in next(j for j in s9["jobs"] if j["id"] == "200"))
+s9["now"] += 1
+E.est_ends(s9, {"2": history["2"]}, exact)
+ok("exact times include jobs missed while running and replace midpoint estimates without double counting",
+   next(j for j in s9["jobs"] if j["id"] == "200")["est_duration"] == 1200)
 
 # main, through a fake remote call
 shutil.rmtree(os.path.join(TMP, proto.ETA))

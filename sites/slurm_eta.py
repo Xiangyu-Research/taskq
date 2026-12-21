@@ -29,7 +29,7 @@ import common as C  # noqa: E402
 import mtab as M  # noqa: E402
 from slurm import dur  # noqa: E402
 
-METHOD = 2  # raise by one whenever the simulation rules change
+METHOD = 3  # raise by one whenever the simulation rules change
 HORIZON = 14 * 86400
 MIN_ENDS = 3
 FETCH_TIMEOUT = 180
@@ -227,16 +227,64 @@ HELD = {"JobHeldUser", "JobHeldAdmin", "BeginTime", "ReqNodeNotAvail", "Partitio
         "AssocMaxJobsLimit", "QOSMaxWallDurationPerJobLimit"}
 
 
-def est_ends(snap, ends):
-    """End time of running jobs: among this user's ended jobs seen before the snapshot, those that ran longer than this one has
-    so far; the median share of their time limit they used. Fewer than MIN_ENDS records: run to the limit."""
-    by = {}
-    for r in ends.values():
-        if r.get("start") and (r.get("limit_end") or 0) > r["start"] and r["end_before"] <= snap["now"]:
-            by.setdefault(r["user"], []).append(((r["end_after"] + r["end_before"]) / 2 - r["start"], r["limit_end"] - r["start"]))
+def completed_runs(d, before=None):
+    """First sighting of each final Slurm RunTime, including jobs never sampled while running."""
+    raw = os.path.join(d, F["raw"])
+    found = {}
+    if not os.path.isdir(raw):
+        return found
+    names = (name for name in os.listdir(raw) if re.fullmatch(r"\d+\.txt\.gz", name))
+    for name in sorted(names, key=lambda n: int(n.split(".")[0])):
+        seen = int(name.split(".")[0])
+        if before is not None and seen >= before:
+            break
+        try:
+            with gzip.open(os.path.join(raw, name), "rt") as f:
+                lines = f.read().splitlines()
+        except (OSError, EOFError, UnicodeError):
+            continue  # one damaged archive must not block live predictions
+        for line in lines:
+            if "JobState=COMPLETED " not in line and "JobState=TIMEOUT " not in line:
+                continue
+            job = kv(line)
+            elapsed, limit = dur(job.get("RunTime")), dur(job.get("TimeLimit"))
+            if elapsed and limit and job.get("UserId") and job.get("JobId"):
+                found.setdefault(job["JobId"], (seen, job["UserId"].split("(")[0], elapsed, limit))
+    return found
+
+
+def est_ends(snap, ends, completed=None):
+    """Estimate occupancy from each user's earlier runs. Prefer the same time limit for pending jobs.
+    For running jobs use the median fraction of the limit among runs longer than elapsed so far."""
+    # Keep the running-job estimator conditioned on jobs sampled while running.
+    running, queued = {}, {}
+    exact = {jid: rec for jid, rec in (completed or {}).items() if rec[0] < snap["now"]}
+    for _, user, elapsed, limit in exact.values():
+        queued.setdefault(user, []).append((elapsed, limit))
+    for jid, r in ends.items():
+        # Live predictions precede record(), so ends first observed at this snapshot aren't available yet.
+        if r.get("start") and (r.get("limit_end") or 0) > r["start"] and r["end_before"] < snap["now"]:
+            sample = ((r["end_after"] + r["end_before"]) / 2 - r["start"], r["limit_end"] - r["start"])
+            running.setdefault(r["user"], []).append(sample)
+            if jid not in exact:
+                queued.setdefault(r["user"], []).append(sample)
+    durations = {}
     for j in snap["jobs"]:
-        recs = by.get(j["user"], [])
-        if j["state"] == "PENDING" or not j["start"] or not j["end"] or len(recs) < MIN_ENDS:
+        recs = (queued if j["state"] == "PENDING" else running).get(j["user"], [])
+        if len(recs) < MIN_ENDS:
+            continue
+        if j["state"] == "PENDING":
+            if not j["limit"]:
+                continue
+            key = (j["user"], j["limit"])
+            if key not in durations:
+                same = [d for d, lim in recs if lim == j["limit"]]
+                # A gap between snapshots can put the midpoint beyond a past job's limit.
+                sample = same if len(same) >= MIN_ENDS else [min(d, lim) for d, lim in recs]
+                durations[key] = min(j["limit"], max(1, round(statistics.median(sample))))
+            j["est_duration"] = durations[key]
+            continue
+        if not j["start"] or not j["end"]:
             continue
         longer = [d / lim for d, lim in recs if d > snap["now"] - j["start"]]
         if longer:
@@ -341,12 +389,13 @@ def simulate(snap):
             if j["gpu"] and usage.get(j["user"], 0) + j["gpu"] > limit(j):
                 continue
             node = fit(j)
+            # Backfill must fit the requested limit even when we expect an earlier release.
             if node and (shadow is None or t + (j["limit"] or HORIZON) <= shadow):
                 j.update(sim_start=t, sim_node=node, sim_prio=prio(j, t))
                 for k in ("cpu", "mem", "gpu"):
                     free[node][k] -= j[k]
                 usage[j["user"]] = usage.get(j["user"], 0) + j["gpu"]
-                running.append(dict(j, end=t + (j["limit"] or HORIZON), node=node))
+                running.append(dict(j, end=t + (j.get("est_duration") or j["limit"] or HORIZON), node=node))
                 started[j["id"]] = t
                 gave = [r for r in freed if r["gpu"]][:1] if j["gpu"] else []
                 timeline.append(dict(t=t, job=j, freed=gave))
@@ -443,7 +492,8 @@ def err_summary(rows):
         return "nothing to compare yet"
     e = [(a - p) / 3600 for _, _, p, a, _ in rows]
     return (f"{len(e)} jobs, actual - predicted median {statistics.median(e):+.1f} h, "
-            f"absolute error median {statistics.median(abs(x) for x in e):.1f} h, {sum(abs(x) <= 2 for x in e)} within ±2 h")
+            f"absolute error median {statistics.median(abs(x) for x in e):.1f} h, mean {statistics.mean(map(abs, e)):.1f} h, "
+            f"{sum(abs(x) <= 2 for x in e)} within ±2 h")
 
 
 # ---------- report ----------
@@ -465,7 +515,8 @@ def report(d, part, snap, pending, timeline, sites, users, gone=None, prev=None)
     total = snap["cap"]["gpu"] * len(snap["nodes"])
     print(f"{part} {hm(now)}: {total} GPUs, {sum(j['gpu'] for j in running)} in use, "
           f"{sum(1 for j in pending if j['gpu'])} queued GPU jobs (method v{METHOD}; assumes running jobs end at the share of "
-          f"their limit that user's earlier jobs used (to the limit with fewer than {MIN_ENDS} records) and nobody submits more)")
+          f"their limit that user's earlier jobs used, queued jobs run for that user's median duration, preferring the same limit "
+          f"(to the limit with fewer than {MIN_ENDS} records) and nobody submits more)")
     firsts = []
     for user, site in ours.items():
         mine_r = [j for j in running if j["user"] == user]
@@ -541,10 +592,11 @@ def main(argv=None):
         if a.backtest:
             files = sorted(os.listdir(os.path.join(d, F["raw"]))) if os.path.isdir(os.path.join(d, F["raw"])) else []
             ends = load_json(d, "ends", {})
+            completed = completed_runs(d)
             redo = []
             for fn in files:
                 snap = parse(gzip.open(os.path.join(d, F["raw"], fn), "rt").read())
-                est_ends(snap, ends)
+                est_ends(snap, ends, completed)
                 pending, _ = simulate(snap)
                 redo.append(dict(t=snap["now"], method=METHOD, pred={j["id"]: j.get("sim_start") for j in pending}))
             starts, ours = load_json(d, "starts", {}), set(load_json(d, "ours", []))
@@ -557,7 +609,7 @@ def main(argv=None):
         if a.replay:
             raw = gzip.open(a.replay, "rt").read() if a.replay.endswith(".gz") else open(a.replay).read()
             snap = parse(raw)
-            est_ends(snap, load_json(d, "ends", {}))
+            est_ends(snap, load_json(d, "ends", {}), completed_runs(d, snap["now"]))
             pending, timeline = simulate(snap)
             report(d, part, snap, pending, timeline, c["sites"], users)
             return 0
@@ -569,7 +621,7 @@ def main(argv=None):
         preds = predictions(d)
         raw = fetch(via, c["partition"])
         snap = parse(raw)
-        est_ends(snap, load_json(d, "ends", {}))
+        est_ends(snap, load_json(d, "ends", {}), completed_runs(d, snap["now"]))
         pending, timeline = simulate(snap)
         ourusers = {users[s] for s in c["sites"] if s in users}
         ourjobs = set(load_json(d, "ours", [])) | {j["id"] for j in snap["jobs"] if j["user"] in ourusers}

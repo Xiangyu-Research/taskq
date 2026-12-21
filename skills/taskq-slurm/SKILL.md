@@ -45,13 +45,13 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
 - First sentence: when each of the project's accounts gets its next GPU (date and hour, and in how many hours), and which job.
 - Then who holds the GPUs released before that, and whether new jobs from other users would jump ahead (the "Jumping the queue" list: users whose base priority is above ours; a job they submit now starts first).
 - One line on how good the method has been lately: the "Looking back" line for our jobs.
-- Say plainly that it assumes nobody submits more and that running jobs end as their users' earlier jobs did.
+- Say plainly that it assumes nobody submits more and estimates running and queued jobs from each user's earlier runs.
 
 ### Improving the method
 
 When "Looking back" shows our jobs missed by more than about two hours, or a run is clearly wrong:
 
-1. Find the miss: the kept snapshot from before the start is in the state dir under `slurm_eta/<partition>/raw/`. `taskq site eta --replay <file>` reruns it and keeps nothing.
+1. Find the miss: the kept snapshot from before the start is in the state dir under `slurm_eta/<partition>@<cluster>/raw/`. `taskq site eta --replay <file>` reruns it and keeps nothing.
 2. Work out which rule was wrong (end-time estimate, priority growth, per-user limit, backfill reservation, dependency, a hold reason) by comparing the simulated timeline with the starts recorded later.
 3. Change `sites/slurm_eta.py` in the taskq dev checkout, raise `METHOD` by one, and run `taskq site eta --backtest` before and after: keep the change only if both "everyone" and "ours" do not get worse. Add a case to `sites/test_slurm_eta.py`.
 4. Release through `taskq-ship`. The commit message is the record: it carries the change and the backtest numbers before and after.
@@ -59,7 +59,8 @@ When "Looking back" shows our jobs missed by more than about two hours, or a run
 ### Assumptions of the method
 
 - Running jobs end at the median share of their time limit that the same user's earlier jobs (those that ran longer than this one has so far) used; with too few records, at their limit.
-- Queued jobs run to their time limit when deciding backfill.
+- Queued jobs use the user's median observed duration, capped at the requested limit. Prefer at least three earlier runs with the same limit, otherwise use all of the user's earlier runs. With fewer than three, use the limit. The full request still has to fit when deciding backfill.
+- For queued jobs, prefer Slurm's final RunTime for completed or timed-out jobs, including short runs that ended between samples. Otherwise estimate the end at the midpoint between the last sighting and the first absence. Replay uses only records available before that snapshot.
 - Priority grows only through age, up to the partition's maximum; fairshare and other parts stay as in the snapshot.
 - A job that cannot start now reserves the earliest time it fits (once it has waited the configured minimum); later jobs only start before it if they end by then.
 - The per-user GPU limit is the smaller of the job's QOS and the partition's QOS.
