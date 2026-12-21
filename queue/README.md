@@ -789,8 +789,14 @@ and pull. If another foreground transfer is already waiting for the same site,
 it can take over the allocation after a successful transfer. The Hub checks the
 job ID, site configuration, signed channel and remaining time (over ten minutes).
 An unsuccessful handoff starts a fresh allocation. There is no idle wait for new work.
-Each nightly backup uses one allocation per remote site across all
-directories. Allow one submission slot per site for foreground I/O
+Each backup uses one allocation per remote site across all directories. Set
+`backup_transfer_job` alongside `transfer_job` to give backups different CPU
+options, such as a longer time limit. By default both use `transfer_job`.
+If a transfer fails and Slurm accounting confirms `TIMEOUT` for that job ID
+and name, the Hub retries staging, fetching, backup or `taskq copy` up to twice
+with the same resource settings. Each retry runs the usual checks again and
+can reuse verified files. Unconfirmed submissions and cancellations do not
+trigger these retries. Allow one submission slot per site for foreground I/O
 and one more for a simultaneous backup. Waiting for an allocation does not
 hold the data transfer lock. Ordinary scheduler commands keep using the login Agent.
 

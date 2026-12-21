@@ -23,6 +23,7 @@ MACHINE_FIELDS = {
     "disk": ("disk?", None, "(dir to check, alert below this many GB free, urgent below this many GB or None)"),
     "gpu_log": ("bool", False, "start GPU use records at boot (monitor/gpu_log.sh)"),
     "transfer_job": ("str?", None, "Slurm CPU sbatch resources for file operations via an Agent on a compute node"),
+    "backup_transfer_job": ("str?", None, "Optional Slurm CPU sbatch resources for backups, defaults to transfer_job"),
     "env_job": ("str?", None, "slurm: srun args for building envs on a compute node (required to build envs there)"),
     # roles
     "roles": ("roles", (), "hub (hub queue, scheduling passes), store (home of results, data dir in data), backup (backup_paths are copied to backup)"),

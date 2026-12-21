@@ -125,6 +125,7 @@ def check_stopped(name, request, ex):
         raise RelayError(f"{key}: stopped executor results differ from the Store; keeping the copy")
 
 
+@transfer_job.retry_timeouts
 def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=False, idle=None):
     """Only initial admission may create a copy. Verification, repair and resumption retain existing work."""
     if not token:
@@ -524,6 +525,7 @@ def pipeline_mounts(real):
     return real["params"]["mounted"]
 
 
+@transfer_job.retry_timeouts
 def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     """List the frozen executor copy and confirm the Store's receipt before allowing cleanup."""
     with transfer_job.scope(name):

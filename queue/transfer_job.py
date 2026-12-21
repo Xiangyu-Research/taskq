@@ -6,6 +6,7 @@ protocol with a private mailbox for the lifetime of the job. No second machine r
 import contextlib
 import contextvars
 import fcntl
+from functools import wraps
 import json
 import os
 import re
@@ -20,6 +21,24 @@ import common as C
 import proto
 
 _active = contextvars.ContextVar("transfer", default={})
+
+
+class AllocationTimeout(RuntimeError):
+    """Slurm confirmed that the transfer job exhausted its wall time."""
+
+
+def retry_timeouts(operation):
+    """Re-enter through the owner's normal checks after releasing all transfer locks."""
+    @wraps(operation)
+    def run(*args, **kwargs):
+        for attempt in range(3):
+            try:
+                return operation(*args, **kwargs)
+            except AllocationTimeout as e:
+                if attempt == 2:
+                    raise
+                print(f"{e}; retrying transfer ({attempt + 1}/2)", file=sys.stderr, flush=True)
+    return run
 
 
 def sync():
@@ -125,22 +144,24 @@ def resume(box, d, slot, name, profile, adapter, stack):
     return None
 
 
-def connect(box, d, root, address, name, profile, submit, stack):
+def connect(box, d, root, address, name, profile, adapter, stack):
     owner = stack.enter_context(open(os.path.join(root, proto.XFER_OWNER), "x"))
     fcntl.flock(owner, fcntl.LOCK_EX)
     owner.write(name)
     owner.flush()
     config = dict(machine=address, key=box.make_key(d, address), url=profile["url"])
-    job, present = stack.enter_context(submit(name, config))
+    job, present = stack.enter_context(adapter.transfer_submit(name, config, profile["resources"]))
     print(f"{name}: waiting for transfer job {job}", file=sys.stderr, flush=True)
     end = time.monotonic() + proto.META_MAX
     check = time.monotonic() + 30
     while not os.path.exists(os.path.join(root, "seen")):
-        if time.monotonic() >= end:
-            raise RuntimeError(f"{name}: transfer job {job} did not connect in time")
-        if time.monotonic() >= check:
-            if not present():
-                raise RuntimeError(f"{name}: transfer job {job} ended before connecting")
+        now = time.monotonic()
+        if now >= check or now >= end:
+            if now >= end or not present():
+                if adapter.transfer_timed_out(name, address, job):
+                    raise AllocationTimeout(f"{name}: transfer job {job} timed out before connecting")
+                reason = "did not connect in time" if now >= end else "ended before connecting"
+                raise RuntimeError(f"{name}: transfer job {job} {reason}")
             check = time.monotonic() + 30
         time.sleep(1)
     print(f"{name}: transfer job {job} connected", file=sys.stderr, flush=True)
@@ -151,7 +172,8 @@ def connect(box, d, root, address, name, profile, submit, stack):
 def allocation(name, slot, entry, adapter):
     box = sync()
     d = box.server()
-    profile = dict(resources=entry["transfer_job"], root=entry["root"], url=box.tunnel().url(), ssh=entry.get("ssh"))
+    resources = entry.get("backup_transfer_job") if slot is None else None
+    profile = dict(resources=resources or entry["transfer_job"], root=entry["root"], url=box.tunnel().url(), ssh=entry.get("ssh"))
     with contextlib.ExitStack() as stack:
         previous = resume(box, d, slot, name, profile, adapter, stack) if slot else None
         address = previous[0] if previous else "io-" + secrets.token_hex(16)
@@ -164,8 +186,15 @@ def allocation(name, slot, entry, adapter):
             if previous:
                 job = previous[1]
             else:
-                job = connect(box, d, root, address, name, profile, adapter.transfer_submit, stack)
-            yield address
+                job = connect(box, d, root, address, name, profile, adapter, stack)
+            try:
+                yield address
+            except AllocationTimeout:
+                raise
+            except Exception as e:
+                if adapter.transfer_timed_out(name, address, job):
+                    raise AllocationTimeout(f"{name}: transfer job {job} timed out") from e
+                raise
             # Never hand off an interrupted transfer or an outstanding command.
             with contextlib.suppress(OSError):
                 if (slot and has_waiters(slot) and not os.listdir(os.path.join(root, "inbox"))

@@ -2553,8 +2553,9 @@ def main(argv):
         return 2
     cmd, a = argv[0], argv[1:]
     if cmd == "copy":
+        import transfer_job
         try:
-            return copy_main(a)
+            return transfer_job.retry_timeouts(copy_main)(a)
         except RuntimeError as e:
             print(f"{os.path.basename(sys.argv[0])} copy: {e}", file=sys.stderr)
             return 1

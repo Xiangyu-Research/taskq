@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real signed transfer channel with a local substitute for sbatch."""
 import contextvars
+import json
 import os
 from pathlib import Path
 import shutil
@@ -27,6 +28,8 @@ import transfer_job as J  # noqa: E402
 import tunnel as T  # noqa: E402
 import slurm  # noqa: E402
 import relay_remote as RM  # noqa: E402
+import relay_transfer as RT  # noqa: E402
+import site_ops  # noqa: E402
 
 site = "site-slurm"
 entry = J.cfg.mtab().MACHINES[site]
@@ -50,6 +53,61 @@ with patch.object(J.C, "run_on", return_value=(143, "", "")) as fail:
     assert sum("sbatch" in call.args[1] for call in fail.call_args_list) == 1
 fixture.ok("uncertain submission is never repeated", not box.mailboxes(T.srv_dir()))
 
+
+def test_timeouts():
+    normal = "-p cpu-part --qos=normal -t 08:00:00"
+    short = "-p cpu-part --qos=short -t 01:00:00"
+    submitted = []
+    state = "TIMEOUT"
+
+    def scheduler(name, cmd, input=None, timeout=None):
+        assert name == site
+        if "sbatch" in cmd:
+            address = json.loads(input)["machine"]
+            assert address not in [a for a, _ in submitted]
+            submitted.append((address, cmd.split(" <<", 1)[0]))
+            Path(box.mailbox(T.srv_dir(), address, "seen")).touch()
+            return 0, "42\n", ""
+        if cmd.startswith("sacct "):
+            assert "-j 42 " in cmd
+            return 0, f"42|{submitted[-1][0]}|{state}\n", ""
+        assert cmd.startswith("if test -f")
+        return 0, "", ""
+
+    assert any("backup_transfer_job" in e for e in slurm.check(site, dict(entry, backup_transfer_job="--gres=gpu:1")))
+    with patch.object(J.C, "run_on", side_effect=scheduler), patch.dict(entry, transfer_job=short, backup_transfer_job=normal):
+        with patch.object(RT, "_fetch", side_effect=[RT.RelayError("lost channel"), "ok"]) as fetch:
+            assert RT.fetch(site, "task", token="claim") == "ok"
+            assert fetch.call_args_list[0] == fetch.call_args_list[1]
+        assert len(submitted) == 2 and all(slurm.transfer_args(short) in cmd for _, cmd in submitted)
+        assert not J.current(site) and not box.mailboxes(T.srv_dir())
+        fixture.ok("a timed-out fetch reacquires the foreground slot and rechecks the same assignment", True)
+
+        args = dict(to=site, into="/archive", paths=["hub:" + str(root)])
+        with patch.object(site_ops, "copy_trees", side_effect=[site_ops.Bad("lost channel"), []]):
+            assert site_ops.op_backup(args) == []
+        assert len(submitted) == 4 and all(slurm.transfer_args(normal) in cmd for _, cmd in submitted[2:])
+        del entry["backup_transfer_job"]
+        with J.scope(site, background=True):
+            assert slurm.transfer_args(short) in submitted[-1][1]
+        fixture.ok("backups retry with their own resources and default to the ordinary profile", True)
+
+        for state, attempts in (("TIMEOUT", 3), ("CANCELLED", 1), ("RUNNING", 1), ("FAILED", 1)):
+            with patch.object(RT, "_fetch", side_effect=RT.RelayError("lost channel")) as fetch:
+                try:
+                    RT.fetch(site, "task")
+                    raise AssertionError("expected transfer failure")
+                except (J.AllocationTimeout, RT.RelayError) as exc:
+                    assert isinstance(exc, J.AllocationTimeout) == (state == "TIMEOUT")
+                assert fetch.call_count == attempts
+        assert not J.current(site) and not box.mailboxes(T.srv_dir())
+    tag = submitted[0][0]
+    for record in ((0, f"41|{tag}|TIMEOUT", ""), (0, "42|other|TIMEOUT", ""), (1, f"42|{tag}|TIMEOUT", "")):
+        with patch.object(J.C, "run_on", return_value=record):
+            assert not slurm.transfer_timed_out(site, tag, "42")
+    fixture.ok("only a confirmed timeout of this job retries, at most twice", True)
+
+
 def login(name, cmd, input=None, timeout=None):
     assert name == site
     if "sbatch" in cmd:
@@ -67,6 +125,7 @@ def login(name, cmd, input=None, timeout=None):
     raise AssertionError(f"unexpected command on login node: {cmd[:80]}")
 
 try:
+    test_timeouts()
     with patch.object(J.C, "run_on", side_effect=login), J.scope(site):
         address = J.current(site)
         d = T.srv_dir()

@@ -122,10 +122,12 @@ def check(name, m):
     if m.get("transfer_job"):
         if not m.get("agent"):
             out.append("transfer_job requires an Agent")
-        try:
-            transfer_args(m["transfer_job"])
-        except ValueError as e:
-            out.append(str(e))
+        for field in ("transfer_job", "backup_transfer_job"):
+            if m.get(field):
+                try:
+                    transfer_args(m[field])
+                except ValueError as e:
+                    out.append(f"{field}: {e}")
     if m.get("workers"):
         out.append("a slurm executor does not write workers (it submits jobs from jobs)")
     if m.get("job_names") is not None and m["job_names"] not in STYLES:
@@ -502,15 +504,24 @@ def transfer_reusable(name, tag, job):
                           (r[2] == "UNLIMITED" or (dur(r[2]) or 0) > proto.XFER_MIN_LEFT) for r in rows)
 
 
+def transfer_timed_out(name, tag, job):
+    """Require a terminal time limit record for this exact allocation."""
+    import common as C
+    if not re.fullmatch(r"io-[0-9a-f]{32}", tag) or not re.fullmatch(r"[0-9]+", job):
+        return False
+    rc, out, _ = C.run_on(name, f"sacct -X -n -P -j {job} -o JobIDRaw,JobName%64,State", timeout=30)
+    return not rc and out.strip() == f"{job}|{tag}|TIMEOUT"
+
+
 @contextmanager
-def transfer_submit(name, config):
+def transfer_submit(name, config, resources):
     """sbatch outlives the login command. The key never appears in argv or the Slurm script."""
     import common as C
     m = M.machine(name)
     tag = config["machine"]
     base = C.q(os.path.join(m["root"], proto.ROOT["tmp"]))
     path = f"{base}/{tag}"
-    args = transfer_args(m["transfer_job"])
+    args = transfer_args(resources)
     cmd = (f"set -eu; umask 077; mkdir -p {base}; mkdir {path}; cd {path}; cat >config; "
            f"sbatch --parsable --job-name={tag} -n 1 --no-requeue --output=log {args} <<'SCRIPT'\n{_BATCH}SCRIPT")
     rc, out, err = C.run_on(name, cmd, input=json.dumps(config), timeout=90)

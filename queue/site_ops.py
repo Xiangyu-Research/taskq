@@ -808,15 +808,20 @@ def op_backup(A):
     if errors:
         raise Bad("; ".join(errors))
     cache = cfg.state("backup-index")
-    # Serialize manual and scheduled runs before either can create the machine namespace.
-    with C.flock(os.path.join(cache, hashlib.sha256(target.encode()).hexdigest() + ".lock")):
-        from contextlib import ExitStack
-        import transfer_job
+    from contextlib import ExitStack
+    import transfer_job
+
+    @transfer_job.retry_timeouts
+    def mirror():
         with ExitStack() as stack:
             for n in [target, *groups]:
                 if n != host:
                     stack.enter_context(transfer_job.scope(n, background=True))
             return copy_trees(target, into, groups, host, cache, A.get("full", False))
+
+    # Keep manual and scheduled runs serialized across allocation retries.
+    with C.flock(os.path.join(cache, hashlib.sha256(target.encode()).hexdigest() + ".lock")):
+        return mirror()
 
 
 def copy_trees(target, into, groups, host, cache, full):
