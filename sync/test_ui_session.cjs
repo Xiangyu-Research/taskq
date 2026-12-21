@@ -266,13 +266,19 @@ function seed(f) {
   }
   assert.match(mini({...active,phase:"finished"}),/已校验.*100 B \/ 100 B/);
   const discovery = {...active,total:null,phase:"scanning",scanned:12345};
-  assert.match(mini(discovery),/扫描中/);
+  assert.match(mini(discovery),/扫描中.*等待源端扫描/);
+  const lateSample = {...siteLabels,now:1000};
+  assert.match(mini(active,lateSample),/进度已停止更新/);
+  assert.match(mini({...active,waiting:"allocation"},lateSample),/排队中/);
+  const final = {...active,phase:"finalizing",verified:42,verify_total:58,moved:100};
+  assert.match(mini(final,lateSample),/最终校验中.*42 \/ 58 项/);
+  assert.doesNotMatch(mini(final,lateSample),/停止更新/);
   assert.doesNotMatch(mini(discovery),/%|预计完成时间/);
   assert.match(mini({...discovery,phase:"copying"}),/传输中.*20 B/);
   const checking = {...discovery,step:"backup",source:"box",destination:"one",phase:"checking",checked:222,check_total:345,reused:12000,confirmed:17};
   assert.match(mini(checking),/核对中路线box → First任务备份核对222 \/ 345 项/);
   const report = f.transfer(checking,siteLabels,false).textContent;
-  assert.match(report,/核对222 \/ 345 项0 项\/s传输20 B \/ 0 B/);
+  assert.match(report,/核对222 \/ 345 项0 项\/s传输已传 20 B/);
   assert.doesNotMatch(report,/源端|目标端|已扫描/);
   assert.match(report,/^box → First备份用时 5 秒 \/ 剩余 —/);
   assert.doesNotMatch(report,/核对中|%|预计完成时间|总量待定/);
@@ -283,7 +289,7 @@ function seed(f) {
   assert.match(paused,/剩余 —.*0 项\/s.*0 B\/s/);
   assert.match(f.transfer({...checking,state:"done",ended:65},siteLabels,false).textContent,/用时 1 分钟 \/ 剩余 0 秒/);
   assert.match(f.transfer({...checking,state:"failed",rc:3,ended:65},siteLabels,false).textContent,/失败（退出码 3）用时 1 分钟 \/ 剩余 —/);
-  assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/0 \/ 0 项.*0 B \/ 100 B/);
+  assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/核对—.*0 B \/ 100 B/);
   const delayedCopies = [];
   const c = init(async () => response(200), {writeText:v => new Promise((yes,no) => delayedCopies.push({yes,no,v}))});
   const one = c.copyButton("first","复制日志","active-record");

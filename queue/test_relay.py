@@ -492,6 +492,13 @@ def test_plan():
         assert nf(acts) == [("fetch", K)] and not acts[-1].get("partial"), acts
         acts, _ = relay.plan(S0([dict(hub, state="stopped")]), NAME, RS(rtask(K, "stopped")), mounted)
         assert nf(acts) == [("fetch", K)] and acts[-1]["partial"], acts
+        stopped = "2026-12-21 16:00:00 " + proto.READY_HOLD
+        held = dict(rtask(K, "stopped"), stopped=stopped)
+        acts, _ = relay.plan(S0([hub]), NAME, RS(held), mounted)
+        assert nf(acts) == [("fetch", K)] and acts[-1]["partial"] == "return-" + stopped, acts
+        rec["synced_failure"] = acts[-1]["partial"]
+        acts, _ = relay.plan(S0([hub]), NAME, RS(held), mounted)
+        assert nf(acts) == [("drop", K)] and acts[-1]["held_stop"] == stopped and acts[-1]["release"], acts
     ok("failed or stopped mounted tasks sync before release or retry; a partial receipt never completes a step")
     with patched(relay.events, **quiet):
         for task, retry, error in (
@@ -822,7 +829,7 @@ def test_assign():
     def run(mt, ctxs):
         stuck = {}
         out, why = assign(S0(mt), {n: dict(rs=rs, st=c) for n, (rs, c) in ctxs.items()}, stuck, {})
-        return {n: [(a["op"], a["key"], a["swap"]) if a.get("swap") else (a["op"], a["key"]) for a in v] for n, v in out.items()}, why, stuck
+        return {n: [(a["op"], a["key"]) for a in v] for n, v in out.items()}, why, stuck
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
         out, why, _ = run([mtask(K)] + cands, {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: [("take", K2), ("take", K3)]}, (out, why)
@@ -877,10 +884,10 @@ def test_assign():
         ok("reservations follow an unfinished Hub claim until executor acceptance or cancellation; a partial record is not ready")
         full = [mtask(K), mtask(K5), mtask(K0, "free", None, nice=-100, order=5)] + [dict(t, nice=t["nice"] + 3) for t in cands]
         out, _, _ = run(full, {NAME: (RS(rtask(K, "free"), rtask(K5, "free")), st2)})
-        assert out == {NAME: [("take", K0, K)]}, out
+        assert out == {NAME: []}, out
         out, _, _ = run([mtask(K), mtask(K0, "free", None, nice=-100, order=5)] + cands[:1], {NAME: (RS(rtask(K, "free")), st)})
-        assert out == {NAME: [("take", K0), ("take", K2, K)]}, out
-        ok("negative nice uses the same idle swap and ready capacity as every other task")
+        assert out == {NAME: [("take", K0)]}, out
+        ok("negative nice only fills free slots")
 
         late = [mtask(K2, "free", None, nice=6), mtask(K3, "free", None, nice=7)]
         resume = dict(rs=RS(rtask(K, "stopped"), rtask(K5, "free")), st=st2, acts=[dict(op="rresume", key=K)])
@@ -893,7 +900,7 @@ def test_assign():
             out, _ = assign(S0([mtask(K, nice=1), cands[0]]), {NAME: retry})
             assert ops(out[NAME]) == [("forget", K)], out
         ok("resumes and retries compete with new work in priority order")
-        def swap(waiting, *remote, **space):
+        def schedule_ready(waiting, *remote, **space):
             occupied = [mtask(K), mtask(K5, nice=6)]
             out, _, _ = run(occupied + waiting, {NAME: (RS(*remote, **space), st2)})
             return out
@@ -909,10 +916,10 @@ def test_assign():
         assert ops(assign(staging, {NAME: placed})[0][NAME]) == [("withdraw", K2)]
         ok("four ready copies shrink to two without new candidates and an in-flight stage reserves its slot")
         with mpatch(NAME, ready=1):
-            assert swap(one, *free) == {NAME: [("take", K2, K), ("withdraw", K5)]}
-            assert swap([], *free, tasks={K5: dict(resumable=True)}) == {NAME: [("rhold", K5)]}
-            assert swap([], *free, tasks={k: dict(resumable=True) for k in (K, K5)}) == {NAME: [("rhold", K5)]}
-            assert swap([], rtask(K, "claimed", "9"), free[1]) == {NAME: []}
+            assert schedule_ready(one, *free) == {NAME: [("withdraw", K5)]}
+            assert schedule_ready([], *free, tasks={K5: dict(resumable=True)}) == {NAME: [("rhold", K5)]}
+            assert schedule_ready([], *free, tasks={k: dict(resumable=True) for k in (K, K5)}) == {NAME: [("rhold", K5)]}
+            assert schedule_ready([], rtask(K, "claimed", "9"), free[1]) == {NAME: []}
             mt = [mtask(K, order=1), mtask(K5, order=2)]
             assert run(mt, {NAME: (RS(*free), st2)})[0] == {NAME: [("withdraw", K5)]}
             site = context(NAME, dict(rs=RS(free[0], rtask(K5, "stopped")), st=st2, acts=[dict(op="rresume", key=K5)]))
@@ -923,27 +930,26 @@ def test_assign():
             assert ops(out[NAME]) == [("rresume", K5)] and not site["acts"]
             site = dict(rs=RS(free[0], rtask(K5, "stopped")), st=st2, acts=[dict(op="rresume", key=K5)])
             out, _ = assign(S0([mtask(K, nice=60), mtask(K5, nice=39)]), {NAME: site})
-            assert out[NAME][0]["op"] == "rresume" and out[NAME][0]["swap"] == K
+            assert not out[NAME]
         with mpatch(NAME, ready=0):
-            assert swap(one, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
-        ok("a lower ready limit reclaims excess idle copies in priority order, protects progress and gates resumes and swaps")
-        swapped = {NAME: [("take", K2, K5)]}
-        assert swap(one, *free) == swapped
-        assert swap(one, rtask(K, "claimed", "1"), free[1]) == {NAME: [("take", K2)]}
+            assert schedule_ready(one, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
+        ok("a lower ready limit reclaims excess idle copies in priority order, protects progress and gates resumes")
+        assert schedule_ready(one, *free) == {NAME: []}
+        assert schedule_ready(one, rtask(K, "claimed", "1"), free[1]) == {NAME: [("take", K2)]}
         for f in (dict(runs=[dict(epochs_done=300)]), dict(resumable=True, runs=[])):  # half-done: hit the time limit and the worker released it
             site = dict(rs=RS(*free, tasks={K5: f}), st=st2)
             out, _ = assign(S0([mtask(K), mtask(K5, nice=6)] + one), {NAME: site})
-            assert out[NAME][0]["swap"] == K5 and out[NAME][0]["hold"], (f, out)
-        assert swap(cands, *free) == {NAME: [("take", K2, K5), ("take", K3, K)]}
+            assert not out[NAME], (f, out)
+        assert schedule_ready(cands, *free) == {NAME: []}
         paused = dict(rs=RS(rtask(K, "stopped"), rtask(K5, "stopped")), st=st2,
                       acts=[dict(op="rresume", key=k) for k in (K, K5)])
         out, _ = assign(S0([mtask(K), mtask(K5)] + cands), {NAME: paused})
         assert ops(out[NAME]) == [("take", K2), ("take", K3)]
-        assert swap(one, *free, free=55e9, tasks={K5: dict(ran=True), K: dict(ran=True)}) == {NAME: []}
-        assert swap(late[:1], *free) == {NAME: []}
-        assert swap(one, rtask(K, "free", "9"), rtask(K5, "free", "9")) == {NAME: []}
-        assert swap(one, *free, free=45e9) == {NAME: []}
-        ok("idle copies yield to higher priority, preserving progress and its disk reservation")
+        assert schedule_ready(one, *free, free=55e9, tasks={K5: dict(ran=True), K: dict(ran=True)}) == {NAME: []}
+        assert schedule_ready(late[:1], *free) == {NAME: []}
+        assert schedule_ready(one, rtask(K, "free", "9"), rtask(K5, "free", "9")) == {NAME: []}
+        assert schedule_ready(one, *free, free=45e9) == {NAME: []}
+        ok("ready copies retain their slots despite new higher priority tasks")
 
         E1, E2 = "D7_f/ev/0", "D8_g/ev/0"
         ctask = lambda key, nice=3: dict(mtask(key, "free", None, nice=nice), spec=dict(mtask(key)["spec"], device="cpu"))  # noqa: E731
@@ -1070,28 +1076,16 @@ def test_drop_refused():
         relay.execute(NAME, [dict(acts2[0], placement=relay.Placement("current", 123))], S0([]))
         assert [c.args[1] for c in cleanup.call_args_list] == ["states", "drop"] and K not in st["keys"][NAME]
         assert set(ST.cold_of(st, NAME)) == set(record(K)["shared"]), st.get("cold")
-    original = mtask(K, claim_token="lease")
-    take = dict(op="take", key="replacement", nice=1, swap=K, expected={},
-                victim=dict(op="withdraw", key=K, placement=relay.Placement("lease", 2), idle=(1, "free")))
-    for refusal, err, count in (("still running", None, 0), (None, "lost", 1), (None, None, 2)):
-        central = []
-        with (patched(RT, check_claim=lambda *a: None, drop_remote=lambda *a, **kw: refusal),
-              patched(relay.taskq, take=lambda *a, commit=True, **kw: (central.append("take") if commit else None) or (0, ""),
-                      release_assignment=lambda *args: central.append("release") or err)):
-            relay.execute(NAME, [take], S0([original]), run_add=lambda *a, **kw: 1)
-        assert central == ["release", "take"][:count], central
-    with patch.object(RT, "drop_remote") as drop, patched(relay.taskq, take=lambda *a, **kw: (1, "moved")):
-        relay.execute(NAME, [take], S0([original]))
-        drop.assert_not_called()
-    sequence = []
-    second = dict(take, key="next", swap="older", victim=dict(take["victim"], key="older"))
-    with (patched(RT, check_claim=lambda *a: None, drop_remote=lambda n, key, **kw: sequence.append(("drop", key))),
-          patched(relay.taskq, take=lambda *a, **kw: (0, ""), release_assignment=lambda *a: None)):
-        relay.execute(NAME, [take, second], S0([original, dict(original, key="older")]),
-                      run_add=lambda step, key, *a, **kw: sequence.append((step, key)))
-    assert sequence == [("drop", K), ("drop", "older"), ("relay_stage", "replacement"), ("relay_stage", "next")], sequence
-    ok("both idle slots are withdrawn before either transfer can take the staging lock")
-    ok("a swap requires a current replacement, confirmed conditional withdrawal and successful release")
+    stop = "2026-12-21 16:00:00 " + proto.READY_HOLD
+    rec = record(K, claim_token="current", staged=123)
+    st["keys"][NAME][K] = rec
+    with (patched(ST, load_state=lambda *f, **kw: st, update_state=lambda fn, *f, **kw: fn(st)),
+          patch.object(RM, "edit", return_value=RM.Edit("refused")) as edit):
+        assert "acknowledgement" in RT.drop_remote(NAME, K, added=42, held_stop=stop)
+        edit.assert_not_called()
+        rec["synced_failure"] = "return-" + stop
+        assert RT.drop_remote(NAME, K, added=42, held_stop=stop)
+        edit.assert_called_once_with(NAME, "remove-held", K, added=42, stopped=stop)
     ok("refusals retain leases, unknown replies suspend site edits, and confirmed removal allows retrying file cleanup")
 
 

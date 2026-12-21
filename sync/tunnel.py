@@ -93,6 +93,9 @@ def transfer_event(**fields):
         import proto
         with suppress(OSError):
             print(proto.XFER_MARK + json.dumps(fields, separators=(",", ":")), file=XFER_STREAM, flush=True)
+    elif os.environ.get("TASKQ_XFER"):
+        import jobs
+        jobs.transfer_update(fields)
 
 
 class Progress:
@@ -1414,9 +1417,10 @@ def pipeline(discover, check, consume, *, idle=None):
             stop.set()
 
 
-def transfer(name, src, dst, files, *, sending, resolution, link=False, background=False, versions=None, select=None):
+def transfer(name, src, dst, files, *, sending, resolution, link=False, background=False, versions=None, select=None,
+             inventory=None, compare=None):
     """Validate the namespace up front. Discover, check and deliver each file independently."""
-    if not files and not select:
+    if not files and not select and not inventory:
         return []
     here = local(name)
     if not here and not sending:
@@ -1425,7 +1429,9 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
     bad, selected = [], {}
     stream = Stream(name, src, dst, sending, background=background) if not here else None
     progress = None
-    counts = XFER_COUNTS.setdefault(name, dict(scanned=0, checked=0, reused=0, found=0))
+    counts = dict(scanned=0, checked=0, reused=0, found=0)
+    if not inventory:
+        counts = XFER_COUNTS.setdefault(name, counts)
     last_report = 0
 
     def report(force=False):
@@ -1434,12 +1440,18 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
         if force or now - last_report >= 1:
             last_report = now
             phase = "checking" if counts["checked"] < counts["scanned"] else "scanning"
-            transfer_event(channel=name, phase=phase, last=time.time(), check_total=counts["scanned"], **counts)
+            if inventory:
+                transfer_event(channel=name, phase="scanning", receiving=True, last=time.time(), check_total=None, **counts)
+            else:
+                transfer_event(channel=name, phase=phase, last=time.time(), check_total=counts["scanned"], **counts)
 
     def discover(emit, stop):
         def found(item):
             counts["scanned"] += 1
             emit(item)
+        if inventory:
+            inventory(found)
+            return
         if select:
             select(lambda r: found((r, files[r])))
             return
@@ -1457,7 +1469,13 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
             found((r, row))
 
     def check(rows, stop, emit):
-        if sending:
+        if compare:
+            for r, row in rows:
+                same = compare(r, row)
+                counts["checked"] += 1
+                if not same:
+                    emit((r, row[:2]))
+        elif sending:
             for r, row, had in compare_files(name, dst, rows, stop, False):
                 counts["checked"] += 1
                 emit((r, row, equivalent(row, had, resolution)))
@@ -1478,7 +1496,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
         report()
 
     skipped = 0
-    inspect_target = not here and resolution is not None and not select
+    inspect_target = compare is not None or (not here and resolution is not None and not select)
 
     def consume(r, row, same=False):
         nonlocal progress, skipped

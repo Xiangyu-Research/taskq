@@ -415,6 +415,15 @@ async function test(browser) {
   assert.match(await text("dialog"),/核对[\s\S]*传输[\s\S]*50 B \/ 200 B/);
   assert.equal(await p.locator("dialog pre").count(),0);
   await closeDialog();
+  Object.assign(transfers[2],{phase:"finalizing",last:now-120,verified:120,verify_total:400,moved:12e9});
+  await refresh();
+  await rowsOf(".transfer-table").filter({hasText:"最终校验中"}).click();
+  assert.match(await text("dialog"),/120 \/ 400 项[\s\S]*最终校验中/);
+  transfers[2].verified = 240;
+  await refresh();
+  await p.waitForFunction(() => document.querySelector("dialog")?.innerText.includes("240 / 400 项"),null,{timeout:9000});
+  assert.doesNotMatch(await text("dialog"),/停止更新/);
+  await closeDialog();
   transfers=[];
   history.unshift({id:7,record:"717171717171717171717171",step:transfer.step,to:transfer.to,name:transfer.name,state:"done",started:now-20,ended:now});
   ended = [{...transfer,...history[0],phase:"finished"}];

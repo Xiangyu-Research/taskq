@@ -877,10 +877,10 @@ XFER_HANDOFF_TTL = 30
 XFER_MIN_LEFT = 10 * 60  # minimum remaining CPU allocation time for a queued transfer
 XFER_MARK = "@@taskq-transfer "
 XFER_SAMPLE = 1  # seconds between local byte samples, independent of remote process polling
-XFER_COUNTS = ("scanned", "checked", "check_total", "reused", "found")  # found: bytes selected for sending so far
+XFER_COUNTS = ("scanned", "checked", "check_total", "reused", "found", "verified", "verify_total")
 XFER_PACE = 10  # seconds over which the hub job measures the checking rate (check_speed, items per second)
 XFER_ENDED = 50  # most ended transfer jobs the ended document lists
-XFER_PHASES = ("scanning", "checking", "waiting", "preparing", "copying", "verifying", "finished", "failed")
+XFER_PHASES = ("scanning", "checking", "waiting", "preparing", "copying", "verifying", "finalizing", "finished", "failed")
 XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "last", "stream_started", "traffic")
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env prints them) ----------------

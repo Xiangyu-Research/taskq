@@ -76,10 +76,10 @@ summary { padding:6px 0 12px }
 .line { white-space:nowrap; display:flex; align-items:center; gap:8px; min-width:0 }
 .meter { height:4px; display:block; width:100%; background:var(--line); overflow:hidden }
 .meter i { background:var(--ink); display:block; height:100% }
-.twin { display:grid; grid-template-columns:2.5em minmax(0,1fr) 19em; gap:10px; align-items:center; margin-top:6px }
+.twin { display:grid; grid-template-columns:4.5em minmax(0,1fr) 19em; gap:10px; align-items:center; margin-top:6px }
 .twin > small:last-child { display:grid; grid-template-columns:minmax(0,1fr) 7em; gap:10px; text-align:right; white-space:nowrap }
 @media(max-width:520px) {
-  .twin { grid-template-columns:2.5em minmax(0,1fr); row-gap:2px }
+  .twin { grid-template-columns:4.5em minmax(0,1fr); row-gap:2px }
   .twin > small:last-child { grid-column:2; grid-template-columns:auto auto; justify-content:space-between; text-align:left }
 }
 .empty,.loading { padding:20px 0; color:var(--muted) }
@@ -342,7 +342,7 @@ nav.presets { margin-bottom:16px }
 .grid-row > * { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .grid-row .cell > small { display:none }
 .grid-row .line { display:flex; align-items:center; gap:8px; min-width:0 }
-.grid-row .line .meter { flex:none; width:56px }
+.grid-row .line .meter { flex:0 1 56px; min-width:0 }
 .grid-row .line > :last-child { flex:none }
 .grid-row .caution { padding:0; font-size:inherit }
 @media(max-width:760px) {

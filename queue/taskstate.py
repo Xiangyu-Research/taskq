@@ -135,7 +135,7 @@ def compute(queue, sites, now, *, pending=()):
                 f = claim_snapshot(x, sites)
                 word = SITE_WORDS.get(effective_state(f, now), UNOBSERVED) if f else UNOBSERVED
                 if word == STOPPED and f.get("ready_hold"):
-                    word = PENDING
+                    word = BACK
         if word != DONE:
             rank += 1
         if w := WS.of_task(sp):

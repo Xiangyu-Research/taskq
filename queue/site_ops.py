@@ -54,9 +54,10 @@ def lock(R):
 # ---------------- inputs ----------------
 class FileCount:
     """Report completed file operations on the existing stderr channel."""
-    def __init__(self, total=None, *, cache=None):
+    def __init__(self, total=None, *, cache=None, final=False):
         self.count, self.total = 0, total
         self.cache = cache
+        self.final = final
         self.report()
 
     def step(self):
@@ -66,7 +67,9 @@ class FileCount:
 
     def report(self):
         self.next = time.monotonic() + proto.XFER_SAMPLE
-        if self.total is None:
+        if self.final:
+            row = dict(phase="finalizing", verified=self.count, verify_total=self.total)
+        elif self.total is None:
             row = dict(phase="scanning", scanned=self.count)
         else:
             row = dict(phase="checking", checked=self.count, check_total=self.total)
@@ -244,7 +247,21 @@ def op_list(A):
         cache = mounted.Verified(root(), out)
         cache.load()
         count = FileCount(cache=cache)
-        items, dirs, links = mounted.inventory(data, out, A["rw_targets"], progress=count.step, cache=cache)
+        batch = []
+        def flush():
+            if batch:
+                print(proto.XFER_MARK + json.dumps(dict(items=batch)), file=sys.stderr, flush=True)
+                batch.clear()
+
+        def offer(row):
+            batch.append(row)
+            if not count.count or len(batch) >= 64 or time.monotonic() >= count.next:
+                flush()
+
+        stream = __name__ == "__main__" and A.get("stream")
+        items, dirs, links = mounted.inventory(data, out, A["rw_targets"], progress=count.step, cache=cache,
+                                               found=offer if stream else None)
+        flush()
         marker = rel_ok(A["marker"])
         done = W.complete(os.path.join(data, out), marker)
     except (ValueError, OSError) as e:
@@ -258,7 +275,10 @@ def op_list(A):
             raise Bad(f"not a regular file: {p}")
         meta = [st.st_size, st.st_mtime_ns]
         items.append([os.path.relpath(p, data), *meta, mounted.fingerprint(p, meta)])
+        if stream:
+            offer(items[-1])
         count.step()
+    flush()
     count.report()
     cache.save()
     return dict(done=done, items=items, links=links, mounted_dirs=dirs)
@@ -715,7 +735,7 @@ def check_inbox(inbox):
         raise Bad(f"refusing a linked inbox: {inbox}")
 
 
-def fetch(T, frm, src, inbox, want, select):
+def fetch(T, frm, src, inbox, want, select, *, prefetch=None):
     """The inbox is fresh. Verify content before changing anything in the Store."""
     check_inbox(inbox)
     selected = {}
@@ -723,6 +743,17 @@ def fetch(T, frm, src, inbox, want, select):
     def discover(emit):
         def include(r):
             selected[r] = want[r]
+            # Only consume files selected again against the authoritative inventory.
+            # They pass through the same full digest check below as late downloads.
+            if prefetch:
+                try:
+                    with T.owned_parent(prefetch, r) as (fd, leaf):
+                        if stat.S_ISREG(T.file_at(fd, leaf).st_mode):
+                            with T.owned_parent(inbox, r, create=True) as (dest, target):
+                                os.rename(leaf, target, src_dir_fd=fd, dst_dir_fd=dest)
+                            return
+                except FileNotFoundError:
+                    pass
             emit(r)
         select(include)
 
@@ -813,6 +844,7 @@ def op_backup(A):
 
     @transfer_job.retry_timeouts
     def mirror():
+        mods()  # Route allocation waits to the Hub before the first file operation.
         with ExitStack() as stack:
             for n in [target, *groups]:
                 if n != host:

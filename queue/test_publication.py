@@ -1,5 +1,6 @@
 """Isolated Store publication tests with real completion markers and mount contents."""
 import errno
+import io
 import json
 import os
 import shutil
@@ -66,7 +67,10 @@ check["writable"]["out"][0]["old"][0] += 1
 assert not M.remember(check)
 fixture.passed("baseline verification uses all evidence recorded at admission without inventing a digest")
 req = request("failed-1")
-first = publish(req)
+with patch.object(O, "__name__", "__main__"), patch.object(O.sys, "stderr", io.StringIO()) as trace, patch.object(P, "XFER_SAMPLE", 0):
+    first = publish(req)
+events = [json.loads(line.removeprefix(P.XFER_MARK)) for line in trace.getvalue().splitlines() if line.startswith(P.XFER_MARK)]
+assert {(e["verified"], e["verify_total"]) for e in events if e["phase"] == "finalizing"} == {(0, 2), (1, 2), (2, 2)}
 assert first["deleted"] == [str(local / "old")] and (local / "link").read_text() == "one"
 replay(req, first["receipt"])
 with patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:

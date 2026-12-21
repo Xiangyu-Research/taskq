@@ -32,6 +32,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -74,7 +75,10 @@ def write_json(p, o):
 
 def paced(old, new):
     """The checking rate over the last XFER_PACE seconds, from the samples this job has written."""
-    t, n = new.get("last"), new.get("checked")
+    final = new.get("phase") == "finalizing"
+    if final != (old.get("phase") == "finalizing"):
+        old = {}
+    t, n = new.get("last"), new.get("verified" if final else "checked")
     if type(t) not in (int, float) or type(n) is not int:
         return new
     marks = [m for m in old.get("check_marks") or () if isinstance(m, list) and len(m) == 2
@@ -85,8 +89,16 @@ def paced(old, new):
     return dict(new, check_marks=marks, check_speed=round((n - n0) / (t - t0), 1) if t > t0 else old.get("check_speed") or 0)
 
 
+_sample_lock = threading.Lock()
+
+
 def transfer_update(event):
-    """Single writer in the Hub job. Combine cumulative byte samples from concurrent peers into a job total."""
+    """Serialize inventory and byte samples from the Hub job's concurrent readers."""
+    with _sample_lock:
+        _transfer_update(event)
+
+
+def _transfer_update(event):
     target = os.environ.get("TASKQ_XFER")
     if not target:
         return
@@ -102,13 +114,15 @@ def transfer_update(event):
         if type(row["last"]) not in (int, float) or not 0 < row["last"] < 1e11:
             return
         counts = {k: old.get(k) for k in P.XFER_COUNTS}
-        if phase in ("scanning", "checking"):
+        if phase in ("scanning", "checking", "finalizing"):
             counts.update((k, event[k]) for k in counts if k in event)
             if any(v is not None and (type(v) is not int or v < 0) for v in counts.values()):
                 return
             if phase == "scanning" and counts["scanned"] is None:
                 return
             if phase == "checking" and not 0 <= counts["checked"] <= counts["check_total"]:
+                return
+            if phase == "finalizing" and not 0 <= counts["verified"] <= counts["verify_total"]:
                 return
             # Scanning and checking continue while the data channel yields to
             # a task. Only a new channel event can release that wait.
@@ -117,13 +131,13 @@ def transfer_update(event):
                 return
             # Inventory events of a later file must not hide the open copy stream's bytes.
             stream = (old.get("streams") or {}).get(str(old.get("stream_started")))
-            if stream and not stream[2]:
+            if phase != "finalizing" and stream and not stream[2]:
                 # An active stream keeps its own clock for its rate; an idle one reports the inventory's.
                 idle = row["last"] - (old.get("copied") or old["last"]) >= 2
                 write_json(filename, paced(old, dict(old, **counts, **(dict(last=max(old["last"], row["last"]), speed=0) if idle else {}))))
                 return
         elif phase == "waiting":
-            if row["waiting"] not in ("staging", "foreground", "transfer"):
+            if row["waiting"] not in ("staging", "foreground", "transfer", "allocation"):
                 return
         elif phase != "preparing" or row["stream_started"] is not None:
             if (type(row["stream_started"]) not in (float, int) or not 0 < row["stream_started"] < 1e11
@@ -158,7 +172,7 @@ def transfer_update(event):
             row["total"] += prior
             row["moved"] += prior
         # A transfer worker can be idle while a new destination listing runs.
-        if (phase == "copying" and not row["speed"] and counts["checked"] is not None
+        if (phase == "copying" and not row["speed"] and counts["checked"] is not None and counts["check_total"] is not None
                 and counts["checked"] < counts["check_total"]):
             row["phase"] = "checking"
         copied = row["last"] if phase not in ("scanning", "checking") else None

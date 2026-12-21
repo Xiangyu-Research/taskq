@@ -30,16 +30,15 @@ def drop(key):
 
 key = sample.enqueue("guard/selection")
 original = select(key)
-ok("swap preflight does not publish a claim", not taskq.take(site, key, None, expected=original, commit=False)[0] and taskq.ST().no_claim(key))
+ok("selection preflight does not publish a claim", not taskq.take(site, key, None, expected=original, commit=False)[0] and taskq.ST().no_claim(key))
 assert not intents.main(["move", key, "--to", other, "--restart"])
 ok("a new move invalidates the planned selection", rejected(key, original))
 old = sample.enqueue("guard/ready", nice=20)
 assert not taskq.run(["take", "--worker", site, "--token", "ready", old])[0]
 snapshot = dict(taskq={"hub": dict(tasks=[dict(taskq.find_task(old), assigned=site, claim_token="ready"), taskq.find_task(key)])})
-swap = dict(op="take", key=key, nice=2, swap=old,
-            victim=dict(op="withdraw", key=old, placement=relay.Placement("ready", 9), idle=(8, "free")), expected=original)
+planned = dict(op="take", key=key, nice=2, expected=original)
 with patch.object(relay.RT, "drop_remote") as withdraw:
-    relay.execute(site, [swap], snapshot)
+    relay.execute(site, [planned], snapshot)
     ok("a stale move plan cannot evict the Ready task", not withdraw.called and taskq.claim_info(old)["token"] == "ready")
 moved = select(key)
 ok("an active move cannot be ignored by either take entry point",

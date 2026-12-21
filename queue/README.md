@@ -81,11 +81,13 @@ resident, slurm; see "Executor types"):
 
 A `~` in local paths such as `root`, `data`, `repo` is expanded on this machine; a leading `~` in a remote command is left for the other
 side to expand. An executor's `ready` (default 1) limits unclaimed tasks per worker kind.
-Each pass reserves slots for transfers in progress and ranks new tasks, retries and resumptions together by
-`nice` (lower first). Higher priorities can replace any number of idle tasks. Equal priorities keep their
-slots. When the limit shrinks, the lowest priorities yield first, preferring to keep progress and then older
-entries within a priority. Unstarted tasks return to the Hub. Copies with progress wait on their executor
-without consuming a ready slot, keeping their files and disk reservations. Running tasks keep their claims.
+Each pass reserves slots for transfers in progress. Existing ready tasks keep their slots until claimed.
+New tasks, retries and resumptions compete for vacancies by `nice` (lower first). When the limit shrinks,
+the lowest priorities yield first, preferring to keep progress and then older entries within a priority.
+Unstarted excess tasks return to the Hub. For excess copies with progress the executor first records a
+capacity stop. The Hub returns writable outputs and part logs to the Store. Only after the Store verifies
+and acknowledges that stop can the executor remove the matching copy and the Hub release the assignment.
+Running tasks keep their claims.
 
 ### Project file
 
@@ -595,13 +597,12 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      configured environments. A task needing one uninterrupted allocation must fit with a minute for worker startup.
      A move pins the target. Existing progress pins the task to its holders unless the move requests `--restart`.
      If every remaining executor skipped the task, the hub reports `tqblocked`.
-   - Prefer a ready environment, then a free slot, then the lowest-priority idle task, then machine order. `Site.fit` needs an undrained matching worker,
+   - Prefer a ready environment, then a free slot, then machine order. `Site.fit` needs an undrained matching worker,
      a queue that accepts the spec and room under `ready` for this worker kind. A missing workspace environment can
-     trigger a build. Before reusing a slot, the Hub requires the executor to confirm that the same idle copy
-     was held or safely removed. A worker that claimed the copy in the meantime prevents the replacement.
+     trigger a build. A worker that claims an excess task before the conditional stop or removal keeps it.
    - `queue/budget.py` reserves inputs and remaining output on each physical disk, keeping at least the second `budget`
      value free. Executors sharing the disk count shared inputs once per executor. Pending staging delays new placements
-     on that disk. Only the direct replacement can use a removed task's output allowance. Before sending data,
+     on that disk. Pending returns still reserve disk. Before sending data,
      staging checks free space again against the actual missing files.
 4. **Do** (`finish`). Recheck the task instance and requested change before assigning it or editing the executor queue.
    Before starting workers, check that claimable executor tasks still have matching hub assignments. Each executor type
@@ -636,7 +637,7 @@ is classed `oom`: a data loader killed for memory often leaves training waiting 
 If an executor no longer matches the spec or all matching workers are drained indefinitely, `relay.stranded` waits
 `STRANDED_WAIT` from the claim or latest applicable switch. It returns an idle assignment to the hub queue only if
 there is no progress on the executor or store and no transfer or other edit is pending. An existing executor copy
-must pass the same idle check as a swap. A task with progress stays there and `site:<executor>:stranded:<key>`
+must pass the same idle check as a capacity withdrawal. A task with progress stays there and `site:<executor>:stranded:<key>`
 suggests how to clear the drain or use `taskq move <key> --to <executor> --restart`. For an indefinite pause the hub
 can only report the problem, since workers might still be running. A timed pause or drain waits for its end.
 
@@ -738,6 +739,10 @@ operations is at the top of site_ops.py.
   Replies bind the result listing to the assignment or orphan placement and, for partial results, the failed or stopped attempt.
   If the reply is lost, a retry verifies the published contents before acknowledging them. A completion marker alone
   cannot authorize removal of an executor's finished copy.
+  When the Hub also runs the Store, a signed transfer allocation can send inventory batches during the scan.
+  The Hub checks each batch and downloads changed files into a private fetch directory. Publication still
+  uses the complete inventory, verifies incoming digests and checks for concurrent edits. The final check
+  reports verified files and logs independently of incoming transfer counters.
 
 - **backups** (`queue/backup.py`). On a backup machine set `backup_paths` to a list like
   `["store1:/data/results", "lab1:/data/results", "lab1:/scratch/results"]`, using names from the machine table.

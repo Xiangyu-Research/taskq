@@ -22,31 +22,20 @@ class BudgetTests(unittest.TestCase):
         first = SimpleNamespace(root=("a", 60), keep=20, busy=True, reserved=10, staging_inputs=False)
         second = SimpleNamespace(root=("a", 50), keep=5, busy=False, reserved=5, staging_inputs=False)
         disk = budget.disks([first, second])["a"]
-        self.assertIsNone(disk.quote(0, {}, set(), 15, []).reason)
-        self.assertEqual(disk.quote(1, {}, set(), 15, []).reason[0], "disk")
+        self.assertIsNone(disk.quote(0, {}, set(), 15).reason)
+        self.assertEqual(disk.quote(1, {}, set(), 15).reason[0], "disk")
         self.assertEqual(disk.available, 35 * GB)  # a rejected proposal never changes the next one
 
-    def test_replacement(self):
-        disk = budget.Disk([SimpleNamespace(root=("a", 40), keep=10, busy=True, reserved=25, staging_inputs=False)])
-        ready = set()
-        swap = [dict(key="old", out=25)]
-        proposal = disk.quote(10 * GB, {}, ready, 5, swap)
-        self.assertEqual(proposal.swap, swap[0])
-        disk.reserve(proposal, ready)
-        # Whether the old 25 GB task stays or its 15 GB replacement is sent, another 5 GB always fits.
-        self.assertIsNone(disk.quote(0, {}, ready, 5, []).reason)
-        self.assertIsNotNone(disk.quote(1, {}, ready, 5, []).reason)
-
-    def test_replacement_with_shared_input(self):
+    def test_no_credit_until_return(self):
         disk = budget.Disk([SimpleNamespace(root=("a", 40), keep=10, busy=True, reserved=25, staging_inputs=False)])
         ready, shared = set(), {"version": 3 * GB}
-        proposal = disk.quote(10 * GB, shared, ready, 5, [dict(key="old", out=25)])
+        self.assertIsNotNone(disk.quote(10 * GB, shared, ready, 5).reason)
+        proposal = disk.quote(0, shared, ready, 2)
         self.assertFalse(ready)
         disk.reserve(proposal, ready)
-        # An independent task may need the same input even if the first drop fails.
-        self.assertIsNone(disk.quote(0, shared, ready, 2, []).reason)
-        self.assertIsNotNone(disk.quote(1, shared, ready, 2, []).reason)
-        self.assertIsNotNone(disk.quote(0, shared, set(), 2, []).reason)  # another executor needs a second copy
+        self.assertIsNone(disk.quote(0, shared, ready, 0).reason)
+        self.assertIsNotNone(disk.quote(1, shared, ready, 0).reason)
+        self.assertIsNotNone(disk.quote(0, shared, set(), 0).reason)
 
     def test_data_volume(self):
         root = fixture.tmpdir()

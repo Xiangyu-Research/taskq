@@ -1376,8 +1376,10 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
         added = idle[0]
     if not proto.valid_stamp(added):
         raise ValueError("invalid executor submission")
-    if action == "remove":
-        rc = remove_keys([key], idle=idle, added=added)
+    if action in ("remove", "remove-held"):
+        if action == "remove-held" and not (stopped or "").endswith(" " + proto.READY_HOLD):
+            raise ValueError("missing capacity stop")
+        rc = remove_keys([key], idle=idle, added=added, held_stop=stopped if action == "remove-held" else None)
         return dict(status={0: "ok", GONE: "absent", REFUSED: "refused"}[rc], added=added,
                     message="task not removed" if rc == REFUSED else "")
     if action == "hold":
@@ -1511,7 +1513,7 @@ def _idle_lease(key):
     return claim_info(key), released
 
 
-def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None, added=None):
+def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None, added=None, held_stop=None):
     """Check files outside the lock and revalidate the whole selection and ownership before deleting."""
     by = ({k: selected[k] for k in requested} if selected is not None
           else {t["key"]: t for t in read_tasks(keys=requested)})
@@ -1552,6 +1554,10 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
                 bad.append(f"{k}: assigned to {ci['assigned']}, stop it first, remove after it is released")
             elif cs and cs[0] == "claimed":
                 bad.append(f"{k}: claimed ({cs[1]}), someone holds it")
+            elif held_stop is not None:
+                if (ci and (not cs or cs[0] != "stale") or state(t, f, ci)[0] != "stopped"
+                        or stopped_info(k, strict=True) != held_stop):
+                    bad.append(f"{k}: capacity stop changed")
             elif idle is not None:
                 if (_idle_lease(k) != lease or state(t, f, ci)[0] != idle[1] or has_progress(t, f)):
                     bad.append(f"{k}: no longer idle")

@@ -152,6 +152,7 @@ def connect(box, d, root, address, name, profile, adapter, stack):
     config = dict(machine=address, key=box.make_key(d, address), url=profile["url"])
     job, present = stack.enter_context(adapter.transfer_submit(name, config, profile["resources"]))
     print(f"{name}: waiting for transfer job {job}", file=sys.stderr, flush=True)
+    box.tunnel().transfer_event(channel=name, phase="waiting", waiting="allocation", last=time.time())
     end = time.monotonic() + proto.META_MAX
     check = time.monotonic() + 30
     while not os.path.exists(os.path.join(root, "seen")):
@@ -165,6 +166,7 @@ def connect(box, d, root, address, name, profile, adapter, stack):
             check = time.monotonic() + 30
         time.sleep(1)
     print(f"{name}: transfer job {job} connected", file=sys.stderr, flush=True)
+    box.tunnel().transfer_event(channel=name, phase="preparing", last=time.time())
     return job
 
 

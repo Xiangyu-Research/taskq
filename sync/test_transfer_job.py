@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the real signed transfer channel with a local substitute for sbatch."""
+import contextlib
 import contextvars
 import json
 import os
@@ -78,7 +79,8 @@ def test_timeouts():
     with patch.object(J.C, "run_on", side_effect=scheduler), patch.dict(entry, transfer_job=short, backup_transfer_job=normal):
         with patch.object(RT, "_fetch", side_effect=[RT.RelayError("lost channel"), "ok"]) as fetch:
             assert RT.fetch(site, "task", token="claim") == "ok"
-            assert fetch.call_args_list[0] == fetch.call_args_list[1]
+            assert fetch.call_args_list[0].args[:-1] == fetch.call_args_list[1].args[:-1]
+            assert fetch.call_args_list[0].args[-1] is not fetch.call_args_list[1].args[-1]
         assert len(submitted) == 2 and all(slurm.transfer_args(short) in cmd for _, cmd in submitted)
         assert not J.current(site) and not box.mailboxes(T.srv_dir())
         fixture.ok("a timed-out fetch reacquires the foreground slot and rechecks the same assignment", True)
@@ -164,6 +166,45 @@ try:
                 time.sleep(.02)
             assert path.read_bytes() == b"payload"
 
+        ws = root / "workspace"
+        meta = ws / ".taskq"
+        meta.mkdir(parents=True)
+        rel = "mounted/job/out/first"
+        original = home / "q/data" / rel
+        original.parent.mkdir(parents=True)
+        original.write_bytes(b"payload")
+        row = [rel, 7, original.stat().st_mtime_ns, J.C.sha256(str(original))]
+        spec = dict(ws=str(ws), params=dict(mounted=dict(virtual=False, mounts=[
+            dict(mode="rw", source=str(root / "published"), target="out")])))
+        req = dict(out="mounted/job", key="job", marker=".taskq/done/1", rw_targets=["out"])
+
+        # Send a real progress frame through the same signed agent, and block its
+        # final reply until a second command on that allocation delivers the file.
+        script = root / "listing.py"
+        script.write_text(f"""
+import json, sys, time
+from pathlib import Path
+assert sys.argv[1] == "list" and json.load(sys.stdin)["stream"]
+frame = json.dumps(dict(items=[{row!r}]))
+print({J.proto.XFER_MARK!r} + frame, file=sys.stderr, flush=True)
+deadline = time.monotonic() + 12
+while not (next(Path({str(meta)!r}).glob(".fetch-*")) / {rel!r}).exists():
+    assert time.monotonic() < deadline, "blocked until scan EOF"
+    time.sleep(.02)
+print({J.proto.JSON_MARK!r} + frame)
+""")
+        with (contextlib.ExitStack() as stack, patch.object(RM, "prefix", return_value=""),
+              patch.object(J.cfg, "bundle_rel", return_value=str(script))):
+            result, tmp = RT.list_results(site, req, spec, stack)
+            assert result["items"] == [row]
+            original.unlink()
+            inbox = meta / "confirmed"
+            inbox.mkdir()
+            site_ops.fetch(T, site, str(home / "q/data"), str(inbox), {rel: row[1:]},
+                           lambda emit: emit(rel), prefetch=str(meta / tmp))
+            wait_file(inbox / rel)
+        assert not (meta / tmp).exists()
+        fixture.ok("early result files arrive during inventory and survive verified publication without a second download", True)
         source_file = T.source_file
         def delayed_source(top, rel):
             if rel == "other":

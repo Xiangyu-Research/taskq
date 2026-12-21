@@ -61,7 +61,9 @@ assert RM.edit(site, "hold", key, idle=(added, "stale")).status == "refused"
 assert RM.edit(site, "hold", key, idle=(added, "free")).status == "ok"
 row = site_ops.local_status()["tasks"][0]
 assert row["state"] == "stopped" and row["stopped"].endswith(" " + taskq.proto.READY_HOLD)
+assert RM.edit(site, "remove-held", key, added=added, stopped="old " + taskq.proto.READY_HOLD).status == "refused"
 assert RM.edit(site, "resume", key, added=added, stopped=row["stopped"]).status == "ok"
+assert RM.edit(site, "remove-held", key, added=added, stopped=row["stopped"]).status == "refused"
 assert store.claim_new(key, {"worker": "123", "beat": 1})
 assert RM.edit(site, "hold", key, idle=(added, "free")).status == "refused"
 assert not taskq.stopped_info(key)
@@ -79,6 +81,12 @@ assert RM.edit(site, "remove", key, idle=(added, "stale")).status == "refused"
 assert RM.edit(site, "remove", key, idle=(added, "free")).status == "ok"
 assert RM.edit(site, "remove", key, idle=(added, "free")).status == "absent"
 fixture.passed("input repairs match the marker and require no claim, conditional removal confirms absence")
+
+added = RM.edit(site, "add", key, spec=sp, nice=6).added
+assert RM.edit(site, "hold", key, idle=(added, "free")).status == "ok"
+stop = taskq.stopped_info(key)
+assert RM.edit(site, "remove-held", key, added=added, stopped=stop).status == "ok"
+fixture.passed("return cleanup requires the same submission and exact capacity stop")
 
 frame = taskq.proto.JSON_MARK + json.dumps(dict(action="stop", bundle="abcd", rows={key: dict(status="ok", added=added)})) + "\n"
 for rc, out in ((137, frame), (124, frame), (2, "cannot verify: " + key), (255, ""), (0, frame + frame),

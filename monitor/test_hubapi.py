@@ -389,6 +389,10 @@ sample = J.read_json(J.path(JD, 12, "xfer"))
 ok("an idle open stream keeps its bytes while the inventory moves on: no speed, the inventory's clock, checking rate",
    (sample["moved"], sample["speed"], sample["last"], sample["checked"], sample["found"]) == (9, 0, 1_800_000_007, 10, 40)
    and 0 < sample["check_speed"] <= 10, sample)
+for i in (0, 3):
+    update(12, dict(phase="finalizing", channel="site-slurm", last=1_800_000_010+i, verified=i, verify_total=5))
+    sample = J.read_json(J.path(JD, 12, "xfer"))
+    assert (sample["phase"], sample["verified"], sample["verify_total"], sample["checked"]) == ("finalizing", i, 5, 10), sample
 before_rollback = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc).timestamp()
 with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as stream, patch.object(
         tunnel.time, "time", side_effect=[before_rollback - 600, before_rollback - 600, before_rollback - 400,

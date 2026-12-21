@@ -32,7 +32,6 @@ def transfer_issue(have, files, spec, keep):
 @dataclass(frozen=True)
 class Quote:
     reason: tuple | None = None
-    swap: dict | None = None
     charge: int = 0
     inputs: tuple = ()
 
@@ -44,20 +43,15 @@ class Disk:
         self.busy = any(s.busy for s in sites)
         self.staging = any(s.staging_inputs for s in sites)
 
-    def quote(self, private, shared, ready, out, swaps):
-        """Try replacements in priority order. Leave both disk and cache unchanged until the task is selected."""
+    def quote(self, private, shared, ready, out):
+        """Reserve against observed free space. A pending return still occupies disk."""
         inputs = tuple(p for p in shared if p not in ready)
         extra = sum(shared[p] for p in inputs)
         own = private + round(out * GB)
         left = self.available - own - extra
-        swap = next((s for s in swaps if left + round(s["out"] * GB) >= self.keep), None)
-        if swap is None and left < self.keep:
-            best = left + max((round(s["out"] * GB) for s in swaps), default=0)
-            return Quote(reason=("disk" if self.busy else "noroom", _shortfall(best, self.keep, private + extra, out)))
-        # If the drop fails the existing task stays. Only its direct replacement can use
-        # that credit. Another task may still need these shared inputs even if this one fails.
-        credit = round(swap["out"] * GB) if swap else 0
-        return Quote(swap=swap, charge=max(0, own - credit) + extra, inputs=inputs)
+        if left < self.keep:
+            return Quote(reason=("disk" if self.busy else "noroom", _shortfall(left, self.keep, private + extra, out)))
+        return Quote(charge=own + extra, inputs=inputs)
 
     def reserve(self, quote, ready):
         self.available -= quote.charge

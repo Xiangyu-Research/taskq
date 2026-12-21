@@ -400,9 +400,10 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
         # A failed step retains its original claim; never let a retry race the pull.
         mounted = (k or {}).get("frozen", {}).get("store", {}).get("params", {}).get("mounted")
         held = ast == proto.S_STOPPED and tstate == proto.S_CLAIMED and ready_hold(a)
-        if mounted and not held and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"]):
+        if held or (mounted and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"])):
             generation = at if at is not None else a.get("note") or a.get("added", since)
-            sync = f"{ast}-{generation}"
+            # A capacity stop gets a fresh receipt, even after a previous manual stop.
+            sync = "return-" + a["stopped"] if held else f"{ast}-{generation}"
             if k.get("synced_failure") != sync:
                 phase, job = history.status(FETCH, key, since, now, sync)
                 if phase in (Phase.START, Phase.DONE):
@@ -410,6 +411,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
                 elif phase is Phase.STUCK:
                     complaint(FETCH, job, key)
                 return steps
+            if held:
+                return steps + [act("drop", key, held_stop=a["stopped"], release="progress returned to Store")]
         if tstate == "stopped" and ast != "done":
             if a and ast != "stopped":
                 return steps + [act("rstop", key)]
@@ -652,11 +655,10 @@ def site_for(name, c, s, now):
         room[kind] -= 1
         if key in transferring or not retractable(t, c, name, now):
             continue
-        # Progress determines how to yield a slot, never its priority. A held
-        # copy stays on disk, so its output allowance cannot fund a replacement.
+        # Excess copies with progress need a fenced partial return before removal.
         hold = bool(a["state"] != proto.S_FREE
                     or refill.site_progress(c["view"].get(key)) or refill.progress(s, key))
-        idle[kind].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold, out=0 if hold else reserved[key]))
+        idle[kind].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold))
     refused = {key: dict(code="refused", bundle=r["bundle"], detail=r.get("err"))
                for key, r in RT.refused(c["st"], name, tasks=s["by_key"], bundle=rs.get("bundle")).items()}
     drained = refill.worker_drains(name, c["drains"])
@@ -760,9 +762,6 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
                 action = dict(op="take", key=k, nice=t["nice"], expected=taskq.take_plan(t, moves.get(k)))
             else:
                 action = dict(ctxs[n]["admissions"][k])
-            if old := d.get("swap"):
-                ctxs[n]["editing"].add(old)
-                action.update(swap=old, hold=d["hold"])
             out[n].append(action)
         elif d["op"] == "envbuild" and d["envs"]:
             builds.setdefault(d["site"], set()).update(d["envs"])
@@ -1020,7 +1019,8 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             if token and expected.claim_token != token:
                 raise RelayError(f"{key}: planned result cleanup is for another assignment")
             try:
-                err = RT.drop_remote(name, key, gone=a.get("gone"), expected=expected, idle=a.get("idle"), added=a.get("added"))
+                err = RT.drop_remote(name, key, gone=a.get("gone"), expected=expected, idle=a.get("idle"),
+                                     added=a.get("added"), held_stop=a.get("held_stop"))
             except RT.PathsLeft as e:
                 msgs.append(f"dropped the task for {key} on {L} but not its results ({e}); will retry next pass")
                 if why is not None:
@@ -1033,7 +1033,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         return why is None or release(key, why)
 
     # A new stage takes the same executor lock as a withdrawal. Complete
-    # all queue edits first so our own first transfer cannot block the next swap.
+    # all queue edits first so our own first transfer cannot block a withdrawal.
     transfers = []
     for a in acts:
         k, op = a["key"], a["op"]
@@ -1043,19 +1043,6 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 continue
             token = tokens.get(k)
             RT.check_claim(name, k, token)
-            if old := a.get("swap"):
-                if op == "take":
-                    rc, reason = taskq.take(name, k, None, expected=a["expected"], commit=False)
-                    if rc:
-                        msgs.append(f"{L} will not displace {old} for {k}: {reason}")
-                        continue
-                else:
-                    store = taskq.ST()
-                    with store.read_snapshot() if store.db else taskq.Lock():
-                        if not remote_edit_current(name, a, rows.get(k)):
-                            continue
-                if not yield_slot(a["victim"], old, f"yielded to higher-priority {k}"):
-                    continue
             if op == "release":
                 release(k, a["why"])
             elif op == "failtail":
@@ -1785,14 +1772,11 @@ def finish(s, name, c, more, why, dry):
                 notes.append(f"{L}: waiting for verified environments for {key}")
                 continue
             a = dict(a, env_pins={env: verified[env] for env in sorted(required)})
-        if old := a.get("swap"):
-            victim = dict(op="rhold" if a["hold"] else "withdraw", key=old)
-            a = dict(a, victim=guard_idle(victim))
-        elif a["op"] in ("withdraw", "rhold") and not a.get("unstaged"):
+        if a["op"] in ("withdraw", "rhold") and not a.get("unstaged"):
             a = guard_idle(a)
         wanted.append(a)
     if dry:
-        desc = ", ".join(f"{a['op']} {a['key']}" + (f" replacing {a['swap']}" if a.get("swap") else "") for a in wanted)
+        desc = ", ".join(f"{a['op']} {a['key']}" for a in wanted)
         drains = c.get("drains")
         if any(a["op"] == "drain" for a in wanted):
             drains = dict(drains or {}) | {name: dict(why="automatic drain", until=None)}
@@ -1804,7 +1788,7 @@ def finish(s, name, c, more, why, dry):
     unavailable = set()
     msgs = c["messages"] = notes + execute(name, wanted, s, stuck=stuck, unavailable=unavailable)
     changed = {"rstop", "rhold", "rresume", "forget", "drop", "withdraw"}
-    reread = rs is not None and name not in unavailable and any(a["op"] in changed or a.get("swap") for a in wanted)
+    reread = rs is not None and name not in unavailable and any(a["op"] in changed for a in wanted)
     if reread:
         wse = c.get("wse", ())
         report = dict(observed=time.time(), rs=remote_status(name, wse), wse=wse)

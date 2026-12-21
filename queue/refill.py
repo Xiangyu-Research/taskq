@@ -141,35 +141,13 @@ def holders(fresh=None):
 
 
 class ReadyQueue:
-    """One worker kind. Fixed reservations and running work cannot be displaced.
-    Existing copies win ties. Every admission consumes a vacancy or one distinct victim.
-    """
+    """Existing ready copies keep their slots. Only a reduced limit can displace them."""
 
     def __init__(self, room, idle):
         ranked = sorted(idle, key=lambda x: (x["nice"], not x.get("hold"), x.get("order", 0)), reverse=True)
         excess = max(0, -room)
         self.excess = ranked[:excess]
-        self.idle = ranked[excess:]
         self.free = max(0, room)
-
-    def preference(self):
-        """Prefer free space, then replacing the lowest priority across sites."""
-        if self.free:
-            return (0, 0)
-        return (1, -self.idle[0]["nice"]) if self.idle else (2, 0)
-
-    def options(self, task):
-        if self.free:
-            return []
-        return [old for old in self.idle if old["nice"] > task["nice"]]
-
-    def admit(self, victim):
-        if victim is None:
-            assert self.free > 0
-            self.free -= 1
-            return {}
-        self.idle.remove(victim)
-        return dict(swap=victim["key"], hold=bool(victim.get("hold")))
 
 
 class Site:
@@ -219,26 +197,29 @@ class Site:
         if isinstance(build, Why):
             return build
         queue = self.queues[kind]
-        swaps = queue.options(task)
-        if not queue.free and not swaps:
+        if not queue.free:
             return Why("full", dict(code="full"))
         if assigned:
             # The existing copy already reserves disk. Only its original site
             # may activate it, subject to the same worker and Ready checks.
-            return build or dict(op="admit", site=self.name, **queue.admit(swaps[0] if swaps else None))
+            if build:
+                return build
+            queue.free -= 1
+            return dict(op="admit", site=self.name)
         if disk.staging:
             return Why("disk", dict(code="staging"))
         files = inventory()
         if isinstance(files, Why):
             return files
-        quote = disk.quote(*files, self.ready, out_gb(sp), swaps)
+        quote = disk.quote(*files, self.ready, out_gb(sp))
         if quote.reason:
             return Why(*quote.reason)
         if build:
             return build
 
         disk.reserve(quote, self.ready)
-        return dict(op="take", site=self.name, **queue.admit(quote.swap))
+        queue.free -= 1
+        return dict(op="take", site=self.name)
 
 
 def priority(t, held):
@@ -302,14 +283,14 @@ def choose(tasks, sites, held=None, only=None, *, admissions=None):
             except (OSError, ValueError) as e:
                 return Why("input", dict(code="inventory", detail=str(e)))
 
-        # Stable ties use machine order. Prefer a free slot to displacing a prepared task.
+        # Stable ties use machine order.
         kind, envs = kind_of(sp), set(S.envs_of(sp))
         missing = {n: envs - sites[n].envs for n in candidates if n in sites}
         reasons = []
 
         def preference(n):
             queue = sites[n].queues.get(kind)
-            return bool(missing[n]), queue.preference() if queue else (2, 0)
+            return bool(missing[n]), not (queue and queue.free)
 
         for n in sorted(missing, key=preference):
             site = sites[n]

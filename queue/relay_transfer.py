@@ -1,11 +1,13 @@
 """Transfer private workspace copies and versioned shared mounts. Only rw results and logs return."""
-import hashlib
 import contextlib
+import hashlib
 import fcntl
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -528,11 +530,74 @@ def pipeline_mounts(real):
 @transfer_job.retry_timeouts
 def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     """List the frozen executor copy and confirm the Store's receipt before allowing cleanup."""
-    with transfer_job.scope(name):
-        return _fetch(name, key, say, token, placement, partial)
+    with transfer_job.scope(name), contextlib.ExitStack() as stack:
+        return _fetch(name, key, say, token, placement, partial, stack)
 
 
-def _fetch(name, key, say, token, placement, partial):
+def list_results(name, request, real, stack):
+    """Overlap the remote inventory with private downloads. Only the final list authorizes publication."""
+    import mounted
+    import ws_files as W
+    # Only a live allocation guarantees the Hub and Store share the same authenticated channel.
+    if (not request["rw_targets"] or not transfer_job.current(name) or M.store() != M.whoami()
+            or M.shares_files(name) or M.paused(M.store())):
+        return RM.op(name, "list", request, timeout=proto.META_MAX), None
+    root, out = real["ws"], request["out"]
+    mounts = mounted.config(real)["mounts"]
+    mounted.validate(mounts, root, os.path.realpath(os.path.expanduser(M.data())))
+    rw = {os.path.join(out, m["target"]): m["source"] for m in mounts if m["mode"] == "rw"}
+    meta = os.path.join(root, proto.WS_DIR)
+    if os.path.islink(meta) or not os.path.isdir(meta):
+        raise RelayError("missing or linked workspace metadata")
+    inbox = stack.enter_context(tempfile.TemporaryDirectory(dir=meta, prefix=".fetch-"))
+    tunnel = transfer_job.sync().tunnel()
+    cache = mounted.Verified(os.path.expanduser(RM.root(M.store())), root)
+    cache.load(readonly=True)
+    offered = {}
+    result = {}
+
+    def inventory(emit):
+        def receive(rows):
+            for r, n, mt, digest in rows:
+                if r == os.path.join(out, request["marker"]):
+                    continue
+                tunnel.transfer_names([r])
+                if (r in offered or type(n) is not int or n < 0 or type(mt) is not int
+                        or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
+                    raise ValueError("invalid streamed result")
+                offered[r] = [n, mt, digest]
+                emit((r, offered[r]))
+        result.update(RM.op(name, "list", dict(request, stream=True), timeout=proto.META_MAX, on_items=receive))
+
+    def compare(r, row):
+        if os.path.dirname(r) == proto.TASK_LOGS and proto.is_part_log(os.path.basename(r), proto.safe(request["key"])):
+            return False
+        for target, source in rw.items():
+            if not C.under(r, target):
+                continue
+            path = os.path.normpath(os.path.join(source, os.path.relpath(r, target)))
+            if os.path.realpath(path) != path:
+                return False
+            try:
+                st = os.lstat(path)
+                meta = [st.st_size, st.st_mtime_ns]
+                return (stat.S_ISREG(st.st_mode) and W.same(meta, row[:2])
+                        and mounted.fingerprint(path, meta, st=st, cache=cache) == row[2])
+            except (FileNotFoundError, NotADirectoryError):
+                return False
+        raise ValueError("undeclared streamed result")
+
+    remote = RM.root(name) + "/" + proto.ROOT["data"]
+    bad = tunnel.transfer(name, remote, inbox, {}, sending=False, resolution=None, inventory=inventory, compare=compare)
+    if bad:
+        raise RelayError(f"{len(bad)} result files failed in transit")
+    final = {r: v for r, *v in result["items"]}
+    if any(final.get(r) != v for r, v in offered.items()):
+        raise RelayError("streamed results differ from the final inventory")
+    return result, os.path.basename(inbox) if offered else None
+
+
+def _fetch(name, key, say, token, placement, partial, stack):
     k = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
     if placement and ST.placement_id(name, key, k) != placement:
         raise RelayError(f"{key}: the orphan result's placement is no longer current")
@@ -550,8 +615,8 @@ def _fetch(name, key, say, token, placement, partial):
     request = dict(out=real["out"], key=key, marker=real["done"][0],
                    rw_targets=[m["target"] for m in mounted["mounts"] if m["mode"] == "rw"])
     try:
-        res = RM.op(name, "list", request, timeout=proto.META_MAX)
-    except RuntimeError as e:
+        res, prefetch = list_results(name, request, real, stack)
+    except (RuntimeError, ValueError) as e:
         raise RelayError(f"could not list outputs of {key}: {e}") from None
     if not res["done"] and not partial:
         raise RelayError(f"{key} is not done on {M.label(name)} yet")
@@ -576,7 +641,7 @@ def _fetch(name, key, say, token, placement, partial):
                 raise RelayError(f"{key}: the orphan placement changed while listing results")
             ST.orphan_receipt(name, key, placement)
         try:
-            r = RM.store_op("publish", dict(frm=name, spec=real, items=res["items"], links=res["links"],
+            r = RM.store_op("publish", dict(frm=name, spec=real, items=res["items"], links=res["links"], prefetch=prefetch,
                                          token=k.get("claim_token"), placement=placement,
                                          mounted_dirs=res["mounted_dirs"], partial=partial),
                             timeout=proto.MOVE_TIMEOUT, say=say)
@@ -642,7 +707,7 @@ def abandon(name, key, placement):
         retire_placement(name, key, placement)
 
 
-def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
+def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, held_stop=None):
     """Remove this executor row, then its private files. Failed cleanup retains the placement."""
     with target_lock(name, wait=False) as held:
         if not held:
@@ -657,6 +722,10 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
             return "cannot identify the executor placement"
         retry = rec.get("drop_pending") == token
         # A lost reply never turns an idle handback into an unconditional removal.
+        if retry and "drop_if_held" in rec:
+            held_stop = rec["drop_if_held"]
+        if held_stop is not None and rec.get("synced_failure") != "return-" + held_stop:
+            return "missing Store acknowledgement for the capacity stop"
         retry_idle = retry and "drop_if_idle" in rec
         if retry_idle:
             idle = rec["drop_if_idle"]
@@ -682,9 +751,12 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
                     row["remote_added"] = added
                     if idle is not None:
                         row["drop_if_idle"] = idle
+                    if held_stop is not None:
+                        row["drop_if_held"] = held_stop
                 else:
                     row.pop("drop_pending", None)
                     row.pop("drop_if_idle", None)
+                    row.pop("drop_if_held", None)
                     if phase == "dropped":
                         row["dropped"] = time.time()
             ST.update_state(update, "keys", site=name, key=key)
@@ -694,7 +766,10 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None):
                 return "cannot confirm the executor task"
             mark("pending")
             guard = dict(idle=idle) if idle is not None else dict(added=added)
-            reply = RM.edit(name, "remove", key, **guard)
+            if held_stop is not None:
+                reply = RM.edit(name, "remove-held", key, added=added, stopped=held_stop)
+            else:
+                reply = RM.edit(name, "remove", key, **guard)
             if reply.status == "unknown":
                 raise Unconfirmed(f"{key}: executor did not confirm removal")
             if reply.status != "ok" and not (reply.status == "absent" and (idle is None or retry_idle)):

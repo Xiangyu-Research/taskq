@@ -1126,21 +1126,25 @@
     const fraction = x.phase !== "finished" && x.total > 0 && Number.isFinite(x.moved) && x.moved >= 0
       ? Math.min(1,x.moved/x.total) : null;
     const copying = x.phase === "copying";
+    const finalizing = x.phase === "finalizing";
+    const queued = x.waiting === "allocation";
     const current = !d.stale && currentSample(x,d.now);
     const source = d.labels[x.source] || x.source || "源端";
     const destination = d.labels[x.destination] || x.destination || "目标端";
     const scanning = x.scanned != null && x.total == null && (x.phase === "scanning" || (copying && current && !x.speed && !x.sent));
     const recheck = x.step !== "backup" && x.phase === "checking" && x.sent > 0;
+    const writing = recheck && x.step === "relay_fetch" && x.checked != null && x.checked === x.check_total;
     const checked = x.checked == null ? "等待核对" : (recheck ? "已复核 " : "已核对 ") + fmt(x.checked) + " 项";
     const scanned = x.scanned == null ? "等待扫描" : "已扫描 " + fmt(x.scanned) + " 项";
-    const phase = x.phase === "checking" ? (mini ? destination + " " + checked : recheck ? "复核中" : "核对中") :
+    const phase = finalizing ? "最终校验中" : writing ? "写入中" :
+      x.phase === "checking" ? (mini ? destination + " " + checked : recheck ? "复核中" : "核对中") :
       scanning ? (mini ? source + " " + scanned : "扫描中") :
       copying && current && x.total == null ? (!x.sent ? "准备传输" : mini ? "已传 " + size(x.sent) : "传输中") :
       copying ? (!current ? "等待进度更新" : x.round ? "第 " + x.round + " 次重试" : "") :
       ({preparing:"准备中",verifying:"正在校验",finished:"已校验",failed:"失败",waiting:"等待中"})[x.phase] || "正在等待进度";
     // The channel is known for a tunnel wait, but parallel jobs on the same
     // machine do not identify a holder of a different staging/priority lock.
-    const wait = x.waiting === "staging" ? "正在等待输入文件就绪" :
+    const wait = queued ? "排队中，等待 Slurm 分配传输节点" : x.waiting === "staging" ? "正在等待输入文件就绪" :
       x.waiting === "foreground" ? "文件传输暂停，优先传输任务数据" : x.waiting === "transfer" ?
       "正在等待传输通道" + (x.channel ? " · " + (d.labels[x.channel] || x.channel) : "") : "";
     const rate = copying && current && !wait ? x.speed ?? x.average : null;
@@ -1148,17 +1152,24 @@
     const name = jobTask(x) || jobType(x);
 
     const moving = Number.isFinite(x.moved) ? x.moved : x.sent;
-    const twin = (title, done, all, text, unit, pace) => h("div",{class:"twin"},h("small",null,title),
-      meter(all > 0 ? Math.min(1,done / all) : 0),h("small",null,h("span",null,text(done) + " / " + text(all) + unit),h("span",null,pace)));
-    const checkedAll = x.check_total > 0 ? x.check_total : 0, checkedNow = x.checked > 0 ? x.checked : 0;
-    const movedAll = x.total > 0 ? x.total : x.found > 0 ? x.found : 0;
-    const movedNow = x.phase === "finished" && x.total > 0 ? x.total : moving > 0 ? moving : 0;
+    const twin = (title, done, all, text, pace) => h("div",{class:"twin"},h("small",null,title),
+      meter(all > 0 ? Math.min(1,done / all) : 0),h("small",null,h("span",null,text),h("span",null,pace)));
     const over = x.ended != null || x.phase === "failed";
+    const checkedAll = finalizing ? x.verify_total : x.check_total, checkedNow = finalizing ? x.verified : x.checked;
+    const checkLabel = finalizing ? "最终校验" : recheck ? "复核" : "核对";
+    const checkText = checkedAll > 0 ? fmt(checkedNow ?? 0) + " / " + fmt(checkedAll) + " 项" :
+      checkedAll === 0 && !scanning ? "无需" + checkLabel : checkedNow > 0 ? "已核对 " + fmt(checkedNow) + " 项" :
+      scanning ? "等待源端扫描" : "—";
+    const movedAll = x.total ?? (over || recheck || finalizing || x.phase === "finished" ? x.confirmed ?? x.found : null);
+    const movedNow = x.phase === "finished" && x.total > 0 ? x.total : moving ?? 0;
+    const moveText = movedAll > 0 ? size(movedNow) + " / " + size(movedAll) :
+      movedNow > 0 ? "已传 " + size(movedNow) : movedAll === 0 ? "无需传输" : "—";
     const took = over && x.started && (x.ended ?? x.last) > x.started ? (x.ended ?? x.last) - x.started : null;
     const checkRate = over ? (took ? checkedNow / took : 0) :
       current && !d.stale && !wait && Number.isFinite(x.check_speed) ? x.check_speed : 0;
     const moveRate = over ? (Number.isFinite(x.average) ? x.average : took ? movedNow / took : 0) : rate ?? 0;
-    const stalled = !over && !wait && !d.stale && x.clocked && Number.isFinite(x.last) && d.now - x.last > STALLED;
+    const stalled = !over && !wait && !finalizing && !writing && x.phase !== "finished" && !d.stale &&
+      x.clocked && Number.isFinite(x.last) && d.now - x.last > STALLED;
     const trouble = over && x.state !== "done" ? h("small",{class:"caution"},x.state ? historyResult(x) : phase) :
       stalled ? h("small",{class:"caution"},"进度已停止更新") : null;
     const average = over ? "平均 " : "";
@@ -1170,15 +1181,16 @@
     };
     if (mini === "row") {
       const end = over ? x.ended ?? x.last : null;
-      const short = over ? (x.state ? historyResult(x) : phase) : stalled ? "进度已停止更新" : wait ? "等待中" :
+      const short = over ? (x.state ? historyResult(x) : phase) : stalled ? "进度已停止更新" : queued ? "排队中" :
+        wait ? "等待中" : finalizing || writing ? phase :
         x.phase === "checking" ? (recheck ? "复核中" : "核对中") : scanning ? "扫描中" :
         copying ? "传输中" : ({preparing:"准备中",verifying:"校验中",finished:"已校验",waiting:"等待中"})[x.phase] || "等待中";
       return gridRow(source + " → " + destination,[
         ["状态",h("span",{class:over && x.state !== "done" || stalled ? "caution" : null},short)],
         ["路线",[source," → ",destination],"lead"],["任务",h("span",{title:name},name)],
-        ["核对",bar(checkedNow,checkedAll,fmt(checkedNow) + " / " + fmt(checkedAll) + " 项")],
-        ["传输",bar(movedNow,movedAll,size(movedNow) + " / " + size(movedAll))],
-        ["速度",average + size(moveRate) + "/s"],
+        [checkLabel,bar(checkedNow,checkedAll,checkText)],
+        ["传输",bar(movedNow,movedAll,moveText)],
+        ["速度",finalizing && !over ? fmt(Math.round(checkRate)) + " 项/s" : average + size(moveRate) + "/s"],
         ["用时",over ? (x.started && end >= x.started ? durationText(end - x.started) : "—") :
           clock(h("span"),d.now,at => x.started && at >= x.started ? durationText(at - x.started) : "—")],
         ["剩余",over ? (x.state === "done" ? "0 秒" : "—") : clock(h("span"),d.now,at => finish > at ? durationText(finish - at) : "—")]],
@@ -1187,10 +1199,11 @@
     const body = [
       h("div",{class:"route"},h("h2",null,source," → ",destination,h("span",{class:"task-name",title:name},name)),
         trouble,over ? h("small",null,times()) : clock(h("small"),d.now,times)),
-      twin("核对",checkedNow,checkedAll,fmt," 项",average + fmt(Math.round(checkRate)) + " 项/s"),
-      twin("传输",movedNow,movedAll,size,"",average + size(moveRate) + "/s")];
+      twin(checkLabel,checkedNow,checkedAll,checkText,average + fmt(Math.round(checkRate)) + " 项/s"),
+      twin("传输",movedNow,movedAll,moveText,average + size(moveRate) + "/s")];
     if (detail) {
-      const left = x.check_total - x.checked, count = n => n == null ? "—" : fmt(n) + " 项", bytes = n => n == null ? "—" : size(n);
+      const left = checkedAll == null || checkedNow == null ? null : Math.max(0,checkedAll - checkedNow);
+      const count = n => n == null ? "—" : fmt(n) + " 项", bytes = n => n == null ? "—" : size(n);
       const state = over ? (x.state ? historyResult(x) : phase) : stalled ? "进度已停止更新" : wait || phase || (copying ? "传输中" : "等待中");
       body[0] = h("div",{class:"route"},h("span",{class:"task-name",title:name},name),trouble,
         over ? h("small",null,times()) : clock(h("small"),d.now,times));
@@ -1201,8 +1214,8 @@
         h("div",{class:"x-ends"},
           h("div",null,h("h3",null,"源端 · ",source),facts([["已扫描",count(x.scanned)],["复用核对记录",count(x.reused)],
             ["已传出（含重试）",bytes(x.sent)]])),
-          h("div",null,h("h3",null,"目标端 · ",destination),facts([[recheck ? "已复核" : "已核对",count(x.checked)],
-            ["待核对",count(left > 0 ? left : 0)],["已接收并校验",bytes(x.confirmed)]])))]};
+          h("div",null,h("h3",null,"目标端 · ",destination),facts([[finalizing ? "已校验" : "已" + checkLabel,count(checkedNow)],
+            [finalizing ? "待校验" : "待" + checkLabel,scanning && !checkedNow && !checkedAll ? "等待源端扫描" : count(left)],["已接收并校验",bytes(x.confirmed)]])))]};
     }
     const open = e => {
       if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;

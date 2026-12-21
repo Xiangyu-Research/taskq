@@ -287,7 +287,7 @@ def check_copy(ex, mounts):
             raise ValueError(f"incomplete writable mount: {target}")
 
 
-def inventory(data, out, targets, *, progress=None, cache=None):
+def inventory(data, out, targets, *, progress=None, cache=None, found=None):
     """Executor listing. Never traverse scratch or a shared input, even after a failure."""
     top = os.path.join(data, out)
     if not os.path.isdir(top) or os.path.islink(top):
@@ -296,8 +296,9 @@ def inventory(data, out, targets, *, progress=None, cache=None):
     for t in targets:
         if not t or C.rel_under(t) != t or W.via_link(top, t):
             raise ValueError(f"invalid writable target {t}")
-        fs, ds, ls = tree(join(top, t), progress=progress, cache=cache)
         base = join(out, t)
+        report = (lambda n, v: found([join(base, n), *v])) if found else None
+        fs, ds, ls = tree(join(top, t), progress=progress, cache=cache, found=report)
         files.extend([join(base, n), *v] for n, v in fs.items())
         dirs.extend(join(base, d) for d in ds)
         links.extend([join(base, n), dest] for n, dest in ls.items())
@@ -477,7 +478,8 @@ def publish(a, data, sp, tunnel, ops):
 
     def confirm():
         """Verify the published tree, including deletions, links, empty directories and both log copies."""
-        writable = {t: tree(src, cache=cache) for t, src in rw.items()}
+        count = ops.FileCount(len(want) + len(logs), cache=cache, final=True)
+        writable = {t: tree(src, cache=cache, progress=count.step) for t, src in rw.items()}
         final = flatten(out, writable)
         if final.keys() != wanted.keys() or any(not matches(v, wanted[r]) for r, v in final.items()):
             raise ValueError("published files differ from the verified inventory")
@@ -486,6 +488,8 @@ def publish(a, data, sp, tunnel, ops):
                 st = os.lstat(p)
                 if not stat.S_ISREG(st.st_mode) or not W.same([st.st_size, st.st_mtime_ns, C.sha256(p)], expected):
                     raise ValueError(f"published log changed: {p}")
+            count.step()
+        count.report()
         return writable
 
     def recheck():
@@ -567,7 +571,13 @@ def publish(a, data, sp, tunnel, ops):
 
     # Reserved under .taskq so backup scans can skip unpublished results.
     with tempfile.TemporaryDirectory(dir=meta, prefix=".fetch-") as inbox:
-        ops.fetch(tunnel, frm, remote, inbox, {**want, **logs}, select)
+        prefetch = a.get("prefetch")
+        if prefetch:
+            if not prefetch.startswith(".fetch-") or os.path.basename(prefetch) != prefetch:
+                raise ValueError("invalid fetch directory")
+            prefetch = join(meta, prefetch)
+            ops.check_inbox(prefetch)
+        ops.fetch(tunnel, frm, remote, inbox, {**want, **logs}, select, prefetch=prefetch)
         with ops.lock(ops.root()):
             recheck()
             if marker_stamp():

@@ -137,7 +137,7 @@ def _edits(name, action, requests):
                     or reply.status == "absent" and action == "add"
                     or not isinstance(reply.message, str)):
                 raise ValueError("invalid queue result")
-            if reply.status == "ok" or action == "remove" and reply.status == "absent":
+            if reply.status == "ok" or action in ("remove", "remove-held") and reply.status == "absent":
                 request = requests[key]
                 expected = request["idle"][0] if request.get("idle") is not None else request.get("added", reply.added)
                 if not proto.same_submission(row, expected):
@@ -156,7 +156,7 @@ def verify(name, specs):
     return _edits(name, "verify", {spec["key"]: dict(spec=spec) for spec in specs})
 
 
-def op(name, what, data=None, timeout=600, say=None):
+def op(name, what, data=None, timeout=600, say=None, on_items=None):
     """Run one site_ops.py operation in the bundle in use on that machine (data as JSON on stdin) → its result.
     Failure → RuntimeError; the bundle there has no such script, or there is none → OldBundle. Local machines
     (ssh=None) run the bundle in their own root too, same as remote ones.
@@ -170,14 +170,17 @@ def op(name, what, data=None, timeout=600, say=None):
             import jobs
             try:
                 event = json.loads(line[len(proto.XFER_MARK):])
-                if not isinstance(event, dict):
-                    return
-                if what in ("inventory", "list", "prepare_copy", "publish") and event.get("phase") in ("scanning", "checking"):
-                    channel = data["frm"] if what == "publish" else "" if what == "inventory" else name
-                    event.update(channel=channel, receiving=what in ("list", "publish"), last=time.time())
-                jobs.transfer_update(event)
             except ValueError:
-                pass
+                return
+            if not isinstance(event, dict):
+                return
+            if what == "list" and on_items and "items" in event:
+                on_items(event["items"])
+                return
+            if what in ("inventory", "list", "prepare_copy", "publish") and event.get("phase") in ("scanning", "checking", "finalizing"):
+                channel = data["frm"] if what == "publish" else "" if what == "inventory" else name
+                event.update(channel=channel, receiving=what in ("list", "publish"), last=time.time())
+            jobs.transfer_update(event)
         elif say:
             say(line)
 
