@@ -738,7 +738,10 @@ operations is at the top of site_ops.py.
   `["store1:/data/results", "lab1:/data/results", "lab1:/scratch/results"]`, using names from the machine table.
   Each goes under `<backup>/<machine>/<absolute path without leading slash>`. Bare paths are rejected.
   To include fetched results, list their parent data directory in `backup_paths`. A fetch completes independently
-  of the backup schedule. Until the next successful copy, the store may hold the only copy of new results.
+  of the backup schedule. Backups skip private fetch directories (`.taskq/.fetch-*`) but include published
+  results and workspace metadata. A local source file that changes during transfer is retried up to three
+  times with its new signature. Further changes fail the backup and preserve the previous complete index.
+  Until the next successful copy, the store may hold the only copy of new results.
   When a container is the store, set its `backup_host` to the machine sharing that mount.
   The store validates sources and destinations before copying. Missing, nested, conflicting or unsafe roots fail the job.
   A paused or unreachable machine delays the backup. Remote sources stream through the store.

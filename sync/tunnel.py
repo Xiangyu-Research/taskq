@@ -1559,6 +1559,7 @@ def walk_files(top):
     staging = re.compile(r"\.tq-[0-9a-f]{40}\.tunnelpart")
 
     def walk(directory):
+        metadata = os.path.basename(os.path.join(top, directory).rstrip("/")) == ".taskq"
         with os.scandir(os.path.join(top, directory)) as entries:
             for item in entries:
                 if staging.fullmatch(item.name):
@@ -1571,6 +1572,9 @@ def walk_files(top):
                     elif stat.S_ISLNK(st.st_mode):
                         yield rel, os.readlink(item.path)
                     elif stat.S_ISDIR(st.st_mode):
+                        # mounted.publish stages unpublished results in a private inbox.
+                        if metadata and item.name.startswith(".fetch-"):
+                            continue
                         if os.path.islink(item.path):
                             raise RuntimeError(f"backup source directory changed: {rel}")
                         yield from walk(rel)
@@ -1939,7 +1943,7 @@ class Stream:
                 ok = bool(s.done.pop(r, False))
             if ok:
                 s.progress.confirmed += row[0]
-            if not ok and retries < ROUNDS and (not self.sending or os.path.isfile(source_file(self.src, r))):
+            if not ok and retries < ROUNDS and self.retryable(r, row):
                 retrying.append((r, row, retries + 1))
             else:
                 results.append((r, ok))
@@ -1955,6 +1959,19 @@ class Stream:
         if s and not self.pending:
             s.idle = True
         return results
+
+    def retryable(self, rel, row):
+        if not self.sending:
+            return True
+        path = source_file(self.src, rel)
+        if not self.background:
+            return os.path.isfile(path)
+        # Let the mirror refresh a stale signature instead of repeatedly
+        # failing the entire HTTP batch with the old version.
+        try:
+            return source_matches(os.lstat(path), row)
+        except FileNotFoundError:
+            return False
 
     def close(self):
         if self.serve:
@@ -2102,11 +2119,24 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
         else:
             try:
                 st = os.lstat(path)
+                changed = not source_matches(st, (row[0], row[1], row[3], row[2]))
+                if changed:
+                    # Never adopt a replacement reached through a parent symlink.
+                    with owned_parent(here, r) as (fd, leaf):
+                        st = file_at(fd, leaf)
             except FileNotFoundError:
                 log(f"backup source gone, keeping any existing copy: {r}")
                 return
-            if not source_matches(st, (row[0], row[1], row[3], row[2])):
-                raise RuntimeError(f"backup source changed during transfer: {r}")
+            if changed:
+                attempt = changes.get(r, 0) + 1
+                if attempt > ROUNDS or not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError(f"backup source changed during transfer: {r}")
+                changes[r] = attempt
+                log(f"backup source changed, retry {attempt}/{ROUNDS}: {r}")
+                inflight[r] = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode & 0o777]
+                counts["found"] += st.st_size - row[0]
+                send(r)
+                return
         out["files"] += 1
         out["bytes"] += row[0]
         if ok:
@@ -2223,6 +2253,7 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
 
     shared = not agent and local(name)
     inflight = {}
+    changes = {}
     with tempfile.TemporaryDirectory(dir=staging) if source else nullcontext(src) as here, ExitStack() as stack:
         reader = Stream(source, src, here, False) if source else None
         writer = Stream(name, here, dst, True)

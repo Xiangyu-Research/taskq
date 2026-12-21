@@ -579,6 +579,32 @@ namespace = {}
 exec(tunnel.remote_source(tunnel.walk_files), namespace)
 found = list(namespace["walk_files"](wide))
 ok("remote scan visits every entry exactly once", len(found) == len(user_files) and dict(found).keys() == user_files.keys())
+live, archive = Path(T, "live"), Path(HOME, "archive")
+sent = "job/.taskq/sent.json"
+published = {sent: 5, "job/.taskq/logs/out": 4, "job/.fetch-user/data": 3, "job/.taskq/tmp/results": 2}
+make(live, {**published, "job/.taskq/.fetch-private/mounted/part": 1})
+ok("remote scan skips only the private fetch inbox", dict(namespace["walk_files"](live)).keys() == published.keys())
+put = tunnel.Stream.put
+versions = []
+
+
+def replace_sent(stream, rel, row, *args):
+    if rel == sent:
+        versions.append(row[0])
+        if len(versions) == 1:
+            Path(T, "replacement").write_bytes(b"published")
+            Path(T, "replacement").replace(live / sent)
+    return put(stream, rel, row, *args)
+
+
+with patch.dict(os.environ, HOME=HOME, TASKQ_SSH=FAKE), patch.dict(tunnel.machines().MACHINES, {HOST: dict(ssh=HOST, hostname=HOST)}), \
+        patch.object(tunnel.Stream, "put", replace_sent):
+    idx = Path(T, "live.sqlite")
+    copied = tunnel.mirror(HOST, live, archive, index=idx)
+    again = tunnel.mirror(HOST, live, archive, index=idx)
+    ok("concurrent publication refreshes a stale stream entry and caches only the confirmed version",
+       not copied["bad"] and versions == [5, 9] and copied["files"] == again["cached"] == len(published)
+       and tree(archive) == sorted(published) and same(live, archive, published), (versions, copied, again))
 names = list(user_files) + [f"d/missing{i}" for i in range(600)]
 packed = tunnel.pack(names)
 ok("compressed inventory round-trips paths", tunnel.unpack(packed) == names and len(packed) < len(json.dumps(names)))
@@ -689,13 +715,14 @@ def mutate(*args, **kwargs):
     return transfer(*args, **kwargs)
 
 
-with patch.object(tunnel, "transfer", mutate):
+with patch.object(tunnel, "transfer", side_effect=mutate) as changing:
     try:
         backup()
         raise AssertionError("changing source accepted")
-    except RuntimeError:
-        ok("source changed while copying: previous backup and index survive",
-           snap.read_bytes() == previous and (dest / "a").read_bytes() == safe)
+    except RuntimeError as e:
+        ok("continuous source changes exhaust bounded retries and preserve the previous index",
+           "backup source changed" in str(e) and changing.call_count == 1 + tunnel.ROUNDS
+           and snap.read_bytes() == previous and (dest / "a").read_bytes() == safe, str(e))
 # A disappearing temporary file must not turn into endless retries or remove its older backup.
 def vanished(*args, **kwargs):
     (source_tree / "a").unlink()

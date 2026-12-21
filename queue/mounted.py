@@ -565,7 +565,8 @@ def publish(a, data, sp, tunnel, ops):
             compare(r, None)
         count.report()
 
-    with tempfile.TemporaryDirectory(dir=meta) as inbox:
+    # Reserved under .taskq so backup scans can skip unpublished results.
+    with tempfile.TemporaryDirectory(dir=meta, prefix=".fetch-") as inbox:
         ops.fetch(tunnel, frm, remote, inbox, {**want, **logs}, select)
         with ops.lock(ops.root()):
             recheck()
