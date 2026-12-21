@@ -53,7 +53,7 @@ summary { padding:6px 0 12px }
 .jump { display:inline-flex; font-size:13px; white-space:nowrap }
 .task-row { display:grid; align-items:center; padding:9px 10px; gap:16px; border-top:1px solid var(--line); position:relative; font-size:13px }
 .task-table { display:grid; column-gap:28px; justify-content:space-between;
-  grid-template-columns:max-content max-content minmax(0,max-content) max-content 170px max-content max-content }
+  grid-template-columns:max-content max-content minmax(0,max-content) max-content 170px max-content }
 .task-table > * { grid-column:1/-1 }
 .task-table > .task-row { grid-template-columns:subgrid; column-gap:inherit }
 .task-row .identity strong,.task-row .identity small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; overflow-wrap:normal }
@@ -178,8 +178,8 @@ pre { font:13px/1.5 ui-monospace,monospace }
   .task-row .progress { grid-area:2/1/3/3 }
   .task-row .progress > small { display:none }
   .task-row .where { grid-area:3/1 }
-  .task-row .end { grid-area:3/2; text-align:right }
-  .task-row :is(.nice,.since) { display:none }
+  .task-row .eta { grid-area:3/2; text-align:right }
+  .task-row .nice { display:none }
   .search input { font-size:16px }
   .filters select { padding:9px 4px }
   .facts { grid-template-columns:repeat(2,minmax(0,1fr)) }

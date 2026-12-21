@@ -243,17 +243,25 @@
       meter(frac),h("span",null,pct(frac)));
   }
 
-  const taskEnd = t => t.finished ?? (active.includes(t.word) ? t.eta : null);
-  function taskRemaining(t, now) {
-    if (!t || t.finished != null || !active.includes(t.word)) return relative(t?.finished,now);
+  const taskEta = t => t.finished == null && active.includes(t.word) ? t.eta : null;
+  function hoursMinutes(sec) {
+    const minutes = Math.max(1, Math.round(sec / 60));
+    if (minutes < 60) return `${minutes}m`;
+    return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  }
+  function taskRemaining(t, now, {compact = false} = {}) {
+    if (!t || t.finished != null || !active.includes(t.word)) return compact ? "—" : relative(t?.finished,now);
     if (!t.eta) {
       const reason = t.frac === 1 ? "阶段完成" : t.frac != null ? "等待测速" : t.epochs > 0 ? "总量未知" : "暂无估算";
-      return h("span",{class:"muted"},reason);
+      return compact ? h("span",{title:reason},"—") : h("span",{class:"muted"},reason);
     }
     const source = {history:"同类任务历史耗时",declared:"任务申报时长"}[t.eta_source];
     const prefix = source ? t.eta_source === "history" ? "历史估算 " : "申报估算 " : "约 ";
-    return clock(h("time",{class:"muted",title:(source || "当前阶段进度") + " · 预计 " + full(t.eta)}),now,
-      at => t.eta > at ? prefix + span(t.eta - at) : "超出预计");
+    const title = (source || "当前阶段进度") + " · 预计 " + full(t.eta);
+    return clock(h("time",{class:compact ? null : "muted",title}),now,at => {
+      if (t.eta <= at) return "超出预计";
+      return compact ? hoursMinutes(t.eta - at) : prefix + span(t.eta - at);
+    });
   }
   function choice(title, options, value, change) {
     return h("select", {"aria-label":title, onchange:e => change(e.target.value)},
@@ -872,7 +880,8 @@
 
     function order(a,b) {
       const read = t => f.sort === "word" ? legend.order.indexOf(t.word) : f.sort === "where" ? label(place(t)) :
-        f.sort === "frac" ? progressValue(t) : f.sort === "end" ? taskEnd(t) : f.sort === "key" ? taskName(t) : t[f.sort];
+        f.sort === "frac" ? progressValue(t) : f.sort === "eta" ? taskEta(t) :
+        f.sort === "end" ? t.finished ?? taskEta(t) : f.sort === "key" ? taskName(t) : t[f.sort];
       if (f.sort) {
         const diff = compareOrder(read(a),read(b),f.dir);
         if (diff) return diff;
@@ -892,12 +901,12 @@
         text, k === f.sort ? f.dir ? " ↓" : " ↑" : null);
       const layout = "task-row";
       const headers = h("div", {class:layout+" headings"},heading("nice","优先级"),heading("word","状态"),heading("key","任务"),
-        heading("where","机器"),heading("frac","进度"),heading("since","开始"),heading("end","预计剩余 / 结束"));
+        heading("where","机器"),heading("frac","进度"),heading("eta","预计剩余"));
       const cell = (name, label, body, extra) => h("span",{class:"cell " + name,...extra},h("small",null,label),body);
       body.replaceChildren(headers,...rows.slice(0,limit).map(t=>h("div",{class:layout},
         cell("nice","优先级",t.nice ?? "—"),state(t.word),identity(t),cell("where","机器",place(t) ? label(place(t)) : "—"),
         cell("progress","进度",taskProgress(t)),
-        cell("since","开始",relative(t.since,doc.now)),cell("end",active.includes(t.word) ? "剩余" : "结束",taskRemaining(t,doc.now)))));
+        cell("eta","预计剩余",taskRemaining(t,doc.now,{compact:true})))));
       if (!rows.length) body.replaceChildren(empty(!doc.queue_ok ? "调度中心队列不可用，无法确认任务。" :
         doc.tasks.length ? "没有匹配的任务，请尝试清除筛选条件。" : "队列为空。"));
       more.hidden = rows.length <= limit;

@@ -297,8 +297,18 @@ async function test(browser) {
   await p.click('[data-view="tasks"]');
   await p.waitForSelector(".task-row .identity");
   assert.equal(await p.locator("#search,.filter-options,.matches,select").count(),0);
-  assert.match(await text(".tasks"),/预计剩余 \/ 结束[\s\S]*约 3 分钟/);
-  await agePage("tasks",".task-row:not(.headings)", /约 2 分钟|运行中/);
+  assert.deepEqual(await p.locator(".task-row.headings button").allTextContents(),["优先级","状态","任务","机器","进度","预计剩余"]);
+  assert.deepEqual(await p.locator(".task-row .eta time").allTextContents(),["3m","25h 0m"]);
+  assert.equal(await p.locator(".task-row .eta time").first().evaluate(e =>
+    getComputedStyle(e).color === getComputedStyle(e.closest(".task-row")).color),true);
+  await agePage("tasks",".task-row .eta time", /^2m$/);
+  await p.click('[aria-label="按此列排序：预计剩余"]');
+  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[1].stage_title);
+  await fits(320);
+  assert.match(await p.locator(".task-row .eta").first().innerText(),/^预计剩余\s*[23]m$/);
+  await p.setViewportSize({width:1280,height:830});
+  await p.click('[aria-label="按此列排序：预计剩余"]');
+  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[0].stage_title);
   await p.click('.presets [aria-label="已就绪"]');
   assert.equal(await text(".task-row .state"),"已就绪");
   await p.click('.presets [aria-label="运行中"]');
@@ -309,6 +319,7 @@ async function test(browser) {
   assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[1].stage_title);
   await p.click('.presets [aria-label="已结束"]');
   assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"评分 1");
+  assert.equal(await p.locator(".task-row .eta").first().innerText(),"—");
   await p.click('.presets [aria-label="全部"]');
   assert.equal(await p.locator(".task-row:not(.headings)").count(),200);
   await p.click(".more");

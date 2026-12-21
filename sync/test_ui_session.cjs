@@ -183,6 +183,14 @@ function seed(f) {
   assert.equal(left({eta:320},321),"超出预计");
   assert.equal(left({word:"done",finished:80}),"2 分钟前");
   assert.equal(left({word:"pending"}),"—");
+  const compact = (seconds,eta_source) => f.taskRemaining(
+    {...liveTask,eta:200+seconds,eta_source},200,{compact:true}).textContent;
+  assert.equal(compact(49*3600+15*60,"history"),"49h 15m");
+  assert.equal(compact(3599,"declared"),"1h 0m");
+  assert.equal(compact(59*60,"history"),"59m");
+  assert.equal(compact(8*60,"progress"),"8m");
+  assert.equal(compact(1,"progress"),"1m");
+  assert.equal(compact(0,"progress"),"超出预计");
   const partial = {name:"one",label:"one",running:[liveTask],count:{running:1},held:[],
     slots:2,open_slots:1,free_slots:0,drains:[{target:"one/gpu0"}],gpu:{util:99,used:6144,total:32768,devices:["1"]}};
   const table = changes => f.machineTable({queue_ok:true,machines:[{...partial,...changes}]}).textContent;
