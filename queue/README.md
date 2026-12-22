@@ -1160,8 +1160,9 @@ Task input aliases with identical source identity and version cross the network 
 local copies. Directories stay whole and existing workspace links keep their own targets.
 
 All transfers use one continuous queue per peer and tree. The receiver verifies and replaces each file
-independently. Small files share bounded HTTP bodies over persistent connections. The store checks the
-foreground lock before releasing more backup work. A task can start while previously issued files finish.
+independently. Small files share bounded HTTP bodies over persistent connections. Each peer has separate locks for task transfers
+and backups. One of each can run at the same time, sharing the file server and network bandwidth.
+A backup relayed through the Store takes the backup locks of both remote peers in machine name order.
 Interrupted backups reuse confirmed file signatures until the verification interval expires.
 A forced audit checks every source entry and preserves destination-only paths. The console distinguishes
 source entries scanned, destination paths checked (including missing ones), and checks skipped using the index.

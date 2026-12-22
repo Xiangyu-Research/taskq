@@ -451,7 +451,7 @@ MIRROR = ("import json, sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0,
 
 def mirror(src=bsrc, dst=bdst, env=ENV, host=HOST, **options):
     r = subprocess.run([sys.executable, "-c", MIRROR, HERE, os.path.join(os.path.dirname(HERE), "queue"), host, src, dst,
-                        json.dumps(dict(moved=moved, **options))], capture_output=True, text=True, env=env)
+                        json.dumps(dict(moved=moved, **options))], capture_output=True, text=True, env=env, timeout=60)
     return r, (json.loads(r.stdout.rsplit("@@MIRROR ", 1)[1]) if "@@MIRROR " in r.stdout else None)
 
 
@@ -668,7 +668,7 @@ ok("one modified file alone is checked and replaced, even if mtime was restored"
    [call.args[1] for call in listing.call_args_list] == ["a"] and changed["files"] == 1 and (dest / "a").read_bytes() == b"newer")
 previous = snap.read_bytes()
 (source_tree / "a").write_bytes(b"again")
-with patch.object(tunnel, "transfer", return_value=["a"]):
+with patch.object(tunnel, "local_copy", return_value=["a"]):
     ok("unacknowledged data never enters the inventory", backup()["bad"] == ["a"] and snap.read_bytes() == previous)
 resumed = backup()
 ok("an interrupted incremental backup checks the failed file and reuses unchanged entries",
@@ -710,17 +710,17 @@ ok("a reintroduced file replaces its old backup even at equal size and mtime",
 previous = snap.read_bytes()
 safe = (dest / "a").read_bytes()
 (source_tree / "a").write_bytes(b"start")
-transfer = tunnel.transfer
+copy_file = tunnel.local_copy
 
 
 def mutate(*args, **kwargs):
     before = (source_tree / "a").stat()
     (source_tree / "a").write_bytes(b"final")
     os.utime(source_tree / "a", ns=(before.st_mtime_ns, before.st_mtime_ns))
-    return transfer(*args, **kwargs)
+    return copy_file(*args, **kwargs)
 
 
-with patch.object(tunnel, "transfer", side_effect=mutate) as changing:
+with patch.object(tunnel, "local_copy", side_effect=mutate) as changing:
     try:
         backup()
         raise AssertionError("changing source accepted")
@@ -734,28 +734,13 @@ def vanished(*args, **kwargs):
     return ["a"]
 
 
-with patch.object(tunnel, "transfer", vanished):
+with patch.object(tunnel, "local_copy", vanished):
     report = backup()
     with tunnel.closing(sqlite3.connect(snap)) as db:
         removed = not tunnel.Inventory.lookup(db, "a")
     ok("source deleted during transfer keeps the previous backup and leaves the inventory",
        not report["bad"] and (dest / "a").read_bytes() == safe and removed)
 
-admitted = threading.Event()
-
-
-def background_copy():
-    with tunnel.take_lock(HOST, background=True):
-        admitted.set()
-
-
-with patch.object(tunnel, "LOCK", T + "/priority"):
-    with tunnel.take_lock(HOST):
-        worker = threading.Thread(target=background_copy)
-        worker.start()
-        assert not admitted.wait(0.1)
-    worker.join(3)
-    ok("a waiting backup resumes after the foreground transfer", admitted.is_set())
 # A confirmed file in a full audit survives interruption. A forced audit ignores it.
 one, two = Path(T) / "resume-src", Path(T) / "resume-dst"
 make(one, {"p": 7, "q": 8})
@@ -799,9 +784,12 @@ except RuntimeError:
 remote_dst = Path(T) / "remote-dst"
 relay = dict(host=HOST2, source=HOST, dst=remote_dst, index=T + "/relay.sqlite")
 os.chmod(bsrc + "/top.json", 0o751)
-r, res = mirror(**relay)
+# Both remote peers have active task transfers. The backup must continue
+# requesting files in both directions while those locks are held.
+with tunnel.take_lock(HOST), tunnel.take_lock(HOST2):
+    r, res = mirror(**relay)
 stage = Path(HOME) / ".taskq/tmp/backup"
-ok("remote source via store preserves file contents, mtimes, mode and symlinks, then cleans staging",
+ok("relayed backup proceeds with task locks held on both peers, preserving files, links and metadata and cleaning staging",
    r.returncode == 0 and same(bsrc, remote_dst, ["top.json", "z.bin", "a/x.bin"]) and os.readlink(remote_dst / "l_rel") == "a/x.bin"
    and (remote_dst / "top.json").stat().st_mode & 0o777 == 0o751 and not list(stage.iterdir()), r.stdout + r.stderr)
 r, res = mirror(**relay)

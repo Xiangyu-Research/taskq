@@ -171,38 +171,38 @@ target.mkdir()
 (source / "result").write_text("ok")
 import threading  # noqa: E402
 
-first, foreground, second = (threading.Event() for _ in range(3))
-active, order, errors = [], [], []
+first, release, queued = (threading.Event() for _ in range(3))
+order, errors = [], []
 copy_baseline = tunnel.local_copy
-same_files = tunnel.scan(str(source), ["result"])[1]
+task_target = Path(T, "task-target")
+task_target.mkdir()
+
 
 def synchronized_copy(*args, **kwargs):
     tag = threading.current_thread().name
-    if active:
-        errors.append("copies overlapped")
-    active.append(tag)
     order.append(tag)
-    try:
-        if tag == "first-backup":
-            first.set()
-            assert second.wait(8)
-        return copy_baseline(*args, **kwargs)
-    finally:
-        active.remove(tag)
+    if tag == "first-backup":
+        first.set()
+        assert release.wait(8)
+    return copy_baseline(*args, **kwargs)
+
 
 def transfer_log(message):
-    if threading.current_thread().name == "foreground-fetch" and "waiting for it" in message:
-        foreground.set()
+    if threading.current_thread().name == "next-backup" and "waiting for it" in message:
+        queued.set()
 
-def copy_under_lock(background):
+
+def copy_under_lock():
     try:
-        errors.extend(tunnel.transfer(BK, str(source), str(target), same_files,
-                                      sending=True, resolution=tunnel.MTIME_RES, background=background))
+        if threading.current_thread().name == "task":
+            errors.extend(tunnel.push(BK, str(source), str(task_target), ["result"], link=False))
+        else:
+            errors.extend(tunnel.mirror(BK, source, target, full=True)["bad"])
     except Exception as e:
         errors.append(e)
 
-threads = [threading.Thread(target=copy_under_lock, name=tag, args=(background,)) for tag, background in
-           [("first-backup", True), ("foreground-fetch", False), ("next-backup", True)]]
+
+threads = [threading.Thread(target=copy_under_lock, name=tag) for tag in ("first-backup", "next-backup", "task")]
 foreign_part = target / ("result" + tunnel.PART_SUFFIX)
 foreign_part.write_text("different copy's partial")
 with patch.object(tunnel, "local", return_value=True), patch.object(tunnel, "local_copy", side_effect=synchronized_copy), \
@@ -211,15 +211,19 @@ with patch.object(tunnel, "local", return_value=True), patch.object(tunnel, "loc
     try:
         assert first.wait(8), errors
         threads[1].start()
-        assert foreground.wait(8), (order, errors)
+        assert queued.wait(8), (order, errors)
         threads[2].start()
+        threads[2].join(8)
+        ok("a task finishes while one shared-filesystem backup is active and another waits",
+           not threads[2].is_alive() and order == ["first-backup", "task"] and
+           (task_target / "result").read_text() == "ok", (order, errors))
     finally:
-        second.set()
+        release.set()
         for thread in threads:
             if thread.ident:
                 thread.join(8)
-ok("shared filesystem copies use the transfer lock and prioritize queued foreground fetch over the next backup",
-   order == ["first-backup", "foreground-fetch", "next-backup"] and not errors, (order, errors))
+ok("the queued backup checks the completed copy and skips it",
+   not any(thread.is_alive() for thread in threads) and order == ["first-backup", "task"] and not errors, (order, errors))
 ok("matched local copies never remove a different copy's temporary file",
    foreign_part.read_text() == "different copy's partial" and (target / "result").read_text() == "ok" and
    list(target.glob("*" + tunnel.PART_SUFFIX)) == [foreign_part])

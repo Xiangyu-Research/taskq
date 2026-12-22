@@ -5,7 +5,7 @@ Cloudflare tunnel from here. The other side opens the connection and runs no ser
 chunks (Cloudflare caps one request at 100 MB). A configured compute job handles remote file operations.
 A file already at the target with the source's size and mtime is skipped without reading; any other file is written to
 <name>.tunnelpart, checked by size and MD5, flushed, renamed into place and given the source's mtime. Transfers for one
-machine share one server. Foreground transfers take priority over backups.
+machine share one server. Backups and foreground transfers use independent per-machine locks.
 
   taskq copy [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST   a file or a tree by relative path (taskq copy --help)
   tunnel.py push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
@@ -148,13 +148,7 @@ class Progress:
         def read():
             while not stop.wait(min(.1, proto.XFER_SAMPLE)):
                 serve.poll()
-                if getattr(serve, "waiting", False):
-                    now = time.monotonic()
-                    if now - self.previous >= proto.XFER_SAMPLE:
-                        self.previous = now
-                        transfer_event(channel=self.channel, phase="waiting", waiting="foreground", last=time.time())
-                else:
-                    self.sample(serve.moved, active_seconds=getattr(serve, "active_seconds", None))
+                self.sample(serve.moved, active_seconds=getattr(serve, "active_seconds", None))
 
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
@@ -468,7 +462,7 @@ class Served:
 
     def __init__(self, path, d):
         self.path = path
-        self.gate, self.db = d.get("gate"), path[:-5] + ".db"
+        self.db = path[:-5] + ".db"
         self.owner = os.path.basename(path)[:-len(".json")]
         self.part_locks = tuple(threading.Lock() for _ in range(64))
         self.src, self.dst, self.chunk = d.get("src"), d.get("dst"), d.get("chunk", CHUNK)
@@ -547,20 +541,16 @@ class Served:
             if self.body_start is None:
                 self.body_start = time.monotonic()
 
-    def touch(self, n, flush=False, pause=False):
+    def touch(self, n, flush=False):
         import proto
         with self.lock:
             if n:
                 self.body_end = time.monotonic()
-                if self.body_start is None:  # a request already in flight when a backup yielded
-                    self.body_start = self.body_end
             self.pending += n
-            if self.pending and (flush or pause or time.time() - self.flushed >= proto.XFER_SAMPLE):
+            if self.pending and (flush or time.time() - self.flushed >= proto.XFER_SAMPLE):
                 self.emit("T", self.body_start, self.body_end)
                 self.emit("M", self.pending, time.time())
                 self.pending, self.flushed = 0, time.time()
-            if pause:
-                self.body_start = None
 
 
 class Registry:
@@ -693,23 +683,12 @@ def handler(reg, key, box=None, web=None):
             if not re.fullmatch("[0-9]{1,18}", q["after"][0]):
                 return self.reply(400)
             after = int(q["after"][0])
-            with open(S.gate, "a") if S.gate else nullcontext() as gate, closing(work_db(S.db)) as db:
+            with closing(work_db(S.db)) as db:
                 for _ in range(10):
                     if not os.path.exists(S.path):
                         return self.reply(410)
-                    try:
-                        if gate:
-                            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        S.touch(0, pause=True)
-                        S.emit("W", 1, time.time())
-                        return self.reply(200, b"[]")
-                    if gate:
-                        fcntl.flock(gate, fcntl.LOCK_UN)
                     rows = db.execute("SELECT id,rel,meta FROM work WHERE id>? ORDER BY id LIMIT 512", (after,)).fetchall()
                     if rows:
-                        if gate:
-                            S.emit("W", 0, time.time())
                         return self.reply(200, json.dumps([[i, r, json.loads(m)] for i, r, m in rows]).encode())
                     time.sleep(.1)
             self.reply(200, b"[]")
@@ -1027,7 +1006,7 @@ def ensure_server(bind, d, key, start=None):
 class Session:
     """One transfer's session on the shared file server (transfer-process side)."""
 
-    def __init__(self, files, src=None, dst=None, gate=None, verified=None):
+    def __init__(self, files, src=None, dst=None, verified=None):
         self.verified = verified
         self.token = secrets.token_urlsafe(24)
         transfer_names(files)
@@ -1048,8 +1027,8 @@ class Session:
             with closing(sqlite3.connect(self.base + ".db")) as db, db:
                 db.execute("CREATE TABLE work(id INTEGER PRIMARY KEY, rel TEXT UNIQUE, meta TEXT)")
                 db.executemany("INSERT INTO work(rel,meta) VALUES(?,?)", ((r, json.dumps(row)) for r, row in files.items()))
-            self.acks, self.waiting, self.end = deque(), False, threading.Event()
-            json.dump(dict(gate=gate, src=src if isinstance(src, dict) else src and os.path.abspath(src),
+            self.acks, self.end = deque(), threading.Event()
+            json.dump(dict(src=src if isinstance(src, dict) else src and os.path.abspath(src),
                            dst=dst and os.path.abspath(dst), chunk=CHUNK, verify_results=verified is not None), self.owner)
             self.owner.flush()
             os.close(os.open(self.base + ".out", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
@@ -1090,18 +1069,14 @@ class Session:
                         break  # another process has not written a complete receipt yet
                     k, a, c = json.loads(line)
                     if k == "T":
-                        # Receipts span overlapping requests. Count their union,
-                        # excluding gaps while the backup yields to a task.
+                        # Receipts span overlapping requests. Count their union.
                         self.active_seconds += max(0, c - max(self.timed_until, a))
                         self.timed_until = max(self.timed_until, c)
                     elif k == "M":
-                        self.waiting = False
                         self.moved, self.last = self.moved + a, max(self.last, c)
                     elif k == "A":
                         self.last = c
                         self.acks.extend(a)
-                    elif k == "W":
-                        self.waiting, self.last = bool(a), c
                     elif k == "S":
                         self.sent[a] = c
                     elif k == "H" and self.verified is not None:
@@ -1145,34 +1120,25 @@ def bind():
     return os.environ.get("TUNNEL_BIND") or here()["transfer"][1]
 
 
-def lock_path(name=None):
+def lock_path(name=None, *, background=False):
     base = os.path.expanduser(LOCK) if LOCK is not None else account_state("tunnel_push.lock")
+    if background:
+        base += "-backup"
+        # A relay locks two names at once. Distinct names must never map to one file.
+        return base if name is None else f"{base}.{urllib.parse.quote(name, safe='')}"
     return base if name is None else f"{base}.{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}"
 
 
 @contextmanager
 def take_lock(name, background=False):
-    """Foreground transfers register while queued. Backups wait for a gap between them."""
-    path = lock_path(name)
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path + ".foreground", "a") as gate:
-        if background:
-            try:
-                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                transfer_event(channel=name, phase="waiting", waiting="foreground", last=time.time())
-                log(f"backup waiting for task transfers to {name}")
-                fcntl.flock(gate, fcntl.LOCK_EX)
-        else:
-            fcntl.flock(gate, fcntl.LOCK_SH)
-        def waiting():
-            transfer_event(channel=name, phase="waiting", waiting="transfer", last=time.time())
-            log(f"another tunnel transfer to {name} is running, waiting for it")
+    """Serialize transfers to a peer independently for tasks and backups."""
+    def waiting():
+        transfer_event(channel=name, phase="waiting", waiting="transfer", last=time.time())
+        kind = "backup" if background else "tunnel transfer"
+        log(f"another {kind} to {name} is running, waiting for it")
 
-        with core().flock(path, waiting=waiting):
-            if background:
-                fcntl.flock(gate, fcntl.LOCK_UN)
-            yield
+    with core().flock(lock_path(name, background=background), waiting=waiting):
+        yield
 
 
 CONTROL_MARK = "@@TQ_TUNNEL "
@@ -1621,7 +1587,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
             progress = stream.serve.progress
 
     import transfer_job
-    with transfer_job.scope(name), take_lock(name, background):
+    with transfer_job.scope(name, background=background), take_lock(name, background):
         if background and here:
             # A shared-filesystem mirror has already scanned and checked this file.
             return local_copy(src, home_path(dst), files, resolution=resolution)
@@ -1993,11 +1959,9 @@ class Stream:
         self.serve = None
 
     def start(self):
-        gate = os.path.abspath(lock_path(self.name) + ".foreground")
-        os.makedirs(os.path.dirname(gate), exist_ok=True)
         background = self.background
         s = self.serve = Session({}, src=self.src if self.sending else None, dst=None if self.sending else self.dst,
-                                 gate=gate if background else None, verified=self.verified)
+                                 verified=self.verified)
         s.progress = Progress(self.name, not self.sending, None)
         try:
             # Small task inputs on shared filesystems spend most of their time
@@ -2175,9 +2139,18 @@ class Inventory:
 def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, counts=None, final=True):
     """Keep the last complete inventory intact until every change is verified."""
     import sqlite3
+    import transfer_job
     src, dst = os.path.normpath(src), os.path.normpath(dst)
     with ExitStack() as stack:
         try:
+            # Reuse the site's backup allocation across trees when called by site_ops.
+            peers = sorted({name, source}) if source else [name]
+            for peer in peers:
+                stack.enter_context(transfer_job.scope(peer, background=True))
+            # A relayed backup uses both peers. Always take their locks in the
+            # same order, including when the reverse route is running.
+            for peer in peers:
+                stack.enter_context(take_lock(peer, background=True))
             cache = None
             if index:
                 index = os.fspath(index)
@@ -2266,7 +2239,7 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
             ctime = os.lstat(path).st_ctime_ns
         planned = (size, mtime, mode, ctime)
         if shared:
-            finish(r, not transfer(name, here, dst, {r: planned}, sending=True, resolution=None, background=True))
+            finish(r, not local_copy(here, home_path(dst), {r: planned}, resolution=None))
         else:
             writer.put(r, planned)
 
