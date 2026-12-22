@@ -1445,18 +1445,22 @@ def pipeline(discover, check, consume, *, idle=None):
             last = time.monotonic()
             while not stop.is_set():
                 with self.cv:
-                    row = self.db.execute("SELECT id,item FROM pending ORDER BY id LIMIT 1").fetchone()
-                    if row:
-                        self.db.execute("DELETE FROM pending WHERE id=?", (row[0],))
+                    # Drain what's ready without waiting for a batch to fill.
+                    rows = self.db.execute("SELECT id,item FROM pending ORDER BY id LIMIT ?", (MEMBERS,)).fetchall()
+                    if rows:
+                        self.db.execute("DELETE FROM pending WHERE id<=?", (rows[-1][0],))
                     elif self.done:
                         break
                     else:
                         self.cv.wait(.05)
-                if row:
-                    yield json.loads(row[1])
-                if tick and time.monotonic() - last >= .05:
-                    tick()
-                    last = time.monotonic()
+                for row in rows or (None,):
+                    if stop.is_set():
+                        return
+                    if row:
+                        yield json.loads(row[1])
+                    if tick and time.monotonic() - last >= .05:
+                        tick()
+                        last = time.monotonic()
             if not stop.is_set():
                 worker.result()
 
@@ -2310,6 +2314,22 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
             counts["checked"] += 1
             emit(result)
 
+    # Keep links queued across intervening files so mixed trees don't pay
+    # for a remote Python invocation per link. Only index acknowledged leaves.
+    links = {}
+
+    def flush_links():
+        if not links:
+            return
+        bad = remote(name, put_links, dst, links, timeout=1800, force_remote=agent)
+        if not isinstance(bad, list) or any(r not in links for r in bad):
+            raise RuntimeError(f"{name}: invalid symlink response")
+        out["bad"].extend(bad)
+        for r, target in links.items():
+            if r not in bad:
+                confirm(r, target)
+        links.clear()
+
     def consume(r, v, state, had):
         if state == "cached":
             out["cached"] += 1
@@ -2317,9 +2337,10 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
         elif isinstance(v, str):
             if had != v:
                 out["links"] += 1
-                if remote(name, put_links, dst, {r: v}, timeout=1800, force_remote=agent):
-                    out["bad"].append(r)
-                    return
+                links[r] = v
+                if len(links) >= MEMBERS:
+                    flush_links()
+                return
         elif state != "changed" and equivalent(v, had, MTIME_RES):
             out["same"] += 1
         else:
@@ -2351,6 +2372,7 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
         report(force=True)
         try:
             pipeline(discover, check, consume, idle=advance)
+            flush_links()
         finally:
             if cache:
                 cache.flush()
@@ -2405,6 +2427,11 @@ class Wire:
     def request(self, path, data=b"", method="POST", consume=None, length=None):
         def attempt():
             c = getattr(self.local, "c", None)
+            # An upstream proxy may have retired idle connections while
+            # discovery was busy. Don't spend file retries probing each one.
+            if c is not None and time.monotonic() - self.local.last >= 60:
+                c.close()
+                c = None
             if c is None:
                 cls = http.client.HTTPSConnection if self.base.scheme == "https" else http.client.HTTPConnection
                 c = self.local.c = cls(self.base.netloc, timeout=300)
@@ -2417,7 +2444,14 @@ class Wire:
                     if response.status in (403, 404, 410):
                         raise FileNotFoundError("transfer session closed or file unavailable")
                     raise IOError(f"transfer HTTP {response.status}")
-                return consume(response) if consume else response.read()
+                result = consume(response) if consume else response.read()
+                # A member can report a short read without raising out of
+                # consume(). Its connection cannot serve the next frame.
+                if consume and response.length:
+                    self.local.c = None
+                    c.close()
+                self.local.last = time.monotonic()
+                return result
             except Exception:
                 self.local.c = None
                 c.close()
@@ -2466,6 +2500,61 @@ def work(wire, limit):
             yield group, omitted, ids
         if page[-1][1] is None:
             return
+
+
+@contextmanager
+def acknowledgements(wire):
+    """Overlap receipt round trips with the next bodies in either direction."""
+    ready = threading.Condition()
+    pending = []
+    closed = False
+
+    def send(batch):
+        data = json.dumps(batch, separators=(",", ":")).encode() + b"\n"
+        if len(data) > HEADER and len(batch) > 1:
+            mid = len(batch) // 2
+            send(batch[:mid])
+            send(batch[mid:])
+            return
+        try:
+            wire.request("?ack", data)
+        except BaseException:
+            # The owner cannot release these files or finish discovery.
+            wire.failed.set()
+            raise
+
+    def drain():
+        nonlocal pending
+        while True:
+            with ready:
+                ready.wait_for(lambda: pending or closed)
+                if not pending:
+                    return
+                batch, pending = pending, []
+            send(batch)
+
+    def submit(rows):
+        nonlocal pending
+        with ready:
+            # At most one frame queued. Under sustained load let the data
+            # worker send a full frame instead of building an unbounded queue.
+            batch = None
+            if len(pending) + len(rows) > MEMBERS:
+                batch, pending = pending, []
+            pending.extend(rows)
+            ready.notify()
+        if batch:
+            send(batch)
+
+    with ThreadPoolExecutor(1) as pool:
+        sender = pool.submit(drain)
+        try:
+            yield submit
+        finally:
+            with ready:
+                closed = True
+                ready.notify()
+            sender.result()
 
 
 def remote_copy(plan, fetching):
@@ -2547,8 +2636,7 @@ def remote_copy(plan, fetching):
                 upload(rows)
         except (OSError, http.client.HTTPException) as e:
             print(f"failed {rows[0][0]}: {e}", flush=True)
-        ack = [[ids[row[0]], row[0], receipts.get(row[0], "-")] for row in group]
-        wire.request("?ack", json.dumps(ack).encode() + b"\n")
+        acknowledge([[ids[row[0]], row[0], receipts.get(row[0], "-")] for row in group])
 
     def copy(item):
         try:
@@ -2558,7 +2646,8 @@ def remote_copy(plan, fetching):
             wire.failed.set()
             raise
 
-    visit_bounded(work(wire, limit), copy, plan["npar"])
+    with acknowledgements(wire) as acknowledge:
+        visit_bounded(work(wire, limit), copy, plan["npar"])
     print("complete", flush=True)
 
 

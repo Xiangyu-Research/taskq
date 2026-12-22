@@ -106,6 +106,64 @@ def window_check(size):
     return len(done) == size and outstanding[0] == 0 and outstanding[1] <= 6
 
 fixture.ok("pending file work is bounded and later small files pass a slow first file", window_check(10000) and window_check(100000))
+
+
+def receipt_check():
+    started, release = threading.Event(), threading.Event()
+    received = []
+
+    def request(path, data):
+        assert path == "?ack" and data.endswith(b"\n") and len(data) <= tunnel.HEADER
+        rows = json.loads(data)
+        assert 0 < len(rows) <= tunnel.MEMBERS
+        received.append(rows)
+        if rows[0][0] == 0:
+            started.set()
+            assert release.wait(3)
+
+    wire = SimpleNamespace(request=request, failed=threading.Event())
+    with patch.object(tunnel, "MEMBERS", 4), patch.object(tunnel, "HEADER", 100):
+        with tunnel.acknowledgements(wire) as submit:
+            submit([[0, "missing", "-"]])
+            assert started.wait(3)
+            for i in range(1, 10):
+                submit([[i, str(i), "a" * 32]])
+            release.set()
+    fixture.ok("receipts overlap the next files, coalesce within both limits and drain at close",
+               [row[0] for batch in received for row in batch] == list(range(10)) and len(received) < 10)
+    with patch.object(wire, "request", side_effect=OSError("lost receipt")):
+        try:
+            with tunnel.acknowledgements(wire) as submit:
+                submit([[1, "file", "-"]])
+                assert wire.failed.wait(3)
+        except OSError as e:
+            fixture.ok("a failed receipt stops discovery and fails the copy", str(e) == "lost receipt")
+        else:
+            raise AssertionError("receipt failure ignored")
+
+
+receipt_check()
+
+
+def connection_check():
+    wire = tunnel.Wire(dict(base="http://fixture.invalid", background=True))
+    with patch.object(tunnel.http.client, "HTTPConnection") as connect, patch.object(tunnel.time, "monotonic", return_value=0) as clock:
+        response = connect.return_value.getresponse.return_value
+        response.status, response.length = 200, 0
+        wire.request("?read", consume=lambda r: None)
+        response.length = 10
+        wire.request("?read", consume=lambda r: None)
+        assert connect.call_count == 1 and connect.return_value.close.call_count == 1
+        response.length = 0
+        wire.request("?read", consume=lambda r: None)
+        clock.return_value = 120
+        wire.request("?write")
+        fixture.ok("reuse healthy connections but replace truncated and long-idle ones before the next frame",
+                   connect.call_count == 3 and connect.return_value.close.call_count == 2)
+
+
+connection_check()
+
 # Pass requests to an in-memory recorder; this never opens a connection or listener.
 calls = {}
 class FakeConnection:

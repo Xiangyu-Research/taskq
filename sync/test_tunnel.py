@@ -629,6 +629,35 @@ try:
 except RuntimeError as e:
     assert "parent is a symlink" in str(e)
 
+# A blocked link must not discard the rest of its batch or enter the resume index.
+link_src, link_dst, link_idx = (Path(T, name) for name in ("links-in", "links-out", "links.sqlite"))
+link_src.mkdir()
+(link_dst / "blocked").mkdir(parents=True)
+for leaf in ["blocked", *(f"link-{i}" for i in range(tunnel.MEMBERS))]:
+    (link_src / leaf).symlink_to("target")
+make(link_src, {"target": 10})
+link_batches = []
+real_remote = tunnel.remote
+
+
+def record_links(name, fn, root, *args, **kwargs):
+    if fn is tunnel.put_links:
+        link_batches.append(len(args[0]))
+    return real_remote(name, fn, root, *args, **kwargs)
+
+
+with patch.dict(os.environ, HOME=HOME, TASKQ_SSH=FAKE), patch.dict(tunnel.machines().MACHINES, {HOST: dict(ssh=HOST, hostname=HOST)}), \
+        patch.object(tunnel, "remote", record_links):
+    result = tunnel.mirror(HOST, link_src, link_dst, index=link_idx)
+    ok("remote link commands are bounded and flush the last partial batch",
+       result["bad"] == ["blocked"] and link_batches == [tunnel.MEMBERS, 1] and not link_idx.exists())
+    (link_dst / "blocked").rmdir()
+    result = tunnel.mirror(HOST, link_src, link_dst, index=link_idx)
+    ok("a resumed mixed tree sends only the unconfirmed link",
+       result["cached"] == tunnel.MEMBERS + 1 and result["links"] == 1 and not result["bad"]
+       and link_batches == [tunnel.MEMBERS, 1, 1] and os.readlink(link_dst / "blocked") == "target"
+       and all((link_dst / f"link-{i}").is_symlink() for i in range(tunnel.MEMBERS)))
+
 # Mirroring an unchanged tree scans the local source, not the remote namespace.
 snap = Path(T) / "inventory.sqlite"
 source_tree, dest = Path(T) / "incremental", Path(T) / "dest"
