@@ -1133,10 +1133,15 @@
     const destination = d.labels[x.destination] || x.destination || "目标端";
     const scanning = x.scanned != null && x.total == null && (x.phase === "scanning" || (copying && current && !x.speed && !x.sent));
     const recheck = x.step !== "backup" && x.phase === "checking" && x.sent > 0;
-    const writing = recheck && x.step === "relay_fetch" && x.checked != null && x.checked === x.check_total;
+    const returning = x.step === "relay_fetch";
+    const writing = returning && (recheck || finalizing || x.phase === "finished");
+    // Keep the source inventory visible across publication. The detail view
+    // exposes the independent counters without restarting the overview bar.
+    const inventory = returning && !detail && x.scanned != null;
     const checked = x.checked == null ? "等待核对" : (recheck ? "已复核 " : "已核对 ") + fmt(x.checked) + " 项";
     const scanned = x.scanned == null ? "等待扫描" : "已扫描 " + fmt(x.scanned) + " 项";
-    const phase = finalizing ? "最终校验中" : writing ? "写入中" :
+    const phase = writing && !detail ? "写入中" : finalizing ? "最终校验中" :
+      writing && x.checked === x.check_total ? "写入中" :
       x.phase === "checking" ? (mini ? destination + " " + checked : recheck ? "复核中" : "核对中") :
       scanning ? (mini ? source + " " + scanned : "扫描中") :
       copying && current && x.total == null ? (!x.sent ? "准备传输" : mini ? "已传 " + size(x.sent) : "传输中") :
@@ -1155,9 +1160,10 @@
     const twin = (title, done, all, text, pace) => h("div",{class:"twin"},h("small",null,title),
       meter(all > 0 ? Math.min(1,done / all) : 0),h("small",null,h("span",null,text),h("span",null,pace)));
     const over = x.ended != null || x.phase === "failed";
-    const checkedAll = finalizing ? x.verify_total : x.check_total, checkedNow = finalizing ? x.verified : x.checked;
-    const checkLabel = finalizing ? "最终校验" : recheck ? "复核" : "核对";
-    const checkText = checkedAll > 0 ? fmt(checkedNow ?? 0) + " / " + fmt(checkedAll) + " 项" :
+    const checkedAll = inventory ? (writing ? x.scanned : null) : finalizing ? x.verify_total : x.check_total;
+    const checkedNow = inventory ? x.scanned : finalizing ? x.verified : x.checked;
+    const checkLabel = inventory ? "扫描" : finalizing ? "最终校验" : recheck ? "复核" : "核对";
+    const checkText = inventory ? scanned : checkedAll > 0 ? fmt(checkedNow ?? 0) + " / " + fmt(checkedAll) + " 项" :
       checkedAll === 0 && !scanning ? "无需" + checkLabel : checkedNow > 0 ? "已核对 " + fmt(checkedNow) + " 项" :
       scanning ? "等待源端扫描" : "—";
     const movedAll = x.total ?? (over || recheck || finalizing || x.phase === "finished" ? x.confirmed ?? x.found : null);
@@ -1190,7 +1196,7 @@
         ["路线",[source," → ",destination],"lead"],["任务",h("span",{title:name},name)],
         [checkLabel,bar(checkedNow,checkedAll,checkText)],
         ["传输",bar(movedNow,movedAll,moveText)],
-        ["速度",finalizing && !over ? fmt(Math.round(checkRate)) + " 项/s" : average + size(moveRate) + "/s"],
+        ["速度",writing && !over ? "—" : finalizing && !over ? fmt(Math.round(checkRate)) + " 项/s" : average + size(moveRate) + "/s"],
         ["用时",over ? (x.started && end >= x.started ? durationText(end - x.started) : "—") :
           clock(h("span"),d.now,at => x.started && at >= x.started ? durationText(at - x.started) : "—")],
         ["剩余",over ? (x.state === "done" ? "0 秒" : "—") : clock(h("span"),d.now,at => finish > at ? durationText(finish - at) : "—")]],
@@ -1199,7 +1205,7 @@
     const body = [
       h("div",{class:"route"},h("h2",null,source," → ",destination,h("span",{class:"task-name",title:name},name)),
         trouble,over ? h("small",null,times()) : clock(h("small"),d.now,times)),
-      twin(checkLabel,checkedNow,checkedAll,checkText,average + fmt(Math.round(checkRate)) + " 项/s"),
+      twin(checkLabel,checkedNow,checkedAll,checkText,inventory ? "" : average + fmt(Math.round(checkRate)) + " 项/s"),
       twin("传输",movedNow,movedAll,moveText,average + size(moveRate) + "/s")];
     if (detail) {
       const left = checkedAll == null || checkedNow == null ? null : Math.max(0,checkedAll - checkedNow);

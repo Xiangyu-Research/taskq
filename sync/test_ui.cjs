@@ -417,7 +417,7 @@ async function test(browser) {
   await closeDialog();
   Object.assign(transfers[2],{phase:"finalizing",last:now-120,verified:120,verify_total:400,moved:12e9});
   await refresh();
-  await rowsOf(".transfer-table").filter({hasText:"最终校验中"}).click();
+  await rowsOf(".transfer-table").filter({hasText:"写入中"}).click();
   assert.match(await text("dialog"),/120 \/ 400 项[\s\S]*最终校验中/);
   transfers[2].verified = 240;
   await refresh();

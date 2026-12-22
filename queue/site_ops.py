@@ -79,22 +79,24 @@ class FileCount:
             print(proto.XFER_MARK + json.dumps(row), file=sys.stderr, flush=True)
 
 
+def matches_file(path, size, mt, digest=None, *, cache=None):
+    import mounted
+    try:
+        st = os.lstat(path)
+        return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                and W.same([st.st_size, st.st_mtime_ns], [size, mt])
+                and (not digest or mounted.fingerprint(path, [st.st_size, st.st_mtime_ns], st=st, cache=cache) == digest))
+    except FileNotFoundError:
+        return False
+
+
 def absent(data, files, *, cache=None):
     """Coarse disk timestamps are sufficient only inside a versioned shared cache."""
-    import mounted
     count = FileCount(len(files), cache=cache)
     missing = []
     for rel, size, mt, *hashes in files:
         path = os.path.join(data, rel_ok(rel))
-        try:
-            st = os.lstat(path)
-            match = (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
-                     and W.same([st.st_size, st.st_mtime_ns], [size, mt])
-                     and (not hashes or not hashes[0] or
-                          mounted.fingerprint(path, [st.st_size, st.st_mtime_ns], st=st, cache=cache) == hashes[0]))
-        except FileNotFoundError:
-            match = False
-        if not match:
+        if not matches_file(path, size, mt, hashes[0] if hashes else None, cache=cache):
             if cache is not None:
                 cache.current.pop(path, None)
             missing.append(rel)
@@ -735,34 +737,41 @@ def check_inbox(inbox):
         raise Bad(f"refusing a linked inbox: {inbox}")
 
 
-def fetch(T, frm, src, inbox, want, select, *, prefetch=None):
-    """The inbox is fresh. Verify content before changing anything in the Store."""
+def fetch(T, frm, src, inbox, want, select, *, prefetch=None, received=None):
+    """Verify selected files in their private directories before modifying the Store."""
+    import mounted
     check_inbox(inbox)
-    selected = {}
+    paths, downloaded = {}, {}
 
     def discover(emit):
         def include(r):
-            selected[r] = want[r]
-            # Only consume files selected again against the authoritative inventory.
-            # They pass through the same full digest check below as late downloads.
             if prefetch:
                 try:
                     with T.owned_parent(prefetch, r) as (fd, leaf):
                         if stat.S_ISREG(T.file_at(fd, leaf).st_mode):
-                            with T.owned_parent(inbox, r, create=True) as (dest, target):
-                                os.rename(leaf, target, src_dir_fd=fd, dst_dir_fd=dest)
+                            # Leave the inode in place so its ctime still covers the receiver's digest.
+                            paths[r] = os.path.join(prefetch, r)
                             return
                 except FileNotFoundError:
                     pass
+            paths[r] = os.path.join(inbox, r)
             emit(r)
         select(include)
 
-    bad = T.pull(frm, src, inbox, [(r, *v[:2]) for r, v in want.items()], select=discover)
+    bad = T.pull(frm, src, inbox, [(r, *v[:2]) for r, v in want.items()], select=discover, verified=downloaded)
     if bad:
         raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
-    missing = absent(inbox, [(r, *v) for r, v in selected.items()])
+    staged = mounted.Verified()
+    missing = []
+    for r, path in paths.items():
+        row = downloaded.get(r) or (received or {}).get(r)
+        if row:
+            staged.previous[path] = row
+        if not matches_file(path, *want[r], cache=staged):
+            missing.append(r)
     if missing:
         raise Bad(f"{len(missing)} files missing or changed after transfer ({missing[:3]})")
+    return paths, staged
 
 
 def op_baseline(A):
@@ -909,6 +918,11 @@ def main(argv):
         args = json.load(sys.stdin)
         if argv[0] in ("send", "publish"):
             import transfer_job
+            if argv[0] == "publish":
+                # This process serves one request. A contested read lease is checked
+                # synchronously by rename_verified and released by closing the file.
+                import signal
+                signal.signal(signal.SIGIO, signal.SIG_IGN)
             peer = args["to" if argv[0] == "send" else "frm"]
             with transfer_job.scope(peer, borrow=args.pop("transfer_session", None)):
                 res = OPS[argv[0]](args)

@@ -1,9 +1,11 @@
 """Isolated Store publication tests with real completion markers and mount contents."""
 import errno
+import hashlib
 import io
 import json
 import os
 import shutil
+import signal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
@@ -32,7 +34,7 @@ def request(partial=None):
     return dict(listing, frm="source", token="t", partial=partial)
 
 
-def pull(frm, src, inbox, items, *, select):
+def pull(frm, src, inbox, items, *, select, verified):
     chosen = []
     select(chosen.append)
     assert set(chosen) <= {r for r, *_ in items}
@@ -46,6 +48,15 @@ def pull(frm, src, inbox, items, *, select):
 def publish(req, transfer=pull):
     with patch.object(O, "reach", return_value=str(remote)):
         return M.publish(req, str(data), spec, SimpleNamespace(pull=transfer), O)
+
+
+def checked_pull(frm, src, inbox, items, *, select, verified):
+    pull(frm, src, inbox, items, select=select, verified=verified)
+    for r, *_ in items:
+        p = Path(inbox) / r
+        if p.is_file():
+            verified[r] = M.version(p.stat()) + [hashlib.sha256(p.read_bytes()).hexdigest()]
+    return []
 
 
 def replay(req, proof):
@@ -68,7 +79,14 @@ assert not M.remember(check)
 fixture.passed("baseline verification uses all evidence recorded at admission without inventing a digest")
 req = request("failed-1")
 with patch.object(O, "__name__", "__main__"), patch.object(O.sys, "stderr", io.StringIO()) as trace, patch.object(P, "XFER_SAMPLE", 0):
-    first = publish(req)
+    old_signal = signal.signal(signal.SIGIO, signal.SIG_IGN)
+    try:
+        with patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
+            first = publish(req, checked_pull)
+        assert not any(Path(c.args[0]).name == "first" for c in digest.call_args_list)
+    finally:
+        signal.signal(signal.SIGIO, old_signal)
+fixture.passed("a protected same-volume rename reuses the receiver digest through final confirmation")
 events = [json.loads(line.removeprefix(P.XFER_MARK)) for line in trace.getvalue().splitlines() if line.startswith(P.XFER_MARK)]
 assert {(e["verified"], e["verify_total"]) for e in events if e["phase"] == "finalizing"} == {(0, 2), (1, 2), (2, 2)}
 assert first["deleted"] == [str(local / "old")] and (local / "link").read_text() == "one"
@@ -85,6 +103,16 @@ with patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
     publish(dict(req, partial="failed-3"))
     assert sum(Path(c.args[0]) == local / "first" for c in digest.call_args_list) == 1
 fixture.passed("a damaged index triggers a full read once, then the locked scans reuse its evidence")
+
+# The early comparison can be newer than the persistent index.
+index.unlink()
+existing = local / "first"
+evidence = dict(existing={str(existing): M.version(existing.stat()) + [M.C.sha256(existing)]})
+with patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
+    simple = dict(req, partial="unchanged", prefetch=".fetch-test", evidence=evidence,
+                  items=[row for row in req["items"] if row[0] != log])
+    assert publish(simple)["files"] == 0 and not digest.called
+fixture.passed("the Store reuses a co-located prefetch comparison when the persistent index is missing")
 
 def edit_while_fetching(*args, **kw):
     pull(*args, **kw)
@@ -104,6 +132,18 @@ fixture.passed("same-size edits with restored mtime during or before transfer bl
 
 fixture.write(files / "second", "two")
 req = request("stopped-3")
+
+
+def wrong_digest(*args, **kw):
+    checked_pull(*args, **kw)
+    kw["verified"][out + "/out/second"][-1] = "0" * 64
+    return []
+
+
+with raises(O.Bad, "changed after transfer"):
+    publish(req, wrong_digest)
+assert not (local / "second").exists()
+fixture.passed("the receiver digest must match the final inventory before installation")
 replace = os.replace
 
 
@@ -197,3 +237,23 @@ with raises(ValueError, "published log"):
 with raises(ValueError, "published completion marker"):
     publish(req)
 fixture.passed("a stale receipt, missing directory, modified log or deleted marker never authorizes cleanup")
+
+
+# A read lease must never turn an old checksum into evidence about a new file.
+src, dst = base / "private", base / "visible"
+src.write_bytes(b"first")
+before = src.stat()
+row = M.version(before) + [M.C.sha256(src)]
+old_signal = signal.signal(signal.SIGIO, signal.SIG_IGN)
+try:
+    with src.open("r+b") as writer:
+        assert M.rename_verified(src, dst, row) is None
+        writer.write(b"other")
+    dst.rename(src)
+    os.utime(src, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with raises(OSError, "changed before installation"):
+        M.rename_verified(src, dst, row)
+    assert not dst.exists()
+finally:
+    signal.signal(signal.SIGIO, old_signal)
+fixture.passed("an open writer forces a full destination check, a stale version cannot cross the rename")

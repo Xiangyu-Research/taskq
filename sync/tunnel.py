@@ -65,7 +65,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 29  # 29: retain transfer mailboxes during a controller handoff, hub API 10
+SERVER_VERSION = 30  # 30: optional local SHA-256 receipts for workspace results, hub API 10
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -262,26 +262,46 @@ def matches_at(fd, leaf, size, mtime, resolution):
         return False
 
 
-def digest_at(fd, leaf):
+def digest_at(fd, leaf, sha=None):
     h = hashlib.md5()
     with os.fdopen(os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as f:
         for data in iter(lambda: f.read(1 << 20), b""):
             h.update(data)
+            if sha is not None:
+                sha.update(data)
     return h.hexdigest()
 
 
-def place_at(fd, staging, leaf, mode=None, mtime=None):
+def verify_part(fd, part, leaf, size, digest, mode, mtime, evidence=None):
+    """Read the private part once for both checksums, then stamp the installed file."""
+    st = file_at(fd, part)
+    sha = hashlib.sha256() if evidence is not None else None
+    if not stat.S_ISREG(st.st_mode) or st.st_size != size or digest_at(fd, part, sha) != digest:
+        raise OSError("received size or MD5 differs from the source")
+    stamp = place_at(fd, part, leaf, mode, mtime, checked=st if sha else None)
+    if stamp:
+        evidence.extend(stamp + [sha.hexdigest()])
+
+
+def place_at(fd, staging, leaf, mode=None, mtime=None, *, checked=None):
     staged = os.open(staging, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
         if not stat.S_ISREG(os.fstat(staged).st_mode):
             raise OSError("staging entry is not a regular file")
+        protected = False
+        if checked is not None:
+            # Only the Store requests local evidence. Remote workers run this file alone.
+            import mounted
+            protected = mounted.protect_version(staged, mounted.version(checked))
         if mode is not None:
             os.fchmod(staged, mode & MODE_BITS)
             os.utime(staged, ns=(mtime, mtime))
         os.fsync(staged)
+        os.replace(staging, leaf, src_dir_fd=fd, dst_dir_fd=fd)
+        if protected:
+            return mounted.protected_version(staged)
     finally:
         os.close(staged)
-    os.replace(staging, leaf, src_dir_fd=fd, dst_dir_fd=fd)
 
 
 def clear_at(fd, leaf):
@@ -404,7 +424,7 @@ def source_matches(st, row):
             and (len(row) < 4 or st.st_ctime_ns == row[3]))
 
 
-def receive_file(root, rel, size, mtime, mode, inp, owner, *, corrupt=False):
+def receive_file(root, rel, size, mtime, mode, inp, owner, *, corrupt=False, evidence=None):
     """Consume one frame member even when its destination is unwritable."""
     part = part_path(os.path.basename(rel), owner)
     left = size + 16
@@ -418,9 +438,9 @@ def receive_file(root, rel, size, mtime, mode, inp, owner, *, corrupt=False):
                         out.write(data)
                 digest = exact(inp, 16)
                 left -= 16
-                if left or corrupt or digest.hex() != digest_at(fd, part):
+                if left or corrupt:
                     raise IOError("MD5 is not that of the bytes sent")
-                place_at(fd, part, leaf, mode, mtime)
+                verify_part(fd, part, leaf, size, digest.hex(), mode, mtime, evidence)
                 return digest.hex()
             finally:
                 clear_at(fd, part)
@@ -448,6 +468,7 @@ class Served:
         self.lock = threading.Lock()
         self.pending, self.flushed = 0, time.time()
 
+        self.verify_results = d.get("verify_results", False)
         self.committed, self.parts = {}, set()
         if self.dst:
             if os.path.exists(self.db):
@@ -502,6 +523,13 @@ class Served:
                 raise OSError("short transfer receipt")
         finally:
             os.close(fd)
+
+    def commit(self, rel, receipt, evidence):
+        # H is local evidence. A remote acknowledgement can only emit an A event.
+        if evidence:
+            self.emit("H", rel, evidence)
+        self.emit("D", rel, receipt)
+        self.committed[rel] = receipt
 
     def touch(self, n, flush=False):
         import proto
@@ -723,12 +751,12 @@ def handler(reg, key, box=None, web=None):
                         payload.seek(size + 16, 1)
                         continue
                     try:
-                        digest = receive_file(S.dst, r, size, mtime, int(mode), payload, S.owner)
+                        evidence = [] if S.verify_results else None
+                        digest = receive_file(S.dst, r, size, mtime, int(mode), payload, S.owner, evidence=evidence)
                     except OSError:
                         continue
                     S.touch(size)
-                    S.committed[r] = [digest, mode]
-                    S.emit("D", r, S.committed[r])
+                    S.commit(r, [digest, mode], evidence)
             S.touch(0, flush=True)
             self.reply(200)
 
@@ -788,13 +816,13 @@ def handler(reg, key, box=None, web=None):
                     ok = (S.committed[rel] == receipt and matches_at(directory, leaf, size, mtime, 1)
                           and stat.S_IMODE(file_at(directory, leaf).st_mode) == mode and digest_at(directory, leaf) == digest)
                     return self.reply(200 if ok else 409)
-                st = file_at(directory, part)
-                if not stat.S_ISREG(st.st_mode) or st.st_size != size or digest_at(directory, part) != digest:
+                evidence = [] if S.verify_results else None
+                try:
+                    verify_part(directory, part, leaf, size, digest, mode, mtime, evidence)
+                except OSError:
                     clear_at(directory, part)
-                    return self.reply(409)
-                place_at(directory, part, leaf, mode, mtime)
-                S.emit("D", rel, receipt)
-                S.committed[rel] = receipt
+                    raise
+                S.commit(rel, receipt, evidence)
                 S.parts.discard(rel)
                 return self.reply(200)
             if rel in S.committed:
@@ -824,6 +852,8 @@ def handler(reg, key, box=None, web=None):
 def serve_main(bind, d):
     """Shared file server (tunnel.py _serve); exits if bind already has one."""
     import agent_box
+    # Short read leases are checked synchronously and released on close.
+    signal.signal(signal.SIGIO, signal.SIG_IGN)
     box = agent_box.Box(d)
     gate = None
     if os.path.isfile(os.path.join(HERE, "web.py")):
@@ -947,7 +977,8 @@ def ensure_server(bind, d, key, start=None):
 class Session:
     """One transfer's session on the shared file server (transfer-process side)."""
 
-    def __init__(self, files, src=None, dst=None, gate=None):
+    def __init__(self, files, src=None, dst=None, gate=None, verified=None):
+        self.verified = verified
         self.token = secrets.token_urlsafe(24)
         transfer_names(files)
         self.src, self.dst = src, dst
@@ -968,7 +999,7 @@ class Session:
                 db.executemany("INSERT INTO work(rel,meta) VALUES(?,?)", ((r, json.dumps(row)) for r, row in files.items()))
             self.acks, self.waiting, self.end = deque(), False, threading.Event()
             json.dump(dict(gate=gate, src=src if isinstance(src, dict) else src and os.path.abspath(src),
-                           dst=dst and os.path.abspath(dst), chunk=CHUNK), self.owner)
+                           dst=dst and os.path.abspath(dst), chunk=CHUNK, verify_results=verified is not None), self.owner)
             self.owner.flush()
             os.close(os.open(self.base + ".out", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             os.replace(tmp, self.base + ".json")
@@ -1017,6 +1048,8 @@ class Session:
                         self.waiting, self.last = bool(a), c
                     elif k == "S":
                         self.sent[a] = c
+                    elif k == "H" and self.verified is not None:
+                        self.verified[a] = c
                     elif k == "D":
                         self.done[a] = True
                     self.off += len(line)
@@ -1284,7 +1317,7 @@ def copy_body(inp, out, progress):
     return digest.hexdigest()
 
 
-def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None):
+def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None, verified=None):
     """Copy verified source bytes into an opened target parent, never through a parent alias."""
     transfer_names(files)
     bad = []
@@ -1320,9 +1353,10 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None)
                             for current in (os.fstat(inp.fileno()), os.stat(a)):
                                 if not os.path.samestat(st, current) or st.st_ctime_ns != current.st_ctime_ns:
                                     raise IOError("changed during copy")
-                        if file_at(fd, part).st_size != size or digest_at(fd, part) != expected:
-                            raise IOError("the copy's size or MD5 differs from the source's")
-                        place_at(fd, part, leaf, st.st_mode, mtime)
+                        evidence = [] if verified is not None else None
+                        verify_part(fd, part, leaf, size, expected, st.st_mode, mtime, evidence)
+                        if evidence:
+                            verified[r] = evidence
                         if progress:
                             progress.confirmed += size
                 finally:
@@ -1418,7 +1452,7 @@ def pipeline(discover, check, consume, *, idle=None):
 
 
 def transfer(name, src, dst, files, *, sending, resolution, link=False, background=False, versions=None, select=None,
-             inventory=None, compare=None):
+             inventory=None, compare=None, verified=None):
     """Validate the namespace up front. Discover, check and deliver each file independently."""
     if not files and not select and not inventory:
         return []
@@ -1427,7 +1461,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
         upload_chunk(CHUNK)
     direction, root = ("to", dst) if sending else ("from", src)
     bad, selected = [], {}
-    stream = Stream(name, src, dst, sending, background=background) if not here else None
+    stream = Stream(name, src, dst, sending, background=background, verified=verified) if not here else None
     progress = None
     counts = dict(scanned=0, checked=0, reused=0, found=0)
     if not inventory:
@@ -1521,7 +1555,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
                 log(f"tunnel transfer of {amount} {direction} {name}:{root}")
         if here:
             bad.extend(local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, {r: row},
-                                  link=link, resolution=resolution, progress=progress))
+                                  link=link, resolution=resolution, progress=progress, verified=verified))
         else:
             while len(stream.pending) >= OUTSTANDING:
                 advance(True)
@@ -1564,13 +1598,13 @@ def push(name, src, dst, rels, *, link=True, resolution=MTIME_RES, versions=None
                     link=link, versions=versions)
 
 
-def pull(name, src, dst, items, resolution=MTIME_RES, *, select=None):
+def pull(name, src, dst, items, resolution=MTIME_RES, *, select=None, verified=None):
     """Pull listed files. Publication can select files while inspecting the Store."""
     items = tuple(items)
     transfer_names(row[0] for row in items)
     files = {r: (int(n), int(m)) for r, n, m in items}
     os.makedirs(dst, exist_ok=True)
-    return transfer(name, src, dst, files, sending=False, resolution=resolution, select=select)
+    return transfer(name, src, dst, files, sending=False, resolution=resolution, select=select, verified=verified)
 
 
 def walk_files(top):
@@ -1894,7 +1928,8 @@ def relink(target, rel, dst, moved):
 
 class Stream:
     """A growing manifest with one worker per peer. Only outstanding files are addressable."""
-    def __init__(self, name, src, dst, sending, *, background=True):
+    def __init__(self, name, src, dst, sending, *, background=True, verified=None):
+        self.verified = verified
         self.background, self.serial = background, 0
         self.name, self.src, self.dst, self.sending = name, src, dst, sending
         self.pending, self.used = {}, 0
@@ -1904,7 +1939,8 @@ class Stream:
         gate = os.path.abspath(lock_path(self.name) + ".foreground")
         os.makedirs(os.path.dirname(gate), exist_ok=True)
         background = self.background
-        s = self.serve = Session({}, src=self.src if self.sending else None, dst=None if self.sending else self.dst, gate=gate if background else None)
+        s = self.serve = Session({}, src=self.src if self.sending else None, dst=None if self.sending else self.dst,
+                                 gate=gate if background else None, verified=self.verified)
         s.progress = Progress(self.name, not self.sending, None)
         try:
             # Small task inputs on shared filesystems spend most of their time

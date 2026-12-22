@@ -534,7 +534,7 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
         return _fetch(name, key, say, token, placement, partial, stack)
 
 
-def list_results(name, request, real, stack):
+def list_results(name, request, real, stack, *, evidence=None):
     """Overlap the remote inventory with private downloads. Only the final list authorizes publication."""
     import mounted
     import ws_files as W
@@ -588,12 +588,20 @@ def list_results(name, request, real, stack):
         raise ValueError("undeclared streamed result")
 
     remote = RM.root(name) + "/" + proto.ROOT["data"]
-    bad = tunnel.transfer(name, remote, inbox, {}, sending=False, resolution=None, inventory=inventory, compare=compare)
+    received = {}
+    bad = tunnel.transfer(name, remote, inbox, {}, sending=False, resolution=None, inventory=inventory, compare=compare,
+                          verified=received)
     if bad:
         raise RelayError(f"{len(bad)} result files failed in transit")
     final = {r: v for r, *v in result["items"]}
     if any(final.get(r) != v for r, v in offered.items()):
         raise RelayError("streamed results differ from the final inventory")
+    if any(r not in final or stamp[-1] != final[r][2] for r, stamp in received.items()):
+        raise RelayError("downloaded results differ from the final inventory")
+    if evidence is not None and offered:
+        # Only this co-located Hub/Store path can supply local file identities.
+        # Never forward evidence from an executor's listing.
+        evidence.update(existing=cache.current, received=received)
     return result, os.path.basename(inbox) if offered else None
 
 
@@ -615,7 +623,10 @@ def _fetch(name, key, say, token, placement, partial, stack):
     request = dict(out=real["out"], key=key, marker=real["done"][0],
                    rw_targets=[m["target"] for m in mounted["mounts"] if m["mode"] == "rw"])
     try:
-        res, prefetch = list_results(name, request, real, stack)
+        evidence = {}
+        started = time.monotonic()
+        res, prefetch = list_results(name, request, real, stack, evidence=evidence)
+        say(f"result inventory and prefetch: {time.monotonic() - started:.3f}s")
     except (RuntimeError, ValueError) as e:
         raise RelayError(f"could not list outputs of {key}: {e}") from None
     if not res["done"] and not partial:
@@ -642,6 +653,7 @@ def _fetch(name, key, say, token, placement, partial, stack):
             ST.orphan_receipt(name, key, placement)
         try:
             r = RM.store_op("publish", dict(frm=name, spec=real, items=res["items"], links=res["links"], prefetch=prefetch,
+                                         evidence=evidence,
                                          token=k.get("claim_token"), placement=placement,
                                          mounted_dirs=res["mounted_dirs"], partial=partial),
                             timeout=proto.MOVE_TIMEOUT, say=say)

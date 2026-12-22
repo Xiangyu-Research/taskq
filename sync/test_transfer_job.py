@@ -195,16 +195,30 @@ print({J.proto.JSON_MARK!r} + frame)
 """)
         with (contextlib.ExitStack() as stack, patch.object(RM, "prefix", return_value=""),
               patch.object(J.cfg, "bundle_rel", return_value=str(script))):
-            result, tmp = RT.list_results(site, req, spec, stack)
+            evidence = {}
+            result, tmp = RT.list_results(site, req, spec, stack, evidence=evidence)
             assert result["items"] == [row]
             original.unlink()
             inbox = meta / "confirmed"
             inbox.mkdir()
             with patch.object(T, "transfer_event", wraps=T.transfer_event) as events:
-                site_ops.fetch(T, site, str(home / "q/data"), str(inbox), {rel: row[1:]},
-                               lambda emit: emit(rel), prefetch=str(meta / tmp))
+                paths, staged = site_ops.fetch(T, site, str(home / "q/data"), str(inbox), {rel: row[1:]},
+                                               lambda emit: emit(rel), prefetch=str(meta / tmp),
+                                               received=evidence["received"])
+                assert staged.reused == 1 and staged.current[paths[rel]][-1] == row[-1]
             assert not any("scanned" in call.kwargs for call in events.call_args_list)
-            wait_file(inbox / rel)
+            early = Path(paths[rel])
+            wait_file(early)
+            before = early.stat()
+            early.write_bytes(b"changed")
+            os.utime(early, ns=(before.st_atime_ns, before.st_mtime_ns))
+            try:
+                site_ops.fetch(T, site, str(home / "q/data"), str(inbox), {rel: row[1:]},
+                               lambda emit: emit(rel), prefetch=str(meta / tmp), received=evidence["received"])
+            except site_ops.Bad as exc:
+                assert "changed after transfer" in str(exc)
+            else:
+                raise AssertionError("a modified prefetch reused a stale digest")
         assert not (meta / tmp).exists()
         fixture.ok("early result files arrive during inventory and survive verified publication without a second download", True)
         source_file = T.source_file

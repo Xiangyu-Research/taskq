@@ -1,11 +1,14 @@
 """Mounted workspace export and publication. Only explicit rw targets can change the Store."""
 import errno
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import tempfile
+import time
 from contextlib import suppress
 
 import common as C
@@ -66,10 +69,11 @@ def version(st):
 
 
 class Verified:
-    """Local evidence only. Never send inode identities or trust the other endpoint's cache."""
-    def __init__(self, root, scope):
-        name = hashlib.sha256(os.fsencode(scope)).hexdigest()
-        self.path = os.path.join(root, P.ROOT["state"], "verified", name)
+    """Local evidence only. Never trust the other endpoint's cache."""
+    def __init__(self, root=None, scope=None):
+        if root is not None:
+            name = hashlib.sha256(os.fsencode(scope)).hexdigest()
+            self.path = os.path.join(root, P.ROOT["state"], "verified", name)
         self.previous, self.current = {}, {}
         self.reused = 0
 
@@ -372,16 +376,56 @@ def recover_part(journal, proof, targets):
     os.unlink(journal)
 
 
-def install(inbox, rel, dst, link, journal, proof):
+def protect_version(fd, stamp):
+    """Guard a digest across an intentional ctime change (utime or rename).
+
+    A lease lasts until the caller closes fd. Only processes that handle SIGIO
+    synchronously can opt in. Unsupported filesystems use full verification.
+    """
+    if (not hasattr(fcntl, "F_SETLEASE") or signal.getsignal(signal.SIGIO) != signal.SIG_IGN
+            or stamp[-1] % P.MTIME_RES == 0):
+        return False
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+    except OSError:
+        return False
+    st = os.fstat(fd)
+    if st.st_nlink != 1 or version(st) != stamp:
+        raise OSError("verified result changed before installation")
+    return True
+
+
+def protected_version(fd):
+    """A contested lease or a new hard link invalidates the shortcut."""
+    st = os.fstat(fd)
+    if st.st_nlink == 1 and fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_RDLCK:
+        return version(st)
+    return None
+
+
+def rename_verified(src, dst, row):
+    """Carry a digest across rename only while the same inode is protected against writers."""
+    if not row:
+        os.replace(src, dst)
+        return None
+    with open(src, "rb", opener=C.open_log) as f:
+        protected = protect_version(f.fileno(), row[:-1])
+        os.replace(src, dst)
+        if protected:
+            stamp = protected_version(f.fileno())
+            if stamp and stamp[:-1] == row[:-2]:
+                return stamp + [row[-1]]
+    return None
+
+
+def install(src, rel, dst, link, journal, proof, row):
     """Rename the verified file directly when possible. Journal only a cross-volume copy."""
-    src = join(inbox, rel)
     if link is not None:
         os.makedirs(os.path.dirname(src), exist_ok=True)
         os.symlink(link, src)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     try:
-        os.replace(src, dst)
-        return
+        return rename_verified(src, dst, row)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
@@ -454,6 +498,15 @@ def flatten(out, writable):
 
 def publish(a, data, sp, tunnel, ops):
     """Pull into a private inbox and verify everything before mirroring. Publish success last."""
+    last = time.monotonic()
+
+    def elapsed(phase):
+        nonlocal last
+        now = time.monotonic()
+        if ops.__name__ == "__main__":
+            print(f"result {phase}: {now - last:.3f}s", flush=True)
+        last = now
+
     root, out, frm = sp["ws"], sp["out"], a["frm"]
     mounts = config(sp)["mounts"]
     validate(mounts, root, data)
@@ -546,6 +599,9 @@ def publish(a, data, sp, tunnel, ops):
         cache.discard()
     else:
         cache.load()
+    evidence = a.get("evidence", {}) if a.get("prefetch") else {}
+    if not retry:
+        cache.previous.update(evidence.get("existing", {}))
     count = ops.FileCount(len(want), cache=cache)
     current, incoming = {}, {}
 
@@ -577,8 +633,11 @@ def publish(a, data, sp, tunnel, ops):
                 raise ValueError("invalid fetch directory")
             prefetch = join(meta, prefetch)
             ops.check_inbox(prefetch)
-        ops.fetch(tunnel, frm, remote, inbox, {**want, **logs}, select, prefetch=prefetch)
+        paths, staged = ops.fetch(tunnel, frm, remote, inbox, {**want, **logs}, select, prefetch=prefetch,
+                                  received=evidence.get("received"))
+        elapsed(f"compare and fetch ({staged.reused}/{len(paths)} receiver digests reused)")
         with ops.lock(ops.root()):
+            elapsed("lock wait")
             recheck()
             if marker_stamp():
                 raise ValueError("unexpected Store completion marker")
@@ -603,6 +662,7 @@ def publish(a, data, sp, tunnel, ops):
                     raise ValueError(f"writable source changed outside this task: {join(src, rel)}")
                 old.update(join(src, rel) for rel in (*fs, *ls))
                 old_dirs.update(join(src, d) for d in ds)
+            elapsed("conflict check")
             sent["publishing"] = proof
             C.atomic_write(join(root, P.WS_SENT), json.dumps(sent))
             new_dirs = {targets[d] for d in dirs}
@@ -615,18 +675,26 @@ def publish(a, data, sp, tunnel, ops):
                 os.rmdir(path)
             for path in sorted(new_dirs, key=len):
                 os.makedirs(path, exist_ok=True)
+            carried = 0
             for r in (*incoming, *links):
-                # Even a replacement with identical metadata needs a fresh digest.
-                cache.current.pop(targets[r], None)
-                cache.previous.pop(targets[r], None)
-                install(inbox, r, targets[r], links.get(r), journal, proof)
+                dst = targets[r]
+                cache.current.pop(dst, None)
+                cache.previous.pop(dst, None)
+                src = paths[r] if r in incoming else join(inbox, r)
+                row = install(src, r, dst, links.get(r), journal, proof, staged.current.get(src))
+                if row:
+                    cache.current[dst] = row
+                    carried += 1
             for r in logs:
                 for path in log_paths(r):
-                    C.atomic_copy(join(inbox, r), path)
+                    C.atomic_copy(paths[r], path)
+            elapsed(f"install ({carried}/{len(incoming)} digests carried across rename)")
             log_files = {path for r in logs for path in log_paths(r)}
             C.fsync_paths({targets[r] for r in want} | log_files)
             C.fsync_paths({os.path.dirname(p) for p in old | old_dirs | new | new_dirs | log_files} | new_dirs, missing_ok=True)
+            elapsed("fsync")
             sent["writable"] = confirm()
+            elapsed("final verification")
             if success:
                 C.atomic_write(join(root, marker), "")
                 C.fsync_paths([os.path.dirname(join(root, marker))])
@@ -635,4 +703,5 @@ def publish(a, data, sp, tunnel, ops):
                 raise ValueError("completion marker changed during publication")
             commit(stamp)
             cache.save()
+            elapsed("commit")
     return dict(files=len(incoming), links=len(links), deleted=gone, receipt=proof)

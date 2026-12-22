@@ -267,7 +267,9 @@ with tunnel.owned_parent(T, "res_probe") as (fd, leaf):
     ok("skip only the same size and whole-second mtime, with the same resolution as proto",
        tunnel.MTIME_RES == proto.MTIME_RES and tunnel.matches_at(fd, leaf, 3, 1700000000123456789, tunnel.MTIME_RES)
        and not tunnel.matches_at(fd, leaf, 3, 1700000001000000000, tunnel.MTIME_RES))
-sv = tunnel.Session({"a/x.bin": (5, 1_700_000_000_000_000_000)}, dst=os.path.join(T, "srv"))
+import mounted  # noqa: E402
+received = {}
+sv = tunnel.Session({"a/x.bin": (5, 1_700_000_000_000_000_000)}, dst=os.path.join(T, "srv"), verified=received)
 url, tok = sv.open(), sv.token
 
 
@@ -305,6 +307,8 @@ ok("lost commit response: identical replay is accepted, conflicting replay and f
 pos = sv.off
 sv.poll()
 ok("only one successful receipt", sv.off == pos and sv.done == {"a/x.bin": True})
+ok("chunked upload records local file identity and SHA-256 even after a lost reply",
+   received == {"a/x.bin": mounted.version(os.stat(os.path.join(T, "srv", "a/x.bin"))) + [hashlib.sha256(b"xxxxx").hexdigest()]})
 nonce = "n" * 24
 c_ = urllib.request.urlopen(urllib.request.Request(url + "/", headers=dict(tunnel.UA, **{tunnel.CHALLENGE_HEADER: nonce})))
 key = open(os.path.join(SRV, tunnel.KEY_FILE)).read().strip()

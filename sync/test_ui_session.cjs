@@ -273,6 +273,11 @@ function seed(f) {
   const final = {...active,phase:"finalizing",verified:42,verify_total:58,moved:100};
   assert.match(mini(final,lateSample),/最终校验中.*42 \/ 58 项/);
   assert.doesNotMatch(mini(final,lateSample),/停止更新/);
+  const result = {...final,step:"relay_fetch",scanned:60,checked:0,check_total:58};
+  for (const phase of ["checking","finalizing"]) {
+    assert.match(mini({...result,phase}),/写入中.*已扫描 60 项/);
+    assert.doesNotMatch(mini({...result,phase}),/0 \/ 58|复核中|最终校验中/);
+  }
   assert.doesNotMatch(mini(discovery),/%|预计完成时间/);
   assert.match(mini({...discovery,phase:"copying"}),/传输中.*20 B/);
   const checking = {...discovery,step:"backup",source:"box",destination:"one",phase:"checking",checked:222,check_total:345,reused:12000,confirmed:17};
