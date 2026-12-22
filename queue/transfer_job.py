@@ -51,7 +51,7 @@ def sync():
 
 
 @contextlib.contextmanager
-def scope(name, *, borrow=None, background=False):
+def scope(name, *, sending=True, borrow=None, background=False):
     """Nested calls, including a Store subprocess, use the owner's allocation."""
     if not name or name in _active.get():
         yield
@@ -74,9 +74,12 @@ def scope(name, *, borrow=None, background=False):
             adapter = M.capability(entry)
             if not getattr(adapter, "transfer_submit", None) or not entry.get("agent") or M.whoami() != M.store():
                 raise RuntimeError(f"{name}: transfer_job needs a Slurm Agent and a local Store")
-            # Reserve at most one foreground slot per account. A queued backup
-            # leaves the foreground slot free.
-            slot = None if background else stack.enter_context(foreground(name))
+            # Both foreground directions share one CPU job. Backups have a separate budget.
+            if background:
+                stack.enter_context(C.flock(sync().tunnel().lock_path(name, background=True) + ".slot"))
+                slot = None
+            else:
+                slot = stack.enter_context(foreground(name, sending))
             address = stack.enter_context(allocation(name, slot, entry, adapter))
         # The Store's stderr reader can finish the network part of a publish
         # while the owning thread is still waiting for the local commit.
@@ -111,18 +114,43 @@ def on_received(name, address):
 
 
 @contextlib.contextmanager
-def foreground(name):
-    """Register before blocking. The kernel drops the registration if a waiter dies."""
+def foreground(name, sending):
+    """Queue each direction separately, with one allocation and waiter list per peer."""
     path = sync().tunnel().lock_path(name) + ".slot"
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path + ".waiting", "a") as waiting:
         fcntl.flock(waiting, fcntl.LOCK_SH)
         def report_wait():
             import jobs
-            jobs.transfer_update(dict(channel=name, phase="waiting", waiting="transfer", last=time.time()))
-        slot = C.flock(path, waiting=report_wait)
-    with slot:
+            jobs.transfer_update(dict(channel=name, receiving=not sending, phase="waiting", waiting="transfer", last=time.time()))
+        direction = C.flock(path + (".push" if sending else ".pull"), waiting=report_wait)
+    with direction, open(path, "a+") as slot:
         yield slot
+
+
+def alone(slot):
+    """Called under the admission lock. The kernel drops a crashed participant's shared lock."""
+    try:
+        fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def join(box, d, slot, name, profile, stack):
+    """Only a live sibling can authorize sharing a connected foreground job."""
+    slot.seek(0)
+    record = json.load(slot)
+    address, job = record["address"], record["job"]
+    if (not re.fullmatch(r"io-[0-9a-f]{32}", address) or not re.fullmatch(r"[0-9]+", job)
+            or record["profile"] != profile):
+        raise RuntimeError(f"{name}: incompatible active transfer job")
+    owner = stack.enter_context(open(box.mailbox(d, address, proto.XFER_OWNER)))
+    fcntl.flock(owner, fcntl.LOCK_SH)
+    if owner.read() != name or not box.read_key(d, address):
+        raise RuntimeError(f"{name}: active transfer session unavailable")
+    print(f"{name}: sharing transfer job {job}", file=sys.stderr, flush=True)
+    return address, job
 
 
 def has_waiters(slot):
@@ -143,7 +171,7 @@ def resume(box, d, slot, name, profile, adapter, stack):
     root = box.mailbox(d, address)
     try:
         owner = stack.enter_context(open(os.path.join(root, proto.XFER_OWNER)))
-        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
         if owner.read() != name:
             return None
     except OSError:
@@ -168,7 +196,7 @@ def resume(box, d, slot, name, profile, adapter, stack):
 
 def connect(box, d, root, address, name, profile, adapter, stack):
     owner = stack.enter_context(open(os.path.join(root, proto.XFER_OWNER), "x"))
-    fcntl.flock(owner, fcntl.LOCK_EX)
+    fcntl.flock(owner, fcntl.LOCK_SH)
     owner.write(name)
     owner.flush()
     config = dict(machine=address, key=box.make_key(d, address), url=profile["url"])
@@ -192,6 +220,78 @@ def connect(box, d, root, address, name, profile, adapter, stack):
     return job
 
 
+def revoke(root):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(os.path.join(root, "key"))
+    shutil.rmtree(root, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def admission(slot):
+    """Serialize membership changes without locking either data stream."""
+    if not slot:
+        yield False
+        return
+    while True:
+        with C.flock(slot.name + ".guard"):
+            # Also wait for any legacy controller holding the slot exclusively.
+            fcntl.flock(slot, fcntl.LOCK_SH)
+            if alone(slot):
+                yield False
+                return
+            # A failed lock upgrade may have dropped our shared lock.
+            fcntl.flock(slot, fcntl.LOCK_SH)
+            if os.fstat(slot.fileno()).st_size:
+                yield True
+                return
+            # A failed transfer cleared the record. Let the other direction
+            # finish before retrying on a fresh allocation.
+            fcntl.flock(slot, fcntl.LOCK_UN)
+        time.sleep(.2)
+
+
+def acquire(box, d, slot, name, profile, adapter, stack):
+    with admission(slot) as sharing:
+        if sharing:
+            return join(box, d, slot, name, profile, stack)
+        previous = resume(box, d, slot, name, profile, adapter, stack) if slot else None
+        address = previous[0] if previous else "io-" + secrets.token_hex(16)
+        root = box.mailbox(d, address)
+        if not previous:
+            os.makedirs(root, mode=0o700)
+        try:
+            job = previous[1] if previous else connect(box, d, root, address, name, profile, adapter, stack)
+            if slot:
+                json.dump(dict(address=address, job=job, profile=profile), slot)
+                slot.flush()
+                fcntl.flock(slot, fcntl.LOCK_SH)
+            return address, job
+        except BaseException:
+            revoke(root)
+            raise
+
+
+def finish(slot, root, address, job, profile, success):
+    if slot:
+        with C.flock(slot.name + ".guard"):
+            last = alone(slot)
+            clean = success and os.fstat(slot.fileno()).st_size
+            if last or not success:
+                slot.truncate(0)
+            if not last:
+                fcntl.flock(slot, fcntl.LOCK_UN)
+                return
+            # Never hand off an interrupted transfer or an outstanding command.
+            with contextlib.suppress(OSError):
+                if (clean and has_waiters(slot) and not os.listdir(os.path.join(root, "inbox"))
+                        and not os.listdir(os.path.join(root, "run"))):
+                    C.write_json(os.path.join(root, proto.XFER_HANDOFF), dict(job=job, profile=profile), mode=0o600)
+                    slot.write(address)
+                    slot.flush()
+                    return
+    revoke(root)
+
+
 @contextlib.contextmanager
 def allocation(name, slot, entry, adapter):
     box = sync()
@@ -199,39 +299,20 @@ def allocation(name, slot, entry, adapter):
     resources = entry.get("backup_transfer_job") if slot is None else None
     profile = dict(resources=resources or entry["transfer_job"], root=entry["root"], url=box.tunnel().url(), ssh=entry.get("ssh"))
     with contextlib.ExitStack() as stack:
-        previous = resume(box, d, slot, name, profile, adapter, stack) if slot else None
-        address = previous[0] if previous else "io-" + secrets.token_hex(16)
-        root = box.mailbox(d, address)
-        handed = False
-        if not previous:
-            os.makedirs(root, mode=0o700)
+        box.tunnel().transfer_event(channel=name, phase="preparing", last=time.time())
+        address, job = acquire(box, d, slot, name, profile, adapter, stack)
+        success = False
         try:
-            box.tunnel().transfer_event(channel=name, phase="preparing", last=time.time())
-            if previous:
-                job = previous[1]
-            else:
-                job = connect(box, d, root, address, name, profile, adapter, stack)
-            try:
-                yield address
-            except AllocationTimeout:
-                raise
-            except Exception as e:
-                if adapter.transfer_timed_out(name, address, job):
-                    raise AllocationTimeout(f"{name}: transfer job {job} timed out") from e
-                raise
-            # Never hand off an interrupted transfer or an outstanding command.
-            with contextlib.suppress(OSError):
-                if (slot and has_waiters(slot) and not os.listdir(os.path.join(root, "inbox"))
-                        and not os.listdir(os.path.join(root, "run"))):
-                    C.write_json(os.path.join(root, proto.XFER_HANDOFF), dict(job=job, profile=profile), mode=0o600)
-                    slot.write(address)
-                    slot.flush()
-                    handed = True
+            yield address
+            success = True
+        except AllocationTimeout:
+            raise
+        except Exception as e:
+            if adapter.transfer_timed_out(name, address, job):
+                raise AllocationTimeout(f"{name}: transfer job {job} timed out") from e
+            raise
         finally:
-            if not handed:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(os.path.join(root, "key"))
-                shutil.rmtree(root, ignore_errors=True)
+            finish(slot, box.mailbox(d, address), address, job, profile, success)
 
 
 def argv_on(name, cmd, timeout):

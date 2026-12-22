@@ -162,7 +162,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                    files=[[r, n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]])
     inventory = inventory_id(ex)
 
-    with transfer_job.scope(name), target_lock(name, say, who=key, give_up=cancelled) as held:
+    with transfer_job.scope(name, sending=True), target_lock(name, say, who=key, give_up=cancelled) as held:
         if not held or cancelled() or waiting(key, say):
             return
         staged = ST.keys_of(ST.load_state("keys", site=name), name)
@@ -532,7 +532,7 @@ def pipeline_mounts(real):
 @transfer_job.retry_timeouts
 def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     """List the frozen executor copy and confirm the Store's receipt before allowing cleanup."""
-    with transfer_job.scope(name), contextlib.ExitStack() as stack:
+    with transfer_job.scope(name, sending=False), contextlib.ExitStack() as stack:
         return _fetch(name, key, say, token, placement, partial, stack)
 
 

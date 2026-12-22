@@ -354,8 +354,8 @@ class Box:
         resident = False
         for m in machines:
             root = mailbox(self.d, m)
-            # One controller at a time. Allow a bounded gap for a queued
-            # successor, but still reap the mailbox if the successor dies.
+            # Both directions hold shared owner locks. Allow a bounded gap
+            # for a queued successor, then reap an abandoned mailbox.
             if re.fullmatch(r"io-[0-9a-f]{32}", m):
                 try:
                     with open(os.path.join(root, P.XFER_OWNER)) as owner:

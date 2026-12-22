@@ -110,6 +110,49 @@ def test_timeouts():
             assert not slurm.transfer_timed_out(site, tag, "42")
     fixture.ok("only a confirmed timeout of this job retries, at most twice", True)
 
+    # Separate contexts model unrelated callers and let the submitter leave first.
+    with (patch.object(J.C, "run_on", side_effect=scheduler), patch.dict(entry, transfer_job=short, backup_transfer_job=normal),
+          patch("jobs.transfer_update", side_effect=AssertionError("reverse transfer blocked"))):
+        for sending in (True, False):
+            before = len(submitted)
+            other = contextvars.Context()
+            second = J.scope(site, sending=not sending)
+            with contextlib.ExitStack() as cleanup, J.scope(site, background=True):
+                backup = J.current(site)
+                assert slurm.transfer_args(normal) in submitted[-1][1]
+                assert J.C.flock(T.lock_path(site, background=True) + ".slot", wait=False) is None
+
+                def transfer(*_):
+                    address = J.current(site)
+                    other.run(second.__enter__)
+                    cleanup.callback(other.run, second.__exit__, None, None, None)
+                    assert other.run(J.current, site) == address != backup
+                    assert len(submitted) == before + 2 and slurm.transfer_args(short) in submitted[-1][1]
+                    return 0
+
+                with patch.object(T, "copy_files", side_effect=transfer):
+                    paths = ["input", site + ":remote"] if sending else [site + ":remote", "output"]
+                    assert contextvars.Context().run(T.copy_main, paths) == 0
+                box.Box(T.srv_dir()).prune()
+                assert box.read_key(T.srv_dir(), other.run(J.current, site))
+                assert box.read_key(T.srv_dir(), backup)
+            assert not box.mailboxes(T.srv_dir())
+    fixture.ok("upload, download and backup use two jobs and the first caller can leave early", True)
+
+    def interrupted():
+        with J.scope(site, sending=False):
+            assert J.current(site) == address
+            raise RT.RelayError("download interrupted")
+
+    with patch.object(J.C, "run_on", side_effect=scheduler), patch.object(J, "has_waiters", return_value=True):
+        with J.scope(site):
+            address = J.current(site)
+            with contextlib.suppress(RT.RelayError):
+                contextvars.Context().run(interrupted)
+            box.Box(T.srv_dir()).prune()
+            assert box.read_key(T.srv_dir(), address)
+        fixture.ok("a failed download preserves the upload but prevents a later handoff", not box.mailboxes(T.srv_dir()))
+
 
 def login(name, cmd, input=None, timeout=None):
     assert name == site
@@ -134,6 +177,21 @@ try:
         d = T.srv_dir()
         box.Box(d).prune()
         assert box.read_key(d, address)
+        subprocess.run([sys.executable, "-c", """
+import sys
+from unittest.mock import patch
+sys.path[:0] = ["queue", "sites", "sync"]
+import transfer_job as J
+import relay_transfer as RT
+site, expected, options = sys.argv[1:]
+J.cfg.mtab().MACHINES[site].update(transfer_job=options, agent=True)
+def receive(*args):
+    assert J.current(site) == expected
+    assert J.run_on(site, "echo duplex", 10)[:2] == (0, "duplex\\n")
+with patch.object(J.C, "run_on", side_effect=AssertionError("extra submission")), patch.object(RT, "_fetch", receive):
+    RT.fetch(site, "task")
+""", site, address, entry["transfer_job"]], check=True, timeout=20)
+        fixture.ok("another process fetches on the signed channel while a push owns the job", True)
         with J.scope(site):
             assert J.current(site) == address
             assert T.peer(site, "cat", input="ok") == "ok"

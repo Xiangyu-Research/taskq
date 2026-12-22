@@ -913,9 +913,9 @@ def op_backup(A):
     def mirror():
         mods()  # Route allocation waits to the Hub before the first file operation.
         with ExitStack() as stack:
-            for n in [target, *groups]:
+            for n in sorted({target, *groups}):
                 if n != host:
-                    stack.enter_context(transfer_job.scope(n, background=True))
+                    stack.enter_context(transfer_job.scope(n, sending=n == target, background=True))
             return copy_trees(target, into, groups, host, cache, A.get("full", False))
 
     # Keep manual and scheduled runs serialized across allocation retries.
@@ -982,7 +982,7 @@ def main(argv):
                 import signal
                 signal.signal(signal.SIGIO, signal.SIG_IGN)
             peer = args["to" if argv[0] == "send" else "frm"]
-            with transfer_job.scope(peer, borrow=args.pop("transfer_session", None)):
+            with transfer_job.scope(peer, sending=argv[0] == "send", borrow=args.pop("transfer_session", None)):
                 res = OPS[argv[0]](args)
         else:
             res = OPS[argv[0]](args)

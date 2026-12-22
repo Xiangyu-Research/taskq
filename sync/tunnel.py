@@ -5,7 +5,7 @@ Cloudflare tunnel from here. The other side opens the connection and runs no ser
 chunks (Cloudflare caps one request at 100 MB). A configured compute job handles remote file operations.
 A file already at the target with the source's size and mtime is skipped without reading; any other file is written to
 <name>.tunnelpart, checked by size and MD5, flushed, renamed into place and given the source's mtime. Transfers for one
-machine share one server. Backups and foreground transfers use independent per-machine locks.
+machine share one server. Backups and foreground transfers each lock one direction per peer.
 
   taskq copy [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST   a file or a tree by relative path (taskq copy --help)
   tunnel.py push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
@@ -1120,8 +1120,11 @@ def bind():
     return os.environ.get("TUNNEL_BIND") or here()["transfer"][1]
 
 
-def lock_path(name=None, *, background=False):
+def lock_path(name=None, *, sending=True, background=False):
+    """Keep the original push paths. Put pulls in a separate namespace before the peer name."""
     base = os.path.expanduser(LOCK) if LOCK is not None else account_state("tunnel_push.lock")
+    if not sending:
+        base += "-pull"
     if background:
         base += "-backup"
         # A relay locks two names at once. Distinct names must never map to one file.
@@ -1130,14 +1133,14 @@ def lock_path(name=None, *, background=False):
 
 
 @contextmanager
-def take_lock(name, background=False):
-    """Serialize transfers to a peer independently for tasks and backups."""
+def take_lock(name, background=False, *, sending=True):
+    """Only transfers of the same kind and direction queue behind each other."""
     def waiting():
-        transfer_event(channel=name, phase="waiting", waiting="transfer", last=time.time())
+        transfer_event(channel=name, receiving=not sending, phase="waiting", waiting="transfer", last=time.time())
         kind = "backup" if background else "tunnel transfer"
-        log(f"another {kind} to {name} is running, waiting for it")
+        log(f"another {kind} {'to' if sending else 'from'} {name} is running, waiting for it")
 
-    with core().flock(lock_path(name, background=background), waiting=waiting):
+    with core().flock(lock_path(name, sending=sending, background=background), waiting=waiting):
         yield
 
 
@@ -1591,7 +1594,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
             progress = stream.serve.progress
 
     import transfer_job
-    with transfer_job.scope(name, background=background), take_lock(name, background):
+    with transfer_job.scope(name, sending=sending, background=background), take_lock(name, background, sending=sending):
         if background and here:
             # A shared-filesystem mirror has already scanned and checked this file.
             return local_copy(src, home_path(dst), files, resolution=resolution)
@@ -1760,7 +1763,7 @@ def peer_files(name, top, stop, rows=None):
                 proc.terminate()
                 return
 
-    with transfer_job.scope(name), tempfile.TemporaryFile() as err:
+    with transfer_job.scope(name, sending=checking), tempfile.TemporaryFile() as err:
         argv = transfer_job.argv_on(name, cmd, proto.MOVE_TIMEOUT)
         with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err) as proc, ThreadPoolExecutor(2) as pool:
             sender = pool.submit(feed)
@@ -2150,11 +2153,11 @@ def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, c
             # Reuse the site's backup allocation across trees when called by site_ops.
             peers = sorted({name, source}) if source else [name]
             for peer in peers:
-                stack.enter_context(transfer_job.scope(peer, background=True))
+                stack.enter_context(transfer_job.scope(peer, sending=peer == name, background=True))
             # A relayed backup uses both peers. Always take their locks in the
             # same order, including when the reverse route is running.
             for peer in peers:
-                stack.enter_context(take_lock(peer, background=True))
+                stack.enter_context(take_lock(peer, sending=peer == name, background=True))
             cache = None
             if index:
                 index = os.fspath(index)
@@ -2690,7 +2693,7 @@ def copy_main(argv):
         ap.error(f"{host} is neither a machine nor a machine's ssh name in the machine table")
     spath, dpath = (rs.group(2) if rs else os.path.expanduser(a.src)), (rd.group(2) if rd else os.path.expanduser(a.dst))
     import transfer_job
-    with transfer_job.scope(name):
+    with transfer_job.scope(name, sending=bool(rd)):
         return copy_files(a, ap, name, rs, spath, dpath)
 
 

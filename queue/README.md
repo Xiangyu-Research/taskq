@@ -791,20 +791,21 @@ On Slurm sites with shared storage and outbound HTTPS from compute nodes, set
 This requires an Agent and the Store on the Hub. The login Agent submits a separate
 batch job. Its temporary command channel uses the same signed Agent protocol and
 expires when the foreground queue empties. No transfer command falls back to the login node.
-One allocation covers input inspection, push and verification, or result listing
-and pull. If another foreground transfer is already waiting for the same site,
+One foreground allocation per site handles input inspection, push and verification
+concurrently with result listing and pull. It stays alive until both directions finish.
+If another foreground transfer is already waiting for the same site,
 it can take over the allocation after a successful transfer. The Hub checks the
 job ID, site configuration, signed channel and remaining time (over ten minutes).
 An unsuccessful handoff starts a fresh allocation. There is no idle wait for new work.
-Each backup uses one allocation per remote site across all directories. Set
+Backups queue for one separate allocation per remote site across all directories. Set
 `backup_transfer_job` alongside `transfer_job` to give backups different CPU
 options, such as a longer time limit. By default both use `transfer_job`.
 If a transfer fails and Slurm accounting confirms `TIMEOUT` for that job ID
 and name, the Hub retries staging, fetching, backup or `taskq copy` up to twice
 with the same resource settings. Each retry runs the usual checks again and
 can reuse verified files. Unconfirmed submissions and cancellations do not
-trigger these retries. Allow one submission slot per site for foreground I/O
-and one more for a simultaneous backup. Waiting for an allocation does not
+trigger these retries. Allow one submission slot per site for both foreground
+directions together and one more for a simultaneous backup. Waiting for an allocation does not
 hold the data transfer lock. Ordinary scheduler commands keep using the login Agent.
 
 For task inputs the store maps workspace names directly to local source paths. Only workspace names go to the executor.
@@ -1160,9 +1161,9 @@ Task input aliases with identical source identity and version cross the network 
 local copies. Directories stay whole and existing workspace links keep their own targets.
 
 All transfers use one continuous queue per peer and tree. The receiver verifies and replaces each file
-independently. Small files share bounded HTTP bodies over persistent connections. Each peer has separate locks for task transfers
-and backups. One of each can run at the same time, sharing the file server and network bandwidth.
-A backup relayed through the Store takes the backup locks of both remote peers in machine name order.
+independently. Small files share bounded HTTP bodies over persistent connections. Each peer can send and receive at
+the same time. Two pushes to the same peer queue, as do two pulls from that peer. Backups have their own pair
+of locks. A relayed backup takes the source pull lock and destination push lock in machine name order.
 Interrupted backups reuse confirmed file signatures until the verification interval expires.
 A forced audit checks every source entry and preserves destination-only paths. The console distinguishes
 source entries scanned, destination paths checked (including missing ones), and checks skipped using the index.

@@ -813,9 +813,10 @@ except RuntimeError:
 remote_dst = Path(T) / "remote-dst"
 relay = dict(host=HOST2, source=HOST, dst=remote_dst, index=T + "/relay.sqlite")
 os.chmod(bsrc + "/top.json", 0o751)
-# Both remote peers have active task transfers. The backup must continue
-# requesting files in both directions while those locks are held.
-with tunnel.take_lock(HOST), tunnel.take_lock(HOST2):
+# Hold both foreground directions and the reverse backup route.
+with (tunnel.take_lock(HOST), tunnel.take_lock(HOST, sending=False),
+      tunnel.take_lock(HOST2), tunnel.take_lock(HOST2, sending=False),
+      tunnel.take_lock(HOST, background=True), tunnel.take_lock(HOST2, background=True, sending=False)):
     r, res = mirror(**relay)
 stage = Path(HOME) / ".taskq/tmp/backup"
 ok("relayed backup proceeds with task locks held on both peers, preserving files, links and metadata and cleaning staging",
@@ -872,7 +873,7 @@ ok("small inputs can keep multiple writers busy within the same manifest",
 ok("wire frames bound metadata for zero-length members",
    [len(group) for group in tunnel.frames([(str(i), 0) for i in range(129)], 1024*1024)] == [128, 1])
 
-# different machines transfer at once, the same machine queues, a dead server is fine (the fake ssh takes 0.2 s per command, so a transfer takes seconds)
+# The fake ssh takes 0.2 s per command to expose overlapping transfers.
 SLOW = dict(ENV, TUNNEL_TEST_SSH_SLEEP="0.2")
 
 
@@ -908,6 +909,22 @@ ps = [start("push", HOST, src, f"st/conc_{h}", lst) for h in (HOST, HOST2)]
 (s1, e1), (s2, e2) = span(o1), span(o2)
 ok("two transfers to the same machine: both finish, all match", r1 == 0 and r2 == 0 and all(same(src, d, FILES) for d in cdst.values()))
 ok("two transfers to the same machine: queue, one starts after the other ends", (s2 >= e1 or s1 >= e2) and "another tunnel transfer to plainhost is running, waiting for it" in o1 + o2)
+
+outbound = os.path.join(HOME, "st/duplex")
+inbound = os.path.join(T, "duplex")
+push = start("push", HOST, src, outbound, lst)
+pull = start("pull", HOST, "st/remote", inbound, items)
+(r1, o1), (r2, o2) = finish(push), finish(pull)
+(s1, e1), (s2, e2) = span(o1), span(o2)
+ok("a push and pull for one peer overlap and verify both payloads",
+   r1 == r2 == 0 and same(src, outbound, FILES) and same(rsrc, inbound, FILES)
+   and s1 < e2 and s2 < e1 and "waiting for it" not in o1 + o2, o1 + o2)
+
+pulls = [start("pull", HOST, "st/remote", inbound + str(i), items) for i in range(2)]
+(r1, o1), (r2, o2) = map(finish, pulls)
+ok("two pulls from one peer still queue",
+   r1 == r2 == 0 and all(same(rsrc, inbound + str(i), FILES) for i in range(2))
+   and "another tunnel transfer from plainhost is running, waiting for it" in o1 + o2, o1 + o2)
 
 shutil.rmtree(dst)
 stale = os.path.join(SRV, "Z" * 32 + ".json")

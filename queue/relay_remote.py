@@ -191,7 +191,7 @@ def op(name, what, data=None, timeout=600, say=None, on_items=None):
             say(line)
 
     if what in ("prepare_copy", "list"):
-        with transfer_job.scope(name):
+        with transfer_job.scope(name, sending=what == "prepare_copy"):
             rc, out, err = transfer_job.run_on(name, cmd, timeout, input=json.dumps(data), say=forward)
     else:
         rc, out, err = C.run_on(name, cmd, timeout=timeout, input=json.dumps(data), say=forward if say or what in ("inventory", "publish") else None)
