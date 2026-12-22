@@ -102,12 +102,8 @@ def gather(key, q=None, rows=None, *, detail=True):
                stopped=stopped or None, intents=intents, input_since=x.get("input_since"), failures=x.get("failures") or 0,
                skipped_by=x.get("skipped_by") or [], retry_at=x.get("retry_at") or {},
                fail_tail=x.get("fail_tail"), places=places)
-    if word == "pending" and x.get("added") is not None:
-        pl = HS.placement()
-        decision = pl.get("tasks", {}).get(key)
-        # Only the latest pass is cached. An older text-only snapshot expires on the next pass.
-        if P.same_submission(decision, x["added"]) and not isinstance(decision.get("why"), str):
-            out["placement"] = dict(decision, time=pl.get("t"))
+    if "placement" in row:
+        out["placement"] = row["placement"]
     out["in_use"] = {}
     for n, waits in HS.relay("in_use").get("in_use", {}).items():
         if key in waits and (users := ST.in_use_by(HS.relay("keys", "in_use", site=n), n, key)):
@@ -141,7 +137,7 @@ def action(o):
         return "check_inputs"
     if w in P.ACTIVE_WORDS:
         return "log"
-    if w == "pending":
+    if w in ("pending", "dependencies"):
         if any(s["name"] == "queue" for s in o["switches"]):
             return "switches"
         return {"skipped": "check_skips", "full": "nice", "noroom": "space"}.get((o.get("placement") or {}).get("kind"))
@@ -173,7 +169,7 @@ def show(o, *, detail=False):
     if not detail:
         ft = o.get("fail_tail") or {}
         why = None
-        if o["word"] == "pending":
+        if o["word"] in ("pending", "dependencies"):
             why = reasons.summary(o["placement"]) if o.get("placement") else reasons.text(o.get("places_reason"))
             why = why or "last assignment: not recorded for this task"
         if o["word"] in ("failed", "bad"):
@@ -214,7 +210,7 @@ def show(o, *, detail=False):
     for n, t in sorted((o.get("retry_at") or {}).items()):
         lines.append(f"  runs again on {n} from {hm(t)} (automatic retry; taskq retry {o['key']} for now)")
     p = o.get("placement")
-    if o["word"] == "pending":
+    if o["word"] in ("pending", "dependencies"):
         if p:
             lines.append(f"  last assignment ({hm(p['time'])}): {reasons.text(p.get('why'))}".rstrip())
             lines += [f"    {n}: {reasons.text(r)}" for n, r in p.get("by_site", ())]

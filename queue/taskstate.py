@@ -14,6 +14,7 @@ import ws as WS  # noqa: E402
 
 # Internal rows, history and API filters use codes. Render labels only when formatting output.
 OVERDUE, RUNNING, SENDING, READY, BACK = "overdue", "running", "sending", "ready", "back"
+DEPENDENCIES = "dependencies"
 FAILED, MISSING, STOPPED, BAD, PENDING, DONE = "failed", "missing", "stopped", "bad", "pending", "done"
 STOPPING, UNOBSERVED = P.S_STOPPING, P.S_UNOBSERVED
 # hub queue state -> word; claimed by a worker on the hub itself, or unclaimed but its log still changing (busy), it is running
@@ -102,19 +103,23 @@ def effective_state(t, now):
     return state
 
 
-def observe(queue, now, sites=None, hub_jobs=None):
+def observe(queue, now, sites=None, hub_jobs=None, *, pending=None):
     """Read any missing Hub observations once, then project the supplied queue or selected tasks."""
+    import hubstate as HS
+    placement = HS.placement() if any(t.get("state") in P.UNCLAIMED for t in queue) else {}
     if not any(t.get("assigned") for t in queue):
-        return compute(queue, {}, now)
-    import relay_store as ST
+        return compute(queue, {}, now, placement=placement)
     if sites is None:
-        import hubstate as HS
         sites, _ = HS.view_sites()
-    return compute(queue, sites, now, pending=ST.pending_publications(queue, hub_jobs))
+    if pending is None:
+        import relay_store as ST
+        pending = ST.pending_publications(queue, hub_jobs)
+    return compute(queue, sites, now, pending=pending, placement=placement)
 
 
-def compute(queue, sites, now, *, pending=()):
+def compute(queue, sites, now, *, pending=(), placement=None):
     tasks, dirs = {}, {}
+    decisions = (placement or {}).get("tasks", {})
     rank = 0
     for x in queue:
         k = x["key"]
@@ -145,6 +150,14 @@ def compute(queue, sites, now, *, pending=()):
                               step=sp.get("step") or sp.get("recipe") or "?", title=WS.title(sp), group=None, word=word,
                               where=where or (x.get("host") if word in (RUNNING, STOPPING) else None),
                               since=None, frac=1.0 if word == DONE else None, eta=None, last=None, epochs=None, total=None)
+        if word == PENDING:
+            decision = decisions.get(k)
+            # Only the latest pass for this submission can explain an unassigned task.
+            if P.same_submission(decision, row["added"]) and (decision.get("why") is None or isinstance(decision["why"], dict)):
+                row["placement"] = dict(decision, time=placement.get("t"))
+                reason = decision.get("why") or {}
+                if state == P.S_FREE and decision.get("op") == "wait" and reason.get("code") == "dependencies":
+                    row["word"] = DEPENDENCIES
         if f:
             row["observed"] = f.get("observed", site.get("time"))
         if f and word == RUNNING:

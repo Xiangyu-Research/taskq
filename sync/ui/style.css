@@ -42,7 +42,7 @@ header { border-bottom:1px solid var(--edge) }
 .notice a,.jump,.facts a:not(.identity),.caution a { text-decoration:underline; text-underline-offset:3px }
 summary { padding:6px 0 12px }
 .panel { min-width:0 }
-.metrics { display:grid; grid-template-columns:1fr 1fr 1fr 1.6fr; margin-bottom:20px }
+.metrics { display:grid; grid-template-columns:repeat(4,1fr) 1.6fr; margin-bottom:20px }
 .metric { padding:2px 16px; min-width:0; overflow-wrap:anywhere }
 .metric + .metric { border-left:1px solid var(--line) }
 .metric-name { font-weight:500 }
@@ -167,6 +167,7 @@ pre { font:13px/1.5 ui-monospace,monospace }
   .metrics .metric { padding:8px; border-left:0 }
   .metric:nth-child(even) { border-left:1px solid var(--line) }
   .metric:nth-child(n+3) { border-top:1px solid var(--line) }
+  .metric:last-child { grid-column:1/-1 }
   .metric strong { font-size:20px }
   .section-title { min-height:34px }
   .task-row { padding:10px 4px; gap:5px 10px; grid-template-columns:minmax(0,1fr) auto }

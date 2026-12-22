@@ -125,7 +125,8 @@ with a whole percentage and the amounts on hover, sizes in binary units (KiB, Mi
 
 - **概览** shows the queue, cumulative completions and GPU hours, CPU and GPU utilization by machine,
   and transfer volume and average bandwidth by direction. One time range applies to all charts. Open `/ui/#activity` for the event log.
-- **任务** lists tasks by state (all, running, ready, pending, ended) with priority, machine, progress, start, and either time remaining or the recorded end.
+- **任务** lists tasks by state (all, running, ready, pending, waiting for dependencies, ended) with priority, machine, progress, start, and either time remaining or the recorded end.
+  **等待依赖** shows tasks waiting for upstream work in the latest scheduling pass. **待分配** lists the other unassigned tasks.
   The time remaining uses live progress first; hover over it to see whether it comes from progress, historical runtimes or declared hours. A task's
   details give its waiting reason or failure, its pipeline steps with the machines each ran on and for how long, its events and log.
 - **机器** lists machines with running and ready task counts, capacity and GPU use. Resident totals cover workers open for new tasks.

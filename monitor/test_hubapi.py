@@ -100,7 +100,8 @@ ok("summary: version, when it was made and the last pass in seconds, the hub, ev
    and s["hub"] == "hub" and s["labels"]["site-slurm"] == "Slurm" and s["window"] == P.SUMMARY_WINDOW and s["queue_ok"] is True, s)
 ok("summary: the words in display order, each with its text", s["words"] == [list(x) for x in P.TASK_WORDS.items()])
 order = [w for w, _ in s["words"]]
-ok("pending work stays above stopped history", order.index("ready") < order.index("pending") < order.index("stopped"))
+ok("pending work and dependencies stay above stopped history",
+   order.index("ready") < order.index("pending") < order.index("dependencies") < order.index("stopped"))
 A = {a["id"]: a for a in s["attention"]}
 ok("attention: a problem with since in seconds and the ids sharing its cause, an overdue task, an executor without news",
    [tuple(a) for a in s["attention"]] == [P.API_ATTENTION] * len(A) and A["site:x"]["since"] == HA.epoch("2026-10-16 09:00:00")
@@ -257,6 +258,20 @@ ok("the added tasks are pending, at the nice they were added with", {x["key"]: (
 rc, out, err = hub("summary")
 ok("taskq hub get summary on a hub without a pass yet: checked is null", rc == 0 and json.loads(out)["checked"] is None, (rc, err))
 submitted = taskq.read_tasks()[0]["added"]
+dependency = dict(op="wait", added=submitted, kind="workspace",
+                  why=dict(code="dependencies", items=[dict(code="waiting", path="/upstream", done=0, total=1)]))
+with patch("hubstate.placement", return_value=dict(t=123, tasks={K[0]: dependency})) as placement:
+    page = HA.task(NOW, K[0])
+    ok("task details explain the dependency using the same decision as the status",
+       placement.call_count == 1 and page["task"]["word"] == page["why"]["word"] == "dependencies"
+       and page["why"]["state"] == "free" and page["why"]["placement"] == dict(dependency, time=123)
+       and "/upstream" in W.show(page["why"]) and "/upstream" in W.show(page["why"], detail=True))
+    ok("the listing and overview count dependencies separately",
+       HA.tasks(NOW)["tasks"][0]["word"] == "dependencies"
+       and sum(step["count"].get("dependencies", 0) for step in HA.summary(NOW)["steps"]) == 1)
+for other in (dict(dependency, added=submitted-1), dict(dependency, why=dict(code="mount", owner="other", path="/shared"))):
+    with patch("hubstate.placement", return_value=dict(t=124, tasks={K[0]: other})):
+        ok("other submissions and mount conflicts do not count as dependency waits", HA.task(NOW, K[0])["task"]["word"] == "pending")
 events.add("relay", "previous submission", key=K[0], site="site-res", t=submitted - 1)
 events.add("relay", "example task event\nsecond line", key=K[0], site="site-res", t=submitted + 1)
 with patch("task_detail.execution", side_effect=AssertionError("unexpected log read")):

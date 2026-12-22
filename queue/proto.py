@@ -607,7 +607,8 @@ SUMMARY_PACE = 7 * 24 * 3600  # finish estimate: the pace is the running task-ho
 SUMMARY_DIRS = 12  # most rows workspace steps take in taskq status's Progress (queue/taskstate.py dir_rows: the biggest is split first)
 # Task status codes in display order. Text output and overview v2 render their labels.
 TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", ready="ready",
-                  back="done, coming back", pending="pending", failed="failed", missing="missing inputs", stopping="stopping",
+                  back="done, coming back", pending="pending", dependencies="waiting for dependencies",
+                  failed="failed", missing="missing inputs", stopping="stopping",
                   stopped="stopped", bad="spec unreadable", done="done", unobserved="current state unavailable")
 TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have no total; overview total, progress, eta)
 

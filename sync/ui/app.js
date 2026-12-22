@@ -204,6 +204,7 @@
   const count = n => h("span", {class:"muted"}, "(" + fmt(n) + ")");
   const jump = (href, text) => h("a", {class:"jump", href}, text);
   const active = ["running", "overdue"], underway = ["sending", ...active];
+  const unassigned = ["pending", "dependencies"];
   const taskList = (words, extra) => link("tasks", {word:words.join(",") || "all", ...extra});
   function notice(text, action) {
     return h("div", {class:"notice"}, icon("alert"), h("div", null, text), action);
@@ -326,7 +327,8 @@
     return h("section", {class:"panel metrics", "aria-label":"队列统计"},
       metric("运行中", fmt(sum(active)), underway),
       metric("已就绪", fmt(n.ready || 0), ["ready"]),
-      metric("未分配", fmt(n.pending || 0), ["pending"]),
+      metric("待分配", fmt(n.pending || 0), ["pending"]),
+      metric("等待依赖", fmt(n.dependencies || 0), ["dependencies"]),
       metric("预计剩余时间", duration, null, hint));
   }
 
@@ -835,7 +837,7 @@
     const presets = h("div",{class:"presets",role:"group","aria-label":"快捷视图"});
     const views = [
       ["全部",[]],["运行中",underway,"eta"],["已就绪",["ready"],"rank"],["待分配",["pending"],"rank"],
-      ["已结束",["done",...problemWords],"end","desc"],
+      ["等待依赖",["dependencies"],"rank"],["已结束",["done",...problemWords],"end","desc"],
     ];
     const valid = states => states.filter(w => legend.order.includes(w));
     const matches = states => words.size === valid(states).length && valid(states).every(w => words.has(w));
@@ -881,7 +883,7 @@
       if (!doc) return;
       const focus = document.activeElement;
       const refocus = root.contains(focus) && focus !== more ? focus.getAttribute("aria-label") : null;
-      presets.replaceChildren(...views.map(([name,states,sort="",dir=""])=>
+      presets.replaceChildren(...views.filter(([,states])=>!states.length || valid(states).length).map(([name,states,sort="",dir=""])=>
         h("button",{type:"button", "aria-pressed":String(matches(states)),"aria-label":name,
           onclick:()=>preset(states,sort,dir)},name)));
       const rows = doc.tasks.filter(t => !words.size || words.has(t.word)).sort(order);
@@ -989,7 +991,7 @@
 
   function scheduling(why, t) {
     const claim = why.claim || {}, p = why.placement, failure = why.fail_tail;
-    const rows = [["调度中心队列",why.queued ? why.state==="claimed" ? "已分配" : why.state==="free" ? "待分配" : said(why.word || why.state) : "未入队"]];
+    const rows = [["调度中心队列",why.queued ? why.state==="claimed" ? "已分配" : said(t?.word || why.word || why.state) : "未入队"]];
     const machines = list => list.map(label).join(", ");
     if (why.queued) rows.push(["配置匹配的机器",machines(why.places || []) || placementReason(why.places_reason)]);
     if (claim.assigned || claim.host) rows.push(["领取机器",machineLink(claim.assigned || claim.host)]);
@@ -1006,7 +1008,7 @@
     for (const s of why.switches || []) rows.push([[said(s.name),s.target,said(s.value)].filter(Boolean).join(" · "),s.why]);
     for (const i of why.intents || []) rows.push(["进行中 · " + said(i.kind) + " #" + i.id,i.note ? taskText(i.note,t) : taskName(i.key===t?.key ? t : i)]);
     const parts = [section("调度详情",facts(rows))];
-    if (t?.word === "pending") {
+    if (unassigned.includes(t?.word)) {
       const reasons = p?.by_site || [];
       const summary = p ? placementReason(p.why) : "本次提交尚无分配记录";
       parts.push(section("上次分配",[summary ? h("p",{class:"explanation"},summary) : null,
@@ -1037,7 +1039,7 @@
     const word=t?.word || why.word || planned?.word, name=taskName(t || planned || {key});
     const step=t?.phase || (t?.stage_title ? null : stepName(shortGroup(t?.step || planned?.step)));
     const machine=t?.where || t?.last_site || planned?.last_site;
-    const failure=why.fail_tail, pending=word==="pending", p=why.placement;
+    const failure=why.fail_tail, pending=unassigned.includes(word), p=why.placement;
     const sites=!p?.why && p?.by_site?.length>1 ? p.by_site : [];
     const reason=p?.why?.code==="dependencies" && d.pipeline?.has_links ? "等待上游任务完成。" :
       p?.why ? placementReason(p.why) : sites.length ? "暂无可用机器。" :
@@ -1059,7 +1061,7 @@
       d.jobs===null ? section("传输记录",empty("无法获取传输记录")) :
         d.jobs?.length ? section("传输记录",jobRows([...d.jobs].reverse(),d.now,drawTask)) : null,
       shownTask.feed?.view("事件"),
-      t && !["ready","pending"].includes(word) ? section("日志",taskOutput(d)) : null].flat(Infinity).filter(x => x != null && x !== false && x !== ""));
+      t && word!=="ready" && !pending ? section("日志",taskOutput(d)) : null].flat(Infinity).filter(x => x != null && x !== false && x !== ""));
     dialog.scrollTop = scroll;
   }
   async function readTask() {
@@ -1343,7 +1345,7 @@
   // Keep protocol values intact for URLs, filtering and sorting.
   const glossary = {
     overdue:"超出预计", running:"运行中", sending:"传输中", ready:"已就绪", back:"结果回传中",
-    failed:"失败", missing:"缺少输入", stopping:"正在停止", stopped:"已停止", bad:"配置无法读取", pending:"待分配",
+    failed:"失败", missing:"缺少输入", stopping:"正在停止", stopped:"已停止", bad:"配置无法读取", pending:"待分配", dependencies:"等待依赖",
     done:"已完成", unobserved:"状态待确认", planned:"已计划", observed:"仅有观测记录",
     unknown:"未知", blocked:"受阻", waiting:"等待中", lost:"已失联", queued:"排队中", cancelled:"已取消",
     claimed:"已分配", free:"待分配", stale:"领取已过期", busy:"忙碌", input:"缺少输入",
