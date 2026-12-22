@@ -737,6 +737,14 @@ def check_inbox(inbox):
         raise Bad(f"refusing a linked inbox: {inbox}")
 
 
+def received_session(frm):
+    """Local validation and publication no longer need the Slurm allocation."""
+    if __name__ == "__main__":
+        import transfer_job
+        if address := transfer_job.current(frm):
+            print(proto.XFER_MARK + json.dumps(dict(received_session=address)), file=sys.stderr, flush=True)
+
+
 def fetch(T, frm, src, inbox, want, select, *, prefetch=None, received=None):
     """Verify selected files in their private directories before modifying the Store."""
     import mounted
@@ -758,9 +766,22 @@ def fetch(T, frm, src, inbox, want, select, *, prefetch=None, received=None):
             emit(r)
         select(include)
 
-    bad = T.pull(frm, src, inbox, [(r, *v[:2]) for r, v in want.items()], select=discover, verified=downloaded)
-    if bad:
-        raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
+    # A completed prefetch needs no second pipeline or tunnel lock. Only
+    # missing entries discovered against the live tree require a late pull.
+    pending = []
+    if prefetch:
+        discover(pending.append)
+
+    def late(emit):
+        for r in pending:
+            emit(r)
+
+    if pending or not prefetch:
+        items = [(r, *want[r][:2]) for r in (pending if prefetch else want)]
+        bad = T.pull(frm, src, inbox, items, select=late if prefetch else discover, verified=downloaded)
+        if bad:
+            raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
+    received_session(frm)
     staged = mounted.Verified()
     missing = []
     for r, path in paths.items():

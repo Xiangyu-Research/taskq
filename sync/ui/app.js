@@ -1170,23 +1170,20 @@
     const movedNow = x.phase === "finished" && x.total > 0 ? x.total : moving ?? 0;
     const moveText = movedAll > 0 ? size(movedNow) + " / " + size(movedAll) :
       movedNow > 0 ? "已传 " + size(movedNow) : movedAll === 0 ? "无需传输" : "—";
-    const took = over && x.started && (x.ended ?? x.last) > x.started ? (x.ended ?? x.last) - x.started : null;
-    const checkRate = over ? (took ? checkedNow / took : 0) :
-      current && !d.stale && !wait && Number.isFinite(x.check_speed) ? x.check_speed : 0;
-    const moveRate = over ? (Number.isFinite(x.average) ? x.average : took ? movedNow / took : 0) : rate ?? 0;
+    const elapsed = x.active_seconds > 0 ? durationText(x.active_seconds) : "—";
+    const checkRate = (over || current && !wait) && Number.isFinite(x.check_speed) ? x.check_speed : 0;
+    const moveRate = over ? x.average : rate ?? 0;
+    const speedText = Number.isFinite(moveRate) ? (over ? "平均 " : "") + size(moveRate) + "/s" : "—";
     const stalled = !over && !wait && !finalizing && !writing && x.phase !== "finished" && !d.stale &&
       x.clocked && Number.isFinite(x.last) && d.now - x.last > STALLED;
     const trouble = over && x.state !== "done" ? h("small",{class:"caution"},x.state ? historyResult(x) : phase) :
       stalled ? h("small",{class:"caution"},"进度已停止更新") : null;
-    const average = over ? "平均 " : "";
     const times = at => {
-      const end = over ? x.ended ?? x.last : at;
       const left = over ? (x.state === "done" ? 0 : null) : finish > at ? finish - at : null;
-      return "用时 " + (x.started && end >= x.started ? durationText(end - x.started) : "—") +
+      return "传输用时 " + elapsed +
         " / 剩余 " + (left == null ? "—" : durationText(left));
     };
     if (mini === "row") {
-      const end = over ? x.ended ?? x.last : null;
       const short = over ? (x.state ? historyResult(x) : phase) : stalled ? "进度已停止更新" : queued ? "排队中" :
         wait ? "等待中" : finalizing || writing ? phase :
         x.phase === "checking" ? (recheck ? "复核中" : "核对中") : scanning ? "扫描中" :
@@ -1196,17 +1193,16 @@
         ["路线",[source," → ",destination],"lead"],["任务",h("span",{title:name},name)],
         [checkLabel,bar(checkedNow,checkedAll,checkText)],
         ["传输",bar(movedNow,movedAll,moveText)],
-        ["速度",writing && !over ? "—" : finalizing && !over ? fmt(Math.round(checkRate)) + " 项/s" : average + size(moveRate) + "/s"],
-        ["用时",over ? (x.started && end >= x.started ? durationText(end - x.started) : "—") :
-          clock(h("span"),d.now,at => x.started && at >= x.started ? durationText(at - x.started) : "—")],
+        ["速度",writing && !over ? "—" : finalizing && !over ? fmt(Math.round(checkRate)) + " 项/s" : speedText],
+        ["用时",elapsed],
         ["剩余",over ? (x.state === "done" ? "0 秒" : "—") : clock(h("span"),d.now,at => finish > at ? durationText(finish - at) : "—")]],
         () => openTransfer(x,d));
     }
     const body = [
       h("div",{class:"route"},h("h2",null,source," → ",destination,h("span",{class:"task-name",title:name},name)),
         trouble,over ? h("small",null,times()) : clock(h("small"),d.now,times)),
-      twin(checkLabel,checkedNow,checkedAll,checkText,inventory ? "" : average + fmt(Math.round(checkRate)) + " 项/s"),
-      twin("传输",movedNow,movedAll,moveText,average + size(moveRate) + "/s")];
+      twin(checkLabel,checkedNow,checkedAll,checkText,inventory ? "" : (over ? "末次 " : "") + fmt(Math.round(checkRate)) + " 项/s"),
+      twin("传输",movedNow,movedAll,moveText,speedText)];
     if (detail) {
       const left = checkedAll == null || checkedNow == null ? null : Math.max(0,checkedAll - checkedNow);
       const count = n => n == null ? "—" : fmt(n) + " 项", bytes = n => n == null ? "—" : size(n);
@@ -1215,7 +1211,7 @@
         over ? h("small",null,times()) : clock(h("small"),d.now,times));
       return {title:source + " → " + destination, body:[...body,
         facts([["状态",state],["类型",jobType(x)],["任务",x.key ? taskRef(x) : "—"],
-          ["开始时间",tinyTime(x.started)],[over ? "结束时间" : "上次更新",tinyTime(over ? x.ended ?? x.last : x.last)],
+          ["任务启动",tinyTime(x.started)],[over ? "结束时间" : "上次更新",tinyTime(over ? x.ended ?? x.last : x.last)],
           ["重试",x.round ? "第 " + x.round + " 次" : "无"]]),
         h("div",{class:"x-ends"},
           h("div",null,h("h3",null,"源端 · ",source),facts([["已扫描",count(x.scanned)],["复用核对记录",count(x.reused)],

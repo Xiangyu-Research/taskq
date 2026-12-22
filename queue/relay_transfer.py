@@ -534,14 +534,14 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
         return _fetch(name, key, say, token, placement, partial, stack)
 
 
-def list_results(name, request, real, stack, *, evidence=None):
+def list_results(name, request, real, stack):
     """Overlap the remote inventory with private downloads. Only the final list authorizes publication."""
     import mounted
     import ws_files as W
     # Only a live allocation guarantees the Hub and Store share the same authenticated channel.
     if (not request["rw_targets"] or not transfer_job.current(name) or M.store() != M.whoami()
             or M.shares_files(name) or M.paused(M.store())):
-        return RM.op(name, "list", request, timeout=proto.META_MAX), None
+        return RM.op(name, "list", request, timeout=proto.META_MAX), None, {}
     root, out = real["ws"], request["out"]
     mounts = mounted.config(real)["mounts"]
     mounted.validate(mounts, root, os.path.realpath(os.path.expanduser(M.data())))
@@ -598,11 +598,10 @@ def list_results(name, request, real, stack, *, evidence=None):
         raise RelayError("streamed results differ from the final inventory")
     if any(r not in final or stamp[-1] != final[r][2] for r, stamp in received.items()):
         raise RelayError("downloaded results differ from the final inventory")
-    if evidence is not None and offered:
-        # Only this co-located Hub/Store path can supply local file identities.
-        # Never forward evidence from an executor's listing.
-        evidence.update(existing=cache.current, received=received)
-    return result, os.path.basename(inbox) if offered else None
+    if not offered:
+        return result, None, {}
+    # Only this co-located Hub/Store path can supply local file identities.
+    return result, os.path.basename(inbox), dict(existing=cache.current, received=received)
 
 
 def _fetch(name, key, say, token, placement, partial, stack):
@@ -623,9 +622,8 @@ def _fetch(name, key, say, token, placement, partial, stack):
     request = dict(out=real["out"], key=key, marker=real["done"][0],
                    rw_targets=[m["target"] for m in mounted["mounts"] if m["mode"] == "rw"])
     try:
-        evidence = {}
         started = time.monotonic()
-        res, prefetch = list_results(name, request, real, stack, evidence=evidence)
+        res, prefetch, evidence = list_results(name, request, real, stack)
         say(f"result inventory and prefetch: {time.monotonic() - started:.3f}s")
     except (RuntimeError, ValueError) as e:
         raise RelayError(f"could not list outputs of {key}: {e}") from None

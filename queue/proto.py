@@ -782,6 +782,7 @@ ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in the switche
 ENV["TASKQ_AT"] = ("run", "JSON with project, origin and commit from bin/taskq for forwarded changes. The Hub verifies the checkout and waits for that revision (GIT_WAIT)")
 ENV["TASKQ_SEEN"] = ("run", "the paths a command names, as {real path: \"<device>:<inode>\"} where it was typed (null for missing output paths), set by bin/taskq when it runs the command in the hub's container: the container refuses a path that is not the same file or dir there")
 ENV["TASKQ_XFER"] = ("run", "latest transfer sample for one Hub job, assigned by jobs.py")
+ENV["TASKQ_LISTENER_FD"] = ("run", "listening socket inherited by the file server from its launcher")
 ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for the read commands of HUB_COMMANDS and by taskq plan): a missing hub database is made, and one older than this code upgraded, in a private copy, never in place (db.dry_path)")
 # local executor (a machine in machines.py with ssh=None that is also the hub): the hub process's own variables are not passed to it (as when
 # sshing elsewhere), otherwise its worker and taskq.py would use the hub's config, data dir and queue. common.argv_on and sites/resident.py worker commands strip them
@@ -881,7 +882,8 @@ XFER_COUNTS = ("scanned", "checked", "check_total", "reused", "found", "verified
 XFER_PACE = 10  # seconds over which the hub job measures the checking rate (check_speed, items per second)
 XFER_ENDED = 50  # most ended transfer jobs the ended document lists
 XFER_PHASES = ("scanning", "checking", "waiting", "preparing", "copying", "verifying", "finalizing", "finished", "failed")
-XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "last", "stream_started", "traffic")
+XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "active_seconds",
+               "last", "stream_started", "traffic")
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env prints them) ----------------
 ENV_STATE = dict(
@@ -1186,10 +1188,11 @@ API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups")
 # id, name, step, to (the machine it is for), label (what it does, in words): its hub job's; started: when the job started;
 # moved / total: useful progress when known. A growing inventory has no total yet.
 # speed is a rolling rate and sent counts all observed traffic, including retries.
+# active_seconds sums measured body time over the job's streams. average uses sent / active_seconds.
 API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started", "record")
 # key: associated task, if any. source and destination: machine IDs for the current leg.
 API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "confirmed", *XFER_COUNTS, "waiting", "channel", "clocked",
-                                   "key", "source", "destination", "phase", "round", "stage_title", "check_speed")
+                                   "key", "source", "destination", "phase", "round", "stage_title", "check_speed", "active_seconds")
 # ended: [API_ENDED_TRANSFER] newest end first, at most XFER_ENDED; state and rc: the job's, ended: when it ended
 API_ENDED = ("version", "now", "hub", "labels", "ended")
 API_ENDED_TRANSFER = API_TRANSFER + ("state", "ended", "rc")

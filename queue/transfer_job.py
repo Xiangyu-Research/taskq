@@ -14,6 +14,7 @@ import secrets
 import shlex
 import shutil
 import sys
+import threading
 import time
 
 import cfg
@@ -77,15 +78,36 @@ def scope(name, *, borrow=None, background=False):
             # leaves the foreground slot free.
             slot = None if background else stack.enter_context(foreground(name))
             address = stack.enter_context(allocation(name, slot, entry, adapter))
-        token = _active.set({**_active.get(), name: address})
+        # The Store's stderr reader can finish the network part of a publish
+        # while the owning thread is still waiting for the local commit.
+        active = _active.get().copy()
+        lock = threading.Lock()
+
+        def release():
+            with lock:
+                if active.pop(name, None):
+                    stack.close()
+
+        active[name] = (address, None if borrow or background else release)
+        token = _active.set(active)
         try:
             yield
         finally:
+            # Disarm any late callback. Normal unwinding must still pass the
+            # original exception to allocation() for timeout classification.
+            with lock:
+                active.pop(name, None)
             _active.reset(token)
 
 
 def current(name):
-    return _active.get().get(name)
+    return _active.get().get(name, (None, None))[0]
+
+
+def on_received(name, address):
+    """Capture the owner's release callback before starting the pipe reader."""
+    peer, release = _active.get().get(name, (None, None))
+    return release if peer == address else None
 
 
 @contextlib.contextmanager

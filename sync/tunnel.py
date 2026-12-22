@@ -14,6 +14,7 @@ machine share one server. Foreground transfers take priority over backups.
 mirror (store operation backup) copies a whole tree the same way, symlinks as symlinks, and deletes nothing at the target.
 """
 import contextvars
+import errno
 import io
 import fcntl
 import fnmatch
@@ -29,6 +30,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -65,7 +67,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 30  # 30: optional local SHA-256 receipts for workspace results, hub API 10
+SERVER_VERSION = 31  # 31: measure body time at the file server, hub API 10
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -106,29 +108,35 @@ class Progress:
         self.stream_started, self.traffic = time.time(), 0
         self.number, self.total, self.confirmed = 0, total, 0
         self.start = self.previous = time.monotonic()
-        self.window = deque([(self.start, 0)])
+        self.active_seconds = 0
+        self.window = deque([(0, 0)])
         self.sample(0, "preparing")
 
-    def sample(self, traffic, phase="copying"):
+    def sample(self, traffic, phase="copying", active_seconds=None):
         import proto
-        self.traffic = traffic
         now = time.monotonic()
+        if traffic > self.traffic:
+            self.active_seconds = active_seconds if active_seconds is not None else now - self.start
+            self.traffic = traffic
         delta = now - self.previous
         if phase == "copying" and delta < proto.XFER_SAMPLE:
             return
-        while len(self.window) > 1 and self.window[1][0] <= now - 10:
+        elapsed = self.active_seconds
+        while len(self.window) > 1 and self.window[1][0] <= elapsed - 10:
             self.window.popleft()
         then, previous = self.window[0]
-        self.window.append((now, traffic))
+        advanced = traffic > self.window[-1][1]
+        if advanced:
+            self.window.append((elapsed, traffic))
         # On retry a fresh body is traffic but does not complete a second file.
         moved = self.confirmed if self.number else traffic
         if self.total is not None:
             moved = min(moved, self.total)
-        measuring = phase == "copying" and delta > 0
+        speed = int((traffic - previous) / (elapsed - then)) if advanced and elapsed > then else 0
         transfer_event(channel=self.channel, receiving=self.receiving, phase=phase, round=self.number, waiting=None,
                        last=time.time(), stream_started=self.stream_started, total=self.total, moved=moved, traffic=traffic, confirmed=self.confirmed,
-                       speed=int((traffic - previous) / (now - then)) if measuring else None,
-                       average=int(traffic / (now - self.start)) if measuring else None)
+                       speed=speed if phase == "copying" else None, active_seconds=elapsed,
+                       average=int(traffic / elapsed) if elapsed else None)
         self.previous = now
 
     @contextmanager
@@ -146,7 +154,7 @@ class Progress:
                         self.previous = now
                         transfer_event(channel=self.channel, phase="waiting", waiting="foreground", last=time.time())
                 else:
-                    self.sample(serve.moved)
+                    self.sample(serve.moved, active_seconds=getattr(serve, "active_seconds", None))
 
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
@@ -156,7 +164,7 @@ class Progress:
             stop.set()
             reader.join()
             serve.poll()
-            self.sample(serve.moved, "verifying")
+            self.sample(serve.moved, "verifying", getattr(serve, "active_seconds", None))
 
 
 def core():
@@ -467,6 +475,7 @@ class Served:
         self.out = path[:-len(".json")] + ".out"
         self.lock = threading.Lock()
         self.pending, self.flushed = 0, time.time()
+        self.body_start = self.body_end = None
 
         self.verify_results = d.get("verify_results", False)
         self.committed, self.parts = {}, set()
@@ -531,13 +540,27 @@ class Served:
         self.emit("D", rel, receipt)
         self.committed[rel] = receipt
 
-    def touch(self, n, flush=False):
+    def begin_body(self):
+        # All concurrent requests share one clock. Start before the first
+        # body read/write, after allocation, discovery and worker startup.
+        with self.lock:
+            if self.body_start is None:
+                self.body_start = time.monotonic()
+
+    def touch(self, n, flush=False, pause=False):
         import proto
         with self.lock:
+            if n:
+                self.body_end = time.monotonic()
+                if self.body_start is None:  # a request already in flight when a backup yielded
+                    self.body_start = self.body_end
             self.pending += n
-            if self.pending and (flush or time.time() - self.flushed >= proto.XFER_SAMPLE):
+            if self.pending and (flush or pause or time.time() - self.flushed >= proto.XFER_SAMPLE):
+                self.emit("T", self.body_start, self.body_end)
                 self.emit("M", self.pending, time.time())
                 self.pending, self.flushed = 0, time.time()
+            if pause:
+                self.body_start = None
 
 
 class Registry:
@@ -678,6 +701,7 @@ def handler(reg, key, box=None, web=None):
                         if gate:
                             fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
+                        S.touch(0, pause=True)
                         S.emit("W", 1, time.time())
                         return self.reply(200, b"[]")
                     if gate:
@@ -722,6 +746,8 @@ def handler(reg, key, box=None, web=None):
                         with open(source_file(S.src, rel), "rb") as f:
                             if not source_matches(os.fstat(f.fileno()), row):
                                 raise IOError("source changed")
+                            if row[0]:
+                                S.begin_body()
                             for _, data in read_chunks(f.read, row[0]):
                                 h.update(data)
                                 self.wfile.write(data)
@@ -741,6 +767,8 @@ def handler(reg, key, box=None, web=None):
             files = S.lookup([r for r, mode in items])
             if n != len(head) + sum(files[r][0] + 16 for r, mode in items) or n - len(head) > min(FRAME, S.chunk):
                 raise ValueError
+            if any(row[0] for row in files.values()):
+                S.begin_body()
             payload = io.BytesIO(exact(self.rfile, n - len(head)))
             for r, mode in items:
                 size, mtime = files[r][:2]
@@ -836,6 +864,8 @@ def handler(reg, key, box=None, web=None):
             fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
             try:
                 got = 0
+                if n:
+                    S.begin_body()
                 for got, b in read_chunks(self.rfile.read, n):
                     if os.pwrite(fd, b, off + got - len(b)) != len(b):
                         return self.reply(409)
@@ -864,11 +894,15 @@ def serve_main(bind, d):
     reg = Registry(d)
     key = server_key(d)
     host, port = bind.rsplit(":", 1)
-    try:
-        srv = http.server.ThreadingHTTPServer((host, int(port)), handler(reg, key, box, gate))
-    except OSError as e:
-        log(f"{bind} already has a server ({e}), not starting another")
-        return 0
+    # The launcher can already queue connections during Python startup.
+    fd = os.environ.pop("TASKQ_LISTENER_FD", None)
+    srv = http.server.ThreadingHTTPServer((host, int(port)), handler(reg, key, box, gate), bind_and_activate=fd is None)
+    if fd is not None:
+        srv.socket.close()
+        srv.socket = socket.socket(fileno=int(fd))
+        srv.socket.set_inheritable(False)
+        srv.server_address = srv.socket.getsockname()
+        srv.server_name, srv.server_port = srv.server_address
     srv.daemon_threads = True
     pidf = os.path.join(d, PID_FILE)
     with open(pidf, "w") as f:
@@ -964,14 +998,30 @@ def ensure_server(bind, d, key, start=None):
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            for _ in range(100):
-                if not alive(pid):
-                    break
-                time.sleep(0.1)
-    with open(os.path.join(d, "serve.log"), "a") as lf:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_serve", bind, d],
-                         cwd=d, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
-    return False
+    # Process exit and port release need not coincide. Reserve the port here
+    # and pass the listener to the child, including on a cold start. A racing
+    # launcher is accepted only after the same authenticated readiness check.
+    host, port = bind.rsplit(":", 1)
+    deadline = time.monotonic() + 10
+    child = None
+    while time.monotonic() < deadline:
+        if child is None or child.poll() is not None:
+            try:
+                listener = socket.create_server((host, int(port)), backlog=128)
+            except OSError as e:
+                if e.errno != errno.EADDRINUSE:
+                    raise
+            else:
+                with listener, open(os.path.join(d, "serve.log"), "a") as lf:
+                    fd = listener.fileno()
+                    child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_serve", bind, d],
+                                             cwd=d, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
+                                             pass_fds=(fd,), env=dict(os.environ, TASKQ_LISTENER_FD=str(fd)),
+                                             start_new_session=True)
+        if probe(bind, d, key) == "ours":
+            return True
+        time.sleep(.05 if child is None else .2)
+    raise RuntimeError(f"file server on {bind} did not become ready, see {d}/serve.log")
 
 
 class Session:
@@ -983,6 +1033,7 @@ class Session:
         transfer_names(files)
         self.src, self.dst = src, dst
         self.sent, self.done, self.moved, self.last, self.off = {}, {}, 0, time.time(), 0
+        self.active_seconds, self.timed_until = 0, 0
         self.url, self.bind = url(), bind()
         if not url_ok(self.url):
             raise RuntimeError(f"the file server address {self.url} is not https (session tokens and files cross the network; plain http only to this machine)")
@@ -1038,7 +1089,12 @@ class Session:
                     if not line.endswith(b"\n"):
                         break  # another process has not written a complete receipt yet
                     k, a, c = json.loads(line)
-                    if k == "M":
+                    if k == "T":
+                        # Receipts span overlapping requests. Count their union,
+                        # excluding gaps while the backup yields to a task.
+                        self.active_seconds += max(0, c - max(self.timed_until, a))
+                        self.timed_until = max(self.timed_until, c)
+                    elif k == "M":
                         self.waiting = False
                         self.moved, self.last = self.moved + a, max(self.last, c)
                     elif k == "A":
@@ -1309,6 +1365,8 @@ def home_path(p):
 
 def copy_body(inp, out, progress):
     digest = hashlib.md5()
+    if progress:
+        progress.start = time.monotonic() - progress.active_seconds
     while data := inp.read(1 << 20):
         digest.update(data)
         n = out.write(data)
@@ -1564,7 +1622,6 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
 
     import transfer_job
     with transfer_job.scope(name), take_lock(name, background):
-        t0 = time.monotonic()
         if background and here:
             # A shared-filesystem mirror has already scanned and checked this file.
             return local_copy(src, home_path(dst), files, resolution=resolution)
@@ -1575,7 +1632,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
             report(force=True)
             if not progress:
                 if selected:
-                    log(transfer_summary(selected, bad, 0, time.monotonic() - t0))
+                    log(transfer_summary(selected, bad, 0, 0))
                 return []
             total = sum(row[0] for row in selected.values())
             progress.total = total - skipped
@@ -1586,7 +1643,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
                 stream.close()
         traffic = stream.serve.moved if stream else progress.traffic
         progress.sample(traffic, "failed" if bad else "finished")
-        log(transfer_summary(selected, bad, traffic, time.monotonic() - t0))
+        log(transfer_summary(selected, bad, traffic, progress.active_seconds))
         return bad
 
 

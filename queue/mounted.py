@@ -580,6 +580,7 @@ def publish(a, data, sp, tunnel, ops):
             if not retry and previous_commit.get("receipt") == proof:
                 if stamp != previous_commit["marker"]:
                     raise ValueError("published completion marker changed")
+                ops.received_session(frm)
                 cache.load(readonly=True)
                 confirm()
                 return dict(files=0, links=0, deleted=[], receipt=proof)
@@ -592,6 +593,7 @@ def publish(a, data, sp, tunnel, ops):
                 # A marker can precede the durable receipt. Only confirm exact contents.
                 if not success:
                     raise ValueError("cannot publish a partial result after completion")
+                ops.received_session(frm)
                 sent["writable"] = confirm()
                 commit(stamp)
                 return dict(files=0, links=0, deleted=[], receipt=proof)

@@ -2,6 +2,7 @@
 """Exercise the real signed transfer channel with a local substitute for sbatch."""
 import contextlib
 import contextvars
+import io
 import json
 import os
 from pathlib import Path
@@ -195,18 +196,30 @@ print({J.proto.JSON_MARK!r} + frame)
 """)
         with (contextlib.ExitStack() as stack, patch.object(RM, "prefix", return_value=""),
               patch.object(J.cfg, "bundle_rel", return_value=str(script))):
-            evidence = {}
-            result, tmp = RT.list_results(site, req, spec, stack, evidence=evidence)
+            result, tmp, evidence = RT.list_results(site, req, spec, stack)
             assert result["items"] == [row]
             original.unlink()
             inbox = meta / "confirmed"
             inbox.mkdir()
-            with patch.object(T, "transfer_event", wraps=T.transfer_event) as events:
+            with (patch.object(T, "pull", side_effect=AssertionError("redundant second pull")),
+                  patch.object(site_ops, "__name__", "__main__"), contextlib.redirect_stderr(io.StringIO()) as signals):
                 paths, staged = site_ops.fetch(T, site, str(home / "q/data"), str(inbox), {rel: row[1:]},
                                                lambda emit: emit(rel), prefetch=str(meta / tmp),
                                                received=evidence["received"])
                 assert staged.reused == 1 and staged.current[paths[rel]][-1] == row[-1]
-            assert not any("scanned" in call.kwargs for call in events.call_args_list)
+            frame = signals.getvalue().strip()
+            assert frame == J.proto.XFER_MARK + json.dumps(dict(received_session=address))
+            extra = original.with_name("late")
+            extra.write_bytes(b"late")
+            late = str(Path(rel).with_name("late"))
+            want = {rel: row[1:], late: [4, extra.stat().st_mtime_ns, J.C.sha256(str(extra))]}
+            with patch.object(T, "pull", wraps=T.pull) as pull:
+                paths, staged = site_ops.fetch(T, site, str(home / "q/data"), str(inbox), want,
+                                               lambda emit: (emit(rel), emit(late)), prefetch=str(meta / tmp),
+                                               received=evidence["received"])
+                assert pull.call_args.args[3] == [(late, *want[late][:2])]
+                assert Path(paths[late]).read_bytes() == b"late"
+            fixture.ok("only missing results use the channel after a partial prefetch", True)
             early = Path(paths[rel])
             wait_file(early)
             before = early.stat()
@@ -283,7 +296,19 @@ with patch.object(J.C, "run_on", side_effect=status), J.scope(site):
             probe.close()
             assert waiter.poll() is None and time.monotonic() < deadline
             time.sleep(.02)
-    assert waiter.wait(timeout=30) == 0
+        def publish(name, cmd, timeout, input, say):
+            assert json.loads(input)["transfer_session"] == address
+            say(J.proto.XFER_MARK + json.dumps(dict(received_session="stale")))
+            assert J.current(site) == address
+            # Use the real stderr pump. Publication cannot return until the
+            # queued process has borrowed and used the released allocation.
+            rc, _, err = J.C.run([sys.executable, "-c", "import sys; print(sys.argv[1], file=sys.stderr)", frame], say=say)
+            assert not J.current(site) and waiter.wait(timeout=30) == 0
+            return rc, J.proto.JSON_MARK + "{}", err
+
+        with patch.object(J.C, "run_on", side_effect=publish):
+            assert RM.store_op("publish", dict(frm=site)) == {}
+        fixture.ok("a queued transfer finishes while publication is still open", True)
     fixture.ok("queued foreground transfers share a single CPU job across Hub processes", len(children) == 1)
     assert not J.current(site) and not box.mailboxes(d)
     assert children[0].wait(timeout=10) == 0

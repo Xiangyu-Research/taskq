@@ -73,6 +73,11 @@ with tempfile.TemporaryDirectory() as d:
     client.poll()
     fixture.ok("the split receipt is consumed on the next pass without double counting bytes",
                client.moved == 21 and client.sent == {"fixture": "digest"})
+    client.active_seconds, client.timed_until = 0, 0
+    with open(client.base + ".out", "ab") as f:
+        f.write(b'["T",600,602]\n["T",600,603]\n["W",1,3]\n["W",0,603]\n["T",1203,1205]\n')
+    client.poll()
+    fixture.ok("overlapping body receipts count once, excluding startup and a long pause", client.active_seconds == 5)
 
 # Normal transfers must make progress even when their first item is slow.
 def window_check(size):
@@ -170,6 +175,17 @@ with patch.object(tunnel, "transfer_event") as emit:
                and event["total"] == 4_000_000_000 and event["average"] == 250_000_000 and event["speed"] == 100_000_000)
 
 import proto  # noqa: E402
+with patch.object(tunnel, "transfer_event") as emit, patch.object(
+        tunnel.time, "monotonic", side_effect=[0, 0, 600, 602, 1200]):
+    progress = tunnel.Progress("fixture", True, 1000)
+    progress.sample(0)
+    progress.sample(1000, active_seconds=2)
+    assert emit.call_args.kwargs["speed"] == 500
+    progress.sample(1000, "finished")
+    event = emit.call_args.kwargs
+    fixture.ok("first body to last byte excludes worker startup and final verification",
+               event["active_seconds"] == 2 and event["average"] == 500)
+
 ready = threading.Event()
 serve = SimpleNamespace(moved=0)
 

@@ -165,6 +165,9 @@ def op(name, what, data=None, timeout=600, say=None, on_items=None):
     cd = code_dir(name)
     guard = f"[ -f {shlex.quote(sh)} ] || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
     cmd = f"{prefix(name, guard)} python3 {sh} {what}"
+    import transfer_job
+    release = transfer_job.on_received(data["frm"], data.get("transfer_session")) if what == "publish" else None
+
     def forward(line):
         if line.startswith(proto.XFER_MARK):
             import jobs
@@ -173,6 +176,9 @@ def op(name, what, data=None, timeout=600, say=None, on_items=None):
             except ValueError:
                 return
             if not isinstance(event, dict):
+                return
+            if release and event.get("received_session") == data["transfer_session"]:
+                release()
                 return
             if what == "list" and on_items and "items" in event:
                 on_items(event["items"])
@@ -184,7 +190,6 @@ def op(name, what, data=None, timeout=600, say=None, on_items=None):
         elif say:
             say(line)
 
-    import transfer_job
     if what in ("prepare_copy", "list"):
         with transfer_job.scope(name):
             rc, out, err = transfer_job.run_on(name, cmd, timeout, input=json.dumps(data), say=forward)

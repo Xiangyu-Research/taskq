@@ -146,6 +146,7 @@ def _transfer_update(event):
                     or row["moved"] > row["traffic"] or type(row["receiving"]) is not bool):
                 return
         streams, sent = old.get("streams", {}), old.get("sent")
+        durations = old.get("stream_seconds", {})
         confirmed = old.get("confirmed")
         traffic_bins = old.get("traffic_bins", [])
         if row["stream_started"] is not None:
@@ -153,6 +154,11 @@ def _transfer_update(event):
             previous, number, closed, accepted = streams.get(key, (0, 0, False, 0))
             if closed or row["traffic"] < previous or row["round"] < number:
                 return
+            elapsed = row["active_seconds"]
+            if elapsed is not None:
+                if type(elapsed) not in (int, float) or not durations.get(key, 0) <= elapsed < 1e11:
+                    return
+                durations[key] = elapsed
             done = event.get("confirmed", 0)
             if type(done) is not int or done < accepted:
                 return
@@ -167,6 +173,14 @@ def _transfer_update(event):
                     traffic_bins[-1][3] += delta
                 else:
                     traffic_bins.append([*lane, delta])
+        # Samples are cumulative per stream. Keep the measured duration and
+        # average through subsequent scans, waits and the final Store commit.
+        # Older streams with bytes but no clock cannot be timed retroactively.
+        if sent and all(not s[0] or durations.get(k) for k, s in streams.items()):
+            row["active_seconds"] = sum(durations[k] for k, s in streams.items() if s[0])
+            row["average"] = int(sent / row["active_seconds"])
+        else:
+            row["active_seconds"] = None
         if counts["reused"] is not None and row["total"] is not None:
             prior = sent - row["traffic"]
             row["total"] += prior
@@ -176,7 +190,8 @@ def _transfer_update(event):
                 and counts["checked"] < counts["check_total"]):
             row["phase"] = "checking"
         copied = row["last"] if phase not in ("scanning", "checking") else None
-        write_json(filename, paced(old, dict(row, started=started, sent=sent, confirmed=confirmed, streams=streams, traffic_bins=traffic_bins, copied=copied, **counts)))
+        write_json(filename, paced(old, dict(row, started=started, sent=sent, confirmed=confirmed, streams=streams,
+                                              stream_seconds=durations, traffic_bins=traffic_bins, copied=copied, **counts)))
     except (OSError, TypeError, ValueError, KeyError, AttributeError):
         pass  # progress reporting cannot interrupt the command or its diagnostics
 

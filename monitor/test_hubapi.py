@@ -359,6 +359,15 @@ def frame(channel, began, receiving=False, total=2_000_000_000, **changes):
     return dict(row, **changes)
 
 
+update(14, dict(phase="waiting", channel="site-slurm", last=1_800_000_001, waiting="allocation"))
+for start, n, seconds in [(600, 1000, 2), (1300, 4000, 3)]:
+    for phase in ("copying", "verifying", "finished", "finished"):
+        update(14, frame("site-slurm", 1_800_000_000 + start, phase=phase, traffic=n, moved=n, active_seconds=seconds))
+update(14, dict(phase="finalizing", channel="site-slurm", last=1_800_002_000, verified=2, verify_total=2))
+timed = J.read_json(J.path(JD, 14, "xfer"))
+ok("publication preserves the traffic-weighted rate across streams without queue and verification time",
+   (timed["sent"], timed["active_seconds"], timed["average"]) == (5000, 5, 1000), timed)
+
 update(13, dict(phase="waiting", channel="site-slurm", last=1_800_000_001, waiting="foreground"))
 for phase in ("scanning", "checking"):
     update(13, dict(phase=phase, channel="site-slurm", last=1_800_000_010, scanned=800, checked=600, check_total=800))

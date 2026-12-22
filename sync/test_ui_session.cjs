@@ -258,7 +258,7 @@ function seed(f) {
   const blocked = {...stageJob,channel:"one",waiting:"staging",total:null,sent:0};
   const holder = {...stageJob,id:7,channel:"one",waiting:null,total:100};
   assert.doesNotMatch(f.transfer(blocked,{...siteLabels,transfers:[blocked,holder]},"row").textContent,/#7/);
-  const active = {...holder,phase:"copying",last:10,clocked:true,moved:20,speed:2,sent:20};
+  const active = {...holder,phase:"copying",last:10,clocked:true,moved:20,speed:2,sent:20,active_seconds:4,average:5};
   const mini = (x,d=siteLabels) => f.transfer(x,d,"row").textContent;
   assert.match(mini(active),/传输中.*20 B \/ 100 B速度2 B\/s.*剩余40 秒/);
   for (const d of [{...siteLabels,stale:true},{...siteLabels,now:19}]) {
@@ -285,15 +285,17 @@ function seed(f) {
   const report = f.transfer(checking,siteLabels,false).textContent;
   assert.match(report,/核对222 \/ 345 项0 项\/s传输已传 20 B/);
   assert.doesNotMatch(report,/源端|目标端|已扫描/);
-  assert.match(report,/^box → First备份用时 5 秒 \/ 剩余 —/);
+  assert.match(report,/^box → First备份传输用时 4 秒 \/ 剩余 —/);
   assert.doesNotMatch(report,/核对中|%|预计完成时间|总量待定/);
   assert.deepEqual(f.ongoing({transfers:[checking,{...checking,id:3,phase:"failed"}]}),[checking]);
   const paused = f.transfer({...checking,phase:"copying",waiting:"foreground"},siteLabels,false).textContent;
   assert.match(paused,/222 \/ 345 项/);
   assert.doesNotMatch(paused,/暂停|传输中|测速中|预计完成时间/);
   assert.match(paused,/剩余 —.*0 项\/s.*0 B\/s/);
-  assert.match(f.transfer({...checking,state:"done",ended:65},siteLabels,false).textContent,/用时 1 分钟 \/ 剩余 0 秒/);
-  assert.match(f.transfer({...checking,state:"failed",rc:3,ended:65},siteLabels,false).textContent,/失败（退出码 3）用时 1 分钟 \/ 剩余 —/);
+  assert.match(f.transfer({...checking,state:"done",ended:665},siteLabels,false).textContent,/传输用时 4 秒 \/ 剩余 0 秒.*平均 5 B\/s/);
+  assert.match(f.transfer({...checking,state:"failed",rc:3,ended:65},siteLabels,false).textContent,/失败（退出码 3）传输用时 4 秒 \/ 剩余 —/);
+  assert.match(mini({...blocked,waiting:"allocation"},lateSample),/排队中.*用时—/);
+  assert.match(mini({...holder,state:"done",ended:665}),/速度—用时—/);
   assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/核对—.*0 B \/ 100 B/);
   const delayedCopies = [];
   const c = init(async () => response(200), {writeText:v => new Promise((yes,no) => delayedCopies.push({yes,no,v}))});

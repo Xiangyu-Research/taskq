@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for sync/tunnel.py: simulate the other side here (a fake ssh runs commands under a local HOME), with the server on 127.0.0.1. Run on the hub."""
 import atexit
+import errno
 import hashlib
 import io
 import json
@@ -917,6 +918,30 @@ for _ in range(100):
         break
     time.sleep(0.1)
 ok("server exits after a few idle seconds (TUNNEL_IDLE) with no sessions", not tunnel.alive(pid) and not [f for f in os.listdir(SRV) if f.endswith((".json", ".out"))])
+
+bind = f"127.0.0.1:{PORT}"
+key = tunnel.server_key(SRV)
+reserve = tunnel.socket.create_server
+attempts = []
+
+
+def delayed_bind(*args, **kwargs):
+    attempts.append(1)
+    if len(attempts) < 3:
+        raise OSError(errno.EADDRINUSE, "old listener closing")
+    return reserve(*args, **kwargs)
+
+
+with patch.object(tunnel.socket, "create_server", side_effect=delayed_bind):
+    ready = tunnel.ensure_server(bind, SRV, key, start=True)
+ok("one Hub step retries a busy port and returns only after authenticated readiness",
+   ready and len(attempts) == 3 and tunnel.probe(bind, SRV, key) == "ours")
+pid = server_pid()
+os.kill(pid, signal.SIGTERM)
+for _ in range(100):
+    if not tunnel.alive(pid):
+        break
+    time.sleep(.01)
 
 # once our server has exited, anything may listen on bind. A stand-in server: answers every request "ok" (as the previous
 # version did for GET /), or with FAKE_VERSION a proof made with our key and that version; logs what it was sent; writes the

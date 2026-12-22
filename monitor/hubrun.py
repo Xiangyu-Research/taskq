@@ -119,11 +119,12 @@ def transfer(me):
 
 
 def server(bind):
-    """Make sure the file server answers on bind → "up", "started" or why not."""
+    """Report up only after an authenticated response on bind."""
     import tunnel as T
     try:
         d = T.srv_dir()
-        return "up" if T.ensure_server(bind, d, T.server_key(d), start=True) else "started"
+        T.ensure_server(bind, d, T.server_key(d), start=True)
+        return "up"
     except (OSError, RuntimeError) as e:
         return f"not running: {e}"
 
