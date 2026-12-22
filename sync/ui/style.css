@@ -39,7 +39,7 @@ header { border-bottom:1px solid var(--edge) }
 .notice,.banner { background:var(--wash); border-left:3px solid var(--ink); padding:9px 12px; display:flex; align-items:center; gap:10px; margin-bottom:10px; overflow-wrap:anywhere }
 .banner { margin:14px 0 0 }
 .banner button,.notice .jump { margin-left:auto; flex:none }
-.notice a,.jump,.facts a,.caution a { text-decoration:underline; text-underline-offset:3px }
+.notice a,.jump,.facts a:not(.identity),.caution a { text-decoration:underline; text-underline-offset:3px }
 summary { padding:6px 0 12px }
 .panel { min-width:0 }
 .metrics { display:grid; grid-template-columns:1fr 1fr 1fr 1.6fr; margin-bottom:20px }
@@ -67,7 +67,8 @@ summary { padding:6px 0 12px }
 .task-row:not(.headings):hover { background:var(--wash) }
 .identity,.info,.where,.activity { min-width:0 }
 .identity { display:block }
-.identity::after { content:""; position:absolute; inset:0; z-index:1 }
+.task-row .identity::after { content:""; position:absolute; inset:0; z-index:1 }
+.task-row .jump { position:relative; z-index:2 }
 .identity strong { display:block; font-size:14px }
 .identity strong,.identity small,.note,.where { overflow-wrap:anywhere }
 .note { display:block }

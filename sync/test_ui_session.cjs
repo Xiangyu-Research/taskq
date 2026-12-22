@@ -172,25 +172,26 @@ function seed(f) {
     const cell = f.taskRemaining({...liveTask,...values},at);
     return cell.textContent ?? cell;
   };
-  assert.equal(f.taskProgress(liveTask).textContent,"未上报");
-  assert.equal(left({}),"暂无估算");
-  assert.equal(left({epochs:6}),"总量未知");
-  assert.equal(left({frac:0}),"等待测速");
-  assert.equal(left({frac:1}),"阶段完成");
-  assert.equal(left({eta:320,eta_source:"progress"}),"约 2 分钟");
-  assert.equal(left({eta:320,eta_source:"history"}),"历史估算 2 分钟");
-  assert.equal(left({eta:320,eta_source:"declared"}),"申报估算 2 分钟");
-  assert.equal(left({eta:320},321),"超出预计");
-  assert.equal(left({word:"done",finished:80}),"2 分钟前");
+  const why = cell => [cell.textContent ?? cell, cell.title ?? cell.getAttribute?.("title")];
+  assert.deepEqual(why(f.taskProgress(liveTask)),["—","未上报"]);
+  assert.deepEqual(why(f.taskRemaining(liveTask,200)),["—","暂无估算"]);
+  assert.deepEqual(why(f.taskRemaining({...liveTask,epochs:6},200)),["—","总量未知"]);
+  assert.deepEqual(why(f.taskRemaining({...liveTask,frac:0},200)),["—","等待测速"]);
+  assert.deepEqual(why(f.taskRemaining({...liveTask,frac:1},200)),["—","阶段完成"]);
+  for (const [source,text] of [["progress","当前阶段进度"],["history","同类任务历史耗时"],["declared","任务申报时长"]]) {
+    const cell = f.taskRemaining({...liveTask,eta:320,eta_source:source},200);
+    assert.equal(cell.textContent,"2 分钟");
+    assert.match(cell.getAttribute("title"),new RegExp("按" + text + "估算"));
+  }
+  assert.equal(left({eta:320},321),"—");
+  assert.equal(f.taskRemaining({...liveTask,word:"done",finished:80},200,{ended:true}).textContent,"2 分钟前");
+  assert.equal(left({word:"done",finished:80}),"—");
   assert.equal(left({word:"pending"}),"—");
-  const compact = (seconds,eta_source) => f.taskRemaining(
-    {...liveTask,eta:200+seconds,eta_source},200,{compact:true}).textContent;
-  assert.equal(compact(49*3600+15*60,"history"),"49h 15m");
-  assert.equal(compact(3599,"declared"),"1h 0m");
-  assert.equal(compact(59*60,"history"),"59m");
-  assert.equal(compact(8*60,"progress"),"8m");
-  assert.equal(compact(1,"progress"),"1m");
-  assert.equal(compact(0,"progress"),"超出预计");
+  const remaining = seconds => f.taskRemaining({...liveTask,eta:200+seconds},200).textContent;
+  assert.equal(remaining(49*3600+15*60),"2 天 1 小时");
+  assert.equal(remaining(3599),"1 小时");
+  assert.equal(remaining(59*60),"59 分钟");
+  assert.equal(remaining(30),"不到 1 分钟");
   const partial = {name:"one",label:"one",running:[liveTask],count:{running:1},held:[],
     slots:2,open_slots:1,free_slots:0,drains:[{target:"one/gpu0"}],gpu:{util:99,used:6144,total:32768,devices:["1"]}};
   const table = changes => f.machineTable({queue_ok:true,machines:[{...partial,...changes}]}).textContent;
@@ -259,50 +260,52 @@ function seed(f) {
   const holder = {...stageJob,id:7,channel:"one",waiting:null,total:100};
   assert.doesNotMatch(f.transfer(blocked,{...siteLabels,transfers:[blocked,holder]},"row").textContent,/#7/);
   const active = {...holder,phase:"copying",last:10,clocked:true,moved:20,speed:2,sent:20,active_seconds:4,average:5};
-  const mini = (x,d=siteLabels) => f.transfer(x,d,"row").textContent;
-  assert.match(mini(active),/传输中.*20 B \/ 100 B速度2 B\/s.*剩余40 秒/);
+  const seen = e => typeof e === "string" ? e : e.children.map(seen).join("") + (e.attrs?.title ? "{" + e.attrs.title + "}" : "");
+  const mini = (x,d=siteLabels) => seen(f.transfer(x,d,"row"));
+  const card = (x,d=siteLabels) => seen(f.transfer(x,d,false));
+  assert.match(mini(active),/传输中.*20%\{20 B \/ 100 B\}速度2 B\/s.*预计剩余不到 1 分钟/);
   for (const d of [{...siteLabels,stale:true},{...siteLabels,now:19}]) {
-    assert.match(mini(active,d),/速度0 B\/s.*剩余—/);
+    assert.match(mini(active,d),/速度0 B\/s.*预计剩余—/);
   }
-  assert.match(mini({...active,phase:"finished"}),/已校验.*100 B \/ 100 B/);
+  assert.match(mini({...active,phase:"finished"}),/已校验.*100%\{100 B \/ 100 B\}/);
   const recheck = {...active,phase:"checking",moved:100,confirmed:100,sent:100,average:25,
     checked:800,check_total:1000,check_speed:20};
-  assert.match(mini(recheck),/复核中.*速度20 项\/s用时4 秒剩余10 秒/);
+  assert.match(mini(recheck),/复核中.*80%\{800 \/ 1,000 项\}.*速度20 项\/s用时不到 1 分钟预计剩余不到 1 分钟/);
   assert.match(f.transfer(recheck,siteLabels,false,true).body[2].textContent,/平均 25 B\/s/);
-  assert.match(mini({...recheck,check_speed:0}),/速度—用时4 秒剩余—/);
-  assert.match(mini({...recheck,ended:100}),/速度平均 25 B\/s用时4 秒剩余0 秒/);
+  assert.match(mini({...recheck,check_speed:0}),/速度—用时不到 1 分钟预计剩余—/);
+  assert.match(mini({...recheck,ended:100}),/速度平均 25 B\/s用时不到 1 分钟预计剩余—/);
   const discovery = {...active,total:null,phase:"scanning",scanned:12345};
-  assert.match(mini(discovery),/扫描中.*等待源端扫描/);
+  assert.match(mini(discovery),/扫描中.*—\{等待源端扫描\}/);
   const lateSample = {...siteLabels,now:1000};
   assert.match(mini(active,lateSample),/进度已停止更新/);
   assert.match(mini({...active,waiting:"allocation"},lateSample),/排队中/);
   const final = {...active,phase:"finalizing",verified:42,verify_total:58,moved:100};
-  assert.match(mini(final,lateSample),/最终校验中.*42 \/ 58 项/);
+  assert.match(mini(final,lateSample),/最终校验中.*72%\{42 \/ 58 项\}/);
   assert.doesNotMatch(mini(final,lateSample),/停止更新/);
   const result = {...final,step:"relay_fetch",scanned:60,checked:0,check_total:58};
   for (const phase of ["checking","finalizing"]) {
-    assert.match(mini({...result,phase}),/写入中.*已扫描 60 项/);
+    assert.match(mini({...result,phase}),/写入中.*100%\{已扫描 60 项\}/);
     assert.doesNotMatch(mini({...result,phase}),/0 \/ 58|复核中|最终校验中/);
   }
   assert.doesNotMatch(mini(discovery),/%|预计完成时间/);
   assert.match(mini({...discovery,phase:"copying"}),/传输中.*20 B/);
   const checking = {...discovery,step:"backup",source:"box",destination:"one",phase:"checking",checked:222,check_total:345,reused:12000,confirmed:17};
-  assert.match(mini(checking),/核对中路线box → First任务备份核对222 \/ 345 项/);
-  const report = f.transfer(checking,siteLabels,false).textContent;
-  assert.match(report,/核对222 \/ 345 项0 项\/s传输已传 20 B/);
+  assert.match(mini(checking),/核对中路线box → First任务备份核对64%\{222 \/ 345 项\}/);
+  const report = card(checking);
+  assert.match(report,/核对64%0 项\/s\{222 \/ 345 项\}传输—0 B\/s\{已传 20 B\}/);
   assert.doesNotMatch(report,/源端|目标端|已扫描/);
-  assert.match(report,/^box → First备份传输用时 4 秒 \/ 剩余 —/);
-  assert.doesNotMatch(report,/核对中|%|预计完成时间|总量待定/);
+  assert.match(report,/^box → First备份{备份}传输用时 不到 1 分钟 \/ 剩余 —/);
+  assert.doesNotMatch(report,/核对中|预计完成时间|总量待定/);
   assert.deepEqual(f.ongoing({transfers:[checking,{...checking,id:3,phase:"failed"}]}),[checking]);
-  const paused = f.transfer({...checking,phase:"copying",waiting:"foreground"},siteLabels,false).textContent;
+  const paused = card({...checking,phase:"copying",waiting:"foreground"});
   assert.match(paused,/222 \/ 345 项/);
   assert.doesNotMatch(paused,/暂停|传输中|测速中|预计完成时间/);
   assert.match(paused,/剩余 —.*0 项\/s.*0 B\/s/);
-  assert.match(f.transfer({...checking,state:"done",ended:665},siteLabels,false).textContent,/传输用时 4 秒 \/ 剩余 0 秒.*平均 5 B\/s/);
-  assert.match(f.transfer({...checking,state:"failed",rc:3,ended:65},siteLabels,false).textContent,/失败（退出码 3）传输用时 4 秒 \/ 剩余 —/);
+  assert.match(card({...checking,state:"done",ended:665}),/传输用时 不到 1 分钟 \/ 剩余 —.*平均 5 B\/s/);
+  assert.match(card({...checking,state:"failed",rc:3,ended:65}),/失败（退出码 3）传输用时 不到 1 分钟 \/ 剩余 —/);
   assert.match(mini({...blocked,waiting:"allocation"},lateSample),/排队中.*用时—/);
   assert.match(mini({...holder,state:"done",ended:665}),/速度—用时—/);
-  assert.match(f.transfer({...holder,sent:null},siteLabels,false).textContent,/核对—.*0 B \/ 100 B/);
+  assert.match(card({...holder,sent:null}),/核对—.*0%.*\{0 B \/ 100 B\}/);
   const delayedCopies = [];
   const c = init(async () => response(200), {writeText:v => new Promise((yes,no) => delayedCopies.push({yes,no,v}))});
   const one = c.copyButton("first","复制日志","active-record");

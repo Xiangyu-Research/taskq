@@ -119,11 +119,14 @@ Use the exact key and unrounded `added` from `taskq hub get tasks`, for example
 Names apply only to that submission and leave the queue and submitted files unchanged.
 
 Lists are tables; clicking a row opens its details over the page.
+Every table shows the same kind of value the same way: durations in hours and minutes, times as relative times with the full time
+on hover (details show the full time), states as coloured labels, tasks and machines as links that open their details, progress as a bar
+with a whole percentage and the amounts on hover, sizes in binary units (KiB, MiB, GiB), and "—" for a missing value with the reason on hover.
 
 - **概览** shows the queue, cumulative completions and GPU hours, CPU and GPU utilization by machine,
   and transfer volume and average bandwidth by direction. One time range applies to all charts. Open `/ui/#activity` for the event log.
 - **任务** lists tasks by state (all, running, ready, pending, ended) with priority, machine, progress, start, and either time remaining or the recorded end.
-  The time remaining uses live progress first. The console labels estimates from historical runtimes or declared hours. A task's
+  The time remaining uses live progress first; hover over it to see whether it comes from progress, historical runtimes or declared hours. A task's
   details give its waiting reason or failure, its pipeline steps with the machines each ran on and for how long, its events and log.
 - **机器** lists machines with running and ready task counts, capacity and GPU use. Resident totals cover workers open for new tasks.
   A partial drain shows open and free slots separately. A machine's details show all physical GPUs, CPU and
