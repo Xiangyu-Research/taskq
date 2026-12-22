@@ -1153,7 +1153,6 @@
       x.waiting === "foreground" ? "文件传输暂停，优先传输任务数据" : x.waiting === "transfer" ?
       "正在等待传输通道" + (x.channel ? " · " + (d.labels[x.channel] || x.channel) : "") : "";
     const rate = copying && current && !wait ? x.speed ?? x.average : null;
-    const finish = fraction != null && rate > 0 && x.total > x.moved ? x.last + (x.total-x.moved)/rate : null;
     const name = jobTask(x) || jobType(x);
 
     const moving = Number.isFinite(x.moved) ? x.moved : x.sent;
@@ -1172,8 +1171,13 @@
       movedNow > 0 ? "已传 " + size(movedNow) : movedAll === 0 ? "无需传输" : "—";
     const elapsed = x.active_seconds > 0 ? durationText(x.active_seconds) : "—";
     const checkRate = (over || current && !wait) && Number.isFinite(x.check_speed) ? x.check_speed : 0;
-    const moveRate = over ? x.average : rate ?? 0;
-    const speedText = Number.isFinite(moveRate) ? (over ? "平均 " : "") + size(moveRate) + "/s" : "—";
+    const checkingInputs = !over && recheck && x.step === "relay_stage";
+    const finish = checkingInputs && checkRate > 0 && checkedAll > checkedNow ? x.last + (checkedAll-checkedNow)/checkRate :
+      fraction != null && rate > 0 && x.total > x.moved ? x.last + (x.total-x.moved)/rate : null;
+    const showAverage = over || checkingInputs || writing;
+    const moveRate = showAverage ? x.average : rate ?? 0;
+    const speedText = Number.isFinite(moveRate) ? (showAverage ? "平均 " : "") + size(moveRate) + "/s" : "—";
+    const checkSpeed = checkRate > 0 ? fmt(Math.round(checkRate)) + " 项/s" : "—";
     const stalled = !over && !wait && !finalizing && !writing && x.phase !== "finished" && !d.stale &&
       x.clocked && Number.isFinite(x.last) && d.now - x.last > STALLED;
     const trouble = over && x.state !== "done" ? h("small",{class:"caution"},x.state ? historyResult(x) : phase) :
@@ -1193,7 +1197,7 @@
         ["路线",[source," → ",destination],"lead"],["任务",h("span",{title:name},name)],
         [checkLabel,bar(checkedNow,checkedAll,checkText)],
         ["传输",bar(movedNow,movedAll,moveText)],
-        ["速度",writing && !over ? "—" : finalizing && !over ? fmt(Math.round(checkRate)) + " 项/s" : speedText],
+        ["速度",checkingInputs || finalizing && !over && !writing ? checkSpeed : speedText],
         ["用时",elapsed],
         ["剩余",over ? (x.state === "done" ? "0 秒" : "—") : clock(h("span"),d.now,at => finish > at ? durationText(finish - at) : "—")]],
         () => openTransfer(x,d));

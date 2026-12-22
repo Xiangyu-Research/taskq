@@ -265,6 +265,12 @@ function seed(f) {
     assert.match(mini(active,d),/速度0 B\/s.*剩余—/);
   }
   assert.match(mini({...active,phase:"finished"}),/已校验.*100 B \/ 100 B/);
+  const recheck = {...active,phase:"checking",moved:100,confirmed:100,sent:100,average:25,
+    checked:800,check_total:1000,check_speed:20};
+  assert.match(mini(recheck),/复核中.*速度20 项\/s用时4 秒剩余10 秒/);
+  assert.match(f.transfer(recheck,siteLabels,false,true).body[2].textContent,/平均 25 B\/s/);
+  assert.match(mini({...recheck,check_speed:0}),/速度—用时4 秒剩余—/);
+  assert.match(mini({...recheck,ended:100}),/速度平均 25 B\/s用时4 秒剩余0 秒/);
   const discovery = {...active,total:null,phase:"scanning",scanned:12345};
   assert.match(mini(discovery),/扫描中.*等待源端扫描/);
   const lateSample = {...siteLabels,now:1000};

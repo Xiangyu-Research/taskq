@@ -1,6 +1,7 @@
 """One placement operation for initial copies, idle input repair and stopped-copy verification."""
 import os
 import shutil
+import threading
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
@@ -123,3 +124,47 @@ assert SO.op_baseline(dict(sent, new_token="b"))
 assert not SO.op_baseline(dict(sent, verify=True))
 assert ws_files.read_sent(str(workspace))["token"] == "b"
 fixture.passed("sent verification and reassignment are conditional on the original writable inventory and owner")
+
+
+def parallel_checks():
+    from types import SimpleNamespace
+    directory = root / "parallel"
+    directory.mkdir()
+    records = []
+    evidence = mounted.Verified()
+    real_stat, real_hash = os.lstat, SO.C.sha256
+
+    def coarse(path):
+        st = real_stat(path)
+        return SimpleNamespace(st_mode=st.st_mode, st_nlink=st.st_nlink, st_dev=st.st_dev, st_ino=st.st_ino,
+                               st_size=st.st_size, st_mtime_ns=st.st_mtime_ns, st_ctime_ns=1700000000000000000)
+
+    for i in range(100):
+        p = directory / str(i)
+        p.write_bytes(b"data")
+        st = coarse(p)
+        digest = real_hash(p)
+        records.append([p.name, 4, st.st_mtime_ns, digest])
+        evidence.previous[str(p)] = mounted.version(st) + [digest]
+        if i in (0, 3, 87):
+            p.write_bytes(b"edit")
+            os.utime(p, ns=(st.st_mtime_ns, st.st_mtime_ns))
+
+    later = threading.Event()
+    def read(path):
+        if path.endswith("/0"):
+            assert later.wait(5), "a slow first file stopped the other readers"
+        if path.endswith("/87"):
+            later.set()
+        return real_hash(path)
+
+    with patch.object(os, "lstat", coarse), patch.object(SO.C, "sha256", side_effect=read) as digest:
+        assert SO.absent(str(directory), records, cache=evidence) == ["0", "3", "87"]
+        assert digest.call_count == len(records) and not evidence.reused
+        assert len(evidence.current) == 97 and str(directory / "0") not in evidence.current
+    with patch.object(SO.C, "sha256", side_effect=OSError("disk error")), raises(OSError, "disk error"):
+        SO.absent(str(directory), records)
+    fixture.passed("parallel checks catch same-second rewrites, preserve missing order and propagate read errors")
+
+
+parallel_checks()

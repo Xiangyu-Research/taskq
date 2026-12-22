@@ -778,7 +778,9 @@ Publication still requires a complete verified inbox and an unchanged assignment
 TaskQ lists every writable mount on each check, including links, empty directories
 and deletions. Each endpoint keeps its own SHA-256 index in `state/verified`.
 A digest is reusable only at the same path with matching device, inode, size,
-mtime and ctime in nanoseconds. Whole-second ctimes force a fresh read. Incoming
+mtime and ctime in nanoseconds. Whole-second ctimes force a fresh read. Executor
+input checks and Store inbox checks use up to 16 concurrent readers so that
+a slow file does not block progress on the rest of the inventory. Incoming
 files are checked in the inbox and again after installation. Missing or damaged
 indexes and interrupted publications trigger a fresh read. These indexes assume
 the filesystem reports metadata changes reliably. The assignment baseline and

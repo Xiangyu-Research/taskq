@@ -296,7 +296,9 @@ def place_inputs(name, key, real, request, ex, check, staged, cancelled, say):
         raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
     if cancelled():
         return
+    started = time.monotonic()
     reply = meta_op(name, "prepare_copy", request, len(src))
+    say(f"input verification after transfer: {time.monotonic() - started:.3f}s")
     if reply.get("busy") or cancelled():
         return
     if left := reply["missing"]:

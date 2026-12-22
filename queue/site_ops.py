@@ -90,17 +90,56 @@ def matches_file(path, size, mt, digest=None, *, cache=None):
         return False
 
 
+def check_files(items, cache, count=None):
+    """Check independent files concurrently. Only the caller publishes cache entries and progress."""
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    import mounted
+
+    def check(path, expected):
+        # Share only the previous, immutable snapshot. A failed check must
+        # never put its freshly computed digest into the next snapshot.
+        local = mounted.Verified()
+        local.previous = cache.previous
+        if matches_file(path, *expected, cache=local):
+            return local
+
+    missing = []
+    pending = {}
+
+    def collect():
+        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            i, rel, path = pending.pop(future)
+            local = future.result()
+            if local is None:
+                cache.current.pop(path, None)
+                missing.append((i, rel))
+            else:
+                cache.current.update(local.current)
+                cache.reused += local.reused
+            if count:
+                count.step()
+
+    # Bound both open files and queued work even for very large inventories.
+    # Keep manifest order for retries and for deterministic missing-file lists.
+    workers = 16
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for i, (rel, path, expected) in enumerate(items):
+            pending[pool.submit(check, path, expected)] = i, rel, path
+            if len(pending) >= 4 * workers:
+                collect()
+        while pending:
+            collect()
+    return [rel for _, rel in sorted(missing)]
+
+
 def absent(data, files, *, cache=None):
     """Coarse disk timestamps are sufficient only inside a versioned shared cache."""
+    import mounted
+    cache = cache or mounted.Verified()
     count = FileCount(len(files), cache=cache)
-    missing = []
-    for rel, size, mt, *hashes in files:
-        path = os.path.join(data, rel_ok(rel))
-        if not matches_file(path, size, mt, hashes[0] if hashes else None, cache=cache):
-            if cache is not None:
-                cache.current.pop(path, None)
-            missing.append(rel)
-        count.step()
+    items = ((rel, os.path.join(data, rel_ok(rel)), expected) for rel, *expected in files)
+    missing = check_files(items, cache, count)
     count.report()
     return missing
 
@@ -783,13 +822,11 @@ def fetch(T, frm, src, inbox, want, select, *, prefetch=None, received=None):
             raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
     received_session(frm)
     staged = mounted.Verified()
-    missing = []
     for r, path in paths.items():
         row = downloaded.get(r) or (received or {}).get(r)
         if row:
             staged.previous[path] = row
-        if not matches_file(path, *want[r], cache=staged):
-            missing.append(r)
+    missing = check_files(((r, path, want[r]) for r, path in paths.items()), staged)
     if missing:
         raise Bad(f"{len(missing)} files missing or changed after transfer ({missing[:3]})")
     return paths, staged
