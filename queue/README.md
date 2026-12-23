@@ -107,14 +107,17 @@ executor's own order (lower `nice`, then progress, then arrival), so it cannot s
 executor type's `idle` (a worker that runs or would be started this pass and holds no task; a drained, failed or queued one has
 none). Another executor that the task may use takes it when it has more such free slots than copies it would have to wait
 behind there, or when nothing there would go before it while the copy has something before it where it is; idle executors
-first, then machine order. When that executor is full, its own copies yield by the displacement rule above and the move waits
-for the slot. The copy is then withdrawn (or its input transfer stopped), or, with progress, held and returned to the Store as
-above, and only after that is confirmed is the claim released; the copy's slot is filled again in the normal order once the withdrawal is confirmed (the next pass, as for displacement). The move
-is recorded as a `direct` intent naming both executors: from then on only the target takes the task (`intents.only`, also
-checked by the take), and it goes ahead of the target's queue order (the executor add's `first`: an order below every queued
-task, kept when that stage starts in a later pass). The intent is done once the target holds the claim; it is given up when the
-target's own decision says it cannot take the task, when another executor holds it, or at its deadline, after which the task
-competes for every executor again. A task whose current claim came by a directed move is not moved again until it has run
+first, then machine order; copies of the same `nice` on the target never yield to it. When that executor is full, the move is
+decided only if one of its copies would yield by the displacement rule above; that copy is withdrawn only once the moving task is
+back at the Hub and placed there. The copy is withdrawn from its executor (or its input transfer stopped), or, with progress, held
+and returned to the Store as above, and only after that is confirmed is the claim released; the copy's slot there is filled again
+in the normal order (the next pass, as for displacement). The move is recorded as a `direct` intent naming both executors: from
+then on only the target takes the task (`intents.only`, also checked by the take), and it goes ahead of the target's queue order
+(the executor add's `first`: an order below every queued task, kept when that stage starts in a later pass). While the task is
+back at the Hub, a free ready slot on the target is kept for it across passes (`refill.Ready.reserve`), ahead of new work. The
+intent is done once the target holds the claim; it ends when another executor holds the claim, by a user command on the task, or
+once the task has waited at the Hub for `INTENT_KEEP` from the pass that first saw it there; then the task competes for every
+executor again. A task whose current claim came by a directed move is not moved again until it has run
 there, so a copy never moves back and forth. This is decided each pass from what the pass read: a worker on either executor
 can still claim local work between passes.
 

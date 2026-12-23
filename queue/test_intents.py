@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import types
+import time
 import contextlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -175,10 +176,13 @@ ok("direct: recorded after the copy was withdrawn or held, no stop written; only
    I.direct(left, "site-slurm2", "site-slurm", "moves") and not taskq.stopped_info(kdir)
    and I.only() == {kdir: dict(to="site-slurm", restart=False, direct=True)})
 I.run()
-ok("direct: waits while the old claim is still held (progress coming back) or released", it_of(kdir, "direct")["state"] == I.ACTIVE)
+ok("direct: waits while the old claim is still held (progress coming back), with no deadline yet",
+   it_of(kdir, "direct")["state"] == I.ACTIVE and it_of(kdir, "direct")["deadline"] is None)
 tq("release", "--worker", "site-slurm2", kdir)
+before = time.time()
 I.run()
-ok("... and after the release", it_of(kdir, "direct")["state"] == I.ACTIVE)
+ok("... and after the release, its deadline counted from the task reaching the Hub", it_of(kdir, "direct")["state"] == I.ACTIVE
+   and it_of(kdir, "direct")["deadline"] >= before + proto.INTENT_KEEP)
 ok("no arrival before the target takes it", I.arrivals({kdir: hub_row(kdir)}) == set())
 tq("take", "--worker", "site-slurm", kdir)
 I.run()
@@ -207,10 +211,7 @@ ok("a user's move replaces a directed move", I.only() == {kdir: dict(to="site-sl
    and it_of(kdir, "direct")["state"] == "dropped")
 cli("intents", "--drop", str(it_of(kdir, "move")["id"]))
 I.direct(hub_row(kdir), "site-res", "site-slurm", "moves")
-I.undirect({kdir: "directed move to site-slurm given up"})
-ok("undirect: given up with its reason, competes for every executor again", I.only() == {}
-   and it_of(kdir, "direct")["note"] == "directed move to site-slurm given up")
-I.direct(hub_row(kdir), "site-res", "site-slurm", "moves")
+I.run()
 backdate(it_of(kdir, "direct"), proto.INTENT_KEEP + 60)
 _, _, stuck = I.run()
 ok("a directed move past its deadline: expired without an alert", it_of(kdir, "direct")["state"] == "expired" and not stuck

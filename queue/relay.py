@@ -928,6 +928,7 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
             continue
         sites[n] = site_for(n, c, s, now, {k for k, a in competing.items() if a.site == n})
     entering = {k: a for k, a in competing.items() if a.site in sites and k in s["by_key"]}
+    reserve_pinned(s, sites, moves)
     mobile, starts = movers(s, ctxs, sites, entering, moves, stuck)
     tasks = candidates(s, ctxs, held, now, decisions, sites, entering, moves, routes, base_of, mobile)
     decisions.update(refill.choose(tasks, sites, held, only=moves, candidates=entering, routes=routes, base_of=base_of,
@@ -945,10 +946,6 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
             for n, reason in d.get("by_site", ()):
                 reasons.setdefault(n, set()).add(reason_text(reason))
         pin = moves.get(k) or {}
-        if pin.get("direct") and t["state"] == proto.S_FREE and d["op"] not in ("take", "envbuild") and d.get("kind") != "displacing":
-            lost = dict(d.get("by_site") or ()).get(pin["to"])
-            if lost is not None:
-                s.setdefault("undirect", {})[k] = reason_text(dict(code="direct_lost", site=pin["to"], detail=reason_text(lost)))
         if d["op"] in ("take", "admit"):
             n = d["site"]
             d["why"] = dict(code="planned", site=n)
@@ -1003,6 +1000,15 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
             why[n] = (", ".join(sorted(reasons.get(n, ()))[:3]) or ", ".join(f"{w} drained ({msg})" for w, msg in site.drained.items())
                       or "no task in the queue can go to it")
     return out, why
+
+
+def reserve_pinned(s, sites, moves):
+    """A task back at the Hub on a directed move keeps a free ready slot on its target, in priority order, until it is taken."""
+    pinned = [t for k, p in moves.items() if p.get("direct") and p["to"] in sites and (t := s["by_key"].get(k))
+              and t["state"] == proto.S_FREE and t.get("spec") and not t.get("bad")]
+    for t in sorted(pinned, key=lambda t: refill.priority(t, set())):
+        if (slots := sites[moves[t["key"]]["to"]].slots.get(refill.kind_of(t["spec"]))) is not None:
+            slots.reserve(t["key"])
 
 
 def stranded(s, ctxs, now=None):
@@ -1565,19 +1571,10 @@ def run_all(s, dry=False, times=None):
         more, why = {}, {n: "assignment failed" for n in ctxs}
         placed = {"tasks": {}}
         stuck[alert_id("relay", "assign")] = f"queue/relay.py assignment failed: {type(e).__name__}: {e}"[:300]
-    undirect = s.pop("undirect", {})
     if dry:
         events += [f"{key}: {placement_summary(d)}; not sent" for key, d in sorted(placed["tasks"].items())
                    if d["op"] not in ("take", "admit", "direct") and not d.get("frm")]
-        events += [f"{key}: {note} (would be recorded)" for key, note in sorted(undirect.items())]
     else:
-        if undirect:
-            import intents
-            try:
-                intents.undirect(undirect)
-                events += [f"{key}: {note}" for key, note in sorted(undirect.items())]
-            except Exception as e:  # noqa: BLE001
-                events.append(f"directed moves not given up: {type(e).__name__}: {e}")
         try:
             HS.put_placement(dict(t=time.time(), **placed))
         except Exception as e:  # noqa: BLE001

@@ -78,7 +78,8 @@ def only(db=None, *, resuming=False, hub=None):
 
 
 def direct(task, frm, to, note):
-    """Record a directed move after its copy on frm was withdrawn or held: sent only to to from now on. No stop is written."""
+    """Record a directed move after its copy on frm was withdrawn or held: sent only to to from now on. No stop is written; its
+    deadline starts once the task is back at the Hub (_step)."""
     db = taskq.ST().conn()
     with D.tx(db):
         if _active(db, {task["key"]: task}):
@@ -86,18 +87,9 @@ def direct(task, frm, to, note):
         now = time.time()
         args = dict(added=task["added"], site=frm, frm=frm, to=to, left=task.get("claim_token"))
         cur = db.execute("INSERT INTO intent(kind, key, args, state, t, deadline, note, by) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                         ("direct", task["key"], json.dumps(args), ACTIVE, now, now + proto.INTENT_KEEP, note, taskq.here()))
+                         ("direct", task["key"], json.dumps(args), ACTIVE, now, None, note, taskq.here()))
         _log(db, dict(id=cur.lastrowid, kind="direct", key=task["key"], args=args, state=ACTIVE, note=note))
     return True
-
-
-def undirect(notes):
-    """Give up directed moves whose target cannot take the task ({key: why}): it competes for every executor again."""
-    db = taskq.ST().conn()
-    with D.tx(db):
-        for it in rows(db, kind="direct"):
-            if it["key"] in notes:
-                save(db, it, "dropped", notes[it["key"]])
 
 
 def arrivals(hub, db=None):
@@ -350,8 +342,13 @@ def _step(db, it, now, dry):
                 return finish("done", f"sent to {a['to']}")
             if ci and ci.get("assigned") != a["frm"] or ci.get("token") not in (None, a.get("left")):
                 return finish("dropped", f"taken by {_where(ci)} instead")
-            if it["deadline"] and now > it["deadline"]:
-                return finish("expired", f"not taken by {a['to']} within {(now - it['t']) / 3600:.0f} h; competes for every executor again")
+            if not ci and it["deadline"] is None:
+                if not dry:
+                    db.execute("UPDATE intent SET deadline=? WHERE id=? AND state=?", (now + proto.INTENT_KEEP, it["id"], ACTIVE))
+                return None, False, None
+            if not ci and now > it["deadline"]:
+                return finish("expired", f"not taken by {a['to']} within {proto.hours(proto.INTENT_KEEP)} of reaching the Hub;"
+                                         " competes for every executor again")
             return None, False, None
         if it["deadline"] and now > it["deadline"]:
             h = f"{(now - it['t']) / 3600:.0f} h"

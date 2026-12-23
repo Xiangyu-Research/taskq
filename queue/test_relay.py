@@ -3341,8 +3341,9 @@ def test_directed_move():
         ok("no directed move past equal-nice copies that arrived earlier on the other executor, even with a free ready slot there")
         lower2 = lower + [mtask(C, assigned=Y, nice=9, order=2)]
         out, _ = run(behind + lower2, {NAME: x_behind, Y: (RS(rtask(L, "free"), dict(rtask(C, "free"), order=2)), keymap(L, C, name=Y))}, shown)
-        assert out == {NAME: [], Y: [("withdraw", C)]} and shown["tasks"][A]["kind"] == "displacing", (out, shown["tasks"].get(A))
-        ok("directed move to an executor whose queue holds only less urgent work; a full one first gives up a ready slot")
+        assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["op"] == "direct", (out, shown["tasks"].get(A))
+        ok("directed move to an executor whose queue holds only less urgent work; a full one gives up nothing until the task is"
+           " back at the Hub")
         out, _ = run(hub, {NAME: (busy_x(rtask(A, "free"), tasks={A: dict(resumable=True)}), keymap(A, B)), Y: (idle_y(), {})})
         assert out == {NAME: [("rhold", A, Y)], Y: []}, out
         ok("directed move of a copy with progress on its executor: held there first, so the progress comes back to the Store")
@@ -3358,15 +3359,23 @@ def test_directed_move():
         s["st"] = ST.load_state("keys")
         acts, _ = relay.assign(s, {NAME: context(NAME, dict(rs=busy_x(), st=keymap(B))), Y: context(Y, dict(rs=idle_y(), st={}))}, dry=True)
         assert acts[NAME] == [] and [(a["op"], a["key"], a.get("first")) for a in acts[Y]] == [("take", A, True)], acts
-        assert not s.get("undirect"), s
-        full_y = [mtask(C, assigned=Y, nice=1), mtask(L, assigned=Y, nice=1)]
-        s = relay.index_queue(dict(S0(free_a + full_y), moves=pin))
-        s["st"] = ST.load_state("keys")
-        acts, _ = relay.assign(s, {NAME: context(NAME, dict(rs=busy_x(), st=keymap(B))),
-                                   Y: context(Y, dict(rs=RS(rtask(C, "free"), rtask(L, "free")), st=keymap(C, L, name=Y)))}, dry=True)
-        assert acts == {NAME: [], Y: []} and "directed move to site-slurm given up" in s["undirect"][A], (acts, s.get("undirect"))
-        ok("a directed task is taken only by its target, first in that executor's order; when the target cannot take it the move is"
-           " given up and it competes for every executor again")
+        def pinned(mt, y_rs, y_st, x_rs=None):
+            s = relay.index_queue(dict(S0(mt), moves=pin))
+            s["st"] = ST.load_state("keys")
+            acts, _ = relay.assign(s, {NAME: context(NAME, dict(rs=x_rs or busy_x(), st=keymap(B))), Y: context(Y, dict(rs=y_rs, st=y_st))},
+                                   dry=True)
+            return {n: [(a["op"], a["key"]) for a in v] for n, v in acts.items()}
+        urgent_y = [mtask(C, assigned=Y, nice=1), mtask(L, assigned=Y, nice=1)]
+        assert pinned(free_a + urgent_y, RS(rtask(C, "free"), rtask(L, "free")), keymap(C, L, name=Y)) == {NAME: [], Y: []}
+        lower_y = [mtask(C, assigned=Y, nice=1), mtask(L, assigned=Y, nice=9)]
+        assert pinned(free_a + lower_y, RS(rtask(C, "free"), rtask(L, "free")), keymap(C, L, name=Y)) == {NAME: [], Y: [("withdraw", L)]}
+        ok("a directed task is taken only by its target, first in that executor's order; a full target makes it wait there, or"
+           " gives up a less urgent copy for it, and it never competes elsewhere while the pin lasts")
+        N = "D6_n/tr/0"
+        with mpatch(Y, ready=1):
+            got = pinned(free_a + [mtask(N, "free", None, nice=0, spec=dict(mtask(N)["spec"], device="gpu"))], idle_y(), {})
+        assert got == {NAME: [("take", N)], Y: [("take", A)]}, got
+        ok("the target's free ready slot stays kept for the directed task, also against a more urgent new task")
     import intents
     recorded, released = [], []
     common = dict(push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kw: ([], {}), remote_status=lambda *a: None,

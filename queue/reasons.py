@@ -37,7 +37,6 @@ _MESSAGES = {
     "planned": "planned for {site}",
     "direct_idle": "moves from {frm} to {site}: {site} can start it sooner (a free {device} worker there)",
     "direct_first": "moves from {frm} to {site}: {site} can start it sooner (nothing more urgent waits there)",
-    "direct_lost": "directed move to {site} given up: {site} cannot take it now ({detail})",
     "workspace": "waiting for {owner} to release the workspace {path}",
     "mount": "waiting for {owner} to release mount {path}",
     "held": "held: {detail}",

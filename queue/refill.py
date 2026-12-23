@@ -170,7 +170,8 @@ def priority(t, held):
 class Ready:
     """One executor's ready slots of one device kind this pass: the limit and who holds each slot, in classes that do not
     overlap. waiting: confirmed copies the executor can hand out; inbound: copies whose transfer is running; protected:
-    assignments whose copy is not confirmed yet (never sent, still to verify, or in conflict); chosen: selected this pass.
+    assignments whose copy is not confirmed yet (never sent, still to verify, or in conflict); reserved: free slots kept for
+    tasks back at the Hub on a directed move to this executor; chosen: selected this pass.
     retractable copies (waiting ones, and inbound ones marked transfer) can be withdrawn, lowest rank first: the excess of waiting
     copies over a lowered limit, and one for each strictly more urgent task that finds the slots full (displace). A withdrawn
     copy keeps its slot until the withdrawal is confirmed."""
@@ -178,6 +179,7 @@ class Ready:
     def __init__(self, device, limit, waiting=(), inbound=(), protected=(), retractable=()):
         self.device, self.limit = device, limit
         self.waiting, self.inbound, self.protected, self.chosen = list(waiting), list(inbound), list(protected), []
+        self.reserved = []
         over = max(0, self.used - limit)
         ranked = sorted(retractable, key=lambda x: rank(x["nice"], x["hold"], x["order"]), reverse=True)
         self.excess = [x for x in ranked if not x.get("transfer")][:over]
@@ -185,11 +187,19 @@ class Ready:
 
     @property
     def used(self):
-        return len(self.waiting) + len(self.inbound) + len(self.protected) + len(self.chosen)
+        return len(self.waiting) + len(self.inbound) + len(self.protected) + len(self.reserved) + len(self.chosen)
 
     @property
     def free(self):
         return max(0, self.limit - self.used)
+
+    def reserve(self, key):
+        if self.free:
+            self.reserved.append(key)
+
+    def release(self, key):
+        if key in self.reserved:
+            self.reserved.remove(key)
 
     def victim(self, nice):
         """The copy a task of this nice would displace: the lowest-ranked retractable one, only when strictly less urgent."""
@@ -235,10 +245,9 @@ class Site:
         why = dict(code="env_start" if todo else "env_building", envs=sorted(missing))
         return dict(op="envbuild", site=self.name, envs=todo, why=why)
 
-    def fit(self, task, workers, missing, disk, inventory, base_of, *, candidate=None, displace=False):
-        """Reject with a reason, request a build, or take one ready slot and charge the disk what this choice adds: a new task
-        its inputs and outputs, an existing copy only the inputs it still has to send (candidate.inputs). displace: when the slots
-        are full, withdraw a less urgent waiting copy instead (Ready.victim) and wait for its slot, charging nothing yet."""
+    def check(self, task, workers, missing, disk, inventory, base_of, *, candidate=None, displace=False):
+        """Why task cannot go here, or (victim: the copy it would displace when the slots are full and displace is set, the disk
+        quote, a build to request)."""
         sp = task["spec"]
         kind = kind_of(sp)
         if kind not in self.slots:
@@ -270,11 +279,22 @@ class Site:
             quote = disk.quote(private if sends in ("new", "all") else 0, shared, self.cached, out_gb(sp) if sends == "new" else 0)
             if quote.reason:
                 return Why(*quote.reason)
+        return victim, quote, build
+
+    def fit(self, task, workers, missing, disk, inventory, base_of, *, candidate=None, displace=False):
+        """Reject with a reason, request a build, or take one ready slot and charge the disk what this choice adds: a new task
+        its inputs and outputs, an existing copy only the inputs it still has to send (candidate.inputs). displace: when the slots
+        are full, withdraw a less urgent waiting copy instead (Ready.victim) and wait for its slot, charging nothing yet."""
+        result = self.check(task, workers, missing, disk, inventory, base_of, candidate=candidate, displace=displace)
+        if isinstance(result, Why):
+            return result
+        victim, quote, build = result
+        slots = self.slots[kind_of(task["spec"])]
         if build:
             return build
         if victim is not None:
             slots.displace(victim, task["key"])
-            return Why("displacing", dict(code="displacing", key=victim["key"], site=self.name, device=kind))
+            return Why("displacing", dict(code="displacing", key=victim["key"], site=self.name, device=slots.device))
         if quote is not None:
             disk.reserve(quote, self.cached)
         slots.chosen.append(task["key"])
@@ -333,7 +353,8 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     restarted copies from held. routes, base_of: the pass's static_options memo and env base lookup.
     movers: {key: dict(frm, ahead, free, progress, entry)}, copies that cannot start soon where they are (frm; ahead: the
     keys of copies there claimed before it; free: worker slots there that fit it; entry: its retractable Ready entry, None for a
-    claim never sent): each takes a slot on another executor that can start it sooner (directed move, op "direct"), and a copy
+    claim never sent): each takes a slot on another executor that can start it sooner (directed move, op "direct"; on a full one
+    it displaces a less urgent copy only once it is back at the Hub and placed there), and a copy
     that has none gets no decision (a never-sent one is then placed like any candidate). starts(name, task, progress) -> (free worker slots there that fit it, copies there
     claimed before it if it arrived first in that queue)."""
     import budget
@@ -378,10 +399,11 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
         inventory = inventory_of(sp)
         for later, n in sorted(better, key=lambda x: x[0]):
             site = sites[n]
-            result = site.fit(task, workers[n], set(), disks[site.root[0]], inventory, base_of, displace=not site.slots[kind].free)
+            if site.slots[kind].free:
+                result = site.fit(task, workers[n], set(), disks[site.root[0]], inventory, base_of)
+            else:
+                result = site.check(task, workers[n], set(), disks[site.root[0]], inventory, base_of, displace=True)
             if isinstance(result, Why):
-                if result.kind == "displacing":
-                    return wait("displacing", result.reason, [(n, result)], frm=frm)
                 continue
             if entry is not None:
                 here.pool.remove(entry)
@@ -399,6 +421,9 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
 
     def place(task):
         key, sp = task["key"], task["spec"]
+        for site in sites.values():
+            if (r := site.slots.get(kind_of(sp))) is not None:
+                r.release(key)
         candidate = candidates.get(key)
         workers, rejected = static_options(sp, routes, base_of=base_of)
         allowed, decision = targets(task, workers, rejected, origin=candidate.site if candidate is not None else None,
