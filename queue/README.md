@@ -308,7 +308,7 @@ table). This file and `../README.md` refer to them by name.
 | `SITE_PROGRESS_TIMEOUT` | 10 s | budget for one read of an executor's active assignments |
 | `GIT_EVERY` | 5 min | hub run checks the core's and the project's origin for new commits this often |
 | `GIT_ALERT` | 2 h | hub run reports failing origin checks once they have failed this long |
-| `HOUSEKEEP_EVERY` | 24 h | daily upkeep: drop input file lists no record names, compact the hub database, prune bundles |
+| `HOUSEKEEP_EVERY` | 24 h | daily upkeep: drop input file lists no record names, delete finished intents (`intents.prune`), compact the hub database, prune bundles |
 | `BACKUP_EVERY` | 24 h | a backup machine's backup_paths are copied there again this long after the last copy started |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
 | `ETA_EVERY` | 30 min | hub run predicts when each Slurm executor's queued jobs start (taskq site eta) this often |

@@ -781,7 +781,7 @@ def arrivals(s):
     """Keys whose current claim came by a directed move (intents.arrivals), read once per pass."""
     if "arrived" not in s:
         import intents
-        s["arrived"] = intents.arrivals(s["by_key"])
+        s["arrived"] = intents.arrivals(s["by_key"], bad=s.setdefault("intent_bad", []))
     return s["arrived"]
 
 
@@ -914,7 +914,7 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
             off = None
         return {}, {n: f"hub queue is off ({switches.why(off)})" if off else "hub queue is off or refusing claims (on-disk format)" for n in ctxs}
     now = time.time()
-    moves = s["moves"] = s["moves"] if "moves" in s else intents.only(hub=s["by_key"])
+    moves = s["moves"] = s["moves"] if "moves" in s else intents.only(hub=s["by_key"], bad=s.setdefault("intent_bad", []))
     held = {k: v for k, v in held_all(s, ctxs).items() if not moves.get(k, {}).get("restart")}
     routes, base_of = s.setdefault("routes", {}), cache(EV.base_of)
     decisions, sites, why, competing = {}, {}, {}, {}
@@ -1593,6 +1593,9 @@ def run_all(s, dry=False, times=None):
         lap(f"finish:{name}")
     for name in more.keys() - ctxs.keys():
         events += hand_back(s, name, more[name], stuck, dry)
+    if s.get("intent_bad"):
+        import intents
+        stuck.update(intents.malformed(s["intent_bad"]))
     return events, stuck
 
 

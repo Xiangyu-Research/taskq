@@ -216,6 +216,30 @@ backdate(it_of(kdir, "direct"), proto.INTENT_KEEP + 60)
 _, _, stuck = I.run()
 ok("a directed move past its deadline: expired without an alert", it_of(kdir, "direct")["state"] == "expired" and not stuck
    and I.only() == {}, stuck)
+I.direct(hub_row(kdir), "site-res", "site-slurm", "moves")
+tq("take", "--worker", "site-slurm", kdir)
+I.run()
+for it in I.rows(everything=True, key=kdir):
+    backdate(it, 2 * proto.INTENT_KEEP)
+db = D.connect(create=True)
+n = I.prune(db)
+ok("upkeep deletes finished intents past INTENT_KEEP but keeps the directed move that names the current claim",
+   n >= 4 and [it["state"] for it in I.rows(everything=True, key=kdir)] == ["done"]
+   and I.arrivals({kdir: hub_row(kdir)}) == {kdir}, (n, I.rows(everything=True, key=kdir)))
+with D.tx(db):
+    bad_ids = [db.execute("INSERT INTO intent(kind, key, args, state, t, deadline, note, by) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                          (kind, kdir, "{not json", st, time.time(), None, "", "test")).lastrowid
+               for kind, st in (("direct", "done"), ("move", I.ACTIVE))]
+bad = []
+ok("arrivals skips an unreadable intent row and reports it", I.arrivals({kdir: hub_row(kdir)}, bad=bad) == {kdir}
+   and [b["id"] for b in bad] == bad_ids[:1], bad)
+_, _, stuck = I.run()
+ok("a pass skips an unreadable active intent with an alert", proto.alert_id("intent", bad_ids[1]) in stuck
+   and I.only() == {}, stuck)
+with D.tx(db):
+    db.execute(f"DELETE FROM intent WHERE id IN ({bad_ids[0]}, {bad_ids[1]})")
+ok("arrivals reads nothing for a hub without claims", I.arrivals({kdir: dict(hub_row(kdir), claim_token=None)}) == set())
+tq("release", "--worker", "site-slurm", kdir)
 tq("rm", kdir)
 
 # ---- 3. dry passes, deadline ----

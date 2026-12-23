@@ -809,8 +809,7 @@ def loop_alerts():
 
 
 def housekeep(db):
-    """The daily upkeep pass: compact the hub database, prune old bundles on the hub
-    -> messages."""
+    """The daily upkeep pass: compact the hub database, delete finished intents, prune old bundles on the hub -> messages."""
     import events
     import relay
     out = []
@@ -820,6 +819,13 @@ def housekeep(db):
             out.append(f"compacted {PR.D.path()}: {n / 1e6:.0f} MB of free pages given back")
     except Exception as e:  # noqa: BLE001  locked by a reader right now: next time
         out.append(f"database not compacted: {e}")
+    try:
+        import intents
+        n = intents.prune(db)
+        if n:
+            out.append(f"deleted {n} finished intents")
+    except Exception as e:  # noqa: BLE001
+        out.append(f"finished intents not pruned: {e}")
     try:
         relay.prune_bundles(relay.wanted_bundle()[0])
     except Exception as e:  # noqa: BLE001

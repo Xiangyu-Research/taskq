@@ -22,12 +22,18 @@ import taskq
 ACTIVE = "active"
 
 
-def rows(db=None, everything=False, key=None, kind=None):
+def rows(db=None, everything=False, key=None, kind=None, state=None, keys=None, bad=None):
+    """Intent rows in id order; a row whose args cannot be read is skipped and appended to bad."""
     w, a = [], []
-    for col, v in (("state", None if everything else ACTIVE), ("key", key), ("kind", kind)):
+    for col, v in (("state", state or (None if everything else ACTIVE)), ("key", key), ("kind", kind)):
         if v is not None:
             w.append(f"{col} = ?")
             a.append(v)
+    if keys is not None:
+        if not keys:
+            return []
+        w.append(f"key IN ({', '.join('?' * len(keys))})")
+        a.extend(keys)
     out = []
     sql = f"SELECT {', '.join(proto.INTENT_FIELDS)} FROM intent{' WHERE ' + ' AND '.join(w) if w else ''} ORDER BY id"
     with D.reader(db) as conn:
@@ -35,9 +41,22 @@ def rows(db=None, everything=False, key=None, kind=None):
             return []
         for r in conn.execute(sql, a):
             d = dict(zip(proto.INTENT_FIELDS, r))
-            d["args"] = json.loads(d["args"] or "{}")
+            try:
+                d["args"] = json.loads(d["args"] or "{}")
+                if not isinstance(d["args"], dict):
+                    raise ValueError("args is not an object")
+            except ValueError as e:
+                if bad is not None:
+                    bad.append(dict(id=d["id"], kind=d["kind"], key=d["key"], error=str(e)))
+                continue
             out.append(d)
     return out
+
+
+def malformed(bad):
+    """{problem id: text} for intent rows whose args cannot be read."""
+    return {proto.alert_id("intent", b["id"]): f"taskq {b['kind']} {b['key']}: intent {b['id']} unreadable ({b['error']}); skipped"
+            " (taskq intents --drop)"[:400] for b in bad}
 
 
 def current(it, hub, *, resuming=False):
@@ -64,13 +83,13 @@ def _active(db, selected):
     return active
 
 
-def only(db=None, *, resuming=False, hub=None):
+def only(db=None, *, resuming=False, hub=None, bad=None):
     """Active move and directed move intents -> {key: dict(to=executor, restart=bool, direct=bool)} (refill.choose sends those keys
     only there; restart: ignore progress elsewhere; direct: the scheduler's own move)."""
     if not taskq.ST().db:
         return {}
     key = next(iter(hub)) if hub and len(hub) == 1 else None
-    moves = [it for it in rows(db, key=key) if it["kind"] in ("move", "direct")]
+    moves = [it for it in rows(db, key=key, bad=bad) if it["kind"] in ("move", "direct")]
     if hub is None:
         hub = _hub({it["key"] for it in moves}) if moves else {}
     return {it["key"]: dict(to=it["args"]["to"], restart=bool(it["args"].get("restart")), direct=it["kind"] == "direct")
@@ -92,13 +111,27 @@ def direct(task, frm, to, note):
     return True
 
 
-def arrivals(hub, db=None):
-    """Keys whose current assignment came from a directed move (its done intent names that claim)."""
+def arrivals(hub, db=None, bad=None):
+    """Keys whose current assignment came from a directed move (its done intent names that claim); reads only claimed keys."""
     if not taskq.ST().db:
         return set()
-    return {it["key"] for it in rows(db, everything=True, kind="direct")
-            if it["state"] == "done" and (t := hub.get(it["key"])) and proto.same_submission(t, it["args"].get("added"))
-            and t.get("claim_token") and it["args"].get("claim") == t.get("claim_token")}
+    claims = {k: t["claim_token"] for k, t in hub.items() if t.get("claim_token")}
+    return {it["key"] for it in rows(db, kind="direct", state="done", keys=sorted(claims), bad=bad)
+            if proto.same_submission(hub[it["key"]], it["args"].get("added")) and it["args"].get("claim") == claims[it["key"]]}
+
+
+def prune(db, now=None):
+    """Upkeep pass: delete finished intents older than INTENT_KEEP, except a directed move that still names the current claim
+    (arrivals; the newest one per task). Their events stay. -> rows deleted."""
+    now = time.time() if now is None else now
+    old = [r for r in db.execute("SELECT id, kind, key, state FROM intent WHERE state != ? AND t < ?", (ACTIVE, now - proto.INTENT_KEEP))]
+    moved = _hub(sorted({k for _, kind, k, st in old if kind == "direct" and st == "done"}))
+    keep = arrivals({k: dict(t, claim_token=_claim(k).get("token")) for k, t in moved.items()}, db)
+    newest = dict(db.execute("SELECT key, MAX(id) FROM intent WHERE kind = 'direct' AND state = 'done' GROUP BY key"))
+    gone = [i for i, kind, k, st in old if not (kind == "direct" and st == "done" and k in keep and newest.get(k) == i)]
+    with D.tx(db):
+        db.executemany("DELETE FROM intent WHERE id = ? AND state != ?", [(i, ACTIVE) for i in gone])
+    return len(gone)
 
 
 def _log(db, it, level=None):
@@ -382,9 +415,11 @@ def run(dry=False, kinds=None):
     if not taskq.ST().db:
         return [], False, {}
     db = None if dry else taskq.ST().conn()
-    lines, edited, stuck = [], False, {}
+    lines, edited, bad = [], False, []
     now = time.time()
-    for it in rows(db):
+    found = rows(db, bad=bad)
+    stuck = malformed(bad)
+    for it in found:
         if kinds and it["kind"] not in kinds:
             continue
         try:
