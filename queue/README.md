@@ -108,7 +108,8 @@ executor type's `idle`: a worker that runs, or that its `plan` would start this 
 a failed one still waiting for its restart or out of restarts), and holds no task; a queued job has none. Each slot carries the
 allocation end its worker passes to `taskq next` (a Slurm job: its start plus its QOS limit), and counts for a task only when
 that worker would take it (`taskq.allocation_fits`, the worker's own rule). A GPU taken by another account is seen only by the
-worker when it claims, so the hub counts such a slot as free. Another executor that the task may use takes it when it has more such free slots than copies it would have to wait
+worker when it claims, so the hub counts such a slot as free. Another executor that the task may use, and whose bundle reports in its status that it acts on `first` (`accepts`,
+`proto.ADD_FEATURES`; an older bundle gets no directed moves), takes it when it has more such free slots than copies it would have to wait
 behind there, or when nothing there would go before it while the copy has something before it where it is; idle executors
 first, then machine order; copies of the same `nice` on the target never yield to it. When that executor is full, the move is
 decided only if one of its copies would yield by the displacement rule above; that copy is withdrawn only once the moving task is

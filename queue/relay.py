@@ -748,7 +748,7 @@ def site_for(name, c, s, now, entered=()):
     cached -= missing
     return refill.Site(name, slots, cached, envs, (disk_of(name, rs), rs.get("free", 0) / 1e9), conf["budget"][1],
                        busy=bool(reserved), reserved=sum(reserved.values()), refused=refused, drained=drained, ws=c["ws"],
-                       writers=writers, refusing=refill.claim_refusal(rs))
+                       writers=writers, refusing=refill.claim_refusal(rs), accepts=rs.get("accepts") or ())
 
 
 def held_all(s, ctxs):

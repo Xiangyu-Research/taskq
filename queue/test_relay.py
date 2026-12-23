@@ -294,7 +294,7 @@ def ops(acts):
 def RS(*ts, **kw):
     """Remote state (remote_status result): ts are tasks in the remote queue."""
     return dict(dict(taskq=dict(tasks=list(ts), paused=kw.pop("paused", False)), tasks=kw.pop("tasks", {}), free=500e9,
-                     envs_st={}, bundle=None), **kw)
+                     envs_st={}, bundle=None, accepts=list(proto.ADD_FEATURES)), **kw)
 
 
 def observed(s, name, dry):
@@ -3308,6 +3308,9 @@ def test_directed_move():
         assert d["op"] == "direct" and d["why"]["code"] == "direct_idle" and d["frm"] == NAME, d
         assert relay.reason_text(d["why"]) == f"moves from {NAME} to {Y}: {Y} can start it sooner (a free gpu worker there)"
         ok("directed move: a claimed copy waiting on a busy executor is withdrawn and sent only to one with an idle worker")
+        out, _ = run(hub, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (idle_y(accepts=[]), {})})
+        assert out == {NAME: [], Y: []}, out
+        ok("no directed move to an executor whose bundle does not report taking first (proto.ADD_FEATURES in its status)")
         out, _ = run([mtask(A, "busy", nice=2)], {NAME: (RS(rtask(A, "busy", "201"), squeue=[job("201")]), keymap(A)), Y: (idle_y(), {})})
         assert out == {NAME: [], Y: []}, out
         out, _ = run(hub, {NAME: (RS(rtask(B, "busy", "201"), rtask(A, "free"), squeue=[job("201"), job("202")]), keymap(A, B)),

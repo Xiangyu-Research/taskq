@@ -611,7 +611,8 @@ def op_status(A):
                 seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(data).st_dev,
                 overrides_digest=C.observed_controls(os.path.join(R, proto.ROOT["overrides"])),
                 envs_st=envs_st, now=int(time.time()), out_by_task=outputs_used(data, sp),
-                bundle=executing_bundle(), worker_usage=worker_usage(data), job_usage=job_usage(A))
+                bundle=executing_bundle(), accepts=list(proto.ADD_FEATURES), worker_usage=worker_usage(data),
+                job_usage=job_usage(A))
 
 
 # ---------------- cleanup ----------------

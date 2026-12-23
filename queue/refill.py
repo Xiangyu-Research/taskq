@@ -215,11 +215,13 @@ class Ready:
 
 class Site:
     """Live observations and remaining capacity for one executor in one pass. slots: {device kind: Ready}; cached: input paths
-    already on the executor; writers: copies on this disk whose concurrent writes cannot be ruled out (budget.Disk)."""
+    already on the executor; writers: copies on this disk whose concurrent writes cannot be ruled out (budget.Disk); accepts: the
+    add request features its bundle reports (proto.ADD_FEATURES)."""
 
     def __init__(self, name, slots, cached=(), envs=(), root=(None, 0.0), keep=0, refused=None, busy=False, drained=None,
-                 ws=None, reserved=0, writers=(), refusing=None):
+                 ws=None, reserved=0, writers=(), refusing=None, accepts=()):
         self.name, self.slots, self.cached, self.envs, self.refusing = name, slots, set(cached), set(envs), refusing
+        self.accepts = set(accepts)
         self.root, self.keep, self.busy, self.reserved, self.writers = root, keep, busy, reserved, list(writers)
         self.refused = refused or {}
         self.drained, self.ws = drained or {}, ws or {}
@@ -392,7 +394,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
         allowed, _ = targets(task, {n: w for n, w in workers.items() if n != frm}, rejected)
         better = []
         for n in allowed:
-            if n in sites and kind in sites[n].slots and not envs - sites[n].envs:
+            if n in sites and kind in sites[n].slots and not envs - sites[n].envs and "first" in sites[n].accepts:
                 free, ahead = starts(n, task, mover["progress"])
                 if free > ahead or ahead == 0 and behind > 0:
                     better.append((free <= ahead, n))
