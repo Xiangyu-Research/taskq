@@ -437,10 +437,10 @@ def memory_groups(proc="/proc/self/cgroup", root="/sys/fs/cgroup"):
 
 
 def memory_limit_mb(allocated=None):
-    """Resident physical RAM or Slurm allocation, capped by all ancestor cgroups. Zero means unknown."""
+    """Resident physical RAM or Slurm allocation, capped by all ancestor cgroups; None when unknown."""
     groups = memory_groups()
     if groups is None:
-        return 0
+        return None
     try:
         limit = allocated * 2**20 if allocated is not None else os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         for path, base, v2 in groups:
@@ -457,7 +457,7 @@ def memory_limit_mb(allocated=None):
                 path = os.path.dirname(path)
         return max(0, limit // 2**20)
     except (OSError, ValueError):
-        return 0
+        return None
 
 
 def gpu_ids(cvd):

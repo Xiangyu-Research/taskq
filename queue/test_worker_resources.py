@@ -36,14 +36,14 @@ with patch.object(C, "memory_groups", lambda: groups(proc, root)), \
     ok("resident memory is bounded by the parent cgroup and divided between slots",
        cap == 30 * 1024 and spec.fits({"mem": "30G"}, mem_mb=cap)[0] and not spec.fits({"mem": "32G"}, mem_mb=cap)[0])
     (group / "memory.max").write_text("broken")
-    ok("an unreadable memory limit cannot authorize a hard requirement", C.memory_limit_mb() == 0)
+    ok("an unreadable memory limit is unknown, not zero", C.memory_limit_mb() is None)
     proc.write_text("4:cpu:/task\n7:memory:/task\n")
     task = root / "memory" / "task"
     task.mkdir(parents=True)
     (task / "memory.limit_in_bytes").write_text(str(2**30))
     ok("v1 cgroups also constrain an allocation", C.memory_limit_mb(4096) == 1024)
     proc.unlink()
-    ok("missing cgroup metadata cannot authorize hard memory requirements", C.memory_limit_mb() == 0)
+    ok("missing cgroup metadata leaves the memory limit unknown", C.memory_limit_mb() is None)
 
 with patch.dict(os.environ, dict(SLURM_JOB_ID="1", SLURM_CPUS_PER_TASK="8", SLURM_MEM_PER_CPU="2048"), clear=True), \
         patch.object(C, "memory_groups", return_value=()):

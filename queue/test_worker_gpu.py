@@ -36,7 +36,7 @@ def admit(rows, apps=()):
 
 for row in (None, [], [a], [a, a], [a, ["1", "GPU-aaa", "5", "64"]], [a, ["2", "GPU-ccc", "5", "64"]],
             [a, ["1", "GPU-bbb", "[N/A]", "64"]], [a, ["1", "GPU-bbb", "100", "64"]]):
-    assert admit(row) and worker.gpu_gb == 0 and worker.gpu_wait
+    assert admit(row) and worker.gpu_gb is None and worker.gpu_wait
 ok("failed, missing, duplicate, mismatched or malformed cards block resident claims and throttle repeated logs", worker.say.call_count == 1)
 ok("another user's memory on the second card blocks the allocation", admit(cards) == "GPU busy")
 mine = ["GPU-bbb", pid, "2000"]
@@ -128,6 +128,6 @@ ok("prior training cannot contribute samples", gpu_share.utilization(samples, {"
 worker.runs.clear()
 worker.nvsel = ["-i", "1"]
 with patch.object(C, "gpu_query", side_effect=[None, [b]]):
-    ok("Slurm advertises zero capacity on probe failure then recovers", gpu_share.admit(worker, resident=False) is None
-       and worker.gpu_gb == 0 and gpu_share.admit(worker, resident=False) is None and worker.gpu_gb == 16)
+    ok("Slurm leaves the card memory unknown on probe failure, then recovers", gpu_share.admit(worker, resident=False) is None
+       and worker.gpu_gb is None and gpu_share.admit(worker, resident=False) is None and worker.gpu_gb == 16)
 fixture.finish()

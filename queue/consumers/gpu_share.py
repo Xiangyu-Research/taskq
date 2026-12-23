@@ -13,7 +13,7 @@ def admit(w, *, resident):
     if timeout <= 0:
         return "heartbeat due"
     memory = C.gpu_memory(w.nvsel, timeout=timeout)
-    w.gpu_gb = C.gpu_gb(min(total for _, total in memory.values())) if memory else 0
+    w.gpu_gb = C.gpu_gb(min(total for _, total in memory.values())) if memory else None
     if resident and w.nvsel:
         if why := gpu_idle.admit(w, memory, timeout):
             return why

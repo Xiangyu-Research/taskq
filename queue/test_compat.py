@@ -79,6 +79,8 @@ w.t0 = w.changed = int(C.time.time())
 w.data, w.get_end, w.pad_base = os.environ["TASKQ_DATA"], None, None
 w.W, w.device, w.envs = os.environ["COMPAT_WORKER"], "cpu", "base,alt"
 w.task_cpus, w.mem_mb, w.slots, w.gpu_gb, w.tag_each, w.PATIENCE = 2, 4096, 2, 8.0, True, 0
+if os.environ.get("COMPAT_UNKNOWN"):
+    w.mem_mb = w.gpu_gb = None
 w.tok, w.later, w.excl, w.fail_at, w.runs, w.zomb, w.plugins, w.bad = {}, {}, [], [], {}, {}, [], set()
 w.pending_missing, w.missing_retry_at = {}, 0
 w.idle_since, w.own, w.FAIL_RETRY, w.EARLY_FAIL, w.FAIL_WINDOW, w.MAX_OWN_FAIL = 0, 0, 1800, 600, 3600, 2
@@ -155,12 +157,12 @@ def new_queue(name):
     return q, data
 
 
-def add(core, q, data, *keys):
+def add(core, q, data, *keys, extra=()):
     """Add command tasks (device cpu, env base) using each bundle's own executor receive command."""
     env = env_for(core, q, data)
     for k in keys:
         r = run([os.path.join(HERE, "testdata", "sample.py"), "spec", f"key={k}", "cmd=true", "env=base",
-                 f"out=out/{k}", "done=ok.txt", "device=cpu"], env)
+                 f"out=out/{k}", "done=ok.txt", "device=cpu", *extra], env)
         assert r.returncode == 0, (core, r.stderr[-500:])
         source = "--frozen-stdin" if core == CORE else "--spec-stdin"
         a = run([os.path.join(core, "queue", "taskq.py"), "add", "--nice", "0", source], env, stdin=r.stdout)
@@ -175,10 +177,10 @@ def status(core, q, data, **kw):
     return js[0], {t["key"]: t for t in js[0]["tasks"]}
 
 
-def drive(core, taskq_core, q, data, worker, steps):
+def drive(core, taskq_core, q, data, worker, steps, **kw):
     """core's consume.Worker runs steps, its queue calls going to taskq_core's taskq.py -> one result per step."""
     r = run([DRIVER_PY, os.path.join(core, "queue"), os.path.join(taskq_core, "queue", "taskq.py"), json.dumps(steps)],
-            env_for(core, q, data, COMPAT_WORKER=worker))
+            env_for(core, q, data, COMPAT_WORKER=worker, **kw))
     res = [json.loads(ln[len("@@RESULT "):]) for ln in r.stdout.splitlines() if ln.startswith("@@RESULT ")]
     assert r.returncode == 0 and len(res) == 1, (core, r.returncode, r.stdout[-1500:], r.stderr[-1500:])
     return res[0]
@@ -271,6 +273,15 @@ ok(f"worker beat --strict on a claim that is not ours: exit {WORKER_RC['lost']},
 r = worker("release", "--worker", "pw", "--token", ta, "--lock-wait", "5", "--", "pin/a")
 _, st = status(CORE, QP, DP)
 ok("worker release --lock-wait: exit 0, the claim is gone", r.returncode == 0 and st["pin/a"]["worker"] is None)
+
+
+HEAVY = ["res={\"mem\": \"200G\", \"gpu_mem\": 48}"]
+QH, DH = new_queue("heavy")
+add(CORE, QH, DH, "hv/a", extra=HEAVY)
+known = drive(CORE, CORE, QH, DH, "hk", [["claim", "hk-1"]])
+unknown = drive(CORE, CORE, QH, DH, "hu", [["claim", "hu-1"]], COMPAT_UNKNOWN="1")
+ok("a worker with known memory refuses a task needing more; one that cannot read its memory or GPU memory leaves them unknown and"
+   " claims it", known[0][0] == WORKER_RC["nothing"] and unknown[0][:2] == [0, "hv/a"], (known, unknown))
 
 
 def claim_one():
@@ -384,6 +395,14 @@ def old_core_tests(OLDC):
     ok(f"old worker -> current taskq.py: its claim taken over after expiry -> beat --strict {WORKER_RC['lost']}; "
        f"nothing left to claim -> {WORKER_RC['nothing']}",
        r.stdout.startswith("ow/c\n") and res[1] == WORKER_RC["lost"] and res[-1][0] == WORKER_RC["nothing"])
+
+    q, d = new_queue("old_heavy")
+    add(CORE, q, d, "oh/a", extra=HEAVY)
+    old = drive(OLDC, CORE, q, d, "oh", [["claim", "oh-1"]])
+    new = drive(CORE, OLDC, q, d, "nh", [["claim", "nh-1"]], COMPAT_UNKNOWN="1")
+    ok("unknown worker limits: the old worker's stated limits still refuse a larger task on the current taskq.py; the current worker"
+       " with unknown limits omits them and the old taskq.py lets it claim", old[0][0] == WORKER_RC["nothing"] and new[0][:2] == [0, "oh/a"],
+       (old, new))
 
     # --- the old worker with its own taskq.py on a queue the current taskq.py writes and reads
     q, d = new_queue("old_bundle")

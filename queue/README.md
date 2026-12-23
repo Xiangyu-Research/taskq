@@ -617,7 +617,8 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 Worker demand is one match per pass (`refill.demand`, computed in `relay.topup` and passed to `plan`): each staged unclaimed
 task there is tried against each worker of the executor by the worker's own rules (device, one slot's CPU and memory against the
 task's needs, the environment and its pinned version); a task may match several workers and is bound to none, the worker still
-claims it with `taskq next`. A resource the worker does not declare is not a limit. A GPU memory limit counts only where the type's
+claims it with `taskq next`. A resource the worker does not declare is not a limit, and a worker that cannot read its memory or GPU memory claims with that
+limit unknown. A GPU memory limit counts only where the type's
 `capacity` proves it; otherwise the worker stays a candidate. `plan` starts workers only for a worker with matching tasks; when
 tasks wait that no worker matches, its reason names the most common mismatch (`proto.MISFIT`) and the count. The same codes come
 back from workers: `taskq next` prints the refusals of a pass that claimed nothing (`proto.NEXT_REFUSED`), and the worker writes the
