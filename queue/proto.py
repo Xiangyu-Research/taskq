@@ -356,6 +356,7 @@ DEBOUNCE = 3                 # merge background wakes for this long (commands an
 PASS_GAP = 20                # minimum gap after a busy lock or before a background pass
 CRASH_BACKOFF = (60, 30 * 60)  # a pass that failed is tried again after the first wait, doubled each time up to the second
 PASS_EVERY = 5 * 60          # hub run starts a pass this long after the last one started, whether or not anything woke it
+PLAN_FRESH = 3 * PASS_EVERY  # an assignment decision older than this explains nothing; taskq show and the console give only its time
 PROGRESS_EVERY = 25          # seconds between lightweight reads of active executors
 PROGRESS_GAP = 3             # coalesce Agent changes and leave room for scheduling
 SITE_PROGRESS_TIMEOUT = 10   # budget for one read of an executor's active assignments
@@ -379,7 +380,7 @@ TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH
            "API_CACHE", "API_LIVE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
            "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW", "SUMMARY_RUNS", "SUMMARY_PACE")
-TIMINGS += ("META_TIMEOUT", "META_MAX", "STAGE_HOLD", "STAGE_POLL", "JOB_CANCELS", "JOB_CUTS", "JOB_END_WAIT")
+TIMINGS += ("META_TIMEOUT", "META_MAX", "STAGE_HOLD", "STAGE_POLL", "JOB_CANCELS", "JOB_CUTS", "JOB_END_WAIT", "PLAN_FRESH")
 COUNTS = ("DRAIN_FAILS", "JOB_CANCELS", "JOB_CUTS")  # in TIMINGS but counts, not seconds
 
 

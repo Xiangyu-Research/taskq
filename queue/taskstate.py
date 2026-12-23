@@ -166,6 +166,15 @@ def classify(row, job, control):
     row["main"], row["control"] = main, control
 
 
+def outcome(decision, at):
+    """A pass decision as it reads after that pass: a chosen executor the task is still not claimed or running on is an
+    intent that did not take effect (not_taken), never a success."""
+    row = dict(decision, time=at)
+    if decision.get("op") in ("take", "admit", "direct"):
+        row["why"] = dict(code="not_taken", site=decision.get("site"))
+    return row
+
+
 def compute(queue, sites, now, *, pending=(), placement=None, hub_jobs=(), control=None):
     tasks, dirs = {}, {}
     decisions = (placement or {}).get("tasks", {})
@@ -218,9 +227,10 @@ def compute(queue, sites, now, *, pending=(), placement=None, hub_jobs=(), contr
                               since=None, frac=1.0 if word == DONE else None, eta=None, last=None, epochs=None, total=None)
         if word == PENDING:
             decision = decisions.get(k)
-            # Only the latest pass for this submission can explain an unassigned task.
-            if P.same_submission(decision, row["added"]) and (decision.get("why") is None or isinstance(decision["why"], dict)):
-                row["placement"] = dict(decision, time=placement.get("t"))
+            # Only the latest pass for this submission, and not one about a copy it no longer has, explains an unassigned task.
+            if (P.same_submission(decision, row["added"]) and not decision.get("claim")
+                    and (decision.get("why") is None or isinstance(decision["why"], dict))):
+                row["placement"] = outcome(decision, placement.get("t"))
                 reason = decision.get("why") or {}
                 if state == P.S_FREE and decision.get("op") == "wait" and reason.get("code") == "dependencies":
                     row["word"] = DEPENDENCIES
@@ -228,7 +238,7 @@ def compute(queue, sites, now, *, pending=(), placement=None, hub_jobs=(), contr
             decision = decisions.get(k)
             if (P.same_submission(decision, row["added"]) and decision.get("claim") == dict(site=assigned, since=x.get("since"))
                     and (decision.get("why") is None or isinstance(decision["why"], dict))):
-                row["placement"] = dict(decision, time=placement.get("t"))
+                row["placement"] = outcome(decision, placement.get("t"))
         row["cause"], row["evidence"] = cause, evidence
         if f or word == UNOBSERVED and isinstance(site, dict):
             row["observed"] = (f or {}).get("observed", site.get("time"))

@@ -135,8 +135,40 @@ def gather(key, q=None, rows=None, *, detail=True):
         with D.reader() as db:
             recent = events.query(db, key=key, since=x.get("added"), limit=10)
     out["timeline"] = events.timeline(recent)
+    out["brief"] = brief(out, x, q, rows, time.time())
     out["action"], out["next"] = suggest(out)
     return out
+
+
+def ahead(x, q, rows):
+    """Other unassigned tasks of the same device that the last pass also kept waiting for a ready slot on one of this task's
+    targets, and that rank before it."""
+    mine = (rows[x["key"]].get("placement") or {})
+    targets, kind = set(mine.get("targets") or ()), (x.get("spec") or {}).get("device")
+    n = 0
+    for t in q:
+        p = (rows.get(t["key"]) or {}).get("placement") or {}
+        if (t["key"] != x["key"] and p.get("kind") in ("full", "displacing") and targets & set(p.get("targets") or ())
+                and (t.get("spec") or {}).get("device") == kind and (t.get("nice"), t.get("order")) < (x.get("nice"), x.get("order"))):
+            n += 1
+    return n
+
+
+def brief(o, x, q, rows, now):
+    """The one actionable explanation, as a structured reason (queue/reasons.py renders it; the console translates it), or None
+    when the placement's own reason already says it."""
+    p = o.get("placement")
+    if p and (not isinstance(p.get("time"), (int, float)) or now - p["time"] >= P.PLAN_FRESH):
+        return dict(code="stale_plan", at=p.get("time"))
+    if site := site_wait(o):
+        return dict(code="wait_site", site=site, reason=next((r for n, r in p.get("by_site") or () if n == site), None))
+    if o["word"] not in ("pending", "dependencies") or not p or p.get("kind") != "full":
+        return None
+    full = [(n, r) for n, r in p.get("by_site") or () if r.get("code") == "full" and "limit" in r]
+    if not full or len(full) != len(p.get("by_site") or ()):
+        return None
+    return dict(code="full_all", device=full[0][1]["device"], sites=[[n, r["occupied"], r["limit"]] for n, r in full],
+                ahead=ahead(x, q, rows), yields=min((r["yields"] for _, r in full if r.get("yields") is not None), default=None))
 
 
 def action(o):
@@ -165,7 +197,9 @@ def action(o):
     if w in ("pending", "dependencies"):
         if any(s["name"] == "queue" for s in o["switches"]):
             return "switches"
-        return {"skipped": "check_skips", "full": "nice", "noroom": "space"}.get((o.get("placement") or {}).get("kind"))
+        if (b := o.get("brief") or {}).get("code") == "full_all":
+            return "nice" if b["ahead"] or b["yields"] is not None else None
+        return {"skipped": "check_skips", "noroom": "space"}.get((o.get("placement") or {}).get("kind"))
     return None
 
 
@@ -189,7 +223,10 @@ def suggest(o):
         "log": f"taskq show {k} --log",
         "switches": "the hub is not dispatching pending tasks; taskq switches shows the maintenance switch",
         "check_skips": f"inspect each executor's skip reason with taskq show {k} --spec, fix it, then taskq retry {k}",
-        "nice": f"taskq nice <N> {k} with a lower N raises its priority",
+        "nice": (f"taskq nice <N> {k} with N below {o['brief']['yields']} lets it take a slot a less urgent waiting copy holds"
+                 if (o.get("brief") or {}).get("yields") is not None else
+                 f"taskq nice <N> {k} with a lower N puts it before the {o['brief']['ahead']} waiting ahead of it for the next free slot")
+        if op == "nice" else None,
         "space": "free disk space on an eligible executor",
     }.get(op)
 
@@ -205,16 +242,16 @@ def show(o, *, detail=False):
         lines[0] += f" ({o['eta_source']})"
     if not detail:
         ft = o.get("fail_tail") or {}
-        why = None
-        if o["word"] in ("pending", "dependencies"):
+        why = brief = reasons.text(o["brief"]) if o.get("brief") else None
+        if o["word"] in ("pending", "dependencies") and not why:
             why = reasons.summary(o["placement"]) if o.get("placement") else reasons.text(o.get("places_reason"))
             why = why or "last assignment: not recorded for this task"
         if o["word"] in ("failed", "bad"):
             why = ft.get("why") or o.get("failure_class")
         if reason := o.get("stopped") or why or o.get("note"):
             lines.append("  " + reason.strip())
-        if site_wait(o):
-            lines.append("  waiting: " + reasons.summary(o["placement"]))
+        if brief and brief != reason:
+            lines.append("  " + brief)
         for it in o.get("intents", ()):
             lines.append(f"  under way: {it['kind']} ({it['note']})")
         if o.get("next"):

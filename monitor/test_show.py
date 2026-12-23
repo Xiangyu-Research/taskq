@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for show.py (taskq show) on a temp hub database with the fixture config; no machine contacted.
   1. unknown key: exit 4; a task in the queue with no assignment recorded yet says so;
-  2. the last pass's reasons per executor; all full: suggests a lower nice; --json carries the same;
+  2. the last pass's reasons per executor; all full: one sentence, a lower nice only when it would change the outcome; an old decision gives only its time; --json carries the same;
   3. stopped: the stop and taskq resume, or waiting for its executor when the hub's own resume was refused; claimed: who holds it; an intent on it and a drain of a machine it can go to are listed;
   4. stop ownership for moves and removals, replaced tasks and unavailable metadata;
   5. --spec: the spec and state in the queue (--json: the resolved spec); --log: the task's history (--json); --data only with --log.
@@ -57,20 +57,39 @@ ok("in the queue, no pass recorded yet: pending, where it can go, says nothing i
 
 # ---- 2 ----
 added = taskq.read_tasks(keys={k0})[0]["added"]
-decision = dict(added=added, op="wait", kind="full", why=None, by_site=[[n, dict(code="full")] for n in ("site-res", "site-slurm")])
+FULL = dict(code="full", device="gpu", occupied=2, limit=2, yields=None)
+decision = dict(added=added, op="wait", kind="full", why=None, targets=["site-res", "site-slurm"],
+                by_site=[[n, FULL] for n in ("site-res", "site-slurm")])
 HS.put_placement(dict(t=1.8e9, tasks={k0: dict(decision, why="site-res: full", by_site=[["site-res", "full"]])}))
 ok("obsolete text snapshots expire without inheriting advice", "placement" not in W.gather(k0))
 HS.put_placement(dict(t=1.8e9, tasks={k0: decision}, sites={"site-slurm2": "unreachable"}))
 rc, out = why(k0, "--details")
 ok("show only this task's reasons, once per executor",
    out.count("site-res: full") == 1 and "    site-slurm: full" in out and "unreachable" not in out, out)
-ok("every executor full: suggests a lower nice", f"next: taskq nice <N> {k0}" in out, out)
+ok("every executor full and nothing ahead or displaceable: one sentence, no priority advice",
+   "all 2 executors it can go to are at 2/2" in why(k0)[1] and "taskq nice" not in out, out)
+HS.put_placement(dict(t=1.8e9, tasks={k0: dict(decision, by_site=[[n, dict(FULL, yields=60)] for n in ("site-res", "site-slurm")])}))
+rc, out = why(k0)
+ok("a less urgent copy holds a slot: a nice below it changes the outcome", f"next: taskq nice <N> {k0} with N below 60" in out, out)
 rc, out = why(k0, "--json")
 d = json.loads(out)["why"]
 ok("show reports the Hub API version and epoch seconds for display times",
    json.loads(out)["version"] == proto.API_VERSION and d["placement"]["time"] == 1.8e9)
-ok("--json: word, placement and next", d["word"] == "pending" and d["placement"]["by_site"][0] == ["site-res", dict(code="full")]
-   and d["next"].startswith("taskq nice"), d)
+ok("--json: word, placement, brief and next", d["word"] == "pending" and d["placement"]["by_site"][0][1]["code"] == "full"
+   and d["brief"] == dict(code="full_all", device="gpu", sites=[["site-res", 2, 2], ["site-slurm", 2, 2]], ahead=0, yields=60)
+   and d["action"] == "nice", d)
+HS.put_placement(dict(t=1.8e9, tasks={k0: decision, k1: dict(decision, added=taskq.read_tasks(keys={k1})[0]["added"])}))
+first, second = W.gather(k0), W.gather(k1)
+ok("another copy waiting ahead for the same slots: a lower nice puts it first",
+   first["brief"]["ahead"] == 0 and not first["action"] and second["brief"]["ahead"] == 1 and second["action"] == "nice"
+   and "before the 1 waiting ahead" in second["next"], (first["brief"], second["brief"], second["next"]))
+HS.put_placement(dict(t=1000.0, tasks={k0: decision}))
+rc, out = why(k0)
+ok("an old decision gives only its time, never a reason or advice", "no current assignment decision" in out
+   and "2/2" not in out and "taskq nice" not in out, out)
+HS.put_placement(dict(t=1.8e9, tasks={k0: dict(decision, claim=dict(site="site-res", since=1.0))}))
+ok("a decision about a claim the task no longer has is not attached", "placement" not in W.gather(k0))
+HS.put_placement(dict(t=1.8e9, tasks={k0: decision}))
 
 ok("configured matches are independent of the last assignment",
    "site-slurm2" in d["places"] and "sites" not in d["placement"] and d["placement"]["op"] == "wait", d)
@@ -80,7 +99,8 @@ for previous in (added - 1, None):
     ok("a recycled key never inherits placement or advice", "placement" not in current and not current["next"])
 HS.put_placement(dict(t=1.8e9, tasks={k0: dict(added=added, op="take", kind="take", site="site-res", why=dict(code="planned", site="site-res"), by_site=[])}))
 current = W.gather(k0)
-ok("a planned assignment does not imply a claim", "planned for site-res" in W.show(current) and not current["claim"] and not current["next"])
+ok("a chosen executor the task was not claimed on never reads as planned or done",
+   "not claimed there" in W.show(current) and "planned" not in W.show(current) and not current["claim"] and not current["next"])
 
 # ---- 3 ----
 taskq.run(["stop", "--why", "testing", "--", k1])
@@ -141,7 +161,7 @@ refused = dict(op="wait", kind="drained", why=None, by_site=[["site-res", dict(c
 for word in ("stopped", "failed"):
     o = dict(key=k0, queued=True, word=word, switches=[], intents=[], placement=refused, claim=dict(assigned="site-res"))
     op, text = W.suggest(o)
-    shown = W.show(dict(o, text=word, next=text, stopped=None, fail_tail=None), detail=False)
+    shown = W.show(dict(o, text=word, next=text, stopped=None, fail_tail=None, brief=W.brief(o, None, (), {}, 1.8e9)), detail=False)
     ok("a resume or retry the hub planned and the executor refused (drained) waits for that executor instead of a manual resume",
        op == "wait_site" and "resume" not in text and "by itself" in text and "site-res" in text and "maintenance" in shown, (op, text, shown))
     for other in (dict(refused, op="admit"), dict(refused, kind="place"), None):

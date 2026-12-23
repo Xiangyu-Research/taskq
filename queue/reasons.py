@@ -34,6 +34,9 @@ _MESSAGES = {
     "store_unknown": "cannot verify results on the store",
     "store_done": "its results are already complete on the store",
     "planned": "planned for {site}",
+    "not_taken": "the last pass chose {site}, but it was not claimed there; the next pass decides again",
+    "wait_site": "its copy waits for {site} to accept work again ({detail}); the hub continues it by itself",
+    "stale_plan": "no current assignment decision (the last one was made at {at})",
     "direct_idle": "moves from {frm} to {site}: {site} can start it sooner (a free {device} worker there)",
     "direct_first": "moves from {frm} to {site}: {site} can start it sooner (nothing more urgent waits there)",
     "workspace": "waiting for {owner} to release the workspace {path}",
@@ -73,9 +76,27 @@ def text(reason):
         return "waiting for pending input transfers on this disk before reserving more space"
     if code == "unconfirmed":
         return _MESSAGES[code].format_map(dict(reason, missing=_EVIDENCE.get(reason["evidence"], reason["evidence"])))
+    if code == "stale_plan":
+        import time
+        return _MESSAGES[code].format(at=time.strftime("%m-%d %H:%M", time.localtime(reason["at"])))
+    if code == "wait_site":
+        return _MESSAGES[code].format(site=reason["site"], detail=text(reason.get("reason")) or "not accepting work")
+    if code == "full_all":
+        return full_all(reason)
     if code == "all_skipped":
         return f"every executor it can go to ({', '.join(reason['sites'])}) released and skipped it"
     return _MESSAGES[code].format_map(reason)
+
+
+def full_all(reason):
+    sites = reason["sites"]
+    counts = {(used, limit) for _, used, limit in sites}
+    if len(counts) == 1:
+        used, limit = counts.pop()
+        where = f"{'the only executor' if len(sites) == 1 else f'all {len(sites)} executors'} it can go to {'is' if len(sites) == 1 else 'are'} at {used}/{limit}"
+    else:
+        where = "its executors are full (" + ", ".join(f"{n} {used}/{limit}" for n, used, limit in sites) + ")"
+    return f"waiting for a {reason['device']} ready slot: {where}; it is assigned once a copy there is claimed"
 
 
 def site_text(rows):

@@ -270,11 +270,12 @@ ok("taskq hub get summary on a hub without a pass yet: checked is null", rc == 0
 submitted = taskq.read_tasks()[0]["added"]
 dependency = dict(op="wait", added=submitted, kind="workspace",
                   why=dict(code="dependencies", items=[dict(code="waiting", path="/upstream", done=0, total=1)]))
-with patch("hubstate.placement", return_value=dict(t=123, tasks={K[0]: dependency})) as placement:
+fresh = time.time()
+with patch("hubstate.placement", return_value=dict(t=fresh, tasks={K[0]: dependency})) as placement:
     page = HA.task(NOW, K[0])
     ok("task details explain the dependency using the same decision as the status",
        placement.call_count == 1 and page["task"]["word"] == page["why"]["word"] == "dependencies"
-       and page["why"]["state"] == "free" and page["why"]["placement"] == dict(dependency, time=123)
+       and page["why"]["state"] == "free" and page["why"]["placement"] == dict(dependency, time=fresh)
        and "/upstream" in W.show(page["why"]) and "/upstream" in W.show(page["why"], detail=True))
     ok("the listing and overview count dependencies separately",
        HA.tasks(NOW)["tasks"][0]["word"] == "dependencies"
