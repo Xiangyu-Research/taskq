@@ -28,10 +28,23 @@ def tq(key, nice, order, state="free", worker=None, skipped_by=()):
 
 
 # ---------------- sending tasks: choose ----------------
-def site(name, room, **kw):
+def site(name, room, idle=None, staging=False, **kw):
+    """room: free ready slots per kind; idle: copies already waiting there that the executor could hand back."""
     kw.setdefault("envs", ("base", "stats"))
     kw.setdefault("root", ((name, "cap"), 1000.0))
-    return R.Site(name, room, **kw)
+    idle = idle or {}
+    slots = {kind: R.Ready(kind, n + len(idle.get(kind, ())), waiting=[x["key"] for x in idle.get(kind, ())],
+                           retractable=[dict(x, order=x.get("order", i), hold=x.get("hold", False))
+                                        for i, x in enumerate(idle.get(kind, ()))])
+             for kind, n in room.items()}
+    if staging:
+        kw["writers"] = [dict(code="staging", key="other/staging", site=name)]
+    return R.Site(name, slots, **kw)
+
+
+def cand(where, key, op="rresume", inputs=None):
+    from relay_flow import Candidate
+    return Candidate(where, inputs, op=op, key=key)
 
 
 def ctq(key, nice=50, order=1, **sp):
@@ -40,7 +53,9 @@ def ctq(key, nice=50, order=1, **sp):
 
 def pick(tasks, sites, **kw):
     ordered = sorted(tasks, key=lambda t: R.priority(t, kw.get("held", {})))
-    res = R.choose(tasks, {s.name: s for s in sites}, **kw)
+    if "admissions" in kw:
+        kw["candidates"] = {k: cand(n, k) for k, n in kw.pop("admissions").items()}
+    res = R.choose(ordered, {s.name: s for s in sites}, **kw)
     assert list(res) == [t["key"] for t in ordered]
     return {k: d["site"] for k, d in res.items() if d["op"] == "take"}, res
 
@@ -69,7 +84,9 @@ ok("one task's bad spec (out_gb='big') or a raising plugin: only that task is no
    got == {"c/0": "site-res", "c/2": "site-res"} and res["c/1"]["op"] == "error" and "ValueError" in summary(res["c/1"]))
 got, res = pick(four, [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1)), site("site-slurm2", dict(gpu=0))])
 ok("all full: report each site's reason", len(got) == 2 and all(res[k]["kind"] == "full" for k in ("c/2", "c/3"))
-   and res["c/2"]["by_site"] == [(n, dict(code="full")) for n in ("site-res", "site-slurm", "site-slurm2")])
+   and [(n, r["code"]) for n, r in res["c/2"]["by_site"]] == [(n, "full") for n in ("site-res", "site-slurm", "site-slurm2")]
+   and dict(res["c/2"]["by_site"])["site-res"] == dict(code="full", device="gpu", occupied=1, limit=1)
+   and "site-res: full: 1/1 gpu ready slots taken" in summary(res["c/2"]))
 with patch.object(R, "eligible", wraps=R.eligible) as check:
     pending = [ctq(f"x/{i}", res=dict(cpus=2), inputs=[f"x/{i}"]) for i in range(12)]
     got, res = pick(pending + [ctq("different", res=dict(cpus=2), env="missing")], [site("site-res", dict(gpu=0))])
@@ -176,19 +193,40 @@ ok("a free slot wins over a full site",
    res["free"] == dict(op="take", site="site-slurm"))
 sp_ = site("site-res", dict(gpu=0), idle=idle)
 got, res = pick([ctq("w/3", nice=80), ctq("w/1", nice=50), ctq("w/2", nice=50, order=2)], [sp_])
-ok("urgent tasks wait behind already admitted copies", not got and all("full" in summary(r) for r in res.values()))
+ok("more urgent tasks displace less urgent waiting copies, one each, newest first, and wait for the freed slot",
+   not got and [(t["key"], t["by"]) for t in sp_.slots["gpu"].excess] == [("old/2", "w/1"), ("old/1", "w/2")]
+   and res["w/1"]["kind"] == "displacing" and "displacing old/2 on site-res" in summary(res["w/1"])
+   and "site-res: full" in summary(res["w/3"]), res)
+sp_ = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="same/1", nice=50)]})
+got, res = pick([ctq("same/2", nice=50)], [sp_])
+ok("equal nice never displaces", not got and not sp_.slots["gpu"].excess and "site-res: full" in summary(res["same/2"]))
+sp_ = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/1", nice=90)]})
+got, res = pick([ctq("hi/1", nice=10), ctq("hi/2", nice=20, order=2)], [sp_, site("site-slurm", dict(gpu=1))])
+ok("a free slot elsewhere is taken before displacing anything", got == {"hi/1": "site-slurm"}
+   and [t["by"] for t in sp_.slots["gpu"].excess] == ["hi/2"])
+sp_ = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/2", nice=90)]})
+with patch("mounted.export", return_value=(10e9, {})):
+    got, res = pick([ctq("hi/3", nice=10, plan_id="p")], [site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/2", nice=90)]},
+                                                         root=(("a", 1), 20.0), keep=15)])
+ok("no displacement when the task could not fit on the disk anyway", res["hi/3"]["kind"] != "displacing", res)
 for cap in range(5):
     for count in range(5):
         existing = [dict(key=f"old/{i}", nice=v, hold=i % 2, out=0) for i, v in enumerate([60, 25, 80, 39][:count])]
         waiting = [ctq(f"new/{i}", nice=v) for i, v in enumerate([39, 20, 60, 15])]
         gpu = site("site-res", dict(gpu=cap-count), idle={"gpu": existing})
         _, res = pick(waiting, [gpu], admissions={"new/1": "site-res", "new/2": "site-res"})
-        evicted = [t["key"] for t in gpu.queues["gpu"].excess]
+        evicted = [t["key"] for t in gpu.slots["gpu"].excess]
         kept = [t["nice"] for t in existing if t["key"] not in evicted]
         admitted = [t["nice"] for t in waiting if res[t["key"]]["op"] in ("take", "admit")]
-        assert sorted(kept) == sorted(t["nice"] for t in existing)[:cap]
         assert sorted(admitted) == sorted(t["nice"] for t in waiting)[:max(0, cap-count)]
-ok("existing ready slots are protected across 25 mixtures of idle, returning and new tasks", True)
+        pool = sorted(sorted(t["nice"] for t in existing)[:cap], reverse=True)
+        for w in sorted(t["nice"] for t in waiting)[max(0, cap-count):]:
+            if pool and pool[0] > w:
+                pool.pop(0)
+        assert sorted(kept) == sorted(pool), (cap, count, kept, pool)
+        assert len(admitted) + len(gpu.slots["gpu"].waiting) - len(evicted) <= max(cap, count)
+ok("across 25 mixtures of idle, returning and new tasks: a shrink keeps the most urgent copies, more urgent waiting tasks displace"
+   " the least urgent ones, and free slots are never double counted", True)
 _, res = pick([ctq("resume", place=["site-slurm"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))],
               admissions={"resume": "site-res"})
 ok("a resume can neither bypass placement restrictions nor move an existing copy", res["resume"]["op"] == "wait")
@@ -248,17 +286,19 @@ ok("a resume or retry on such an executor waits with its reason",
    not got and res["r/2"]["kind"] == "refusing" and res["r/2"]["by_site"] == [("site-res", refusal)], res)
 ok("only a refusal or unreadable rows count", R.claim_refusal(dict(taskq=dict(unreadable_rows=3))) == dict(code="unreadable_rows", rows=3)
    and R.claim_refusal(dict(taskq=dict(tasks=[]))) is None and R.claim_refusal(None) is None)
-import hubstate as HS  # noqa: E402
-_sites, _paused = HS.sites, R.M.paused
-HS.sites = lambda: {"site-res": {"tasks": {"h/e": {"ran": True}}}, "site-slurm": {"tasks": {"h/b": {"resumable": True}, "h/d": {"ran": False}}},
-                    "hub": {"tasks": {"h/f": {"ran": True}}}}
-R.M.paused = lambda n, t=None: "test" if n == "site-slurm2" else None
-try:
-    held = R.holders({"site-res": {"h/c": {"ran": True}}, "site-slurm2": {"h/a": {"runs": [{"epochs_done": 3}]}}})
-finally:
-    HS.sites, R.M.paused = _sites, _paused
+stored = {"site-res": {"tasks": {"h/e": {"ran": True}}}, "site-slurm": {"tasks": {"h/b": {"resumable": True}, "h/d": {"ran": False}}},
+          "hub": {"tasks": {"h/f": {"ran": True}}}}
+fresh = {"site-res": {"h/c": {"ran": True}}, "site-slurm2": {"h/a": {"runs": [{"epochs_done": 3}]}}}
+held = R.holders(fresh, (stored, {}), lambda n: "test" if n == "site-slurm2" else None)
 ok("holders: executors with progress that are usable now (not paused, not the hub); this pass's views replace the last pass's",
    held == {"h/c": ["site-res"], "h/b": ["site-slurm"]})
+try:
+    R.holders(fresh, (stored, {"site-slurm": "site snapshot cannot be decoded"}), lambda n: None)
+    unreadable = False
+except ValueError:
+    unreadable = True
+ok("holders: a stored record that cannot be read stops the judgment, unless this pass read that executor afresh",
+   unreadable and R.holders(fresh, ({}, {"site-res": "bad"}), lambda n: None) == {"h/c": ["site-res"], "h/a": ["site-slurm2"]})
 ok("site_progress: ran counts as progress, empty does not", R.site_progress({"ran": True}) and not R.site_progress({}) and not R.site_progress(None))
 
 ok("missing Store observation and collection failure block a fresh assignment",
@@ -343,7 +383,7 @@ jobs = [copy_task(k, "ro") for k in ("a", "b")]
 got, res = pick(jobs, [disk(32)])
 ok("the same immutable input is charged once on a site", len(got) == 2, res)
 cached = disk(20)
-cached.ready.add(mounted.readonly(source)[0])
+cached.cached.add(mounted.readonly(source)[0])
 ok("accepted cached copies cost only the outputs", len(pick(jobs, [cached])[0]) == 2)
 os.remove(source)
 got, res = pick(jobs, [disk(100)])

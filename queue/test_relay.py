@@ -121,9 +121,13 @@ raises_regex = TestCase().assertRaisesRegex
 patched = patch.multiple
 
 
+@contextlib.contextmanager
 def paused_as(*names):
-    """Machines names count as paused (taskq pause)."""
-    return patched(M, paused=lambda n, t=None: "test" if n in names else None)
+    """Machines names count as paused (taskq pause), in direct reads and in a pass's controls."""
+    import switches
+    reason = lambda n, t=None: "test" if n in names else None  # noqa: E731
+    with patched(M, paused=reason), patched(switches.Controls, paused=lambda self, n: reason(n)):
+        yield
 
 
 def jobs_qos(name, **qos):
@@ -752,13 +756,12 @@ def test_plan():
     events.add("relay", "legacy event without verified occurrence", kind=proto.EV_FAILED, key="unknown", site=sx,
                data=dict(cls="error", occurred=None), t=t0)
     assert set(events.failures(sx, t0 - 3600)) == {"fresh"}, events.failures(sx, t0 - 3600)
-    with patched(relay.events, failures=lambda site, since: e2, drain_reset=lambda site, since: t0 - 100), \
-            patched(relay.switches, get=lambda *a, **kw: None):
+    with patched(relay.events, failures=lambda site, since: e2, drain_reset=lambda site, since: t0 - 100):
         assert not relay.auto_drain(sx, t0, {"late": dict(cls="error", occurred=t0 - 500)})
         assert relay.auto_drain(sx, t0, {"fresh": dict(cls="error", occurred=t0 - 10)})
     ok("late-discovered failures cannot drain a site after their actual window or after a reset")
     for by, shown in ((proto.DRAIN_BY, True), ("someone", False)):
-        with patched(relay.events, **many), patched(relay.switches, get=lambda *a, **kw: dict(by=by, why="w")):
+        with patched(relay.events, **many), patched(relay.switches.Controls, get=lambda self, name, target="": dict(by=by, why="w") if name == "drain" else None):
             acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
         assert "drain" not in [a["op"] for a in acts] and (f"site:{NAME}:drained" in stuck) == shown, (by, acts, stuck)
     with patched(relay.switches, put=lambda *a, **kw: put.append((a, kw)) or {"value": "soft"}), patched(relay, push_switches=lambda *a, **kw: pushed.append(kw) or (["pushed"], {})):
@@ -992,27 +995,48 @@ def test_assign():
             status = RS(rtask(K, "claimed", "1"), out_by_task={K: actual * 1e9})
             assert fixture_site(NAME, status, current, mt, states={}, drains={}).reserved == remaining
         ok("only private copy growth offsets the output budget; unknown baselines are conservative")
-        def pending_for(st_, rs_):
-            return fixture_site(NAME, rs_, st_, mt, states={}, drains={}).staging_inputs
+        def writers_for(st_, rs_, mt_=mt, jobs=()):
+            s_ = S0(mt_["tasks"], jobs or ())
+            if jobs is None:
+                s_["jobs"] = {M.hub(): None}
+            s_ = relay.index_queue(s_)
+            site = relay.site_for(NAME, context(NAME, dict(rs=rs_, st=st_, envs={}, drains={})), s_, time.time())
+            return [(w["code"], w["key"], w.get("evidence")) for w in site.writers], site.reserved
 
-        assert pending_for({}, RS())
-        assert pending_for(dict(keys={NAME: {K: record(K, accepted=False)}}), RS(rtask(K, "free")))
-        assert not pending_for(keymap(K), RS(rtask(K, "free")))
-        assert not fixture_site(NAME, RS(), {}, {"tasks": [mtask(K, "free", None)]}, states={}, drains={}).staging_inputs
+        assert writers_for({}, RS()) == ([], 10.0)
+        ok("never sent (no record, no executor row, no running transfer, the job list read): its output stays reserved but the disk is not blocked")
+        assert writers_for({}, RS(), jobs=None)[0] == [("unconfirmed", K, "hub_jobs")]
+        ok("the Hub's job list unreadable: a never-sent claim cannot be proven absent")
+        assert writers_for(dict(keys={NAME: {K: record(K, accepted=False)}}), RS(rtask(K, "free")))[0] == [("unconfirmed", K, "acceptance")]
+        ok("a record not yet accepted names the missing acceptance")
+        other = keymap(K)
+        other["keys"][NAME][K]["remote_added"] = 1.0
+        assert writers_for(other, RS(rtask(K, "free")))[0] == [("unconfirmed", K, "entry_time")]
+        ok("an entry time that does not match the record (another copy) keeps the protection and names the missing evidence")
+        assert writers_for(keymap(K), RS())[0] == [("unconfirmed", K, "executor_row")] and writers_for({}, RS(rtask(K, "free")))[0] == [("unconfirmed", K, "record")]
+        ok("a record with no executor row, and a row with no record, are not proven absent")
+        stage = dict(id=7, key=K, to=NAME, step=relay.STAGE.step, state="running")
+        assert writers_for(keymap(K), RS(rtask(K, "free")), jobs=[stage])[0] == [("staging", K, None)]
+        ok("a running input transfer blocks the disk, also for a confirmed copy")
+        assert writers_for(keymap(K), RS(rtask(K, "free")))[0] == []
+        assert writers_for({}, RS(), {"tasks": [mtask(K, "free", None)]}) == ([], 0)
+        block = relay.refill.Why("disk", dict(code="unconfirmed", key=K, site=NAME, evidence="entry_time"))
+        assert relay.reason_text(block.reason) == f"waiting until {K} on {NAME} is known not to be writing to this disk (missing: a matching executor entry time)"
+        ok("the reason names the task, the executor and the missing evidence")
         ok("reservations follow an unfinished Hub claim until executor acceptance or cancellation; a partial record is not ready")
         full = [mtask(K), mtask(K5), mtask(K0, "free", None, nice=-100, order=5)] + [dict(t, nice=t["nice"] + 3) for t in cands]
         out, _, _ = run(full, {NAME: (RS(rtask(K, "free"), rtask(K5, "free")), st2)})
-        assert out == {NAME: []}, out
+        assert out == {NAME: [("withdraw", K)]}, out
         out, _, _ = run([mtask(K), mtask(K0, "free", None, nice=-100, order=5)] + cands[:1], {NAME: (RS(rtask(K, "free")), st)})
-        assert out == {NAME: [("take", K0)]}, out
-        ok("negative nice only fills free slots")
+        assert out == {NAME: [("take", K0), ("withdraw", K)]}, out
+        ok("a more urgent task never exceeds the limit: it takes a free slot, or displaces one less urgent waiting copy and waits")
 
         late = [mtask(K2, "free", None, nice=6), mtask(K3, "free", None, nice=7)]
-        resume = dict(rs=RS(rtask(K, "stopped"), rtask(K5, "free")), st=st2, acts=[dict(op="rresume", key=K)])
+        resume = dict(rs=RS(rtask(K, "stopped"), rtask(K5, "free")), st=st2, acts=[relay.Candidate(NAME, None, op="rresume", key=K)])
         out, _ = assign(S0([mtask(K), mtask(K5, nice=6)] + late), {NAME: resume})
         assert ops(out[NAME]) == [("rresume", K)], out
         with mpatch(NAME, ready=1):
-            retry = dict(rs=RS(rtask(K, "failed")), st=st, acts=[dict(op="forget", key=K)])
+            retry = dict(rs=RS(rtask(K, "failed")), st=st, acts=[relay.Candidate(NAME, None, op="forget", key=K)])
             out, _ = assign(S0([mtask(K), cands[0]]), {NAME: retry})
             assert ops(out[NAME]) == [("take", K2)], out
             out, _ = assign(S0([mtask(K, nice=1), cands[0]]), {NAME: retry})
@@ -1034,40 +1058,41 @@ def test_assign():
         assert ops(assign(staging, {NAME: placed})[0][NAME]) == [("withdraw", K2)]
         ok("four ready copies shrink to two without new candidates and an in-flight stage reserves its slot")
         with mpatch(NAME, ready=1):
-            assert schedule_ready(one, *free) == {NAME: [("withdraw", K5)]}
+            assert schedule_ready(one, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
             assert schedule_ready([], *free, tasks={K5: dict(resumable=True)}) == {NAME: [("rhold", K5)]}
             assert schedule_ready([], *free, tasks={k: dict(resumable=True) for k in (K, K5)}) == {NAME: [("rhold", K5)]}
             assert schedule_ready([], rtask(K, "claimed", "9"), free[1]) == {NAME: []}
             mt = [mtask(K, order=1), mtask(K5, order=2)]
             assert run(mt, {NAME: (RS(*free), st2)})[0] == {NAME: [("withdraw", K5)]}
-            site = context(NAME, dict(rs=RS(free[0], rtask(K5, "stopped")), st=st2, acts=[dict(op="rresume", key=K5)]))
+            site = context(NAME, dict(rs=RS(free[0], rtask(K5, "stopped")), st=st2, acts=[relay.Candidate(NAME, None, op="rresume", key=K5)]))
             snap = dict(relay.index_queue(S0(mt)), st=st2)
-            assert not relay.assign(snap, {NAME: site}, dry=True)[0][NAME] and not site["acts"]
-            site = context(NAME, dict(rs=RS(rtask(K, "claimed", "9"), rtask(K5, "stopped")), st=st2, acts=[dict(op="rresume", key=K5)]))
+            assert not relay.assign(snap, {NAME: site}, dry=True)[0][NAME] and all(isinstance(a, relay.Candidate) for a in site["acts"])
+            site = context(NAME, dict(rs=RS(rtask(K, "claimed", "9"), rtask(K5, "stopped")), st=st2, acts=[relay.Candidate(NAME, None, op="rresume", key=K5)]))
             out, _ = relay.assign(snap, {NAME: site}, dry=True)
-            assert ops(out[NAME]) == [("rresume", K5)] and not site["acts"]
-            site = dict(rs=RS(free[0], rtask(K5, "stopped")), st=st2, acts=[dict(op="rresume", key=K5)])
+            assert ops(out[NAME]) == [("rresume", K5)] and all(isinstance(a, relay.Candidate) for a in site["acts"])
+            site = dict(rs=RS(free[0], rtask(K5, "stopped")), st=st2, acts=[relay.Candidate(NAME, None, op="rresume", key=K5)])
             out, _ = assign(S0([mtask(K, nice=60), mtask(K5, nice=39)]), {NAME: site})
-            assert not out[NAME]
+            assert ops(out[NAME]) == [("withdraw", K)], out
         with mpatch(NAME, ready=0):
             assert schedule_ready(one, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
         ok("a lower ready limit reclaims excess idle copies in priority order, protects progress and gates resumes")
-        assert schedule_ready(one, *free) == {NAME: []}
+        assert schedule_ready(one, *free) == {NAME: [("withdraw", K5)]}
         assert schedule_ready(one, rtask(K, "claimed", "1"), free[1]) == {NAME: [("take", K2)]}
         for f in (dict(runs=[dict(epochs_done=300)]), dict(resumable=True, runs=[])):  # half-done: hit the time limit and the worker released it
             site = dict(rs=RS(*free, tasks={K5: f}), st=st2)
             out, _ = assign(S0([mtask(K), mtask(K5, nice=6)] + one), {NAME: site})
-            assert not out[NAME], (f, out)
-        assert schedule_ready(cands, *free) == {NAME: []}
+            assert out[NAME] == [dict(op="rhold", key=K5, why=f"{K2} (nice 3) takes its gpu ready slot on {M.label(NAME)}")], (f, out)
+        assert schedule_ready(cands, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
         paused = dict(rs=RS(rtask(K, "stopped"), rtask(K5, "stopped")), st=st2,
-                      acts=[dict(op="rresume", key=k) for k in (K, K5)])
+                      acts=[relay.Candidate(NAME, None, op="rresume", key=k) for k in (K, K5)])
         out, _ = assign(S0([mtask(K), mtask(K5)] + cands), {NAME: paused})
         assert ops(out[NAME]) == [("take", K2), ("take", K3)]
         assert schedule_ready(one, *free, free=55e9, tasks={K5: dict(ran=True), K: dict(ran=True)}) == {NAME: []}
         assert schedule_ready(late[:1], *free) == {NAME: []}
         assert schedule_ready(one, rtask(K, "free", "9"), rtask(K5, "free", "9")) == {NAME: []}
         assert schedule_ready(one, *free, free=45e9) == {NAME: []}
-        ok("ready copies retain their slots despite new higher priority tasks")
+        ok("a strictly more urgent task displaces the least urgent waiting copy (a half-done one returns its results first); equal"
+           " nice, a copy a worker holds, a running one, or a task that would not fit on the disk anyway displace nothing")
 
         E1, E2 = "D7_f/ev/0", "D8_g/ev/0"
         ctask = lambda key, nice=3: dict(mtask(key, "free", None, nice=nice), spec=dict(mtask(key)["spec"], device="cpu"))  # noqa: E731
@@ -1936,7 +1961,7 @@ def test_decision_safety():
             assert not out[NAME] and (NAME, relay.refill.claim_refusal(rs)) in placed["tasks"][K2]["by_site"], placed
             out, _ = assign(S0([cand]), {NAME: dict(rs=rs, st={}), "site-slurm": dict(rs=RS(), st={})}, {}, {})
             assert not out[NAME] and ops(out["site-slurm"]) == [("take", K2)], out
-            resume = dict(rs=dict(rs, taskq=dict(rs["taskq"], tasks=[rtask(K, "stopped")])), st=keymap(K), acts=[dict(op="rresume", key=K)])
+            resume = dict(rs=dict(rs, taskq=dict(rs["taskq"], tasks=[rtask(K, "stopped")])), st=keymap(K), acts=[relay.Candidate(NAME, None, op="rresume", key=K)])
             placed = {}
             out, _ = assign(S0([mtask(K)]), {NAME: resume}, {}, placed)
             assert not out[NAME] and placed["tasks"][K]["kind"] == "refusing", (out, placed)
@@ -1967,7 +1992,7 @@ def test_decision_safety():
     ok("a resume or retry planned before a drain or pause is not sent once the control is on (the same check as a new take)")
 
     hub = [mtask(K)]
-    drained = dict(rs=RS(rtask(K, "stopped")), st=keymap(K), acts=[dict(op="rresume", key=K)],
+    drained = dict(rs=RS(rtask(K, "stopped")), st=keymap(K), acts=[relay.Candidate(NAME, None, op="rresume", key=K)],
                    drains={NAME: dict(why="maintenance", until=None)})
     with sites_as({}):
         placed = {}
@@ -2074,11 +2099,11 @@ def test_held_by():
     with sites_as({other: {"tasks": {"h/x": {"resumable": True}, "h/y": {}}}, NAME: {"tasks": {"h/old": {"ran": True}}},
                    "gone-site": {"tasks": {"h/z": {"ran": True}}}}):
         with patched(relay, site_view=lambda n, rs, st: {"h/me": {"ran": True}}):
-            h = relay.held_all({NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})})
+            h = relay.held_all({}, {NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})})
             assert h == {"h/x": [other], "h/me": [NAME]}, h
             with paused_as(other):
-                assert relay.held_all({NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})}) == {"h/me": [NAME]}
-            assert relay.held_all({NAME: dict(rs=None, st={})}) == {"h/x": [other], "h/old": [NAME]}
+                assert relay.held_all({}, {NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})}) == {"h/me": [NAME]}
+            assert relay.held_all({}, {NAME: dict(rs=None, st={})}) == {"h/x": [other], "h/old": [NAME]}
     ok("half-done tasks return to their original machine: use this pass's read (or the last one when unreadable); open them up when the machine is paused or gone from the table")
 
 

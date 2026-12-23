@@ -53,7 +53,7 @@ import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
-from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, Placement, failed, op as relay_op, partial_return  # noqa: E402
+from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, Candidate, History, Phase, Placement, failed, op as relay_op, partial_return  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
 import ws  # noqa: E402
@@ -280,10 +280,29 @@ def index_queue(s):
         by_key[task["key"]] = task
         if name := task.get("assigned"):
             assigned.setdefault(name, {})[task["key"]] = task
-    for job in (s.get("jobs") or {}).get(M.hub()) or ():
+    jobs = (s.get("jobs") or {}).get(M.hub())
+    for job in jobs or ():
         if name := job.get("to"):
             jobs_by_site.setdefault(name, []).append(job)
-    return dict(s, by_key=by_key, assigned=assigned, jobs_by_site=jobs_by_site)
+    moving = {j["key"]: j for j in jobs or () if j.get("step") in proto.TASK_TRANSFER_STEPS and running(j)}
+    return dict(s, by_key=by_key, assigned=assigned, jobs_by_site=jobs_by_site, moving=moving, jobs_known=jobs is not None)
+
+
+def pass_controls(s):
+    """The pass's one reading of the Hub switches, with the drains this pass plans."""
+    controls = s.get("controls")
+    if controls is None:
+        controls = s["controls"] = switches.Controls.read()
+    for (_, target), row in (s.get("drain_controls") or {}).items():
+        controls.drain(target, row)
+    return controls
+
+
+def stored_sites(s):
+    """The pass's one reading of the executor reports stored at earlier passes (hubstate.site_records)."""
+    if "stored_sites" not in s:
+        s["stored_sites"] = HS.site_records()
+    return s["stored_sites"]
 
 
 def remote_rows(rs):
@@ -344,7 +363,10 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
         return phase, job
 
     def act(op, key, **data):
-        return dict(op=op, key=key, **data)
+        if not relay_op(op).competes or data.get("verify"):
+            return dict(op=op, key=key, **data)
+        inputs = None if op in ("forget", "rresume") else "all" if op == STAGE.op and key not in keys else "missing"
+        return Candidate(name, inputs, op=op, key=key, **data)
 
     def late(key, ft):
         if now - ft["ended"] > proto.FETCH_LATE:
@@ -433,7 +455,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
             elif transfer(STAGE, key, since)[0] in (Phase.START, Phase.DONE):
                 if k is None and t.get("spec"):
                     workers, _ = refill.eligible(name, t["spec"])
-                    if not workers or switches.drain_rows(name, workers, now, active=s.get("drain_controls")):
+                    if not workers or switches.drain_rows(name, workers, now, active=pass_controls(s).active):
                         return steps
                 why = reason_text(ws_wait(t))
                 if not why and not ST.in_use_by(st, name, key):
@@ -578,13 +600,14 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
             stuck[alert_id("site", name, "orphan", real)] = alert(
                 f"{real} was accepted on {L}, but {L} no longer lists it, the hub queue holds no claim for it and nothing records its"
                 f" removal; its placement and any results on {L} are kept until it is checked there by hand", unknown=True)
+    drain = pass_controls(s).get("drain", name)
     bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group"),
                                                occurred=taskq.failure_epoch(x["tail"]))
-                                 for x in acts if x["op"] == "failtail"})
+                                 for x in acts if x["op"] == "failtail"}, drain)
     if bad:
         acts.append(dict(op="drain", key=name, why=f"{len(bad)} different tasks failed here within {proto.hours(proto.DRAIN_WINDOW)}: "
                                                    + ", ".join(bad[:5]) + (", ..." if len(bad) > 5 else "")))
-    d = dict(why=acts[-1]["why"], by=proto.DRAIN_BY) if bad else switches.get("drain", name, now) or {}
+    d = dict(why=acts[-1]["why"], by=proto.DRAIN_BY) if bad else drain or {}
     if d.get("by") == proto.DRAIN_BY:
         stuck[alert_id("site", name, "drained")] = alert(f"{L} was drained automatically ({d['why']}): running tasks finish, nothing new goes"
                                                          f" there, idle workers wait for it to clear up to their idle limit. Check the machine (disk, GPU, env); once fixed: taskq drain {name} --clear",
@@ -610,7 +633,7 @@ def failed_keys(remotes):
 def pass_blocking(s, ctxs, now):
     """One judgment for every site's plan and for dispatch: the stored reports, overlaid by each report read now with its
     observation time. A failed read keeps the stored report and its time."""
-    sites, _ = HS.view_sites()
+    sites, _ = HS.site_views(*stored_sites(s))
     for name, c in ctxs.items():
         if c.get("rs") is not None:
             sites[name] = dict(time=c["observed"], tasks=c["view"], unmatched=frozenset(c["rt"].keys() - c["view"].keys()))
@@ -619,11 +642,11 @@ def pass_blocking(s, ctxs, now):
     return dict(keys=ws.blocking_keys(tasks, jobs_, s["st"], sites, now), failed=failed_keys({n: c["rt"] for n, c in ctxs.items()}))
 
 
-def auto_drain(name, now, new=None):
+def auto_drain(name, now, new=None, drain=None):
     """Tasks that failed on name within proto.DRAIN_WINDOW since its drain last changed, with new (failing this pass: {key: dict(cls,
     group)}), leaving out classes in proto.DRAIN_SKIP, one per group -> sorted keys once they reach proto.DRAIN_FAILS and name is not
-    drained already, else []."""
-    if switches.get("drain", name, now):
+    drained already (drain: its drain in force, from the pass's controls), else []."""
+    if drain:
         return []
     groups = {}
     since = now - proto.DRAIN_WINDOW
@@ -654,25 +677,29 @@ def retractable(t, c, name, now):
             and not proto.worker_holds(a, now) and key not in c["editing"])
 
 
-def separate_admissions(c):
-    """Keep activation out of executable edits until selected, even if planning fails."""
-    actions = c.get("acts", ())
-    c["acts"], c["pending"] = [], {}
-    c["editing"] = {a["key"] for a in actions if a["op"] != "rnice"}
-    for a in actions:
-        # A verification just reads an earlier add receipt.
-        if relay_op(a).competes and not a.get("verify"):
-            c["pending"][a["key"]] = a
-        else:
-            c["acts"].append(a)
+def writer(key, rec, a, verdict, jobs_known):
+    """The evidence missing to rule out that an assignment's copy is being written on its executor, or None when it is proven
+    never sent (no record, no executor row, no running transfer, and the Hub's job list read)."""
+    if rec is None:
+        if a is not None:
+            return "record"
+        return None if jobs_known else "hub_jobs"
+    if a is None:
+        return "executor_row"
+    return {ST.UNCONFIRMED: "acceptance", ST.OTHER: "entry_time", ST.DROPPING: "removal"}.get(verdict, "record")
 
 
-def site_for(name, c, s, now):
-    """Project this pass's observed and planned Ready occupancy and disk reservations."""
+def disk_of(name, rs):
+    """Executors sharing one filesystem share one free-space budget: the configured volume, else ssh name and device."""
+    conf = M.machine(name)
+    return ("volume", conf["volume"]) if conf.get("volume") else (conf["ssh"], rs.get("dev"))
+
+
+def site_for(name, c, s, now, entered=()):
+    """This pass's Ready occupancy and disk reservations for one executor. entered: keys of its copies competing as
+    candidates this pass, which hold no slot until chosen."""
     conf, keys, rt = M.machine(name), ST.keys_of(c["st"], name), c["rt"]
     rs = c["rs"]
-    room = dict.fromkeys(M.kinds(name), conf["ready"])
-    idle = {kind: [] for kind in room}
     used = rs.get("out_by_task") or {}
 
     def remaining(key):
@@ -682,36 +709,38 @@ def site_for(name, c, s, now):
         return max(0, refill.out_gb(row.get("spec") or {}) - growth / 1e9)
 
     reserved = {k: remaining(k) for k in rt}
-    # A planned retry, repair or resume competes with new work. Only an
-    # admission already in flight owns a non-negotiable reservation.
-    pending = c.get("pending", {})
-    c["admissions"] = {}
-    transferring = {j["key"] for j in s["jobs_by_site"].get(name, ())
-                    if j.get("step") in proto.TASK_TRANSFER_STEPS and running(j)}
-    staging = False
+    classes = {kind: dict(waiting=[], inbound=[], protected=[], retractable=[]) for kind in M.kinds(name)}
+    writers = []
     for key, t in s["assigned"].get(name, {}).items():
         if t["state"] != proto.S_CLAIMED:
             continue
-        a = rt.get(key) if key in keys else None
-        unconfirmed = not a or ST.copy_of(key, keys[key], a) != ST.SAME
-        if unconfirmed:
-            staging = True
+        rec, a = keys.get(key), rt.get(key)
+        job = s["moving"].get(key)
+        inbound = job is not None and job.get("to") == name and job.get("step") == STAGE.step
+        verdict = ST.copy_of(key, rec, a) if rec is not None and a is not None else None
+        confirmed = verdict == ST.SAME
+        if inbound:
+            writers.append(dict(code="staging", key=key, site=name))
+        elif not confirmed and (evidence := writer(key, rec, a, verdict, s["jobs_known"])):
+            writers.append(dict(code="unconfirmed", key=key, site=name, evidence=evidence))
+        if not confirmed:
             reserved[key] = remaining(key)
         kind = refill.kind_of(t.get("spec") or {})
-        if kind not in room:
+        if kind not in classes or key in entered:
             continue
-        if key in pending and key not in transferring:
-            c["admissions"][key] = pending[key]
-            continue
-        if not unconfirmed and a["state"] not in proto.UNCLAIMED and not (key in transferring and a["state"] == proto.S_INPUT):
-            continue
-        room[kind] -= 1
-        if key in transferring or not retractable(t, c, name, now):
-            continue
-        # Excess copies with progress need a fenced partial return before removal.
-        hold = bool(a["state"] != proto.S_FREE
-                    or refill.site_progress(c["view"].get(key)) or refill.progress(s, key))
-        idle[kind].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold))
+        cl = classes[kind]
+        if inbound:
+            cl["inbound"].append(key)
+        elif not confirmed:
+            cl["protected"].append(key)
+        elif a["state"] in proto.UNCLAIMED:
+            cl["waiting"].append(key)
+            if retractable(t, c, name, now):
+                # Excess copies with progress need a fenced partial return before removal.
+                hold = bool(a["state"] != proto.S_FREE
+                            or refill.site_progress(c["view"].get(key)) or refill.progress(s, key))
+                cl["retractable"].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold))
+    slots = {kind: refill.Ready(kind, conf["ready"], **cl) for kind, cl in classes.items()}
     refused = {key: dict(code="refused", bundle=r["bundle"], detail=r.get("err"))
                for key, r in RT.refused(c["st"], name, tasks=s["by_key"], bundle=rs.get("bundle")).items()}
     drained = refill.worker_drains(name, c["drains"])
@@ -719,23 +748,45 @@ def site_for(name, c, s, now):
         if a["op"] == "drain":
             drained = {w["name"]: a["why"] for w in M.workers(name)}
     envs = M.ready_envs(name, c["envs"]) | {k for k, d in c["ws"].items() if d == proto.ENV_STATE["ok"]}
-    ready, missing = set(), set()
+    cached, missing = set(), set()
     for key, rec in keys.items():
         if (c_ := ST.record(key, rec)) is not None and c_.accepted:
-            (missing if rt.get(key, {}).get("state") == proto.S_INPUT else ready).update(ST.inputs_of(rec))
-    ready -= missing
-    disk = (conf["ssh"], rs.get("dev"))
-    return refill.Site(name, room, ready, envs, (disk, rs.get("free", 0) / 1e9), conf["budget"][1],
-                       refused=refused, idle=idle, busy=bool(reserved), reserved=sum(reserved.values()),
-                       drained=drained, ws=c["ws"], staging=staging, refusing=refill.claim_refusal(rs))
+            (missing if rt.get(key, {}).get("state") == proto.S_INPUT else cached).update(ST.inputs_of(rec))
+    cached -= missing
+    return refill.Site(name, slots, cached, envs, (disk_of(name, rs), rs.get("free", 0) / 1e9), conf["budget"][1],
+                       busy=bool(reserved), reserved=sum(reserved.values()), refused=refused, drained=drained, ws=c["ws"],
+                       writers=writers, refusing=refill.claim_refusal(rs))
 
 
-def held_all(ctxs):
-    return refill.holders({n: c["view"] for n, c in ctxs.items() if c.get("rs") is not None})
+def held_all(s, ctxs):
+    return refill.holders({n: c["view"] for n, c in ctxs.items() if c.get("rs") is not None}, stored_sites(s),
+                          pass_controls(s).paused)
 
 
-def candidates(s, ctxs, held, now, decisions):
-    """Preserve priority when acquiring workspace and mount ownership, then place in that order."""
+def slot_components(tasks, possible):
+    """Workspace steps whose ownership checks can affect one another (same workspace dir or overlapping mount sources) form
+    one component; only components holding a step with a possible ready slot need the checks this pass."""
+    parent = {}
+
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for t in tasks:
+        path = ws.parse_key(t["key"])[0]
+        tops = [("dir", ws.directory(path))] + [("mount", m["source"].lstrip("/").split("/")[0])
+                                                for m in ws.MountIndex.mounts(t["spec"])]
+        for x in tops:
+            parent[find(x)] = find(("task", t["key"]))
+    live = {find(("task", t["key"])) for t in tasks if possible(t)}
+    return {t["key"] for t in tasks if find(("task", t["key"])) in live}
+
+
+def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, base_of):
+    """New tasks and competing copies in one priority order; workspace and mount ownership is acquired in that order, for the
+    workspace steps that could get a ready slot."""
     st, hub_jobs = s["st"], (s.get("jobs") or {}).get(M.hub()) or ()
     waiting = {k for n, recs in (st.get("keys") or {}).items() for k, rec in recs.items()
                if rec.get("dropped") or rec.get("drop_pending") or n in s.get("unread", ())}
@@ -747,7 +798,7 @@ def candidates(s, ctxs, held, now, decisions):
                     or a["state"] == proto.S_DONE and a["key"] in keys
                     or a["state"] in (*proto.UNCLAIMED, proto.S_CLAIMED, proto.S_BUSY) or proto.worker_holds(a, now)):
                 waiting.add(a["key"])
-    waiting.update(j["key"] for j in hub_jobs if j.get("step") == FETCH.step and running(j))
+    waiting.update(j["key"] for j in s["moving"].values() if j.get("step") == FETCH.step)
     tasks = []
     for key, t in s["by_key"].items():
         if t["state"] != proto.S_FREE or t.get("bad") or not t.get("spec"):
@@ -761,45 +812,66 @@ def candidates(s, ctxs, held, now, decisions):
                 tasks.append(t)
         except Exception as e:  # noqa: BLE001  isolate a bad task
             decisions[key] = dict(op="error", why=dict(code="error", detail=f"{type(e).__name__}: {e}"[:300]))
+    tasks.extend(s["by_key"][key] for key in entering)
     tasks.sort(key=lambda t: refill.priority(t, held))
-    blocking = s.get("blocking") or dict(failed=failed_keys({n: c.get("rt") or {} for n, c in ctxs.items()}))
-    waits = ws_waits(tasks, s["taskq"][taskq.queue_host()], st, blocking["failed"], jobs=hub_jobs, blocked=blocking.get("keys"))
-    for key, why in waits.items():
-        decisions[key] = dict(op="wait", kind="workspace", why=why)
-    return [t for t in tasks if t["key"] not in waits]
+    work = [t for t in tasks if t.get("recipe") == proto.WS_RECIPE and t["key"] not in entering]
+    if work:
+        def possible(t):
+            workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of)
+            allowed, _ = refill.targets(t, workers, rejected, move=only.get(t["key"]), held=held.get(t["key"], ()))
+            slots = (sites[n].slots.get(refill.kind_of(t["spec"])) for n in allowed if n in sites)
+            return any(r is not None and r.free for r in slots)
+
+        try:
+            scanned = slot_components(work, possible)
+        except Exception:  # noqa: BLE001  a bad spec is judged by choose
+            scanned = {t["key"] for t in work}
+        blocking = s.get("blocking") or dict(failed=failed_keys({n: c.get("rt") or {} for n, c in ctxs.items()}))
+        waits = ws_waits([t for t in work if t["key"] in scanned], s["taskq"][taskq.queue_host()], st, blocking["failed"], jobs=hub_jobs, blocked=blocking.get("keys"))
+        for key, why in waits.items():
+            decisions[key] = dict(op="wait", kind="workspace", why=why)
+        tasks = [t for t in tasks if t["key"] not in waits]
+    return tasks
 
 
 def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
-    """Build a single decision per task instance, then group executable actions by site."""
+    """One decision per participant (a new task, or a copy competing to run again), then group executable actions by site."""
     import intents
     stuck = {} if stuck is None else stuck
-    for c in ctxs.values():
-        separate_admissions(c)
+    s = index_queue(s)
+    controls = pass_controls(s)
     mtq = s.get("taskq", {}).get(taskq.queue_host())
     if not mtq or not mtq.get("enabled") or mtq.get("paused"):
-        off = switches.queue_off()
+        try:
+            off = controls.get("queue")
+        except OSError:
+            off = None
         return {}, {n: f"hub queue is off ({switches.why(off)})" if off else "hub queue is off or refusing claims (on-disk format)" for n in ctxs}
     now = time.time()
-    moves = intents.only(hub=s["by_key"])
-    held = {k: v for k, v in held_all(ctxs).items() if not moves.get(k, {}).get("restart")}
-    decisions, sites, why = {}, {}, {}
-    tasks = candidates(s, ctxs, held, now, decisions)
+    moves = s["moves"] = s["moves"] if "moves" in s else intents.only(hub=s["by_key"])
+    held = {k: v for k, v in held_all(s, ctxs).items() if not moves.get(k, {}).get("restart")}
+    routes, base_of = s.setdefault("routes", {}), cache(EV.base_of)
+    decisions, sites, why, competing = {}, {}, {}, {}
     for n, c in ctxs.items():
+        c["editing"] = {a["key"] for a in c.get("acts", ()) if a["op"] != "rnice"}
+        for a in c.get("acts", ()):
+            if isinstance(a, Candidate) and a["key"] not in s["moving"]:
+                competing[a["key"]] = a
         if c.get("rs") is None:
             why[n] = s.get("status_errors", {}).get(n, "status unavailable")
             continue
-        sites[n] = site_for(n, c, s, now)
-    admissions = {key: n for n in sites for key in ctxs[n]["admissions"]}
-    tasks.extend(s["by_key"][key] for key in admissions)
-    decisions.update(refill.choose(tasks, sites, held, only=moves, admissions=admissions))
+        sites[n] = site_for(n, c, s, now, {k for k, a in competing.items() if a.site == n})
+    entering = {k: a for k, a in competing.items() if a.site in sites and k in s["by_key"]}
+    tasks = candidates(s, ctxs, held, now, decisions, sites, entering, moves, routes, base_of)
+    decisions.update(refill.choose(tasks, sites, held, only=moves, candidates=entering, routes=routes, base_of=base_of))
     if placed is not None:
         placed["tasks"] = decisions
     out, builds, reasons = {n: [] for n in sites}, {}, {}
     for k, d in decisions.items():
         t = s["by_key"][k]
         d["added"] = t.get("added")
-        if k in admissions:
-            d["claim"] = dict(site=admissions[k], since=t.get("since"))
+        if k in entering:
+            d["claim"] = dict(site=entering[k].site, since=t.get("since"))
         kind = d.setdefault("kind", d["op"])
         if dry:
             for n, reason in d.get("by_site", ()):
@@ -808,10 +880,9 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
             n = d["site"]
             d["why"] = dict(code="planned", site=n)
             if d["op"] == "take":
-                action = dict(op="take", key=k, nice=t["nice"], expected=taskq.take_plan(t, moves.get(k)))
+                out[n].append(dict(op="take", key=k, nice=t["nice"], expected=taskq.take_plan(t, moves.get(k))))
             else:
-                action = dict(ctxs[n]["admissions"][k])
-            out[n].append(action)
+                out[n].append(d.pop("action"))
         elif d["op"] == "envbuild" and d["envs"]:
             builds.setdefault(d["site"], set()).update(d["envs"])
         elif d["op"] == "error":
@@ -825,11 +896,12 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
                 stuck[alert_id("tqroom", k)] = alert(f"{k}: no executor it can go to has room ({placement_summary(d)}); free space", after=60, key=k, places=places)
     for n, site in sites.items():
         c = ctxs[n]
-        for kind, queue in site.queues.items():
-            for old in queue.excess:
+        for kind, slots in site.slots.items():
+            for old in slots.excess:
                 c["editing"].add(old["key"])
-                out[n].append(dict(op="rhold" if old["hold"] else "withdraw", key=old["key"],
-                                   why=f"{kind} ready limit on {M.label(n)}"))
+                why_ = (f"{old['by']} (nice {s['by_key'][old['by']]['nice']}) takes its {kind} ready slot on {M.label(n)}"
+                        if old.get("by") else f"{kind} ready limit on {M.label(n)}")
+                out[n].append(dict(op="rhold" if old["hold"] else "withdraw", key=old["key"], why=why_))
     back, problems = stranded(s, ctxs, now)
     stuck.update(problems)
     for n in back.keys() - sites.keys():
@@ -849,27 +921,26 @@ def stranded(s, ctxs, now=None):
     """Hand back every assignment of a paused executor, and otherwise only idle, unstarted assignments with a lasting eligibility
     problem."""
     now = now or time.time()
-    back, stuck, routes = {}, {}, {}
-    active = {(r["name"], r["target"]): r for r in switches.rows(now)}
-    transferring = {j["key"] for j in (s.get("jobs") or {}).get(M.hub()) or ()
-                    if j.get("step") in proto.TASK_TRANSFER_STEPS and running(j)}
+    s = index_queue(s)
+    back, stuck, routes = {}, {}, s.setdefault("routes", {})
+    controls = pass_controls(s)
+    active = controls.active
     for n in M.executors():
         mine = [t for t in s["assigned"].get(n, {}).values() if t["state"] == proto.S_CLAIMED and t.get("spec")]
         if not mine:
             continue
-        L, p = M.label(n), active.get(("pause", n))
+        L, p = M.label(n), controls.get("pause", n)
         if p:
             back[n] = [dict(op="release", key=t["key"], why=f"{L} is paused ({switches.why(p)}): handed back to the hub queue to start over elsewhere")
-                       for t in mine if t["key"] not in transferring and not t.get("control_error")]
+                       for t in mine if t["key"] not in s["moving"] and not t.get("control_error")]
             continue
         c = ctxs.get(n) or {}
         if c.get("rs") is None:
             continue
         keys, view = ST.keys_of(c["st"], n), c["view"]
-        controls = s.get("drain_controls", active)
         for t in mine:
             key = t["key"]
-            if key in c["editing"] or key in transferring or t.get("control_error"):
+            if key in c["editing"] or key in s["moving"] or t.get("control_error"):
                 continue
             unstaged = key not in keys and key not in c["rt"]
             if unstaged:
@@ -879,7 +950,7 @@ def stranded(s, ctxs, now=None):
                 continue
             k = refill.kind_of(t["spec"])
             workers, rejected = refill.static_options(t["spec"], routes)
-            rows = switches.drain_rows(n, workers[n], active=controls) if n in workers else []
+            rows = switches.drain_rows(n, workers[n], active=active) if n in workers else []
             if n in workers and (not rows or any(r.get("until") for r in rows)):
                 continue
             h = (now - max([t.get("since") or 0] + [r["t"] for r in rows])) / 3600
@@ -895,7 +966,7 @@ def stranded(s, ctxs, now=None):
             if not half:
                 back.setdefault(n, []).append(dict(op="withdraw", key=key, unstaged=unstaged, why=f"{why}; handed back to the hub queue"))
                 continue
-            to = [x for x in workers if x != n]
+            to, _ = refill.targets(t, {x: w for x, w in workers.items() if x != n}, {})
             stuck[alert_id("site", n, "stranded", key)] = alert(
                 f"{key} is half-done on {L} and cannot go on there: {why}. " + (f"Clear the drain (taskq drain {rows[0]['target']} --clear) or start" if rows else "Start")
                 + f" it over elsewhere (taskq move {key} --to {to[0] if to else '<executor>'} --restart"
@@ -1292,7 +1363,9 @@ def prepare_pass(s, dry, drains, stuck, lap):
     """Read all executor reports before joining them to one snapshot of the Hub's records."""
     s = index_queue(s)
     s["wse"] = EV.ws_of(s["by_key"].values())
-    s["drain_controls"] = {("drain", target): r for target, r in drains.items()}
+    controls = pass_controls(s)
+    for target, r in drains.items():
+        controls.drain(target, r)
     wanted = s.get("wanted") or cache(wanted_bundle)
     observed, ctxs = {}, {}
     for name in s["unread"]:
@@ -1354,11 +1427,12 @@ def run_all(s, dry=False, times=None):
         times[part] = round(t - t0, 1)
         t0 = t
 
-    s["unread"] = [n for n in M.executors() if not M.paused(n)]
+    controls = s["controls"] = switches.Controls.read()
+    s["unread"] = [n for n in M.executors() if not controls.paused(n)]
     s.setdefault("status_errors", {})
     drains = {}
     try:
-        events += switches.window_drains(dry, planned=drains)
+        events += switches.window_drains(dry, controls.now, planned=drains, controls=controls)
     except Exception as e:  # noqa: BLE001
         stuck[alert_id("relay", "window")] = f"worker windows not applied: {type(e).__name__}: {e}"[:300]
     ready = s["ok"].get(M.hub()) and hub_queue and not hub_queue.get("unreadable_rows")
@@ -1784,7 +1858,8 @@ def plan_worker_start(s, name, rs, state, *, live=False, drains=None):
 
 def finish(s, name, c, more, why, dry):
     """Carry out prepare's actions and assign's tasks, push switches, then top up workers → (messages, stuck)."""
-    L, rs, acts, stuck, notes = M.label(name), c["rs"], c["acts"], c["stuck"], c["notes"]
+    L, rs, stuck, notes = M.label(name), c["rs"], c["stuck"], c["notes"]
+    acts = [a for a in c["acts"] if not isinstance(a, Candidate)]
     sw, sst = push_switches(name, rs, dry) if rs is not None else ([], {})
     stuck.update(sst)
     s = index_queue(s)

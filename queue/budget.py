@@ -41,7 +41,15 @@ class Disk:
         self.available = min(round(s.root[1] * GB) for s in sites) - sum(round(s.reserved * GB) for s in sites)
         self.keep = max(round(s.keep * GB) for s in sites)
         self.busy = any(s.busy for s in sites)
-        self.staging = any(s.staging_inputs for s in sites)
+        self.writers = [w for s in sites for w in s.writers]
+
+    def blocked(self, key=None):
+        """A copy on this disk whose writes cannot be ruled out (a running input transfer, or an assignment whose copy is not
+        proven absent) keeps every other new transfer here waiting; the reason names it and the missing evidence."""
+        for w in self.writers:
+            if w["key"] != key:
+                return dict(w)
+        return None
 
     def quote(self, private, shared, ready, out):
         """Reserve against observed free space. A pending return still occupies disk."""

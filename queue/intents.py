@@ -157,15 +157,19 @@ def _target(t, to, restart):
     if sp is None:
         return f"{t['key']}: its spec cannot be read ({t.get('bad')})"
     try:
-        _, why = refill.eligible(to, sp)
+        workers, rejected = refill.static_options(sp)
+        held = () if restart else refill.holders().get(t["key"], ())
+        allowed, _ = refill.targets(dict(t, spec=sp, skipped_by=sorted(taskq.skipped(t["key"]))), workers, rejected,
+                                    move=dict(to=to), held=held)
     except Exception as e:  # noqa: BLE001
         return f"{t['key']}: {e}"
-    if why:
-        return f"{t['key']} cannot go to {to}: {why}"
-    held = [n for n in refill.holders().get(t["key"], ()) if n != to]
-    if held and not restart:
+    if allowed:
+        return None
+    if to not in workers:
+        return f"{t['key']} cannot go to {to}: {rejected.get(to) or 'not an executor it can run on'}"
+    if held and to not in held:
         return f"{t['key']} is half-done on {', '.join(held)}; move would start it over on {to} (add --restart to do that)"
-    return None
+    return f"{t['key']}: {to} released it as unable to run it; taskq retry {t['key']} clears that"
 
 
 def cmd_rm(a):

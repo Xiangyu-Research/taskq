@@ -124,41 +124,80 @@ def site_progress(f):
                             or S.epochs_done(f) > 0)
 
 
-def holders(fresh=None):
+def holders(fresh=None, stored=None, paused=None):
     """Half-done tasks on each executor -> {key: [executors]}: per-executor task views {executor: {key: site_view item}}
-    read this pass (fresh), and what relay read at the last pass for the rest (hubstate.sites); paused (taskq pause) or
-    non-executor machines do not count (their tasks are opened up to others to start over)."""
+    read this pass (fresh), and what relay read at the last pass for the rest (stored: hubstate.site_records(), read now when
+    not given; a stored record that cannot be decoded stops the judgment unless fresh replaces it). Paused (taskq pause:
+    paused(name), the pass's controls) or non-executor machines do not count (their tasks are opened up to others to start
+    over)."""
     import hubstate as HS
-    views = {n: (d or {}).get("tasks") or {} for n, d in HS.sites().items()}
-    views.update(fresh or {})
+    records, errors = HS.site_records() if stored is None else stored
+    fresh = fresh or {}
+    if bad := sorted(set(errors) - fresh.keys()):
+        raise ValueError(f"stored executor records cannot be read: {', '.join(bad)}")
+    views = {n: (d or {}).get("tasks") or {} for n, d in records.items()}
+    views.update(fresh)
+    paused = paused or M.paused
     out = {}
     for name, tasks in views.items():
-        if M.is_exec(name) and not M.paused(name):
+        if M.is_exec(name) and not paused(name):
             for key, f in (tasks or {}).items():
                 if site_progress(f):
                     out.setdefault(key, []).append(name)
     return out
 
 
-class ReadyQueue:
-    """Existing ready copies keep their slots. Only a reduced limit can displace them."""
+def rank(nice, progress, order):
+    """The one priority order: lower nice first, then progress first, then queue order. Displacement reads it backwards."""
+    return nice, not progress, order
 
-    def __init__(self, room, idle):
-        ranked = sorted(idle, key=lambda x: (x["nice"], not x.get("hold"), x.get("order", 0)), reverse=True)
-        excess = max(0, -room)
-        self.excess = ranked[:excess]
-        self.free = max(0, room)
+
+def priority(t, held):
+    return rank(t["nice"], t["key"] in held, t["order"])
+
+
+class Ready:
+    """One executor's ready slots of one device kind this pass: the limit and who holds each slot, in classes that do not
+    overlap. waiting: confirmed copies the executor can hand out; inbound: copies whose transfer is running; protected:
+    assignments whose copy is not confirmed yet (never sent, still to verify, or in conflict); chosen: selected this pass.
+    retractable waiting copies can be withdrawn, lowest rank first: the excess over a lowered limit, and one for each strictly
+    more urgent task that finds the slots full (displace). A withdrawn copy keeps its slot until the withdrawal is confirmed."""
+
+    def __init__(self, device, limit, waiting=(), inbound=(), protected=(), retractable=()):
+        self.device, self.limit = device, limit
+        self.waiting, self.inbound, self.protected, self.chosen = list(waiting), list(inbound), list(protected), []
+        over = max(0, self.used - limit)
+        ranked = sorted(retractable, key=lambda x: rank(x["nice"], x["hold"], x["order"]), reverse=True)
+        self.excess, self.pool = ranked[:over], ranked[over:]
+
+    @property
+    def used(self):
+        return len(self.waiting) + len(self.inbound) + len(self.protected) + len(self.chosen)
+
+    @property
+    def free(self):
+        return max(0, self.limit - self.used)
+
+    def victim(self, nice):
+        """The copy a task of this nice would displace: the lowest-ranked retractable one, only when strictly less urgent."""
+        return self.pool[0] if self.pool and self.pool[0]["nice"] > nice else None
+
+    def displace(self, victim, by):
+        self.pool.remove(victim)
+        self.excess.append(dict(victim, by=by))
+
+    def full(self):
+        return Why("full", dict(code="full", device=self.device, occupied=self.used, limit=self.limit))
 
 
 class Site:
-    """Live observations and remaining capacity for one executor in one pass."""
+    """Live observations and remaining capacity for one executor in one pass. slots: {device kind: Ready}; cached: input paths
+    already on the executor; writers: copies on this disk whose concurrent writes cannot be ruled out (budget.Disk)."""
 
-    def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, refused=None, idle=None, busy=False, drained=None,
-                 ws=None, reserved=0, staging=False, refusing=None):
-        self.name, self.ready, self.envs, self.refusing = name, set(ready), set(envs), refusing
-        self.queues = {k: ReadyQueue(count, (idle or {}).get(k, ())) for k, count in room.items()}
-        self.root, self.keep, self.busy, self.reserved = root, keep, busy, reserved
-        self.staging_inputs = staging
+    def __init__(self, name, slots, cached=(), envs=(), root=(None, 0.0), keep=0, refused=None, busy=False, drained=None,
+                 ws=None, reserved=0, writers=(), refusing=None):
+        self.name, self.slots, self.cached, self.envs, self.refusing = name, slots, set(cached), set(envs), refusing
+        self.root, self.keep, self.busy, self.reserved, self.writers = root, keep, busy, reserved, list(writers)
         self.refused = refused or {}
         self.drained, self.ws = drained or {}, ws or {}
 
@@ -183,11 +222,13 @@ class Site:
         why = dict(code="env_start" if todo else "env_building", envs=sorted(missing))
         return dict(op="envbuild", site=self.name, envs=todo, why=why)
 
-    def fit(self, task, workers, missing, disk, inventory, base_of, *, assigned):
-        """Reject with a reason, request a build, or reserve one slot and the task's disk allowance."""
+    def fit(self, task, workers, missing, disk, inventory, base_of, *, candidate=None, displace=False):
+        """Reject with a reason, request a build, or take one ready slot and charge the disk what this choice adds: a new task
+        its inputs and outputs, an existing copy only the inputs it still has to send (candidate.inputs). displace: when the slots
+        are full, withdraw a less urgent waiting copy instead (Ready.victim) and wait for its slot, charging nothing yet."""
         sp = task["spec"]
         kind = kind_of(sp)
-        if kind not in self.queues:
+        if kind not in self.slots:
             return Why("worker", dict(code="no_worker", device=kind))
         if self.refusing:
             return Why("refusing", self.refusing)
@@ -198,83 +239,103 @@ class Site:
         build = self.env_wait(missing, base_of) if missing else None
         if isinstance(build, Why):
             return build
-        queue = self.queues[kind]
-        if not queue.free:
-            return Why("full", dict(code="full"))
-        if assigned:
-            # The existing copy already reserves disk. Only its original site
-            # may activate it, subject to the same worker and Ready checks.
-            if build:
-                return build
-            queue.free -= 1
-            return dict(op="admit", site=self.name)
-        if disk.staging:
-            return Why("disk", dict(code="staging"))
-        files = inventory()
-        if isinstance(files, Why):
-            return files
-        quote = disk.quote(*files, self.ready, out_gb(sp))
-        if quote.reason:
-            return Why(*quote.reason)
+        slots = self.slots[kind]
+        victim = None
+        if not slots.free:
+            victim = slots.victim(task["nice"]) if displace else None
+            if victim is None:
+                return slots.full()
+        sends = candidate.inputs if candidate is not None else "new"
+        quote = None
+        if sends:
+            if why := disk.blocked(task["key"]):
+                return Why("disk", why)
+            files = inventory()
+            if isinstance(files, Why):
+                return files
+            private, shared = files
+            quote = disk.quote(private if sends in ("new", "all") else 0, shared, self.cached, out_gb(sp) if sends == "new" else 0)
+            if quote.reason:
+                return Why(*quote.reason)
         if build:
             return build
-
-        disk.reserve(quote, self.ready)
-        queue.free -= 1
+        if victim is not None:
+            slots.displace(victim, task["key"])
+            return Why("displacing", dict(code="displacing", key=victim["key"], site=self.name, device=kind))
+        if quote is not None:
+            disk.reserve(quote, self.cached)
+        slots.chosen.append(task["key"])
+        if candidate is not None:
+            return dict(op="admit", site=self.name, action=candidate)
         return dict(op="take", site=self.name)
 
 
-def priority(t, held):
-    return t["nice"], t["key"] not in held, t["order"]
+def wait(kind, why=None, reasons=(), **details):
+    by_site = [(n, r.reason) for n, r in reasons]
+    return dict(op="envbuild" if kind == "envbuild" else "wait", kind=kind, why=why, by_site=by_site, **details)
 
 
-def choose(tasks, sites, held=None, only=None, *, admissions=None):
-    """One decision per task in priority order. The caller excludes restarted copies from held before sorting."""
+def failures(reasons):
+    kinds = {r.kind for _, r in reasons}
+    return wait(kinds.pop() if len(kinds) == 1 else "mixed", reasons=reasons)
+
+
+def targets(task, workers, rejected, *, origin=None, move=None, held=()):
+    """The one filter order shared by dispatch, move checks, stranded handling and forecasts: an existing copy stays at its
+    origin, a move goes to its target, progress keeps a task on the executors holding it, then executors that skipped it drop
+    out. workers, rejected: static_options. → (allowed executors in machine order, None) or ([], the wait decision naming
+    every excluded executor)."""
+    sp = task["spec"]
+    opts = list(workers)
+    if origin is not None:
+        if origin not in workers:
+            return [], failures([(origin, rejected.get(origin) or Why("place", dict(code="unknown_site")))])
+        opts = [origin]
+    elif move:
+        target = move["to"]
+        if target not in workers:
+            reason = rejected.get(target) or Why("place", dict(code="unknown_site"))
+            return [], wait(reason.kind, dict(code="moved", site=target), [(target, reason)])
+        opts = [target]
+    if held:
+        opts = [n for n in opts if n in held]
+        if not opts:
+            return [], wait("progress", dict(code="progress", sites=list(held)), [(n, rejected[n]) for n in held if n in rejected])
+    if not opts:
+        reasons = [(n, r) for n, r in rejected.items() if r.kind != "place"]
+        if not reasons:
+            return [], wait("place", dict(code="no_match", device=kind_of(sp)))
+        return [], failures(reasons)
+    skipped = task.get("skipped_by") or ()
+    allowed = [n for n in opts if n not in skipped]
+    if not allowed:
+        why = Why("skipped", dict(code="skipped"))
+        return [], wait("skipped", dict(code="all_skipped", sites=opts), [(n, why) for n in opts])
+    return allowed, None
+
+
+def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, base_of=None):
+    """One decision per participant, in the order given (the caller sorts once by priority): new tasks take, existing copies
+    (candidates: {key: relay_flow.Candidate}) are admitted at their origin with their own action. The caller excludes
+    restarted copies from held. routes, base_of: the pass's static_options memo and env base lookup."""
     import budget
     import mounted
     import ws
-    held, only, admissions = held or {}, only or {}, admissions or {}
+    held, only, candidates = held or {}, only or {}, candidates or {}
     disks = budget.disks(sites.values())
     # Only immutable input scans and configuration are shared across tasks.
     inputs = lru_cache(maxsize=32)(mounted.readonly)
-    base_of = cache(EV.base_of)
-    routes = {}
-
-    def wait(kind, why=None, reasons=(), **details):
-        by_site = [(n, r.reason) for n, r in reasons]
-        op = "envbuild" if kind == "envbuild" else "wait"
-        return dict(op=op, kind=kind, why=why, by_site=by_site, **details)
+    base_of = base_of or cache(EV.base_of)
+    routes = {} if routes is None else routes
 
     def one(task):
         key, sp = task["key"], task["spec"]
+        candidate = candidates.get(key)
         workers, rejected = static_options(sp, routes, base_of=base_of)
-        opts = list(workers)
-        if assigned := admissions.get(key):
-            if assigned not in workers:
-                return failures([(assigned, rejected[assigned])])
-            opts = [assigned]
-        elif move := only.get(key):
-            target = move["to"]
-            if target not in workers:
-                reason = rejected.get(target) or Why("place", dict(code="unknown_site"))
-                return wait(reason.kind, dict(code="moved", site=target), [(target, reason)])
-            opts = [target]
-        if progress := held.get(key):
-            opts = [n for n in opts if n in progress]
-            if not opts:
-                return wait("progress", dict(code="progress", sites=progress),
-                            [(n, rejected[n]) for n in progress if n in rejected])
-        if not opts:
-            reasons = [(n, r) for n, r in rejected.items() if r.kind != "place"]
-            if not reasons:
-                return wait("place", dict(code="no_match", device=kind_of(sp)))
-            return failures(reasons)
-
-        skipped = task.get("skipped_by") or ()
-        candidates = [n for n in opts if n not in skipped]
-        if not candidates:
-            skipped = Why("skipped", dict(code="skipped"))
-            return wait("skipped", dict(code="all_skipped", sites=opts), [(n, skipped) for n in opts])
+        allowed, decision = targets(task, workers, rejected, origin=candidate.site if candidate is not None else None,
+                                    move=only.get(key), held=held.get(key, ()))
+        if decision is not None:
+            return decision
 
         @cache
         def inventory():
@@ -287,16 +348,16 @@ def choose(tasks, sites, held=None, only=None, *, admissions=None):
 
         # Stable ties use machine order.
         kind, envs = kind_of(sp), set(S.envs_of(sp))
-        missing = {n: envs - sites[n].envs for n in candidates if n in sites}
+        missing = {n: envs - sites[n].envs for n in allowed if n in sites}
         reasons = []
 
         def preference(n):
-            queue = sites[n].queues.get(kind)
-            return bool(missing[n]), not (queue and queue.free)
+            slots = sites[n].slots.get(kind)
+            return bool(missing[n]), not (slots and slots.free)
 
         for n in sorted(missing, key=preference):
             site = sites[n]
-            result = site.fit(task, workers[n], missing[n], disks[site.root[0]], inventory, base_of, assigned=assigned is not None)
+            result = site.fit(task, workers[n], missing[n], disks[site.root[0]], inventory, base_of, candidate=candidate)
             if isinstance(result, Why):
                 reasons.append((n, result))
                 continue
@@ -304,16 +365,20 @@ def choose(tasks, sites, held=None, only=None, *, admissions=None):
                 reasons.append((n, Why("envbuild", result["why"])))
                 return wait("envbuild", reasons=reasons, site=n, envs=result["envs"])
             return result
+        for i, (n, why) in enumerate(reasons):
+            if why.kind == "full":
+                site = sites[n]
+                result = site.fit(task, workers[n], missing[n], disks[site.root[0]], inventory, base_of, candidate=candidate,
+                                  displace=True)
+                if isinstance(result, Why) and result.kind == "displacing":
+                    reasons[i] = (n, result)
+                    return wait("displacing", result.reason, reasons)
         # An offline candidate can still take the task later. Never infer a permanent disk shortage from a partial view.
-        reasons.extend((n, Why("unavailable", dict(code="unavailable"))) for n in candidates if n not in sites)
+        reasons.extend((n, Why("unavailable", dict(code="unavailable"))) for n in allowed if n not in sites)
         return failures(reasons)
 
-    def failures(reasons):
-        kinds = {r.kind for _, r in reasons}
-        return wait(kinds.pop() if len(kinds) == 1 else "mixed", reasons=reasons)
-
     decisions = {}
-    for task in sorted(tasks, key=lambda t: priority(t, held)):
+    for task in tasks:
         try:
             decisions[task["key"]] = one(task)
         except Exception as e:  # noqa: BLE001  a bad spec must not stop the rest of the queue

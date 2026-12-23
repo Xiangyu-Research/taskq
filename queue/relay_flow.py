@@ -227,6 +227,16 @@ OPS = dict(forget=Op("forget", True, changes_queue=True, competes=True), rresume
 NO_OP = Op()
 
 
+class Candidate(dict):
+    """A planned action that makes an existing copy run again (resume, retry, a repeated input transfer, adopting a staged copy):
+    it competes with new work for a ready slot and the disk and runs only once chosen. site: where the copy is; inputs: what it
+    still has to send (None nothing, "missing" the inputs not on site, "all" its private and missing shared inputs)."""
+
+    def __init__(self, site, inputs, **action):
+        super().__init__(**action)
+        self.site, self.inputs = site, inputs
+
+
 def op(action):
     return OPS.get(action["op"] if isinstance(action, dict) else action, NO_OP)
 

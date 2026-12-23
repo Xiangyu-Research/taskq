@@ -19,15 +19,33 @@ import ws  # noqa: E402
 
 class BudgetTests(unittest.TestCase):
     def test_physical_disk(self):
-        first = SimpleNamespace(root=("a", 60), keep=20, busy=True, reserved=10, staging_inputs=False)
-        second = SimpleNamespace(root=("a", 50), keep=5, busy=False, reserved=5, staging_inputs=False)
+        first = SimpleNamespace(root=("a", 60), keep=20, busy=True, reserved=10, writers=[])
+        second = SimpleNamespace(root=("a", 50), keep=5, busy=False, reserved=5, writers=[])
         disk = budget.disks([first, second])["a"]
         self.assertIsNone(disk.quote(0, {}, set(), 15).reason)
         self.assertEqual(disk.quote(1, {}, set(), 15).reason[0], "disk")
         self.assertEqual(disk.available, 35 * GB)  # a rejected proposal never changes the next one
 
+    def test_uncertain_writers(self):
+        writer = dict(code="unconfirmed", key="a/1", site="x", evidence="entry_time")
+        disk = budget.Disk([SimpleNamespace(root=("a", 60), keep=5, busy=True, reserved=0, writers=[writer])])
+        self.assertEqual(disk.blocked("b/2"), writer)
+        self.assertIsNone(disk.blocked("a/1"))  # its own copy does not block itself
+        self.assertIsNone(budget.Disk([SimpleNamespace(root=("a", 60), keep=5, busy=False, reserved=0, writers=[])]).blocked())
+
+    def test_shared_filesystem(self):
+        import relay
+        table = dict(one=dict(ssh="h", volume=None), two=dict(ssh="h", volume=None), three=dict(ssh="g", volume=None),
+                     four=dict(ssh="h", volume="cluster"), five=dict(ssh="g", volume="cluster"))
+        with patch.object(relay.M, "machine", side_effect=table.__getitem__):
+            key = {n: relay.disk_of(n, dict(dev=7)) for n in table}
+            self.assertEqual(key["one"], key["two"])  # same account, same device
+            self.assertNotEqual(key["one"], key["three"])  # same device number reached by another ssh name: not assumed shared
+            self.assertEqual(key["four"], key["five"])  # two accounts on one cluster filesystem, declared by volume
+            self.assertNotEqual(relay.disk_of("one", dict(dev=8)), key["one"])
+
     def test_no_credit_until_return(self):
-        disk = budget.Disk([SimpleNamespace(root=("a", 40), keep=10, busy=True, reserved=25, staging_inputs=False)])
+        disk = budget.Disk([SimpleNamespace(root=("a", 40), keep=10, busy=True, reserved=25, writers=[])])
         ready, shared = set(), {"version": 3 * GB}
         self.assertIsNotNone(disk.quote(10 * GB, shared, ready, 5).reason)
         proposal = disk.quote(0, shared, ready, 2)

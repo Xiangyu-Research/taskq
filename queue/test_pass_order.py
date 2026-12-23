@@ -81,19 +81,25 @@ def run_pass(reports, dry=True):
         s, ctxs = R.prepare_pass(s, dry, {}, stuck, lambda part: None)
     decisions = {}
     with patch.object(R, "failed_keys", side_effect=AssertionError("dispatch judged failures again")):
-        picked = [t["key"] for t in R.candidates(s, ctxs, {}, time.time(), decisions)]
-    return s, ctxs, picked, decisions
+        now = time.time()
+        for c in ctxs.values():
+            c["editing"] = set()
+        sites = {n: R.site_for(n, c, s, now) for n, c in ctxs.items() if c.get("rs") is not None}
+        tasks = R.candidates(s, ctxs, {}, now, decisions, sites, {}, {}, {}, R.EV.base_of)
+    decisions["taken"] = {k for k, d in R.refill.choose(tasks, sites).items() if d["op"] == "take"}
+    return s, ctxs, [t["key"] for t in tasks], decisions
 
 
-def held(view, picked):
-    return {name: key not in picked for name, key in (("successor", second), ("after", by_dir["dep"]), ("mount", by_dir["peer"]))}
+def held(decisions, picked):
+    """Held: not offered to dispatch, or offered where it can get no ready slot."""
+    return {name: key not in picked or key not in decisions["taken"] for name, key in (("successor", second), ("after", by_dir["dep"]), ("mount", by_dir["peer"]))}
 
 
 R.write_status(res, conflict, G.load_state("keys"))
 for what, report in (("read now", conflict), ("whose read failed this pass", None)):
     s, ctxs, picked, decisions = run_pass({res: report, slurm: empty}, dry=report is None)
     ok(f"a fresh conflict {what} holds the queued successor, the after-dependent and the mount sharer",
-       held(s, picked) == dict(successor=True, after=True, mount=True), (picked, decisions))
+       held(decisions, picked) == dict(successor=True, after=True, mount=True), (picked, decisions))
 stored = R.HS.view_sites()[0][res]["time"]
 s, ctxs, picked, decisions = run_pass({res: None, slurm: empty}, dry=False)
 ok("a failed read does not re-date the stored report", R.HS.view_sites()[0][res]["time"] == stored)

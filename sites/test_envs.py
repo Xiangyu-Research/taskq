@@ -165,7 +165,7 @@ TASKS = [dict(key=k, nice=0, order=i, spec=dict(env=e, device="gpu"))
 
 
 def got(oks):
-    site = refill.Site("tsite", {"gpu": 9}, envs=ready(oks), root=(1, 1000.0))
+    site = refill.Site("tsite", {"gpu": refill.Ready("gpu", 9)}, envs=ready(oks), root=(1, 1000.0))
     decisions = refill.choose(TASKS, {"tsite": site})
     return sorted(k for k, d in decisions.items() if d["op"] == "take")
 

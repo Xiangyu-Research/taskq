@@ -20,8 +20,10 @@ _MESSAGES = {
     "refused": "its queue refused this spec with the bundle {bundle} ({detail}); waits for its next bundle",
     "claims_refused": "its queue refuses claims (on-disk format not this code's: taskq self migrate there)",
     "unreadable_rows": "its queue has {rows} unreadable rows",
-    "full": "full",
-    "staging": "waiting for pending input transfers on this disk before reserving more space",
+    "full": "full: {occupied}/{limit} {device} ready slots taken",
+    "staging": "waiting for the input transfer of {key} to {site} on this disk before reserving more space",
+    "displacing": "displacing {key} on {site}: its {device} ready slot is used once that less urgent copy is withdrawn",
+    "unconfirmed": "waiting until {key} on {site} is known not to be writing to this disk (missing: {missing})",
     "space": "no room (after {input_gb:.0f} GB input and {out_gb:.0f} GB output, {left_gb:.0f} GB left, need to keep {keep_gb:.0f} GB)",
     "moved": "moved to {site}, which cannot take it",
     "no_match": "no executor can take it (its place and {device} workers do not intersect)",
@@ -42,6 +44,10 @@ _MESSAGES = {
     "publishing": "waiting for {path} ({done}/{total} steps done; pending publication or removal of the last executor copy)",
 }
 
+_EVIDENCE = dict(hub_jobs="the hub's transfer job list", record="its hub copy record", executor_row="its row on the executor",
+                 acceptance="the executor accepting the copy", entry_time="a matching executor entry time",
+                 removal="confirmation that its removal finished")
+
 
 def text(reason):
     if not reason:
@@ -59,6 +65,12 @@ def text(reason):
         return site_text(reason["by_site"])
     if code == "progress":
         return f"progress on {', '.join(reason['sites'])} conflicts with allowed destinations"
+    if code == "full" and "limit" not in reason:
+        return "full"
+    if code == "staging" and "key" not in reason:
+        return "waiting for pending input transfers on this disk before reserving more space"
+    if code == "unconfirmed":
+        return _MESSAGES[code].format_map(dict(reason, missing=_EVIDENCE.get(reason["evidence"], reason["evidence"])))
     if code == "all_skipped":
         return f"every executor it can go to ({', '.join(reason['sites'])}) released and skipped it"
     return _MESSAGES[code].format_map(reason)
