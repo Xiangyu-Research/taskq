@@ -1007,6 +1007,8 @@ def test_assign():
         ok("never sent (no record, no executor row, no running transfer, the job list read): its output stays reserved but the disk is not blocked")
         assert writers_for({}, RS(), jobs=None)[0] == [("unconfirmed", K, "hub_jobs")]
         ok("the Hub's job list unreadable: a never-sent claim cannot be proven absent")
+        assert writers_for({}, RS(taskq=dict(tasks=[], unreadable_rows=["x"])))[0] == [("unconfirmed", K, "rows")]
+        ok("the executor reports unreadable queue rows: a claim with no readable row cannot be proven absent")
         assert writers_for(dict(keys={NAME: {K: record(K, accepted=False)}}), RS(rtask(K, "free")))[0] == [("unconfirmed", K, "acceptance")]
         ok("a record not yet accepted names the missing acceptance")
         other = keymap(K)

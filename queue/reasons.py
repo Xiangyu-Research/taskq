@@ -49,7 +49,8 @@ _MESSAGES = {
 
 _EVIDENCE = dict(hub_jobs="the hub's transfer job list", record="its hub copy record",
                  acceptance="the executor accepting the copy", entry_time="a matching executor entry time",
-                 removal="confirmation that its removal finished")
+                 removal="confirmation that its removal finished",
+                 rows="every executor queue row readable")
 
 
 def text(reason):

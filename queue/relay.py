@@ -677,20 +677,23 @@ def retractable(t, c, name, now):
             and not proto.worker_holds(a, now) and key not in c["editing"])
 
 
-def writer(key, rec, a, verdict, jobs_known):
+def writer(key, rec, a, verdict, jobs_known, rows_read):
     """The evidence missing to rule out that an assignment's copy is being written on its executor, or None when nothing can
-    write it: no executor row a worker could run, no running transfer, and the Hub's job list read."""
+    write it: no executor row a worker could run (its rows all read), no running transfer, and the Hub's job list read."""
     if a is None:
-        return None if jobs_known else "hub_jobs"
+        return "rows" if not rows_read else None if jobs_known else "hub_jobs"
     if rec is None:
         return "record"
     return {ST.UNCONFIRMED: "acceptance", ST.OTHER: "entry_time", ST.DROPPING: "removal"}.get(verdict, "record")
 
 
 def disk_of(name, rs):
-    """Executors sharing one filesystem share one free-space budget: the configured volume, else ssh name and device."""
+    """Executors sharing one filesystem share one free-space budget: the configured volume, else the same ssh name and device;
+    an executor that reports no device shares with none."""
     conf = M.machine(name)
-    return ("volume", conf["volume"]) if conf.get("volume") else (conf["ssh"], rs.get("dev"))
+    if conf.get("volume"):
+        return ("volume", conf["volume"])
+    return (conf["ssh"], rs["dev"]) if rs.get("dev") is not None else ("site", name)
 
 
 def site_for(name, c, s, now, entered=()):
@@ -719,7 +722,7 @@ def site_for(name, c, s, now, entered=()):
         confirmed = verdict == ST.SAME
         if inbound:
             writers.append(dict(code="staging", key=key, site=name))
-        elif not confirmed and (evidence := writer(key, rec, a, verdict, s["jobs_known"])):
+        elif not confirmed and (evidence := writer(key, rec, a, verdict, s["jobs_known"], (refill.claim_refusal(rs) or {}).get("code") != "unreadable_rows")):
             writers.append(dict(code="unconfirmed", key=key, site=name, evidence=evidence))
         if not confirmed:
             reserved[key] = remaining(key)

@@ -43,6 +43,8 @@ class BudgetTests(unittest.TestCase):
             self.assertNotEqual(key["one"], key["three"])  # same device number reached by another ssh name: not assumed shared
             self.assertEqual(key["four"], key["five"])  # two accounts on one cluster filesystem, declared by volume
             self.assertNotEqual(relay.disk_of("one", dict(dev=8)), key["one"])
+            self.assertNotEqual(relay.disk_of("one", {}), relay.disk_of("two", {}))  # no device reported on one ssh: not merged
+            self.assertEqual(relay.disk_of("four", {}), relay.disk_of("five", dict(dev=3)))  # the volume decides, device or not
 
     def test_no_credit_until_return(self):
         disk = budget.Disk([SimpleNamespace(root=("a", 40), keep=10, busy=True, reserved=25, writers=[])])
