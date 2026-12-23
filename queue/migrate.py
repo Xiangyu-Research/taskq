@@ -253,7 +253,59 @@ def db_15(db, say, dry):
     db.execute("DROP TABLE stored")
 
 
+RETIRED_FIELDS = ("place", "hours", "resume", "resumable")
+
+
+def _retire(s):
+    """Remove retired fields from one definition in place -> whether any was there."""
+    if not isinstance(s, dict):
+        return False
+    hit = [k for k in RETIRED_FIELDS if k in s]
+    for k in hit:
+        del s[k]
+    p = s.get("params")
+    if isinstance(p, dict) and "place" in p:
+        del p["place"]
+        hit.append("params")
+    return bool(hit)
+
+
+def db_16(db, say, dry):
+    """A placement keeps its frozen definition (its executor copy and placement identity depend on it): recall it first."""
+    import copy
+    import db as D
+    import frozen
+    held = []
+    for site, key, raw in db.execute("SELECT site,key,body FROM placed"):
+        kept = json.loads(raw).get("frozen") or {}
+        if any(_retire(copy.deepcopy(kept.get(x))) for x in ("store", "worker")):
+            held.append(f"{key} on {site}")
+    if held:
+        raise Stop(f"{len(held)} placements still carry place, hours or resume fields ({', '.join(sorted(held)[:5])}): "
+                   "move them back to the Hub or let them finish, then migrate")
+    count = 0
+    for key, params, raw in db.execute("SELECT key,params,spec FROM task").fetchall():
+        t = dict(key=key, recipe=proto.WS_RECIPE, exp=None, params=json.loads(params))
+        s = None if raw is None else frozen.unpack_task(t, json.loads(raw))
+        if _retire(t["params"]) | _retire(s):
+            count += 1
+            if not dry:
+                db.execute("UPDATE task SET params=?,spec=? WHERE key=?",
+                           (json.dumps(t["params"], ensure_ascii=False, sort_keys=True),
+                            None if s is None else frozen.task_json(dict(t, spec=s)), key))
+    plans = 0
+    for k, in db.execute("SELECT k FROM meta").fetchall():
+        if frozen.is_plan(k):
+            plan = D.get_meta(db, k)
+            if plan and sum(_retire(step) for step in plan["steps"]):
+                plans += 1
+                if not dry:
+                    D.set_meta(db, k, plan)
+    say(f"remove place, hours and resume fields from {count} Hub tasks and {plans} frozen plans")
+
+
 DB_STEPS = {
+    16: ("remove the retired place, hours and resume task fields", db_16),
     15: ("store task keys directly, bind progress to submissions and retire stored results", db_15),
     14: ("store private and shared roots per placement", db_14),
     13: ("remove unused pipeline template data", db_13),

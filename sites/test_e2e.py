@@ -488,17 +488,18 @@ SLOW = KEYS[0]
 RROOT = RLINK
 
 
-def sheet(key, inputs, cmd, out, place):
+def sheet(key, inputs, cmd, out, to):
     mounts = []
     for rel in [*inputs, out]:
         target = "out" if rel == out else os.path.basename(rel)
         mounts.append(dict(source=os.path.join(SD, rel), target=target, mode="rw" if rel == out else "ro"))
         cmd = cmd.replace("{data}/" + rel, target)
-    return dict(key=key, mounts=mounts, cmd=cmd, place=place)
+    return dict(key=key, mounts=mounts, cmd=cmd, to=to)
 
 
 def add_sheets(path):
-    """Freeze real mounts while selecting a particular fixture worker and progress reader."""
+    """Freeze real mounts, move each task to its fixture executor and select the progress reader."""
+    import intents
     import pipeline
     import db
     with taskq.ST().tx():
@@ -509,11 +510,13 @@ def add_sheets(path):
             doc = dict(mounts=x["mounts"], step=[dict(command=x["cmd"], env="toy", resources=dict(gpu=True))])
             plan = pipeline.freeze(root, pipeline.load(root, SD, doc, virtual=True), {})
             sp = plan["steps"][0]
-            sp.update(progress="progress_json", resume=["out/ckpt_*.json"], log="out/train.log", out_gb=.01, place=x["place"])
+            sp.update(progress="progress_json", log="out/train.log", out_gb=.01)
             db.set_meta(taskq.ST().conn(), ws.plan_key(root), plan)
             tasks.append(dict(key=sp["key"], order=len(tasks) + 1, added=time.time(), nice=50,
                               recipe=proto.WS_RECIPE, exp=None, params=sp["params"], spec=sp))
         taskq.ST().put_tasks(tasks[first:])
+    for x, t in zip(json.load(open(path)), tasks[first:]):
+        assert intents.main(["move", t["key"], "--to", x["to"]]) == 0, t["key"]
     return [r["key"] for r in tasks]
 
 
@@ -528,7 +531,7 @@ def setup_together():
         data = "{data}/guest/e2e/one.txt" if i == 5 else f"{{data}}/guest/e2e/d{i}"
         sheets.append(sheet(k, ["guest/e2e/code", "guest/e2e/one.txt" if i == 5 else f"guest/e2e/d{i}"],
                             f"python3 {{data}}/guest/e2e/code/toy.py --data {data} --out {{data}}/guest/e2e/r/t{i}"
-                            + (" --pause 600" if k == SLOW else ""), f"guest/e2e/r/t{i}", [NAME]))
+                            + (" --pause 600" if k == SLOW else ""), f"guest/e2e/r/t{i}", NAME))
     wb(os.path.join(T, "sheets/job.json"), json.dumps(sheets, ensure_ascii=False))
 
 
@@ -620,8 +623,8 @@ def step_stop():
     f = (rs.get("tasks") or {}).get(SLOW)
     t = hub_tasks()[SLOW]
     skips = os.path.join(HS, "taskq", proto.QUEUE["skips"])
-    step("after the stop: the remote task is stopped, unclaimed, has progress by its checkpoint, and the hub release carries no skip",
-         a["state"] == "stopped" and not a.get("worker") and refill.site_progress(f) and t["skipped_by"] == []
+    step("after the stop: the remote task is stopped, unclaimed, has progress, and the hub release carries no skip",
+         a["state"] == "stopped" and not a.get("worker") and refill.site_progress(dict(f, ran=a.get("progress"))) and t["skipped_by"] == []
          and not (os.path.isdir(skips) and os.listdir(skips)), (a, f, t["skipped_by"]))
     step("the remote side keeps the round-2 checkpoint and has no DONE",
          os.path.exists(os.path.join(remote_out(SLOW), "ckpt_02.json")) and not os.path.exists(os.path.join(remote_out(SLOW), "DONE")),
@@ -706,7 +709,7 @@ def step_stop_in_transfer():
     resumed, it is sent and runs as usual."""
     wb(os.path.join(T, "sheets/job8.json"), json.dumps([sheet(
         K8, ["guest/e2e/code", "guest/e2e/d3"],
-        "python3 {data}/guest/e2e/code/toy.py --data {data}/guest/e2e/d3 --out {data}/guest/e2e/r/t8", "guest/e2e/r/t8", [NAME])],
+        "python3 {data}/guest/e2e/code/toy.py --data {data}/guest/e2e/d3 --out {data}/guest/e2e/r/t8", "guest/e2e/r/t8", NAME)],
         ensure_ascii=False))
     add_sheets(f"{T}/sheets/job8.json")
     central(f"take --worker {NAME} -- {K8}")
@@ -818,7 +821,7 @@ def step_local():
     wb(os.path.join(T, "sheets/job7.json"), json.dumps([sheet(
         K7, ["guest/e2e/code", "guest/e2e/d2"],
         f"mkdir -p {out_t7} && env > {out_t7}/env.txt && python3 {{data}}/guest/e2e/code/toy.py --data {{data}}/guest/e2e/d2 --out {out_t7}",
-        "guest/e2e/r/t7", [HUB])], ensure_ascii=False))
+        "guest/e2e/r/t7", HUB)], ensure_ascii=False))
     add_sheets(f"{T}/sheets/job7.json")
     n0, nlog = len(ops()), len(LOG)
     check()
@@ -1230,7 +1233,7 @@ def add_slurm_task(key, pause=0, data="d1"):
     if pause:
         cmd += f" --pause {pause}"
     p = os.path.join(T, "sheets", name + ".json")
-    wb(p, json.dumps([sheet(key, ["guest/e2e/code", f"guest/e2e/{data}"], cmd, out, [NAME])], ensure_ascii=False))
+    wb(p, json.dumps([sheet(key, ["guest/e2e/code", f"guest/e2e/{data}"], cmd, out, NAME)], ensure_ascii=False))
     add_sheets(f"{p}")
     return out
 

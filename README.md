@@ -131,7 +131,7 @@ with a whole percentage and the amounts on hover, sizes in binary units (KiB, Mi
   missing input or an unreadable definition; 停止中, 取消中 and 移动中 overlay the last known state; 待确认 with its reason means
   the Hub has no trustworthy report. Quick views pick a main state, or one waiting reason.
   **等待依赖** shows tasks waiting for upstream work in the latest scheduling pass. **待分配** lists the other unassigned tasks.
-  The time remaining uses live progress first; hover over it to see whether it comes from progress, historical runtimes or declared hours. A task's
+  The time remaining uses live progress first; hover over it to see whether it comes from progress or historical runtimes. A task's
   details give its waiting reason or failure, its pipeline steps with the machines each ran on and for how long, its events and log.
 - **机器** lists machines with running and ready task counts, capacity and GPU use. Resident totals cover workers open for new tasks.
   A partial drain shows open and free slots separately. A machine's details show all physical GPUs, CPU and

@@ -807,8 +807,8 @@ def movers(s, ctxs, sites, entering, moves, stuck):
             stuck[alert_id("relay", "idle", n)] = f"{M.label(n)}: free workers unreadable: {type(e).__name__}: {e}"[:300]
 
     def free(n, sp):
-        kind, need = refill.kind_of(sp), S.uninterrupted_seconds(sp)
-        return sum(taskq.allocation_fits(end, need, proto.MIN_LEFT) for w in M.workers(n)
+        kind = refill.kind_of(sp)
+        return sum(taskq.allocation_fits(end, proto.MIN_LEFT) for w in M.workers(n)
                    if w["kind"] == kind and refill.worker_fit(w, sp)[0] for end in idle[n].get(w["name"], ()))
 
     def local(n, key):
@@ -1394,7 +1394,7 @@ def lease_view(a, token, now):
 
 
 def site_view(name, rs, st, *, rt=None):
-    """Remote status → {real key: dict(state, worker, runs, final, resumable, debug, since)} (tasks of hubstate.sites; since: when a worker there claimed it),
+    """Remote status → {real key: dict(state, worker, runs, final, debug, since)} (tasks of hubstate.sites; since: when a worker there claimed it),
     only for executor rows confirmed as the placed submission (relay_store.copy_of); every other row is unmatched."""
     if rt is None:
         rt = remote_rows(rs)
@@ -1405,7 +1405,7 @@ def site_view(name, rs, st, *, rt=None):
         if a and ST.copy_of(real, rec, a) == ST.SAME:
             f = (rs.get("tasks") or {}).get(real) or {}
             out[real] = dict(lease_view(a, rec.get("claim_token"), now), runs=f.get("runs") or [], final=f.get("final"),
-                             resumable=f.get("resumable"), ran=a.get("progress"), debug=f.get("debug") or {})
+                             ran=a.get("progress"), debug=f.get("debug") or {})
     return out
 
 
@@ -1844,7 +1844,7 @@ def push_switches(name, rs, dry, now=False, run=None):
 def job_fate(s, name, rs, st, dry, now=None, run=None, *, view=None):
     """Worker jobs of name that ended since the last pass (its executor type's job_ends; Slurm reads sacct): one event each
     (proto.EV_JOB_END). A task whose run was cut by its job's end (cancelled by someone else; time limit or preemption while it
-    has no checkpoint) counts it; at proto.JOB_CUTS, or at once for a time limit on a run that had the job (not late, proto.JOB_LIMIT_FULL),
+    has no finished epochs) counts it; at proto.JOB_CUTS, or at once for a time limit on a run that had the job (not late, proto.JOB_LIMIT_FULL),
     it is stopped in the hub queue. Kept in relay's bookkeeping (jobfate)
     → (lines, {problem id: alert}): site:<machine>:jobs while the last proto.JOB_CANCELS worker jobs there were all cancelled by
     someone else before they started, site:<machine>:cut:<key> while a task stopped that way stays stopped. dry: only the
@@ -1889,7 +1889,7 @@ def job_fate(s, name, rs, st, dry, now=None, run=None, *, view=None):
             for k in e["keys"] if e["cut"] else []:
                 if k in e.get("inconclusive", ()):
                     continue  # no evidence it used a full, longest allocation
-                if e["cut"] != "cancel" and (view.get(k) or {}).get("resumable"):
+                if e["cut"] != "cancel" and S.epochs_done(view.get(k) or {}) > 0:
                     continue
                 origin = ((old.get("known") or {}).get(e["job"], {}).get("placements") or {}).get(k)
                 if not origin or origin != generation(hub.get(k)):
@@ -1897,7 +1897,7 @@ def job_fate(s, name, rs, st, dry, now=None, run=None, *, view=None):
                 if (cuts.get(k) or {}).get("origin") != origin:
                     cuts[k] = dict(n=0, origin=origin)
                 c = cuts[k]
-                c.update(n=c["n"] + 1, why=e["why"], job=e["job"], t=now, limit=e["cut"] == "limit" and k not in e.get("late", ()) and not ((hub.get(k) or {}).get("spec") or {}).get("resumable"))
+                c.update(n=c["n"] + 1, why=e["why"], job=e["job"], t=now, limit=e["cut"] == "limit" and k not in e.get("late", ()))
         if r["running"]:
             streak = {}
         for k, c in list(cuts.items()):
@@ -1931,7 +1931,7 @@ def fate_problems(name, rec):
             machine=name, n=sk["n"], why=sk["why"])
     for k, c in (rec.get("cuts") or {}).items():
         if c.get("stopped") and cut_stopped(k, c):
-            fix = ("Make it fit (a longer time limit, a shorter run, or checkpoints: the recipe's resume)" if c.get("limit")
+            fix = ("Make it fit (a longer time limit, a shorter run, or a recipe that saves progress per epoch)" if c.get("limit")
                    else f"Find out why (taskq events --key {k})")
             out[alert_id("site", name, "cut", k)] = alert(
                 f"{k} was stopped and is not claimed again: {cut_words(c, L)}. {fix}, then taskq resume {k}",
@@ -1946,7 +1946,7 @@ def cut_stopped(k, c):
 
 def cut_words(c, L):
     if c.get("limit"):
-        return (f"its run on {L} cannot finish within the worker job's time limit and has no checkpoint, so each new run would start "
+        return (f"its run on {L} cannot finish within the worker job's time limit and has no finished epochs, so each new run would start "
                 f"from zero (job {c['job']} {c['why']})")
     return f"its runs on {L} were cut {c['n']} times by the end of their worker job (last: job {c['job']} {c['why']})"
 

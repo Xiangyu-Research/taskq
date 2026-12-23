@@ -240,8 +240,6 @@ def estimates(tasks, queue, now, runs):
             continue
         group = groups[key]
         seconds = speeds.get((group, t.get("where")), typical.get(group))
-        source = "history" if seconds else "declared"
-        seconds = seconds or ((row.get("spec") or {}).get("hours") or 0) * 3600
         if t["word"] not in P.ACTIVE_WORDS:
             if seconds:
                 durations[key] = seconds
@@ -259,7 +257,7 @@ def estimates(tasks, queue, now, runs):
             # resumed task reduces the amount left, not the current run's speed.
             at = max(since, t.get("last") or 0)
             eta = at + remaining
-            rows[key] = dict(t, eta=eta, eta_source=source)
+            rows[key] = dict(t, eta=eta, eta_source="history")
             if eta > t0:
                 durations[key] = eta - t0
         else:

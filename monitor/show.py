@@ -201,7 +201,7 @@ def show(o, *, detail=False):
     lines = [f"{o['key']}: {', '.join([*head, o['text']])}" + (f" ({o['transfer']})" if o.get("transfer") else "")
              + (f" on {o['where']}" if o.get("where") else "")
              + (f", {round(o['frac'] * 100)}%" if o.get("frac") is not None else "") + (f", expected {hm(o['eta'])}" if o.get("eta") else "")]
-    if o.get("eta_source") in ("history", "declared"):
+    if o.get("eta_source") == "history":
         lines[0] += f" ({o['eta_source']})"
     if not detail:
         ft = o.get("fail_tail") or {}

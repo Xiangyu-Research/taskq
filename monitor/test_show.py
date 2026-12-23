@@ -154,11 +154,11 @@ ok("missing per-task scheduling evidence is not treated as already sending",
 with patch("refill.static_options", side_effect=ValueError("invalid fixture")):
     ok("unable to resolve the spec's targets is not made up as a worker-kind mismatch",
        "configured targets could not be resolved" in why(k0)[1])
-with patch("refill.static_options", return_value=({}, {"site-res": refill.Why("time", dict(code="time", hours=10, limit=8, site="site-res")),
+with patch("refill.static_options", return_value=({}, {"site-res": refill.Why("worker", dict(code="no_worker", device="gpu")),
                                                       "site-slurm": refill.Why("env", dict(code="env_absent", env="demo"))})) as options:
     out = why(k0)[1]
     ok("one static check reports the exact constraint per site",
-       options.call_count == 1 and "site-res: needs about 10 h" in out and "site-slurm: env demo not configured" in out)
+       options.call_count == 1 and "site-res: no gpu worker" in out and "site-slurm: env demo not configured" in out)
 
 long_key = "/".join(["research-data"] * 25)
 event = dict(at=1, source="relay", kind="failed", key=long_key, site="site-res",

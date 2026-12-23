@@ -752,7 +752,7 @@ class Worker:
             if control := getattr(self, "control_worker_id", None):
                 launch["control_worker_id"] = control
             if self.get_end:
-                launch.update(alloc_end=int(self.end), required=spec.uninterrupted_seconds(s))
+                launch.update(alloc_end=int(self.end))
         except (ValueError, TypeError, KeyError):
             # Never include a parser error in the log or failure record: it may quote secrets in the spec.
             self.fail(key, "invalid frozen task from next", 0, token=tok)
@@ -798,9 +798,8 @@ class Worker:
                 return X["paused"], "", ""
         now = time.time()
         self.later = {k: t for k, t in self.later.items() if t > now}
-        res = ["--cpus", str(self.task_cpus), "--mem-mb", str(C.slot_memory_mb(self.mem_mb, self.slots)), "--gpu-mem", str(self.gpu_gb or 0)]
-        # Pass the deadline privately, leaving worker-next arguments compatible
-        # with an older queue. Zero permits only resumable or untimed work.
+        res = ["--mem-mb", str(C.slot_memory_mb(self.mem_mb, self.slots)), "--gpu-mem", str(self.gpu_gb or 0)]
+        # Pass the deadline privately, leaving worker-next arguments compatible with an older queue.
         env = dict(os.environ, TASKQ_ALLOC_END=str(int(self.end))) if getattr(self, "get_end", None) else None
         cmd = [PY, TASKQ, "next", "--worker", self.W, *(["--log-tag", jt] if self.tag_each else []), "--envs", self.envs,
                "--device", self.device, *res, "--free-slots", "1", "--patience-until", str(self.t0 + self.PATIENCE),

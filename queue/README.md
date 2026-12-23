@@ -357,7 +357,7 @@ table). This file and `../README.md` refer to them by name.
 | `STAGE_HOLD` | 1 h | a staging (or cleanup) holding an executor's staging lock this long is reported (site:<machine>:stagelock) until it lets go |
 | `STAGE_POLL` | 30 s | a staging waiting for that lock asks this often whether the hub queue still wants its task (stopped or removed: it gives up) |
 | `JOB_CANCELS` | 3 | this many worker jobs of an executor in a row cancelled by someone else before they started raise site:<machine>:jobs, until one of its worker jobs starts |
-| `JOB_CUTS` | 3 | a task whose run was ended this many times by its worker job's end (cancelled by someone else; preemption while it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit counts only with confirmed timing on the longest allocation; one full non-resumable run (JOB_LIMIT_FULL) with no checkpoint can stop the task at once |
+| `JOB_CUTS` | 3 | a task whose run was ended this many times by its worker job's end (cancelled by someone else, preemption) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit counts only with confirmed timing on the longest allocation; one full run (JOB_LIMIT_FULL) can stop the task at once |
 | `JOB_END_WAIT` | 24 h | a worker job gone from the scheduler's list whose end state cannot be read yet is asked again each pass for this long |
 <!-- /timings -->
 
@@ -456,7 +456,7 @@ executor's own copy (`TASKQ_TASK` set by `run_task.sh` and `TASKQ_ROOT` pointing
 on the hub without `TASKQ_ROOT` and `TASKQ_STATE`. The hub's own calls to executor queues (the relay) run outside task
 commands, and a local executor's calls drop `TASKQ_TASK` with the other hub-only variables.
 
-Claim order: lower nice first; within a nice, half-done tasks first (has a checkpoint, or this machine has part logs and no failure record);
+Claim order: lower nice first; within a nice, half-done tasks first (this machine has part logs and no failure record);
 then arrival order. A `taskq stop`ped task is not claimed again; a worker
 of the same queue running it stops and releases it within `STOP_POLL` + `STOP_WAIT`, while for a task the hub sent to an executor the stop reaches
 the executor in the pass the command starts; `taskq resume` undoes it. After the release the entry stays in the
@@ -470,6 +470,9 @@ pass before sending (rm intents again after it) and each change of state logged 
 them, `--drop ID` gives one up and undoes the stop it made. An intent not finished by its deadline (`INTENT_KEEP`) expires and undoes its stop;
 it is reported once (`intent:<id>`) unless it is a move whose task already waits free in the hub queue, stopped by no one: then only
 the pin to its target is lifted, and the task goes wherever it can like any other.
+The daily upkeep deletes finished intents older than `INTENT_KEEP` (`intents.prune`; the newest directed move that still names
+its task's current claim stays), so `taskq intents --all` shows only about the last day; the event log keeps every intent's
+full record (`EV_INTENT` events in `taskq events`).
 Only one removal or move can control a submission at a time. Cancelling it preserves an independent manual stop.
 File queues support local removal, stop and resume. Moves and intent changes require the Hub database.
 - `taskq rm` of a task in use: stopped at once in the hub queue (the next pass stops it on its executor), removed once released;
@@ -626,13 +629,13 @@ Slurm's reason) or after running how long; time limit; preemption; node failure;
 code. A job `sacct` cannot tell about (not installed, accounting off) is asked again each pass for `JOB_END_WAIT`, then recorded
 with its end unknown. When the last `JOB_CANCELS` worker jobs of an executor were all cancelled by someone else before they started,
 the problem `site:<machine>:jobs` gives the last one's reason, until one of its worker jobs starts. A task whose run is cut by its
-job's end (cancelled by someone else; preemption while it has no checkpoint) counts it; at `JOB_CUTS` it is stopped in the hub queue
+job's end (cancelled by someone else, preemption) counts it; at `JOB_CUTS` it is stopped in the hub queue
 (with the reason `proto.JOB_CUT_WHY`). A time limit on a shorter allocation, or without confirmed timing, is inconclusive.
-On the longest allocation it can stop a non-resumable task without a checkpoint at once (`proto.JOB_LIMIT_WHY`) if the run held
+On the longest allocation it can stop the task at once (`proto.JOB_LIMIT_WHY`) if the run held
 at least `JOB_LIMIT_FULL` of the job's run time. This interval ends at the `sacct` end time, not when the hub noticed it. A run the worker took later in the job only counts towards
 `JOB_CUTS`, since a whole job may still fit it. Either way the problem `site:<machine>:cut:<key>` stands until `taskq resume <key>`,
-which starts the count again. "No checkpoint" is the task's `resumable` in the executor's status as read in that pass: none of its
-spec's `resume` globs matches a file under its output dir. Your own cancels and node failures are not counted. Relay state `jobfate` keeps, per executor, the
+which starts the count again. Your own cancels and node failures are not counted, nor a time limit or preemption on a task that
+reports finished epochs there (its next run continues). Relay state `jobfate` keeps, per executor, the
 jobs followed, the run of cancels and the count per task.
 
 ### Sending tasks: relay -> refill.choose
@@ -688,8 +691,8 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    and `placement.by_site` pairs machine keys with reasons. Each reason has a `code` and its parameters.
    The CLI and Web format these separately. Retry times and the last placement time are Unix seconds.
    The scheduler, worker and Slurm simulation compare RAM in MB. GPU memory limits use GB.
-   - `refill.eligible` checks the frozen spec against each machine's placement, per-slot resources, job time limit and
-     configured environments. A task needing one uninterrupted allocation must fit with a minute for worker startup.
+   - `refill.eligible` checks the frozen spec against each machine's workers of its device, per-slot memory and GPU memory, and
+     configured environments.
      A move pins the target. Progress on an executor pins the task to its holders unless the move requests `--restart`;
      progress on the Store does not pin.
      If every remaining executor skipped the task, the hub reports `tqblocked`.
@@ -1085,7 +1088,7 @@ The read-only console at `<public address>/ui/` shares its status documents with
 - **Finish estimate** (`monitor/summary.py`, `monitor/workload.py`) schedules running tasks, prepared tasks and queued work
   on eligible workers with serial transfers. Runtime samples are grouped by device and workspace step, independent of the summary's
   directory groups. They include earlier intervals of resumed tasks and exclude failed attempts. The model uses site medians
-  with at least three samples, falls back to comparable steps or the declared hours, and favors live progress estimates.
+  with at least three samples, falls back to comparable steps, and favors live progress estimates.
   Resident worker windows restrict available hours. Slurm capacity uses observed workers and throughput on recent busy days.
   A partial estimate covers only tasks with a usable duration and placement. Hover over the estimate for the counts.
 - **History** (`taskq hub get history`) uses the first observed transition to done per submission. Only observed active time
@@ -1285,7 +1288,7 @@ completion marker starts result collection. The Hub waits for verified publicati
 or advancing dependent steps.
 
 Task rows use the current rate first (`eta_source=progress`). With insufficient samples, a running task
-can use the median duration of comparable completed work (`history`) or its submitted hours (`declared`).
+can use the median duration of comparable completed work (`history`).
 The fallback applies the outstanding fraction at the latest observation or current start, whichever is later.
 Time passing never creates a progress percentage. Only a measured estimate can trigger an overdue alert.
 Expired estimates and completed phases awaiting a new report leave the outstanding time unknown.

@@ -43,7 +43,7 @@ CREATE TABLE intent(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT, args T
                     deadline REAL, note TEXT, by TEXT);
 CREATE INDEX intent_state ON intent(state);
 """
-VERSION = 15
+VERSION = 16
 
 
 def path():

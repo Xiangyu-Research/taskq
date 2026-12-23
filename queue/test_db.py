@@ -537,7 +537,7 @@ c.executescript(D.SCHEMA)
 fixture.schema14(c)
 c.execute("PRAGMA user_version=11")
 cmd = 'bash -c "$(printf %s ZWNobyB7ZGF0YX0= | base64 -d)" && mkdir -p .taskq/done && : > .taskq/done/1.part && mv -f .taskq/done/1.part .taskq/done/1'
-sp = dict(key="a@1", recipe="ws", exp=None, cmd=cmd, params=dict(step=1, cmd=cmd, ws="/a", n=1), plan_id="v1", place=["cpu"], names=dict(cmd=cmd, n="1"))
+sp = dict(key="a@1", recipe="ws", exp=None, cmd=cmd, params=dict(step=1, cmd=cmd, ws="/a", n=1), plan_id="v1", names=dict(cmd=cmd, n="1"))
 D.set_meta(c, ws.plan_key("/a"), dict(steps=[sp], needs={}))
 D.set_meta(c, ws.plan_key("/b"), dict(steps=[dict(sp, key="b@1", cmd="?", plan_id="v2")], needs={"/a": 1}))
 c.execute("INSERT INTO task(key,ord,nice,recipe,params,spec) VALUES('a@1',2,3,'ws',?,?)", (json.dumps(sp["params"]), json.dumps(sp)))
@@ -560,11 +560,11 @@ migrate.upgrade_db(c, print)
 params, spec = c.execute("SELECT params,spec FROM task").fetchone()
 submitted = frozen.unpack_task(dict(sp, params=json.loads(params)), json.loads(spec))
 key, raw, made = c.execute("SELECT * FROM claim").fetchone()
-ok("bind the precise upstream plan, recover literal commands and retain submitted restrictions",
+ok("bind the precise upstream plan, recover literal commands and keep the submitted workspace",
    D.get_meta(c, ws.plan_key("/b"))["needs"] == {"/a": "v1"}
    and D.get_meta(c, ws.plan_key("/a"))["steps"][0]["cmd"] == "echo {data}"
    and "names" not in D.get_meta(c, ws.plan_key("/a"))["steps"][0]
-   and "names" not in submitted and submitted["place"] == ["cpu"]
+   and "names" not in submitted and submitted["params"]["ws"] == "/a"
    and (key, json.loads(raw), made) == ("a@1", lease, 1)
    and json.loads(c.execute("SELECT body FROM placed").fetchone()[0]) == dict(
        private=private, shared=["mounted/input-directory", "mounted/input-file"], frozen=legacy_frozen,

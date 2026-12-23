@@ -271,7 +271,6 @@ def squeue(text):
 def plan(name, rs, run, *, drains):
     """Fill each usable GPU QOS for claimable work or ongoing training, retaining queue time for successors."""
     import refill
-    from spec import scheduled_seconds
     qos = qos_of(name)
     if not qos:
         return [], "no jobs kind has a qos in the machine table", {}
@@ -285,12 +284,11 @@ def plan(name, rs, run, *, drains):
         return [], "cannot read the task queue", {}
     if rs["taskq"].get("paused"):
         return [], "task queue refuses claims (on-disk format)", {}
-    need = min((scheduled_seconds(sp) for sp in refill.worker_tasks(name, rs, worker, running=True)), default=None)
-    if need is None:
+    if next(refill.worker_tasks(name, rs, worker, running=True), None) is None:
         return [], "no GPU tasks in the queue (none prepared, none running)", {}
-    usable = [q for q, limit in usable_limits(qos).items() if limit is None or limit >= need]
+    usable = list(usable_limits(qos))
     if not usable:
-        return [], "no QOS long enough for these tasks", {}
+        return [], f"no QOS with more than {proto.MIN_LEFT // 60} minutes to claim", {}
 
     rc, out = run(probe(usable))
     counts = parse(out) if not rc else {}

@@ -620,9 +620,11 @@ class Project(unittest.TestCase):
         c.close()
         env = dict(ENV, TASKQ_DB=p)
         v = lambda: sqlite3.connect(p).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
+        old = v()
+        self.assertLess(old, D.VERSION)
         for args in (("events", "--json"), ("problems", "--json"), ("plan",), ("problems", "post", "older", "a problem")):
             r = taskq(*args, env=env)
-            self.assertEqual(v(), D.VERSION - 1, (args, r.stderr[-800:]))
+            self.assertEqual(v(), old, (args, r.stderr[-800:]))
 
     def test_status_help_fields(self):
         """taskq status --json --help lists the --json fields (proto.STATUS_DOC)."""

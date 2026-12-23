@@ -66,7 +66,7 @@ ok("an unexpected frozen plan identifier is refused", rejected(key, dict(current
 taskq.ST().add_line("skips", key, f"2026-01-01 00:00:00\t{site}\tinsufficient resources")
 ok("a newly skipped site cannot take the task", rejected(key, current))
 ok("an unrelated skip does not invalidate a healthy destination", accepted(other, key, current))
-other_key = sample.enqueue("guard/location", place=[other])
+other_key = sample.enqueue("guard/location", env="x1")
 ok("static restrictions apply to scheduled and direct assignment",
    rejected(other_key, select(other_key)) and taskq.run(["take", "--worker", site, other_key])[0] and taskq.ST().no_claim(other_key))
 

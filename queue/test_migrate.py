@@ -262,6 +262,40 @@ ok("only snapshots of the current submission inherit its added time",
    list(c.execute("SELECT t,added FROM progress ORDER BY t")) == [(9, None), (10, None), (11, 10)])
 c.close()
 
+# Schema 16: retired task fields leave Hub tasks and frozen plans; placements keep theirs, so one that has them stops the step.
+import frozen  # noqa: E402
+c = sqlite3.connect(":memory:", isolation_level=None)
+c.executescript(D.SCHEMA)
+c.execute("PRAGMA user_version=15")
+old = dict(place=None, hours=None, resume=None, resumable=False)
+params = dict(ws="/w", step="s1", n=1, place=None)
+spec = dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(params), **old)
+task = dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, params=params, spec=spec)
+c.execute("INSERT INTO task VALUES(?,?,?,?,?,?)", ("w/1", 1, 0, json.dumps(params), frozen.task_json(task), 5.0))
+c.execute("INSERT INTO task VALUES('w/2',2,0,'{}',NULL,6.0)")
+D.set_meta(c, "ws:/w", dict(steps=[dict(spec, plan_id="v1")], needs={}))
+c.execute("INSERT INTO placed VALUES('s','w/2',?)", (json.dumps(dict(frozen=dict(version=1, store=dict(key="w/2", hours=None)))),))
+before = list(c.iterdump())
+error = ""
+try:
+    MG.upgrade_db(c, print)
+except MG.Stop as exc:
+    error = str(exc)
+ok(f"schema 16 stops while a placement still carries retired fields ({error})",
+   "w/2 on s" in error and list(c.iterdump()) == before and D.user_version(c) == 15)
+c.execute("DELETE FROM placed")
+c.execute("INSERT INTO placed VALUES('s','w/2',?)", (json.dumps(dict(frozen=dict(version=1, store=dict(key="w/2")))),))
+MG.upgrade_db(c, print)
+params2, raw = c.execute("SELECT params,spec FROM task WHERE key='w/1'").fetchone()
+got = frozen.unpack_task(dict(task, params=json.loads(params2)), json.loads(raw))
+step = D.get_meta(c, "ws:/w")["steps"][0]
+ok("schema 16 strips place, hours and resume fields from Hub tasks, their parameters and frozen plans",
+   D.user_version(c) == 16 and json.loads(params2) == dict(ws="/w", step="s1", n=1)
+   and got == dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(ws="/w", step="s1", n=1))
+   and step == dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(ws="/w", step="s1", n=1), plan_id="v1")
+   and c.execute("SELECT spec FROM task WHERE key='w/2'").fetchone() == (None,))
+c.close()
+
 ENVX = {k: v for k, v in os.environ.items() if k not in ("TASKQ_DIR", "TASKQ_STATE", "TASKQ_DATA", "TASKQ_ROOT", "TASKQ_MACHINE")}
 ENVX["TASKQ_FORMAT_ANY"] = "0"
 WR = os.path.join(T, "wroot")  # an executor root as a worker of this code sees it

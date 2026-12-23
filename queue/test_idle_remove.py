@@ -23,7 +23,7 @@ out = data / key
 
 
 def plan():
-    enqueue(key, resume=["*.ckpt"])
+    enqueue(key)
     t, = taskq.public_status()["tasks"]
     assert t["state"] == "free"
     return t["added"], t["state"]
@@ -37,12 +37,12 @@ idle = plan()
 assert remove((idle[0] + 1, "free")) == taskq.REFUSED
 assert remove((idle[0], "stale")) == taskq.REFUSED
 assert remove((idle[0], "done")) == taskq.REFUSED
-for path, content in ((out / "DONE", ""), (out / "save.ckpt", ""), (out / taskq.proto.PROGRESS_FILE, '{"done":1}'),
+for path, content in ((out / "DONE", ""), (out / taskq.proto.PROGRESS_FILE, '{"done":1}'),
                       (data / taskq.proto.task_log(key, "worker"), "ran")):
     fixture.write(path, content)
     assert remove(idle) == taskq.REFUSED and taskq.find_task(key), path
     path.unlink()
-fixture.passed("a different generation, unexpected state, final result, checkpoint, progress or part log prevents withdrawal")
+fixture.passed("a different generation, unexpected state, final result, progress or part log prevents withdrawal")
 
 facts = taskq.facts
 

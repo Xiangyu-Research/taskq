@@ -89,7 +89,7 @@ def worker_demand():
     import switches
 
     env, digest = "ws-" + "a" * proto.WS_ENV_HASH, "b" * 64
-    sp = dict(env=env, env_pins={env: digest})
+    sp = dict(device="gpu", env=env, env_pins={env: digest})
     task = dict(state="free", key="test", spec=sp)
     ready = dict(ok=digest, built=digest, active=True)
     rs = dict(now=1000, taskq=dict(tasks=[task]), jobs=[], envs_st={env: ready})
@@ -116,7 +116,7 @@ def worker_demand():
                         dict(ready, built="c" * 64), dict(ready, active=False)):
                 with patch.dict(rs, envs_st={env: row}):
                     assert not plan(name), (name, row)
-            for spec in (dict(sp, place=["hub"]), dict(sp, env=[env, "ws-" + "c" * proto.WS_ENV_HASH]), dict(env="undeclared")):
+            for spec in (dict(sp, env=[env, "ws-" + "c" * proto.WS_ENV_HASH]), dict(device="gpu", env="undeclared")):
                 with patch.dict(task, spec=spec):
                     assert not plan(name)
             with patch.dict(rs["taskq"], paused=True):
@@ -125,7 +125,7 @@ def worker_demand():
         assert not plan("site-slurm2", drains={"site-slurm2/gpu": drain})
         with patch.dict(rs, envs_st={}), patch.dict(task, state="claimed", worker="1234"):
             assert plan("site-slurm2") and not plan("site-res")
-        with patch.dict(sp, res=dict(cpus=31)):
+        with patch.dict(sp, res=dict(mem="100T")):
             assert not plan("site-slurm2")
     ok("worker demand uses the staged versions and drain snapshot, retaining Slurm successors for running work")
 

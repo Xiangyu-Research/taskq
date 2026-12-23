@@ -151,7 +151,7 @@ def test_resident_worker():
     assert (g1["id"], g0["id"], cw["id"], cw["kind"]) == ("site-res-gpu1", "site-res-gpu0", "site-res-cpu", "cpu"), (g1, g0, cw)
     wj = lambda w, state, id=3, rc=None: dict(id=id, name=w["id"], state=state, rc=rc, started=time.time() - 600, ended=None)  # noqa: E731
     ids = lambda subs: [w["id"] for w in subs]  # noqa: E731
-    ready = dict(tasks=[dict(key="a/x/0", state="free"), dict(key="a/x/1", state="claimed")])
+    ready = dict(tasks=[dict(key="a/x/0", state="free", spec=dict(device="gpu")), dict(key="a/x/1", state="claimed")])
     none = dict(tasks=[dict(key="a/x/1", state="claimed")])
     nocpu = f"no staged unclaimed CPU task over there for {cw['id']}"
     assert topup("site-res", dict(jobs=None, taskq=ready)) == ([], "cannot read its workers' jobs", {})
@@ -195,7 +195,7 @@ def test_resident_worker():
 
 
 def test_slurm_topup_ready():
-    two = dict(enabled=True, tasks=[dict(key="a/x/0", state="free"), dict(key="a/x/1", state="free"), dict(key="a/x/2", state="claimed")])
+    two = dict(enabled=True, tasks=[dict(key="a/x/0", state="free", spec=dict(device="gpu")), dict(key="a/x/1", state="free", spec=dict(device="gpu")), dict(key="a/x/2", state="claimed")])
     probe = lambda out: (lambda name, cmd: (0, out, ""))  # noqa: E731
     q = next(iter(M.machine(NAME)["jobs"]["gpu"]["qos"]))
     keep = M.machine(NAME)["jobs"]["gpu"]["qos"][q][1]
@@ -212,13 +212,6 @@ def test_slurm_topup_ready():
     assert topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0\n"))[2] == {}
     assert topup(NAME, dict(taskq=dict(tasks=[])), run=probe(""))[2] == {}
     ok("Slurm executor (site-slurm2): with tasks, fill the quota (to build queue time); submit nothing when full, without tasks, or when job counts cannot be read")
-    limits = jobs_qos(NAME, gpu={q: ("3-00:00:00", 1)})
-    with mpatch(NAME, jobs=limits):
-        for spec, submits in [(dict(hours=72), False), (dict(hours=71), True), (dict(hours=72, resumable=True), True)]:
-            tq = dict(tasks=[dict(key="e/x/0", state="free", spec=spec)])
-            subs, why, _ = topup(NAME, dict(taskq=tq), run=probe(f"QOS|{q}|10|0\n"))
-            assert bool(subs) == submits, (spec, subs, why)
-    ok("Slurm top-up includes startup time in the finite job limit but preserves resumable jobs")
     cpu = dict(enabled=True, tasks=[dict(key="e/x/0", state="free", spec=dict(device="cpu"))])
     subs, why, _ = topup(NAME, dict(taskq=cpu), run=probe(f"QOS|{q}|10|0\n"))
     assert subs == [] and "CPU" not in why, (subs, why)
@@ -229,7 +222,7 @@ def test_slurm_topup_ready():
 
 def mtask(key, state="claimed", assigned=NAME, nice=5, since=1000.0, order=1, inputs=None, **kw):
     return dict(dict(key=key, state=state, assigned=assigned, nice=nice, order=order, since=since, note="",
-                     spec=dict(env="base", plan_id="plan", device="gpu", place=None),
+                     spec=dict(env="base", plan_id="plan", device="gpu"),
                      skipped_by=[], **({"claim_token": "tok"} if assigned else {})), **kw)
 
 
@@ -882,7 +875,7 @@ def test_plan():
         assert not ST.keys_of(pending, NAME) and rec["shared"][0] in ST.cold_of(pending, NAME)
     ok("only the cancelled unqueued generation is retired; tracked outputs stay protected until then")
 
-    acts, _ = fixture.relay_plan(S0([mtask(K, "free", assigned=None)]), NAME, RS(rtask(A, "stopped"), tasks={A: dict(final=False, resumable=True)}), st)
+    acts, _ = fixture.relay_plan(S0([mtask(K, "free", assigned=None)]), NAME, RS(rtask(A, "stopped"), tasks={A: dict(final=False, runs=[dict(epochs_done=1)])}), st)
     assert ops(acts) == [], acts
     acts, stuck = fixture.relay_plan(S0([]), NAME, RS(rtask("D999_zz/tr/0", "free")), {})
     assert ops(acts) == [] and list(stuck) == [f"site:{NAME}:orphan:D999_zz/tr/0"], (acts, stuck)
@@ -1082,8 +1075,8 @@ def test_assign():
         ok("four ready copies shrink to two without new candidates and an in-flight stage reserves its slot")
         with mpatch(NAME, ready=1):
             assert schedule_ready(one, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
-            assert schedule_ready([], *free, tasks={K5: dict(resumable=True)}) == {NAME: [("rhold", K5)]}
-            assert schedule_ready([], *free, tasks={k: dict(resumable=True) for k in (K, K5)}) == {NAME: [("rhold", K5)]}
+            assert schedule_ready([], *free, tasks={K5: dict(runs=[dict(epochs_done=1)])}) == {NAME: [("rhold", K5)]}
+            assert schedule_ready([], *free, tasks={k: dict(runs=[dict(epochs_done=1)]) for k in (K, K5)}) == {NAME: [("rhold", K5)]}
             assert schedule_ready([], rtask(K, "claimed", "9"), free[1]) == {NAME: []}
             mt = [mtask(K, order=1), mtask(K5, order=2)]
             assert run(mt, {NAME: (RS(*free), st2)})[0] == {NAME: [("withdraw", K5)]}
@@ -1101,7 +1094,7 @@ def test_assign():
         ok("a lower ready limit reclaims excess idle copies in priority order, protects progress and gates resumes")
         assert schedule_ready(one, *free) == {NAME: [("withdraw", K5)]}
         assert schedule_ready(one, rtask(K, "claimed", "1"), free[1]) == {NAME: [("take", K2)]}
-        for f in (dict(runs=[dict(epochs_done=300)]), dict(resumable=True, runs=[])):  # half-done: hit the time limit and the worker released it
+        for f in (dict(runs=[dict(epochs_done=300)]), dict(runs=[dict(epochs_done=1)], final=False)):  # half-done: hit the time limit and the worker released it
             site = dict(rs=RS(*free, tasks={K5: f}), st=st2)
             out, _ = assign(S0([mtask(K), mtask(K5, nice=6)] + one), {NAME: site})
             assert out[NAME] == [dict(op="rhold", key=K5, why=f"{K2} (nice 3) takes its gpu ready slot on {M.label(NAME)}")], (f, out)
@@ -1141,11 +1134,11 @@ def test_assign():
             with mpatch(NAME, ready=1), mpatch("site-slurm", ready=1):
                 out, _ = assign(s_, {NAME: dict(rs=RS(rtask(K, "free")), st=keymap(K)), "site-slurm": dict(rs=RS(), st={})}, placed=shown)
             return {n: ops(v) for n, v in out.items()}, shown["tasks"]
-        out, shown = from_store(dict(resumable=True, runs=[]))
+        out, shown = from_store(dict(ran=True, runs=[]))
         assert out == {NAME: [], "site-slurm": [("take", K2)]} and shown[K3]["kind"] == "mixed", (out, shown)
         out, shown = from_store(dict(runs=[dict(epochs_done=4)]))
         assert out == {NAME: [], "site-slurm": [("take", K2)]}, out
-        out, shown = from_store(dict(resumable=True, runs=[]), collect="unreachable")
+        out, shown = from_store(dict(ran=True, runs=[]), collect="unreachable")
         assert out == {NAME: [], "site-slurm": []} and shown[K2]["why"]["code"] == shown[K3]["why"]["code"] == "store_unknown", (out, shown)
         out, shown = from_store(dict(final=True, runs=[]))
         assert out == {NAME: [], "site-slurm": [("take", K3)]} and shown[K2]["why"]["code"] == "store_done", (out, shown)
@@ -1930,7 +1923,7 @@ def test_stranded():
            " is staged, while other actions on it run, or when the drain has an end time")
         drain(NAME, W + H)
         for rs, src in [(RS(rtask(K, "free"), tasks={K: dict(runs=[dict(epochs_done=3)])}), None),
-                        (None, {"hub": dict(tasks={K: dict(resumable=True)})})]:
+                        (None, {"hub": dict(tasks={K: dict(runs=[dict(epochs_done=1)])})})]:
             back, stuck = run([old], rs, src=src)
             msg = stuck.get(sid, {}).get("msg", "")
             assert back == {} and list(stuck) == [sid] and f"taskq move {K} --to site-res --restart; it can also go to site-slurm)" in msg \
@@ -1939,30 +1932,19 @@ def test_stranded():
         ok("stranded: a half-done one (progress over there or on the store) is not handed back: problem site:<executor>:stranded:<key>"
            " naming the drain to clear and taskq move <key> --to <executor> --restart")
         SW.drop("drain", NAME)
-        q = next(iter(M.machine(NAME)["jobs"]["gpu"]["qos"]))
-        long_task = dict(old, spec=dict(old["spec"], hours=10))
-        with mpatch(NAME, jobs=jobs_qos(NAME, gpu={q: ("8:00:00", 0)})):
-            back, stuck = run([long_task])
-            assert [x[:2] for x in back[NAME]] == [("withdraw", K)] and not stuck
-            assert "worker startup time" in back[NAME][0][2]
-            assert run([dict(long_task, since=now - H)]) == ({}, {})
-            assert run([long_task], RS(rtask(K, "claimed", "1"))) == ({}, {})
-            assert run([dict(long_task, spec=dict(long_task["spec"], resumable=True))]) == ({}, {})
-            back, stuck = run([long_task], RS(rtask(K, "free"), tasks={K: dict(runs=[dict(epochs_done=3)])}))
-            assert not back and "worker startup time" in stuck[sid]["msg"]
-        ok("stranded: a reduced job limit hands back only old, inactive tasks with no progress")
         cpu = dict(old, spec=dict(old["spec"], device="cpu"))
         back, stuck = run([cpu])
         assert [x[:2] for x in back[NAME]] == [("withdraw", K)] and "no cpu worker" in back[NAME][0][2], back
         assert run([dict(cpu, since=now - H)]) == ({}, {})
-        _, stuck = run([cpu], RS(rtask(K, "free"), tasks={K: dict(resumable=True)}))
+        _, stuck = run([cpu], RS(rtask(K, "free"), tasks={K: dict(runs=[dict(epochs_done=1)])}))
         assert stuck[sid]["msg"].startswith(f"{K} is half-done on") and "no cpu worker. Start it over elsewhere (taskq move" in stuck[sid]["msg"] \
             and "drain" not in stuck[sid]["msg"], stuck
+        large = dict(old, spec=dict(old["spec"], res=dict(mem="100G")))
+        back, _ = run([large])
+        assert "mem needs 102400 MB memory, only 61440" in back[NAME][0][2], back
+        q = next(iter(M.machine(NAME)["jobs"]["gpu"]["qos"]))
+        assert not topup(NAME, dict(taskq=dict(tasks=[dict(large, state="free")])), run=lambda n, c: (0, f"QOS|{q}|10|0\n", ""))[0]
         R2 = "site-res"
-        large = dict(cpu, assigned=R2, spec=dict(cpu["spec"], res=dict(cpus=10)))
-        back, _ = run([large], name=R2)
-        assert "cpus needs 10 CPUs, only 8" in back[R2][0][2], back
-        assert not topup(R2, dict(jobs=[], taskq=dict(tasks=[dict(large, state="free")])))[0]
         ok("stranded: a staged task too large for every worker is handed back without restarting idle workers")
         res = mtask(K, assigned=R2, since=now - W - 2 * H, claim_token="tok")
         drain(f"{R2}/gpu1", W + H)
@@ -2124,10 +2106,10 @@ def test_decision_safety():
         SW.put("drain", f"{R2}/{w}", "on", until=now + 3600, why_="outside its window", who=proto.WINDOW_BY, automatic=True,
                now=now - proto.STRANDED_WAIT - 3600)
     try:
-        ctx = context(R2, dict(rs=RS(rtask(K, "stopped"), tasks={K: dict(resumable=True, ran=True)}), st=keymap(K, name=R2), acts=[]))
+        ctx = context(R2, dict(rs=RS(rtask(K, "stopped"), tasks={K: dict(runs=[dict(epochs_done=1)])}), st=keymap(K, name=R2), acts=[]))
         back, stuck = relay.stranded(relay.index_queue(S0([half])), {R2: ctx}, now)
         assert back == {} and stuck == {}, (back, stuck)
-        with sites_as({R2: dict(tasks={K: dict(resumable=True, ran=True)})}):
+        with sites_as({R2: dict(tasks={K: dict(ran=True)})}):
             assert relay.refill.holders({}, HS.site_records(), M.paused) == {K: [R2]}
     finally:
         for w in ("gpu0", "gpu1"):
@@ -2153,7 +2135,7 @@ def test_held_by():
     """Half-done tasks return to their original machine: use what was read this pass and at the last pass for the rest; open
     them up when that machine is paused or not an executor."""
     other = next(n for n in M.executors() if n != NAME)
-    with sites_as({other: {"tasks": {"h/x": {"resumable": True}, "h/y": {}}}, NAME: {"tasks": {"h/old": {"ran": True}}},
+    with sites_as({other: {"tasks": {"h/x": {"ran": True}, "h/y": {}}}, NAME: {"tasks": {"h/old": {"ran": True}}},
                    "gone-site": {"tasks": {"h/z": {"ran": True}}}}):
         with patched(relay, site_view=lambda n, rs, st: {"h/me": {"ran": True}}):
             h = relay.held_all(dict(controls=LiveControls()), {NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})})
@@ -3032,9 +3014,9 @@ def test_job_fate():
 
             finished_at = SL._when("2026-12-04T10:00:00")
 
-            def ends(i, row, resumable=False, since=None):
+            def ends(i, row, saved=False, since=None):
                 view.clear()
-                view[K] = dict(resumable=resumable)
+                view[K] = dict(runs=[dict(epochs_done=3)] if saved else [])
                 t = dict(rtask(K, "claimed", worker=str(i)), **({} if since is None else dict(since=since)))
                 one(RS(t, squeue=[job(i), job(504)]))
                 one(RS(squeue=[job(504)]), [f"{i}|{row}"])
@@ -3043,27 +3025,23 @@ def test_job_fate():
             tl = "TIMEOUT|0:0|2026-12-01T10:00:00|2026-12-04T10:00:00|3-00:00:00|None"
             pre = "PREEMPTED|0:0|2026-12-01T10:00:00|2026-12-01T12:00:00|02:00:00|None"
             assert ends(701, f"CANCELLED by {me}|0:15|2026-12-01T10:00:00|2026-12-01T12:00:00|01:00:00|None") == 0
-            assert ends(702, tl, resumable=True) == 0
+            assert ends(702, tl, saved=True) == 0
             assert ends(703, "NODE_FAIL|0:0|2026-12-01T10:00:00|2026-12-01T12:00:00|02:00:00|None") == 0
-            assert ends(704, pre, resumable=True) == 0
+            assert ends(704, pre, saved=True) == 0
             assert ends(705, pre) == 1 and len(runs) == 1
             w = [a[1] for a, _ in evs]
             assert "was cancelled by you after running 1.0 h" in w[0] and "hit its time limit after 72.0 h" in w[1] and "its node failed" in w[2] \
                 and "was preempted after 2.0 h" in w[4], w
-            ok("job_fate: your own cancels, node failures, and a time limit or preemption on a task with a checkpoint are not counted; a "
-               "preemption without one counts towards JOB_CUTS")
-            s["taskq"][Q]["tasks"][0]["spec"]["resumable"] = True
-            assert ends(707, tl, since=finished_at - 3 * 86400) == 2 and len(runs) == 1
-            s["taskq"][Q]["tasks"][0]["spec"]["resumable"] = False
-            ok("job_fate: a time limit on a step that declares resumable (no checkpoint seen) counts towards JOB_CUTS instead of stopping it")
-            assert ends(706, tl, since=finished_at - 3 * 86400) == 3 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
+            ok("job_fate: your own cancels, node failures, and a time limit or preemption on a task with finished epochs are not counted; a "
+               "preemption without them counts towards JOB_CUTS")
+            assert ends(706, tl, since=finished_at - 3 * 86400) == 2 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
             lines, p = one(RS(squeue=[job(504)]))
-            assert list(p) == [cid] and p[cid]["data"]["limit"] and "cannot finish within the worker job's time limit and has no checkpoint" in p[cid]["msg"] \
+            assert list(p) == [cid] and p[cid]["data"]["limit"] and "cannot finish within the worker job's time limit and has no finished epochs" in p[cid]["msg"] \
                 and f"taskq resume {K}" in p[cid]["msg"], p
             assert any(kw.get("key") == K and "start from zero" in a[1] for a, kw in evs), evs
             stopped.pop(K)
             assert one(RS(squeue=[job(504)]))[1] == {} and "cuts" not in ST.load_state()["jobfate"][NAME]
-            ok("job_fate: a time limit on a task without a checkpoint stops it at the first cut (it would restart from zero), with the same "
+            ok("job_fate: a time limit on a task without finished epochs stops it at the first cut (it would restart from zero), with the same "
                "problem saying so and taskq resume")
             n = len(runs)
             assert ends(710, tl.replace("3-00:00:00", "06:00:00"), since=finished_at - 6 * 3600) == 0
@@ -3354,7 +3332,7 @@ def test_directed_move():
         assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["op"] == "direct", (out, shown["tasks"].get(A))
         ok("directed move to an executor whose queue holds only less urgent work; a full one gives up nothing until the task is"
            " back at the Hub")
-        out, _ = run(hub, {NAME: (busy_x(rtask(A, "free"), tasks={A: dict(resumable=True)}), keymap(A, B)), Y: (idle_y(), {})})
+        out, _ = run(hub, {NAME: (busy_x(rtask(A, "free"), tasks={A: dict(runs=[dict(epochs_done=1)])}), keymap(A, B)), Y: (idle_y(), {})})
         assert out == {NAME: [("rhold", A, Y)], Y: []}, out
         ok("directed move of a copy with progress on its executor: held there first, so the progress comes back to the Store")
         stage = [relay.Candidate(NAME, "all", op=relay.STAGE.op, key=A, nice=2)]
@@ -3423,7 +3401,7 @@ def test_directed_progress():
     rec = st["keys"][NAME][A]
     pin = {A: dict(to=Y, restart=False, direct=True)}
     hub = [mtask(A, nice=2), mtask(B, "busy")]
-    x = RS(rtask(B, "busy", "201"), held, squeue=[job("201")], tasks={A: dict(resumable=True)})
+    x = RS(rtask(B, "busy", "201"), held, squeue=[job("201")], tasks={A: dict(runs=[dict(epochs_done=1)])})
     y = RS(squeue=[job("101")])
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})), patched(relay.events, **quiet):
         acts, _ = fixture.relay_plan(S0(hub), NAME, x, st)
@@ -3445,7 +3423,7 @@ def test_directed_progress():
         ok("... once the Store confirms the progress, the held copy is dropped and its claim released")
         free_a = [mtask(A, "free", None, nice=2), mtask(B, "busy")]
         s = relay.index_queue(dict(S0(free_a), moves=pin))
-        s["src"]["store"] = dict(tasks={A: dict(resumable=True, runs=[])})
+        s["src"]["store"] = dict(tasks={A: dict(ran=True, runs=[])})
         s["st"] = ST.load_state("keys")
         shown = {}
         out, _ = relay.assign(s, {NAME: context(NAME, dict(rs=RS(rtask(B, "busy", "201"), squeue=[job("201")]), st=keymap(B))),

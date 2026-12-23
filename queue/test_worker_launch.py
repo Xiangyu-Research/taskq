@@ -15,7 +15,7 @@ import consume as C  # noqa: E402
 
 def claim(**changes):
     # Multiline user commands can look exactly like the old metadata output.
-    s = dict(key="a/b", done=["complete"], inputs=[], res={}, vars={}, hours=2, quiet_min="7",
+    s = dict(key="a/b", done=["complete"], inputs=[], res={}, vars={}, quiet_min="7",
              cmd="echo 'hello'\nTASK_OUT=other\nTASK_SAFE=wrong\nTASK_QUIET=²\ntrue", out="a dir/o'ut")
     s.update(changes)
     return "a/b\n" + shlex.join(["--spec", json.dumps(s, ensure_ascii=False)]) + "\nlease\n"
@@ -41,8 +41,8 @@ with patch.object(C.subprocess, "Popen", side_effect=launch) as spawn:
     fixture.ok("one runner launch and no shell output parsing, even for multiline commands",
                started and spawn.call_count == 1 and r.quiet == 420 and r.safe == C.proto.safe("a/b")
                and r.outdir == os.path.join(w.data, "a dir/o'ut") and r.lease_seen == 123)
-    fixture.ok("permit carries the original allocation deadline and uninterrupted runtime",
-               permit == dict(worker="job", control_worker_id="gpu", token="lease", alloc_end=7300, required=7200))
+    fixture.ok("permit carries the original allocation deadline",
+               permit == dict(worker="job", control_worker_id="gpu", token="lease", alloc_end=7300))
 
     @contextmanager
     def failed_close(*args, **kwargs):

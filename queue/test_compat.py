@@ -49,9 +49,11 @@ MARK = "@@JSON "
 STATUS_TOP = ("version", "enabled", "tasks", "recent_failures", "paused", "recent_skips")
 STATUS_TASK = ("order", "nice", "key", "exp", "recipe", "params", "spec", "added", "state", "note", "worker", "host", "since",
                "assigned", "input_since", "beat", "log_age", "task_log_age", "out_age", "failures", "skipped_by", "progress", "stall")
-COLLECT_IN = ("key", "out", "done", "log", "progress", "info", "metrics", "resume")  # spec fields the hub sends to collect
+COLLECT_IN = ("key", "out", "done", "log", "progress", "info", "metrics")  # spec fields the hub sends to collect
 COLLECT_TOP = ("version", "tasks", "seglogs")  # always there; "stuck" and "errors" only when there are some
-COLLECT_TASK = ("runs", "final", "metrics", "debug", "resumable")
+COLLECT_TASK = ("runs", "final", "metrics", "debug")
+RETIRED = dict(COLLECT_FIELDS={"resume"}, COLLECT_TASK={"resumable"})
+RETIRED_SPEC = {"place", "hours", "resume", "resumable"}
 SEGLOG = ("name", "first", "trained")
 WORKER_RC = dict(next_ok=0, nothing=10, wait=11, paused=12, lost=13)  # taskq worker next; beat --strict (lost)
 MISSING_NOT_OURS = 1  # taskq worker missing on a claim that is not ours
@@ -194,6 +196,15 @@ def missing(old, new, path=""):
     return out
 
 
+def kept(gone):
+    """Missing paths other than the spec and collect fields hub schema 16 removed."""
+    return [g for g in gone if not (g.rsplit("/", 1)[-1] in RETIRED_SPEC and ("/spec/" in g or g.startswith("/tasks/")))]
+
+
+def retired_out(rows):
+    return {k: dict(t, spec={f: v for f, v in t["spec"].items() if f not in RETIRED_SPEC}) for k, t in rows.items()}
+
+
 # ================= pinned =================
 ok("pinned exit codes and versions are proto's (status/collect version, @@JSON, worker next/beat, handoff)",
    (proto.VERSION, proto.JSON_MARK, proto.HANDOFF) == (VERSION, MARK, HANDOFF_V)
@@ -288,8 +299,8 @@ open(os.path.join(DP, "out", "pin", "a", "ok.txt"), "w").close()
 os.makedirs(os.path.join(DP, proto.TASK_LOGS))
 with open(os.path.join(DP, proto.TASK_LOGS, "pin__a__pw_part1.log"), "w") as f:
     f.write("2026-01-01 00:00:00 start\n")
-SPECS = [dict(key="pin/a", out="out/pin/a", done=["ok.txt"], log="*.log", progress=None, info=None, metrics={}, resume=None),
-         dict(key="pin/bad", out=5, done=["ok.txt"], log="*.log", progress=None, info=None, metrics={}, resume=None)]
+SPECS = [dict(key="pin/a", out="out/pin/a", done=["ok.txt"], log="*.log", progress=None, info=None, metrics={}),
+         dict(key="pin/bad", out=5, done=["ok.txt"], log="*.log", progress=None, info=None, metrics={})]
 ok("the collect input holds only the pinned spec fields", all(tuple(x) == COLLECT_IN for x in SPECS))
 CIN = json.dumps(dict(specs=SPECS, root=DP))
 r = run([BIN, "spec", "collect", "--json"], ENVP, stdin=CIN, cwd=PROJ)
@@ -322,7 +333,7 @@ def old_core_tests(OLDC):
     # the old proto's tables are kept (field names add-only, worker exit codes and handoff version unchanged)
     r = run([os.path.join(OLDC, "queue", "proto.py"), "json"], dict(os.environ))
     op = json.loads(r.stdout)
-    lost = {t: sorted(set(op[t]) - set(getattr(proto, t))) for t in ("STATUS_TOP", "STATUS_FIELDS", "TASK_FIELDS", "COLLECT_FIELDS",
+    lost = {t: sorted(set(op[t]) - set(getattr(proto, t)) - RETIRED.get(t, set())) for t in ("STATUS_TOP", "STATUS_FIELDS", "TASK_FIELDS", "COLLECT_FIELDS",
                                                                      "COLLECT_TOP", "COLLECT_TASK", "SEGLOG_FIELDS", "HANDOFF_TOP",
                                                                      "HANDOFF_TASK") if t in op}
     lost = {t: v for t, v in lost.items() if v}
@@ -373,7 +384,7 @@ def old_core_tests(OLDC):
     res = drive(OLDC, OLDC, q, d, "ob", [["claim", "ob-4"]])
     old_top, _ = status(OLDC, q, d)
     top, _ = status(CORE, q, d)
-    gone = missing(old_top, top)
+    gone = kept(missing(old_top, top))
     ok(f"status --json, old vs current on the same queue (claimed, released, failed, missing inputs): no field lost, missing: {gone}",
        res[0][0] == 0 and old_top["version"] == top["version"] == VERSION and not gone)
 
@@ -408,7 +419,7 @@ def old_core_tests(OLDC):
     ro = run([os.path.join(OLDC, "queue", "spec.py"), "collect", "--json"], env_o, stdin=CIN)
     rn = run([os.path.join(CORE, "queue", "spec.py"), "collect", "--json"], env_n, stdin=CIN)
     jo, jn = marked(ro.stdout), marked(rn.stdout)
-    gone = missing(jo[0], jn[0]) if len(jo) == len(jn) == 1 else ["(no @@JSON line)"]
+    gone = kept(missing(jo[0], jn[0])) if len(jo) == len(jn) == 1 else ["(no @@JSON line)"]
     ok(f"collect --json, old vs current on the same input (finished task, part log, unreadable spec): no field lost, missing: {gone}",
        ro.returncode == rn.returncode == 0 and not gone and jo[0]["version"] == jn[0]["version"] == VERSION
        and "errors" in jo[0] and jo[0]["seglogs"])
@@ -444,7 +455,7 @@ def mixed_hub(previous, scenario="previous"):
     rollback_kw = dict(kw, TASKQ_DB=recovery)
     _, after = status(CORE, q, d, **kw)
     ok("Hub upgrade sees the existing active claim, frozen spec and pending task; does not reassign the active task",
-       before == after and after[keys[0]]["state"] == "claimed" and after[keys[1]]["state"] == "free"
+       retired_out(before) == after and after[keys[0]]["state"] == "claimed" and after[keys[1]]["state"] == "free"
        and invoke(CORE, *next_args, "--exclude", keys[1]).returncode == WORKER_RC["nothing"], after)
     b = invoke(CORE, "beat", "--strict", *lease)
     if scenario == "audited":

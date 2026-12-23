@@ -545,7 +545,7 @@ def slurm_topup():
     name = "site-slurm"
     job = M.MACHINES[name]["jobs"]["gpu"]
     qos = {"long": "1-12:00:00", "normal": "08:00:00"}
-    ready = dict(state="free", spec={})
+    ready = dict(state="free", spec=dict(device="gpu"))
 
     def plan(counts="", *, tasks=None, limits=qos, paused=False, rc=0):
         run = Fake([("sacctmgr", (rc, counts))])
@@ -568,14 +568,12 @@ def slurm_topup():
         assert SL.usable_limits({"a": "1-00", "b": "0-01:30", "c": "90"}) == {"a": 86400, "b": 5400, "c": 5400}
     ok("QOS at or below the worker claim threshold are excluded from placement and submission")
 
-    work = [dict(ready, spec=dict(hours=30))]
-    assert [x[0] for x in plan("QOS|long|1|0", tasks=work)[0]] == ["long"]
+    work = [ready]
     env = "ws-" + "a" * proto.WS_ENV_HASH
-    blocked = dict(ready, spec=dict(env=env, env_pins={env: "b" * 64}, hours=1))
-    assert [x[0] for x in plan("QOS|long|1|0", tasks=[blocked, *work])[0]] == ["long"]
-    work[0]["spec"]["resumable"] = True
-    assert [x[0] for x in plan("QOS|long|1|0\nQOS|normal|1|0", tasks=work)[0]] == ["long", "normal"]
-    ok("only usable allocations are submitted and resumable work accepts a short allocation")
+    blocked = dict(ready, spec=dict(device="gpu", env=env, env_pins={env: "b" * 64}))
+    assert not plan(tasks=[blocked])[0]
+    assert [x[0] for x in plan("QOS|long|1|0\nQOS|normal|1|0", tasks=[blocked, *work])[0]] == ["long", "normal"]
+    ok("only usable allocations are submitted, and every QOS above the claim threshold takes work")
 
     assert "full" in plan("QOS|long|10|216\nQOS|normal|10|138")[1]
     assert plan("QOS|long|10|9\nQOS|normal|10|3")[0] == [
@@ -588,10 +586,10 @@ def slurm_topup():
     ok("fill each QOS independently, retaining reserved slots and the fallback cap")
 
     for tasks in ([], [dict(ready, state="done")], [dict(ready, spec=dict(device="cpu"))],
-                  [dict(ready, spec=dict(hours=48))], [dict(ready, state="claimed", claim_confirmed=False)]):
+                  [dict(ready, state="claimed", claim_confirmed=False)]):
         assert not plan(tasks=tasks)[0]
     assert not plan(paused=True)[0]
-    ok("no job-count probe without work, while paused, or when every QOS is too short")
+    ok("no job-count probe without work or while paused")
     for state in ("stale", "claimed"):
         work = [dict(ready, state=state, worker="486191")]
         assert plan("QOS|long|10|0", tasks=work, limits=reserved)[0] == [("long", "3-00:00:00", 8, "gpu")]
@@ -632,8 +630,7 @@ def idle_slots():
         assert SL.idle("site-slurm", dict(rs, squeue=[job("2", q="open")]), drains={}) == dict(gpu=[None])
         assert SL.idle("site-slurm", dict(rs, squeue=[job("2", q="gone")]), drains={}) == dict(gpu=[0])
         near = SL.idle("site-slurm", dict(rs, squeue=[job("2", el="9:30:00")]), drains={})["gpu"][0]
-        assert taskq.allocation_fits(end, 4 * 3600, proto.MIN_LEFT) and not taskq.allocation_fits(near, 4 * 3600, proto.MIN_LEFT)
-        assert not taskq.allocation_fits(near, 0, proto.MIN_LEFT)
+        assert taskq.allocation_fits(end, proto.MIN_LEFT) and not taskq.allocation_fits(near, proto.MIN_LEFT)
     ok("slurm.idle: free slots of our running worker jobs, each with its allocation end from the QOS limit (unlimited: none,"
        " unknown: 0); one near its time limit is no free slot for a task its worker would refuse (taskq.allocation_fits); a"
        " queued job, another's job or a drained executor gives none")

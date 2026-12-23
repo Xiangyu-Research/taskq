@@ -84,12 +84,11 @@ fixture.ok("preview and submit refuse the same duplicate without replacing a que
 long_cmd = "echo " + "z" * (P.SPEC_MAX // 2)
 large = dict(step, cmd=long_cmd)
 assert spec.from_sent(json.dumps(spec.sendable(large)))["cmd"] == long_cmd
-old = dict(step, env=["base"], place=["local"], params=dict(step["params"], cmd=step["cmd"], env=["base"],
-           key=step["key"], out=step["out"], done=step["done"], device="gpu", out_gb=P.OUT_GB, place=["local"]))
+old = dict(step, env=["base"], params=dict(step["params"], cmd=step["cmd"], env=["base"],
+           key=step["key"], out=step["out"], done=step["done"], device="gpu", out_gb=P.OUT_GB))
 old.update(inputs_cmd=None, fetch={"extra": [], "exclude": [], "also": []})
-assert spec.from_sent(old) == old and "place" not in spec.sendable(old)
-assert spec.from_sent(spec.sendable(old)) == spec.sendable(old)
-fixture.ok("sparse steps and existing pinned placements round-trip without rewriting the frozen plan", True)
+assert spec.from_sent(old) == old and spec.from_sent(spec.sendable(old)) == spec.sendable(old)
+fixture.ok("sparse steps round-trip without rewriting the frozen plan", True)
 no_mounts = {k: v for k, v in step["params"].items() if k != "mounted"}
 for incorrect in (no_mounts, dict(step["params"], cmd="false"), dict(step["params"], device="cpu"),
                   dict(step["params"], n=True), dict(step["params"], ws="/wrong"), dict(step["params"], step=2),

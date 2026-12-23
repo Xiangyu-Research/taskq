@@ -68,7 +68,7 @@ def task_line(doc, t, where=False):
         bits.append(f"{100 * t['frac']:.0f}%")
     if t["eta"] and t["word"] == "running":
         source = t.get("eta_source")
-        hint = f" ({source})" if source in ("history", "declared") else ""
+        hint = f" ({source})" if source == "history" else ""
         bits.append(("done ~" + when(t["eta"], now) if t["eta"] > now else "past estimate") + hint)
     elif t["since"] and t["word"] in P.ACTIVE_WORDS and t["frac"] is None:
         bits.append(f"for {ago(now - t['since'])}")

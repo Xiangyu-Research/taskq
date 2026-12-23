@@ -111,17 +111,14 @@ def check_fields(s):
     for n in s.get("vars") or {}:  # each becomes a shell variable in run_task.sh (export NAME=value)
         if not VAR_NAME.fullmatch(str(n)):
             raise SpecError(f"vars name {n!r} is not a shell variable name (letters, digits and _, not starting with a digit)")
-    for k in ("inputs", "resume"):
-        if k not in s:
-            continue
-        v = s.get(k)
-        if isinstance(v, str):
-            v = [v]
-        if v is not None and (not isinstance(v, list) or not all(isinstance(x, str) and x for x in v)):
-            raise SpecError(f"{k} must be a list of paths: {v!r}")
-        if k == "inputs" and any(".." in x.split("/") for x in v or []):
-            raise SpecError(f"inputs must not contain ..: {v!r}")
-        s[k] = v if k == "resume" else (v or [])
+    v = s["inputs"]
+    if isinstance(v, str):
+        v = [v]
+    if v is not None and (not isinstance(v, list) or not all(isinstance(x, str) and x for x in v)):
+        raise SpecError(f"inputs must be a list of paths: {v!r}")
+    if any(".." in x.split("/") for x in v or []):
+        raise SpecError(f"inputs must not contain ..: {v!r}")
+    s["inputs"] = v or []
     if "device" in s and not schema.TYPES["device"][0](s["device"]):
         raise SpecError(f"device must be gpu or cpu: {s['device']!r}")
     s["res"] = _resources(s.get("res") or {})
@@ -165,41 +162,22 @@ def _check_run(s):
             good = False
         if not good:
             raise SpecError(f"out_gb must be a number of GB: {s['out_gb']!r}")
-    for k, cast, what in (("quiet_min", int, "a whole number of minutes"), ("hours", float, "a number of hours")):
-        v = s.get(k)
-        if v is None:
-            continue
+    v = s.get("quiet_min")
+    if v is not None:
         try:
-            n = None if isinstance(v, bool) else cast(v)
+            n = None if isinstance(v, bool) else int(v)
         except (TypeError, ValueError, OverflowError):
             n = None
-        if n is None or not 0 < n < math.inf or (cast is int and isinstance(v, float) and v != n):
-            raise SpecError(f"{k} must be {what} above 0: {v!r}")
-        s[k] = n
-    if s.get("resumable") is not None:
-        s["resumable"] = _switch("resumable", s["resumable"])
+        if n is None or not 0 < n < math.inf or (isinstance(v, float) and v != n):
+            raise SpecError(f"quiet_min must be a whole number of minutes above 0: {v!r}")
+        s["quiet_min"] = n
     if s.get("env") is not None:
         names = envs_of(s)
         s["env"] = names[0] if isinstance(s["env"], str) and len(names) == 1 else names
 
 
-def _switch(name, value):
-    result = {"true": True, "false": False, "1": True, "0": False}.get(str(value).strip().lower())
-    if result is None:
-        raise SpecError(f"{name} must be true or false: {value!r}")
-    return result
-
-
 def kind_of(s):
-    return s.get("device") or "gpu"  # pre-pipeline worker records defaulted to GPU
-
-
-def places(s, available):
-    """Apply the Hub's placement restriction in machine order."""
-    allowed = s.get("place")
-    if isinstance(allowed, str):
-        allowed = (allowed,)
-    return [n for n in available if allowed is None or n in allowed]
+    return s.get("device")
 
 
 def envs_of(s):
@@ -215,22 +193,10 @@ def envs_of(s):
     return names
 
 
-def uninterrupted_seconds(s):
-    """A task without a restart mechanism must fit the remaining allocation."""
-    return 0 if s.get("resumable") or s.get("resume") else float(s.get("hours") or 0) * 3600
-
-
-def scheduled_seconds(s):
-    """Allow a minute for a finite allocation to start its worker before it can claim."""
-    required = uninterrupted_seconds(s)
-    return required + 60 if required else 0
-
-
-def fits(res, cpus=None, mem_mb=None, gpu_mem=None):
+def fits(res, mem_mb=None, gpu_mem=None):
     """The task's res fits what the worker offers (an item the worker does not state is not checked) -> (fits, shortfall)."""
     res = res or {}
-    need = [("cpus", res.get("cpus"), cpus), ("mem", _C.memory_mb(res.get("mem")), mem_mb),
-            ("gpu_mem", res.get("gpu_mem"), gpu_mem)]
+    need = [("mem", _C.memory_mb(res.get("mem")), mem_mb), ("gpu_mem", res.get("gpu_mem"), gpu_mem)]
     short = [(k, n, h) for k, n, h in need if n is not None and h is not None and n > h]
     return not short, short
 
@@ -342,7 +308,7 @@ def ran(root, key, since=None, names=None):
 
 
 def facts(items, root):
-    """[dict(spec, since, tags, lean)] -> {task key: dict(done, log_age, out_age, resumable, ran, tag_age={tag: seconds}, at)}: each task's
+    """[dict(spec, since, tags, lean)] -> {task key: dict(done, log_age, out_age, ran, tag_age={tag: seconds}, at)}: each task's
     results and logs in data dir root (since: the task's added, older part logs do not count; tags: job names in the claim; at: the
     time just before measuring, so at - log_age is never later than the log's mtime). lean: only done, at and, when not done,
     log_age (what a queue state needs). An executor computes its own queue; the hub computes the hub queue on the store (site_ops
@@ -359,11 +325,7 @@ def facts(items, root):
         row = out[s["key"]] = dict(done=done, log_age=None if lean and done else log_age(s, root), at=at)
         if not lean:
             fd = out_dir(s, root)
-            try:
-                res = bool(s.get("resume")) and resumable(s, fd)
-            except (OSError, KeyError, TypeError, ValueError):
-                res = False
-            row.update(out_age=dir_age(fd), resumable=res, ran=ran(root, s["key"], it.get("since"), names),
+            row.update(out_age=dir_age(fd), ran=ran(root, s["key"], it.get("since"), names),
                        tag_age={t: seg_age(root, s["key"], t, names) for t in it.get("tags") or () if t})
     return out
 
@@ -493,11 +455,6 @@ def good_points(seen):
         seen = seen.get("points")
     return [list(x) for x in (seen if isinstance(seen, list) else []) if isinstance(x, list) and len(x) == 2
             and all(isinstance(v, (int, float)) for v in x)]
-
-
-def resumable(s, fd):
-    """Any of the resume checkpoints (glob) exists under out."""
-    return any(glob.glob(os.path.join(fd, g)) for g in s.get("resume") or [])
 
 
 def plain_log(path):
@@ -652,7 +609,7 @@ def one_task(s, root, seen=None, pts=None):
         return None
     runs = task_runs(s, root, fd, seen, pts)
     return dict(runs=runs, final=is_done(s, root),
-                metrics=metrics(s, fd), debug=INFO.get(s.get("info"), INFO[None])(fd), resumable=resumable(s, fd))
+                metrics=metrics(s, fd), debug=INFO.get(s.get("info"), INFO[None])(fd))
 
 
 def workspace_progress(s, root, fd, seen):
@@ -674,7 +631,7 @@ def workspace_progress(s, root, fd, seen):
 
 
 def task_runs(s, root, fd, seen, pts=None):
-    """Read training runs without collecting metrics, resume data or task-directory inventory."""
+    """Read training runs without collecting metrics or task-directory inventory."""
     logs = sorted(training_logs(s, fd))
     parse = PROGRESS.get(s.get("progress"), plain_log)
     runs = []
@@ -806,7 +763,7 @@ def seg_logs(root, specs=()):
 
 # ---------------- looking up tasks ----------------
 SENT_REQUIRED = frozenset(("key", "cmd", "out", "done", "inputs", "res", "vars"))
-SENT_DROP = ("archive", "place", "plan_id", "names", "exp")  # fields only meaningful on the hub: allowed executors, names used for expansion, experiment id
+SENT_DROP = ("archive", "plan_id", "names", "exp")  # fields only meaningful on the hub: names used for expansion, experiment id
 
 
 def sendable(s):
@@ -861,7 +818,7 @@ def check_pipeline(s):
     if not isinstance(s.get("ws"), str) or not s["ws"].startswith("/") or params.get("ws") != s["ws"]:
         raise SpecError("missing pipeline identity")
     copied = ("key", "cmd", "device", "out", "done", "res", "out_gb", "vars")
-    extra = params.keys() - {"ws", "step", "n", "mounted", "name", "label"} - set(copied) - {"place", "env"}
+    extra = params.keys() - {"ws", "step", "n", "mounted", "name", "label"} - set(copied) - {"env"}
     if extra:
         raise SpecError(f"unknown pipeline parameters: {', '.join(sorted(extra))}")
     if s.get("recipe") != P.WS_RECIPE or s.get("exp") is not None:

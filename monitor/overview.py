@@ -135,8 +135,7 @@ def build(s, relay=None):
             local = src["kind"] == "machine"
             copy = dict(source=src["name"], final=bool(f.get("final")),
                         epochs=S.epochs_done(f),
-                        runs=runs, metrics=(f.get("metrics") or {}) if local else {}, debug=f.get("debug") or {},
-                        resumable=f.get("resumable") if local else None)
+                        runs=runs, metrics=(f.get("metrics") or {}) if local else {}, debug=f.get("debug") or {})
         parts = index.get(proto.safe(key), [])
         tasks.append(dict(key=key, added=task.get("added"), copy=copy, parts=parts,
                           commits=list(dict.fromkeys(p["commit"] for p in parts if p["commit"] and p["trained"]))))

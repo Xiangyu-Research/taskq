@@ -35,7 +35,7 @@ def train(epochs, total=1000, last=NOW, per_10=600, final=False):
     """A training record as relay keeps it (hubstate.sites): one run with 10-epoch points every per_10 seconds up to last."""
     tl = [[ts(last - timedelta(seconds=per_10 * i)), epochs - 10 * i] for i in range(10, -1, -1)]
     return dict(state="claimed", worker="w", runs=[dict(start=tl[0][0], end=ts(last), epochs_done=epochs, total=total, tl=tl)],
-                final=final, resumable=True, ran=True, debug={}, since=(last - timedelta(hours=3)).timestamp())
+                final=final, ran=True, debug={}, since=(last - timedelta(hours=3)).timestamp())
 
 
 keys = [f"demo/run-{i}@1" for i in range(25)]
@@ -43,7 +43,8 @@ RUN, LATE, WAIT, SEND, HELD, BACK, FAIL, FREE, DONE = keys[:9]
 
 
 def q(key, state, assigned=None):
-    return dict(key=key, recipe="toy", state=state, assigned=assigned, claim_token=key if assigned else None, nice=0, note="", worker=None, host=None)
+    return dict(key=key, recipe="toy", spec=dict(recipe="toy", device="gpu"), state=state, assigned=assigned, claim_token=key if assigned else None, nice=0, note="",
+                worker=None, host=None)
 
 
 queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-res"), q(LATE, "claimed", "site-slurm"), q(WAIT, "claimed", "site-res"),
@@ -245,7 +246,7 @@ _tk = dict(a1=task("a", TS.DONE), a2=task("a", TS.DONE), a3=task("a", TS.DONE), 
 _rn = [run("a1", -10 * DAY, -10 * DAY + 10 * H), run("a2", -9 * DAY, -9 * DAY + 20 * H), run("a3", -3 * DAY, -3 * DAY + 12 * H),
        run("b1", -2 * DAY, -2 * DAY + 4 * H), run("f", -2 * DAY, -2 * DAY + 50 * H, done=False), run("a1", -40 * DAY, -DAY, cut=True),
        run("r", -6 * H, None), run("gone", -DAY, None), run("o", -8 * DAY, None, cut=True)]
-_queue = [dict(key=k, spec=dict(device="gpu", place=["site-res"])) for k in _tk]
+_queue = [dict(key=k, spec=dict(device="gpu")) for k in _tk]
 F = SU.finish(_tk, _rn, NOW, _queue, [])
 from random import Random  # noqa: E402
 rng = Random(101)
@@ -263,19 +264,15 @@ for _ in range(400):
 ok("transfer calendar: random gaps, touching windows and zero-duration transfers match a full scan", bool(intervals))
 # Independent slots can overlap, but transfers share the machine link.
 sim = {"a": task("a", TS.PENDING), "b": task("a", TS.PENDING)}
-rows = [dict(key=k, spec=dict(device="gpu", place=["site-res"])) for k in sim]
+rows = [dict(key=k, spec=dict(device="gpu")) for k in sim]
 delay, known, work = SU.forecast(sim, rows, {}, [("a","site-res",TS.BACK,60,None)], {"a":100,"b":100})
 ok("forecast: concurrent slots, serialized returns", (delay, known, work) == (220, 2, 200), (delay, known, work))
 child = {"end": task("b", TS.PENDING)}
 active = {"end": dict(child["end"], word=TS.RUNNING, where="site-res")}
-removed = [dict(key="end", spec=dict(env="removed", place=["site-res"]))]
+removed = [dict(key="end", spec=dict(device="gpu", env="removed"))]
 ok("forecast: a running job still occupies its slot after its environment was removed",
    SU.forecast(active, removed, {}, [], {"end":40}) == (40, 1, 40)
    and SU.forecast(child, removed, {}, [], {"end":40}) == (0, 0, 0))
-limited = dict(device="gpu", place=["site-slurm2"], hours=96)
-for resume, expected in [(False, (0, 0, 0)), (True, (40, 1, 40))]:
-    row = dict(key="end", spec=dict(limited, resumable=resume))
-    ok(f"forecast: actual job limit, resumable={resume}", SU.forecast(child, [row], {}, [], {"end":40}) == expected)
 ok("forecast work uses the duration of the selected machine",
    SU.forecast(sim, rows, {("a", "site-res"): 50}, [], {"a":100, "b":100}) == (50, 2, 100))
 reused = {"a": dict(sim["a"], added=20)}
@@ -286,7 +283,7 @@ ok("unfinished runs from another submission do not add to today's pace", result[
 # The UI can regroup workspaces after a mass cancellation. Stable stage and device keys survive this.
 def queued_step(key, leaf, device="gpu", **extra):
     params = dict(ws=f"/test/{key}/{leaf}", step="1", n=1)
-    return dict(key=key, spec=dict(params=params, device=device, place=["site-res"], **extra))
+    return dict(key=key, spec=dict(params=params, device=device, **extra))
 
 
 mixed = {k: task("jobs/", TS.DONE if k in ("long", "short", "cpu") else TS.PENDING)
@@ -310,23 +307,17 @@ ok("forecast: add resumed running intervals without the stopped time",
    SU.finish(mixed,interrupted,NOW,grouped,[])["work"] == 8*H)
 ok("forecast: a failed attempt does not become part of the successful duration",
    SU.finish(mixed,[dict(interrupted[0],failed=True),interrupted[1]],NOW,grouped,[])["work"] == 5*H)
-cold = SU.finish({"pending":mixed["pending"]}, [], NOW, [queued_step("pending","new",hours=2)], [])
-ok("forecast: an explicit duration can cover a new stage", cold["work"] == 2*H)
 ok("forecast: time outside the worker window does not consume work",
    SU.slot_end(("10:00","14:00"), t0, 0, 3*H) == 23*H)
 live = {"pending": dict(task("jobs/", TS.RUNNING, frac=.25), where="site-res", since=t0-H, last=t0-5*H)}
-declared = [queued_step("pending","fit-2",hours=4)]
-estimated, _ = SU.estimates(live, declared, NOW, runs=[])
-ok("a resumed task uses prior work but never the previous start time for a declared estimate",
-   estimated["pending"]["eta_source"] == "declared" and estimated["pending"]["eta"] == t0+2*H
-   and SU.finish(live, [], NOW, declared, [])["work"] == 2*H and live["pending"]["eta"] is None)
+pending = [queued_step("pending","fit-2")]
 live["pending"].update(eta=t0+300)
-ok("measured rate takes precedence over declared or historical estimates",
-   SU.finish(live, [historical], NOW, declared, [])["work"] == 300)
+ok("measured rate takes precedence over historical estimates",
+   SU.finish(live, [historical], NOW, pending, [])["work"] == 300)
 live["pending"].update(eta=None, frac=1)
 ok("a completed phase does not restart an estimated duration",
-   SU.finish(live, [historical], NOW, declared, [])["unknown"] == 1)
-slurm_rows = [dict(key=k,spec=dict(device="gpu",place=["site-slurm"])) for k in sim]
+   SU.finish(live, [historical], NOW, pending, [])["unknown"] == 1)
+slurm_rows = [dict(key=k,spec=dict(device="gpu")) for k in sim]
 ok("forecast: parallel worker jobs expand the pool, queued jobs do not",
    SU.forecast(sim, slurm_rows, {}, [], {"a":100,"b":100},replicas={"site-slurm":2}) == (100,2,200))
 busy_runs = [dict(run(str(i),-i*DAY,-i*DAY+18*H),site="site-slurm") for i in range(1,5)]
@@ -339,7 +330,7 @@ _busy = 12 * H + 4 * H + 48 * H + 6 * DAY + 6 * H + 7 * DAY
 ok("finish: a step's typical run is the median of its runs that ended done and were not cut; a running task needs the time to "
    "its estimate, one past it or not started its step's typical time (less what it has done); the pace counts running time within "
    "SUMMARY_PACE, a run with no end only while its task still runs; failed, missing and stopped are left out, as is a step with no run",
-   F == dict(eta=t0 + 21 * H, work=round(_work), pace=round(_busy / 7), over=7 * DAY, tasks=5,
+   F == dict(eta=t0 + 15 * H, work=round(_work), pace=round(_busy / 7), over=7 * DAY, tasks=5,
              unknown=3, stuck=3), (F, _work, _busy))
 ok("finish: no matching durations -> no estimate; nothing left -> none counted",
    SU.finish({"n": _tk["n"]}, _rn, NOW, [{"key":"n"}], [])["eta"] is None

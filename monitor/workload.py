@@ -41,7 +41,7 @@ def family(sp, step):
         leaf = os.path.basename(p["ws"].rstrip("/"))
         stage = p.get("name") or re.sub(r"\d+", "#", leaf)
         return spec.kind_of(sp), str(p.get("step")), stage, tuple(spec.envs_of(sp)), variant(p.get("label"))
-    return spec.kind_of(sp), "", step, (), ""
+    return spec.kind_of(sp) or "unknown", "", step, (), ""
 
 
 def variant(label):

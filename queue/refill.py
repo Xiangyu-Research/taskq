@@ -39,28 +39,16 @@ def worker_fit(w, sp):
     """Only reject known shortfalls in the resources available per slot."""
     slots = w["slots"]
     mb = C.memory_mb(w.get("mem"))
-    return S.fits(sp.get("res"), C.slot_cpus(w.get("cpus"), slots), C.slot_memory_mb(mb or None, slots))
-
-
-def job_hours(name):
-    """Hours one worker job of executor name may run at most (its executor type's job_hours); None = no limit known."""
-    import executors as X
-    try:
-        f = getattr(X.of(name), "job_hours", None)
-    except LookupError:
-        return None
-    return f(name) if f else None
+    return S.fits(sp.get("res"), C.slot_memory_mb(mb or None, slots))
 
 
 def eligible(name, sp, *, base_of=None):
     """Return matching worker names, or the first static reason the executor cannot take this spec."""
     if name not in M.MACHINES:
         return [], Why("worker", dict(code="unknown_site"))
-    if not S.places(sp, [name]):
-        return [], Why("place", dict(code="place"))
     kind = kind_of(sp)
     fits, short = [], {}
-    for w in M.workers(name, kind):
+    for w in M.workers(name, kind) if kind else ():
         ok, why = worker_fit(w, sp)
         if ok:
             fits.append(w["name"])
@@ -68,9 +56,6 @@ def eligible(name, sp, *, base_of=None):
             short[w["name"]] = why
     if not fits:
         return [], Why("worker", dict(code="limits", workers=short) if short else dict(code="no_worker", device=kind))
-    seconds = S.scheduled_seconds(sp)
-    if seconds and (limit := job_hours(name)) is not None and seconds > limit * 3600:
-        return [], Why("time", dict(code="time", hours=float(sp["hours"]), site=name, limit=limit))
     have = M.machine(name).get("envs") or {}
     for env in S.envs_of(sp):
         if proto.is_ws_env(env):
@@ -85,9 +70,7 @@ def eligible(name, sp, *, base_of=None):
 def static_options(sp, memo=None, *, base_of=None):
     """Matching workers and rejection reasons in machine order. Cache only within this pass."""
     if memo is not None:
-        place = sp.get("place")
-        key = (kind_of(sp), tuple(place) if isinstance(place, list) else place, S.scheduled_seconds(sp),
-               tuple(S.envs_of(sp)), tuple(sorted((sp.get("res") or {}).items())))
+        key = (kind_of(sp), tuple(S.envs_of(sp)), tuple(sorted((sp.get("res") or {}).items())))
         if key in memo:
             return memo[key]
     workers, rejected = {}, {}
@@ -133,9 +116,9 @@ def progress(s, key):
 
 def site_progress(f):
     """One task's state on an executor (relay.site_view / status.json tasks[key]) -> whether it has progress: done,
-    finished epochs, a checkpoint (the spec's resume), or that side says it ran (ran: ran, released, did not fail,
+    finished epochs, or that side says it ran (ran: ran, released, did not fail,
     taskq.has_progress)."""
-    return bool(f) and bool(f.get("final") or f.get("resumable") or f.get("ran")
+    return bool(f) and bool(f.get("final") or f.get("ran")
                             or S.epochs_done(f) > 0)
 
 
@@ -502,7 +485,7 @@ def worker_tasks(name, rs, worker, *, running=False):
         if t.get("control_error") or (not active and t["state"] not in UNCLAIMED):
             continue
         sp = t.get("spec") or {}
-        if kind_of(sp) != worker["kind"] or not worker_fit(worker, sp)[0] or not S.places(sp, [name]):
+        if kind_of(sp) != worker["kind"] or not worker_fit(worker, sp)[0]:
             continue
         if active:
             yield sp

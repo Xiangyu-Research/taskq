@@ -159,44 +159,6 @@ check "a persisted stop during the launch check prevents the user command and pr
     '! grep -q "^start .* t/a" $T/train.log && [[ -e $TASKQ_DIR/stopped/t__a && ! -e $TASKQ_DIR/failtail/t__a && ! -e $TASKQ_DIR/claims/t__a ]]'
 fi
 
-# 2d4. The task fits on claim, then loses the time needed for uninterrupted execution.
-if want 2d4; then
-fresh_queue 't/a base'
-python3 - "$TASKQ_DIR/tasks.jsonl" <<'PY'
-import json, sys
-path = sys.argv[1]
-with open(path) as f:
-    row = json.load(f)
-row["spec"]["hours"] = 2
-with open(path, "w") as f:
-    f.write(json.dumps(row) + "\n")
-PY
-mkdir -p "$T/clock"
-cat > "$T/clock/squeue" <<'SH'
-#!/bin/bash
-date -d '+125 minutes' '+%FT%T'
-SH
-cat > "$T/clock/python3" <<'SH'
-#!/bin/bash
-if [[ ${1:-} == */taskq.py && ${2:-} == launch-check ]]; then
-    exec "$FIXTURE_LAUNCH_PYTHON" -c '
-import runpy, sys, time
-sys.argv.pop(0)
-now = time.time
-time.time = lambda: now() + 600
-runpy.run_path(sys.argv[0], run_name="__main__")
-' "$@"
-fi
-exec "$FIXTURE_LAUNCH_PYTHON" "$@"
-SH
-chmod 0700 "$T/clock/"*
-FIXTURE_LAUNCH_PYTHON="$(command -v python3)" PATH="$T/clock:$PATH" SLURM_JOB_ID=900114 \
-    TASKQ_CONFIG=$(slots_cfg 1) timeout 30 bash "$HERE/worker_start.sh" > "$T/allocation.out" 2>&1
-check "time lost in preparation prevents launch and releases without recording a failure" \
-    'grep -q "insufficient allocation time" "$TASKQ_DATA/logs/tasks/t__a__900114_part1.log" &&
-        [[ ! -s $T/train.log && ! -e $TASKQ_DIR/failtail/t__a && ! -e $TASKQ_DIR/claims/t__a ]]'
-fi
-
 # 2f. idle and busy tasks finish normally
 if want 2f; then
 fresh_queue 't/a base' 't/b base'

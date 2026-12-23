@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for refill.py: sending tasks (choose: pick an executor by capacity; places, holders, progress, mount budgets), using fake
+"""Tests for refill.py: sending tasks (choose: pick an executor by capacity; holders, progress, mount budgets), using fake
 queue state and contacting no machine.
 
     python3 queue/test_refill.py
@@ -47,12 +47,16 @@ def cand(where, key, op="rresume", inputs=None):
     return Candidate(where, inputs, op=op, key=key)
 
 
-def ctq(key, nice=50, order=1, **sp):
-    return dict(tq(key, nice, order, skipped_by=sp.pop("skipped_by", ())), spec=dict(dict(key=key, env="base"), **sp))
+def ctq(key, nice=50, order=1, to=None, **sp):
+    t = dict(tq(key, nice, order, skipped_by=sp.pop("skipped_by", ())), spec=dict(dict(key=key, env="base", device="gpu"), **sp))
+    return dict(t, to=to) if to else t
 
 
 def pick(tasks, sites, **kw):
     ordered = sorted(tasks, key=lambda t: R.priority(t, kw.get("held", {})))
+    moved = {t["key"]: dict(to=t["to"], restart=False) for t in tasks if t.get("to")}
+    if moved:
+        kw["only"] = {**moved, **kw.get("only", {})}
     if "admissions" in kw:
         kw["candidates"] = {k: cand(n, k) for k, n in kw.pop("admissions").items()}
     res = R.choose(ordered, {s.name: s for s in sites}, **kw)
@@ -64,17 +68,10 @@ def options(sp):
     return list(R.static_options(sp)[0])
 
 
-ok("places: a step with no entry = executors with this worker kind, in machine-table order", options({}) == ["site-res", "site-slurm", "site-slurm2"])
+ok("places: a step with no entry = executors with this worker kind, in machine-table order", options(dict(device="gpu")) == ["site-res", "site-slurm", "site-slurm2"] and not options({}))
 ok("places: CPU-only goes only to executors with CPU workers", options(dict(device="cpu")) == ["site-res"])
-ok("place filters in machine order and an empty allowlist cannot run",
-   options(dict(place=["site-slurm", "site-res"])) == ["site-res", "site-slurm"] and not options(dict(place=[])))
-cmd = dict(cmd="true", key="cmd/test", env="base", out="cmd/test", done="done")
-for place in ("site-slurm2", ["site-slurm2"]):
-    from testdata.sample import step
-    sp = step(dict(cmd, place=place))
-    ok(f"places: {place!r} does not also allow site-slurm", options(sp) == ["site-slurm2"])
-ok("places: a table step without place, or a step not in the tables = any executor with this worker kind",
-   options(dict(step="eval")) == options(dict(step="nosuch")) == ["site-res", "site-slurm", "site-slurm2"])
+ok("places: a table step, or a step not in the tables = any executor with this worker kind",
+   options(dict(step="eval", device="gpu")) == options(dict(step="nosuch", device="gpu")) == ["site-res", "site-slurm", "site-slurm2"])
 four = [ctq(f"c/{i}", order=i) for i in range(4)]
 got, res = pick(four, [site("site-res", dict(gpu=2)), site("site-slurm", dict(gpu=1)), site("site-slurm2", dict(gpu=1))])
 ok("two or three can take it: split by free slots (fill the preferred one first, then the next)",
@@ -88,8 +85,8 @@ ok("all full: report each site's reason", len(got) == 2 and all(res[k]["kind"] =
    and dict(res["c/2"]["by_site"])["site-res"] == dict(code="full", device="gpu", occupied=1, limit=1)
    and "site-res: full: 1/1 gpu ready slots taken" in summary(res["c/2"]))
 with patch.object(R, "eligible", wraps=R.eligible) as check:
-    pending = [ctq(f"x/{i}", res=dict(cpus=2), inputs=[f"x/{i}"]) for i in range(12)]
-    got, res = pick(pending + [ctq("different", res=dict(cpus=2), env="missing")], [site("site-res", dict(gpu=0))])
+    pending = [ctq(f"x/{i}", res=dict(mem="1G"), inputs=[f"x/{i}"]) for i in range(12)]
+    got, res = pick(pending + [ctq("different", res=dict(mem="1G"), env="missing")], [site("site-res", dict(gpu=0))])
     ok("same requests reuse static eligibility per pass, different requirements are still checked",
        check.call_count == 2 * len(R.M.executors()) and res["different"]["kind"] == "env"
        and all("site-res: full" in summary(res[t["key"]]) for t in pending), (check.call_count, res["different"]))
@@ -97,8 +94,6 @@ got, res = pick([ctq("s/1", skipped_by=["site-res"])], [site("site-res", dict(gp
 ok("skipped by one: send to another that can take it", got == {"s/1": "site-slurm"})
 got, res = pick([ctq("s/2", skipped_by=["site-res", "site-slurm", "site-slurm2"])], [site("site-res", dict(gpu=1))])
 ok("every candidate skipped it: not sent, recorded as skipped (relay alerts)", got == {} and res["s/2"]["kind"] == "skipped")
-got, res = pick([ctq("s/3", place=["site-slurm"], skipped_by=["site-slurm"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
-ok("its step's place allows one only and it skipped: also skipped, do not go elsewhere", got == {} and res["s/3"]["kind"] == "skipped")
 ts = [ctq("h/1", order=2), ctq("h/2", order=1)]
 got, res = pick(ts, [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"h/1": ["site-slurm"]})
 ok("half-done: only to the executor with progress, first within its nice", got == {"h/1": "site-slurm", "h/2": "site-res"})
@@ -115,29 +110,12 @@ got, _ = pick([ctq("o/1")], [site("site-res", dict(gpu=1)), site("site-slurm", d
 ok("only (taskq move): sent only to that executor, whatever the preference", got == {"o/1": "site-slurm"})
 got, res = pick([ctq("o/2")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=0))], only={"o/2": dict(to="site-slurm", restart=False)})
 ok("only, that executor full: waits for it", got == {} and "site-slurm: full" in summary(res["o/2"]))
-ok("job_hours: a Slurm executor's longest qos time limit, a resident one has none",
-   (R.job_hours("site-slurm"), R.job_hours("site-res"), R.job_hours("nosuch")) == (72, None, None))
-
-
 def three():
     return [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=2)), site("site-slurm2", dict(gpu=1))]
 
 
-got, res = pick([ctq("l/1", hours=80, place=["site-slurm", "site-res"])], three())
-ok("hours above an executor's job time limit: sent where it fits (resident) instead", got == {"l/1": "site-res"})
-ok("static placement applies the job limit including startup, except when continuation is possible",
-   options(dict(hours=72, place=["site-slurm", "site-res"])) == ["site-res"]
-   and options(dict(hours=71, place=["site-slurm"])) == ["site-slurm"]
-   and options(dict(hours=80, resume=["ckpt"], place=["site-slurm"])) == ["site-slurm"])
-got, res = pick([ctq("l/2", hours="80", place=["site-slurm", "site-slurm2"])], three())
-ok("hours above every allowed executor's job time limit: not sent, why names the limits",
-   got == {} and "needs about 80 h" in summary(res["l/2"]) and "site-slurm (72 h)" in summary(res["l/2"])
-   and res["l/2"]["kind"] == "time")
-got, _ = pick([ctq("l/3", hours=80, resumable=True, place=["site-slurm"]), ctq("l/4", hours=80, resume=["ckpt*"], place=["site-slurm2"]),
-               ctq("l/5", hours=70, place=["site-slurm"])], three())
-ok("resumable (or resume set), or hours within the limit: sent as usual", got == {"l/3": "site-slurm", "l/4": "site-slurm2", "l/5": "site-slurm"})
-got, res = pick([ctq("o/3", place=["site-slurm"])], [site("site-res", dict(gpu=1))], only={"o/3": dict(to="site-res", restart=False)})
-ok("only, an executor its step's place does not allow: not sent, say so", got == {} and summary(res["o/3"]).startswith("moved to site-res, which cannot take it"))
+got, res = pick([ctq("o/3", res=dict(mem="100G"))], [site("site-slurm2", dict(gpu=1))], only={"o/3": dict(to="site-slurm2", restart=False)})
+ok("only, an executor that cannot fit it: not sent, say so", got == {} and summary(res["o/3"]).startswith("moved to site-slurm2, which cannot take it"))
 got, _ = pick([ctq("o/4")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={},
               only={"o/4": dict(to="site-res", restart=True)})
 ok("only with restart: progress elsewhere does not tie it", got == {"o/4": "site-res"})
@@ -148,29 +126,19 @@ with patch("mounted.export", side_effect=OSError("absent mount")) as read:
     got, res = pick([ctq("i/2", plan_id="p")], three())
     ok("missing mount blocks all destinations after a single inventory scan",
        not got and read.call_count == 1 and res["i/2"]["kind"] == "input" and "absent mount" in summary(res["i/2"]))
-got, res = pick([ctq("cpu/a", device="cpu", res=dict(cpus=10)), ctq("cpu/b", device="cpu", res=dict(cpus=8))],
-                [site("site-res", dict(cpu=1))])
-ok("CPU limit applies before reserving a ready slot", got == {"cpu/b": "site-res"} and "only 8" in summary(res["cpu/a"]))
-limits = dict(res["cpu/a"]["by_site"])["site-res"]
+got, res = pick([ctq("m/a", res=dict(mem="100G")), ctq("m/b", res=dict(mem="60G"))], [site("site-slurm2", dict(gpu=1))])
+ok("memory limit applies before reserving a ready slot", got == {"m/b": "site-slurm2"} and res["m/a"]["op"] == "wait")
+limits = R.eligible("site-slurm2", dict(device="gpu", res=dict(mem="100G")))[1]
 ok("per-worker constraints have numeric limits, independent of CLI wording",
-   limits["code"] == "limits" and [("cpus", 10, 8)] in limits["workers"].values())
-workers = R.M.MACHINES["site-res"]["workers"]
-try:
-    R.M.MACHINES["site-res"]["workers"] = [dict(cpus=12, gpu="0", slots=2), dict(cpus=10, gpu="1"), dict(gpu="2")]
-    ok("each GPU worker offers its CPUs per slot, unknown capacity stays eligible",
-       R.eligible("site-res", dict(res=dict(cpus=10))) == (["gpu1", "gpu2"], None))
-    got, res = pick([ctq("g/1", res=dict(cpus=10))], [site("site-res", dict(gpu=1), drained=dict(gpu1="away", gpu2="away"))])
-    ok("all large enough workers are drained", not got and "drained" in summary(res["g/1"]))
-finally:
-    R.M.MACHINES["site-res"]["workers"] = workers
+   limits.reason == dict(code="limits", workers={"gpu": [("mem", 102400, 61440)]}) and str(limits) == "gpu: mem needs 102400 MB memory, only 61440")
 ok("Slurm caps apply per slot", not R.worker_fit(dict(kind="gpu", slots=2, cpus=30, mem="60G"), dict(res=dict(mem="32G")))[0]
-   and R.worker_fit(dict(kind="gpu", slots=2, cpus=30, mem="60G"), dict(res=dict(cpus=15, mem="30G")))[0])
+   and R.worker_fit(dict(kind="gpu", slots=2, cpus=30, mem="60G"), dict(res=dict(mem="30G")))[0])
 
 # space: after inputs + outputs (out_gb, default proto.OUT_GB) at least keep remains; executors on one disk share the budget
 disk = (("fake", "dev1"), 50.0)
 with patch("mounted.export", return_value=(20e9, {})):
-    got, res = pick([ctq("g/1", plan_id="p"), ctq("g/2", order=2, plan_id="p", place=["site-res", "site-slurm"])],
-                    [site("site-res", dict(gpu=5), root=disk, keep=15), site("site-slurm", dict(gpu=5), root=disk, keep=15)])
+    got, res = pick([ctq("g/1", plan_id="p"), ctq("g/2", order=2, plan_id="p")],
+                    [site(n, dict(gpu=5), root=disk, keep=15) for n in ("site-res", "site-slurm", "site-slurm2")])
     ok("space: the first fits (50-20-10>=15), the second waits on its shared disk",
        got == {"g/1": "site-res"} and "no room" in summary(res["g/2"])
        and "site-slurm: no room" in summary(res["g/2"]) and res["g/2"]["kind"] == "disk")
@@ -178,10 +146,10 @@ with patch("mounted.export", return_value=(20e9, {})):
     ok("space: the spec's out_gb is used when set", got == {"g/3": "site-res"})
     got, res = pick([ctq("g/4", plan_id="p", out_gb=1)], [site("site-res", dict(gpu=1), root=(("a", 1), 25.0), keep=5)])
     ok("space: inputs and outputs are both charged to the root (25-20-1 < 5)", got == {} and "no room" in summary(res["g/4"]))
-    got, res = pick([ctq("g/5", plan_id="p", place=["site-res"])], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=15, busy=True)])
+    got, res = pick([ctq("g/5", plan_id="p", to="site-res")], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=15, busy=True)])
     ok("space: an executor holding tasks of its own gets the space back when they finish, so too little space is a wait, not noroom",
        got == {} and "no room" in summary(res["g/5"]) and res["g/5"]["kind"] == "disk")
-got, res = pick([ctq("z/1", place=["site-res"])], [site("site-res", dict(gpu=1), root=(("a", 1), 20.0), keep=15)])
+got, res = pick([ctq("z/1", to="site-res")], [site("site-res", dict(gpu=1), root=(("a", 1), 20.0), keep=15)])
 ok("a permanent shortage on every possible site reports noroom",
    not got and res["z/1"]["kind"] == "noroom" and summary(res["z/1"]).startswith("site-res: no room (after "))
 got, res = pick([ctq("z/2")], [site("site-res", dict(gpu=1), root=(("a", 1), 20.0), keep=15)])
@@ -227,25 +195,25 @@ for cap in range(5):
         assert len(admitted) + len(gpu.slots["gpu"].waiting) - len(evicted) <= max(cap, count)
 ok("across 25 mixtures of idle, returning and new tasks: a shrink keeps the most urgent copies, more urgent waiting tasks displace"
    " the least urgent ones, and free slots are never double counted", True)
-_, res = pick([ctq("resume", place=["site-slurm"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))],
+_, res = pick([ctq("resume", env="stats")], [site("site-res", dict(gpu=1), envs=("base",)), site("site-slurm", dict(gpu=1))],
               admissions={"resume": "site-res"})
-ok("a resume can neither bypass placement restrictions nor move an existing copy", res["resume"]["op"] == "wait")
+ok("a resume can neither bypass a missing environment nor move an existing copy", res["resume"]["op"] == "wait")
 shared = (("fixture", "shared-preemption"), 40.0)
-candidate = ctq("swap/new", nice=10, out_gb=5, place=["site-res"])
+candidate = ctq("swap/new", nice=10, out_gb=5, to="site-res")
 for name in ("site-res", "site-slurm"):
     gpu = site("site-res", dict(gpu=0, cpu=1 if name == "site-res" else 0), root=shared, keep=10, reserved=25,
                idle={"gpu": [dict(key="swap/old", nice=100, out=25.0)]})
     sites = [gpu]
     if name != "site-res":
         sites.append(site(name, dict(gpu=1), root=shared, keep=10))
-    later = ctq("swap/independent", nice=20, device="cpu" if name == "site-res" else "gpu", out_gb=20, place=[name])
+    later = ctq("swap/independent", nice=20, device="cpu" if name == "site-res" else "gpu", out_gb=20, to=name)
     got, res = pick([candidate, later], sites)
     ok("an occupied ready slot keeps its disk reservation on every executor",
        not got and "no room" in summary(res["swap/independent"]), (got, res))
 # Pending input bytes are not in free space yet; wait on the whole shared disk, never on a distinct disk.
 shared, independent = (("fixture", "staging"), 100.0), (("fixture", "independent"), 100.0)
-new = [ctq("swap/shared-wait", place=["site-slurm"], out_gb=10),
-       ctq("swap/independent-go", place=["site-slurm2"], out_gb=10)]
+new = [ctq("swap/shared-wait", to="site-slurm", out_gb=10),
+       ctq("swap/independent-go", to="site-slurm2", out_gb=10)]
 for pending, free, fits in ((True, 100.0, False), (True, 200.0, False), (False, 50.0, True)):
     root = (shared[0], free)
     group = [site("site-res", dict(gpu=1), root=root, keep=20, reserved=10, staging=pending),
@@ -286,7 +254,7 @@ ok("a resume or retry on such an executor waits with its reason",
    not got and res["r/2"]["kind"] == "refusing" and res["r/2"]["by_site"] == [("site-res", refusal)], res)
 ok("only a refusal or unreadable rows count", R.claim_refusal(dict(taskq=dict(unreadable_rows=3))) == dict(code="unreadable_rows", rows=3)
    and R.claim_refusal(dict(taskq=dict(tasks=[]))) is None and R.claim_refusal(None) is None)
-stored = {"site-res": {"tasks": {"h/e": {"ran": True}}}, "site-slurm": {"tasks": {"h/b": {"resumable": True}, "h/d": {"ran": False}}},
+stored = {"site-res": {"tasks": {"h/e": {"ran": True}}}, "site-slurm": {"tasks": {"h/b": {"runs": [{"epochs_done": 1}]}, "h/d": {"ran": False}}},
           "hub": {"tasks": {"h/f": {"ran": True}}}}
 fresh = {"site-res": {"h/c": {"ran": True}}, "site-slurm2": {"h/a": {"runs": [{"epochs_done": 3}]}}}
 held = R.holders(fresh, (stored, {}), lambda n: "test" if n == "site-slurm2" else None)
@@ -322,7 +290,7 @@ with patch.object(R.EV, "base_of", return_value="base") as lookup:
     ok("a same-name manual venv cannot supply a workspace build's pinned base",
        not got and res["w/1"]["op"] == "wait" and "managed base" in summary(res["w/1"]))
     with patch.dict(R.M.MACHINES["site-res"]["envs"], {"base": "spec"}):
-        task = ctq("base", env=WSE, place=["site-res"])
+        task = ctq("base", env=WSE, to="site-res")
         got, res = pick([task], [site("site-res", dict(gpu=1), envs=(), ws=missing)])
         ok("a configured but unready base cannot start a workspace build",
            res["base"]["op"] == "wait" and res["base"]["kind"] == "env")
@@ -366,7 +334,7 @@ with open(source, "wb") as f:
 
 def copy_task(key, mode):
     mounts = [dict(source=source, target="data", mode=mode)]
-    return ctq(key, plan_id="x", place=["site-res"], ws=os.path.join(D, key), out=ws.mounted_copy(key),
+    return ctq(key, plan_id="x", to="site-res", ws=os.path.join(D, key), out=ws.mounted_copy(key),
                params=dict(mounted=dict(virtual=True, mounts=mounts)))
 
 
@@ -393,7 +361,7 @@ ok("a copy that only resends missing inputs is not charged the private copy it a
 got, res = pick([rw], [site("site-res", dict(gpu=1), root=("disk", 0.0), staging=True)],
                 candidates={"a": cand("site-res", "a")})
 ok("a resume sends nothing: neither the disk nor a running transfer stops it", res["a"]["op"] == "admit", res)
-small = ctq("b", order=2, place=["site-res"], out_gb=5)
+small = ctq("b", order=2, to="site-res", out_gb=5)
 one = site("site-res", dict(gpu=1), root=("disk", 11.0))
 got, res = pick([rw, small], [one], candidates={"a": cand("site-res", "a", op="stage", inputs="all")})
 ok("a candidate that fails consumes nothing: the next task gets the slot and the disk it did not use",

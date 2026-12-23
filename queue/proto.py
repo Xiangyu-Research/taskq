@@ -308,10 +308,9 @@ DRAIN_BY = "relay"           # the switch's by for an automatic drain
 WINDOW_BY = "window"         # the switch's by for a drain outside a worker's window (WORKER_FIELDS window)
 JOB_CANCELS = 3              # this many worker jobs of an executor in a row cancelled by someone else before they started raise
                              # site:<machine>:jobs, until one of its worker jobs starts
-JOB_CUTS = 3                 # a task whose run was ended this many times by its worker job's end (cancelled by someone else; preemption while
-                             # it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit
-                             # counts only with confirmed timing on the longest allocation; one full non-resumable run (JOB_LIMIT_FULL)
-                             # with no checkpoint can stop the task at once
+JOB_CUTS = 3                 # a task whose run was ended this many times by its worker job's end (cancelled by someone else, preemption)
+                             # is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit counts only with
+                             # confirmed timing on the longest allocation; one full run (JOB_LIMIT_FULL) can stop the task at once
 JOB_LIMIT_FULL = 0.9         # a run cut by its job's time limit had the job when it held it for at least this share of the job's run
                              # time; one taken later in the job says nothing about fitting into a whole job
 JOB_END_WAIT = 24 * 3600     # a worker job gone from the scheduler's list whose end state cannot be read yet is asked again each pass for this long
@@ -594,9 +593,9 @@ TASK_FIELDS = ("order", "nice", "key", "exp", "recipe", "params", "spec", "added
 STATUS_FIELDS = ("spec", *(k for k in _STATUS_ROW if k not in TASK_FIELDS))
 
 
-COLLECT_FIELDS = ("key", "out", "done", "log", "progress", "info", "metrics", "resume", "trained", "ws")  # spec fields spec.collect wants
+COLLECT_FIELDS = ("key", "out", "done", "log", "progress", "info", "metrics", "trained", "ws")  # spec fields spec.collect wants
 COLLECT_TOP = ("tasks", "seglogs", "stuck", "errors")  # result of spec.collect
-COLLECT_TASK = ("runs", "final", "metrics", "debug", "resumable")  # per task
+COLLECT_TASK = ("runs", "final", "metrics", "debug")  # per task
 SEGLOG_FIELDS = ("name", "first", "trained")
 LOG_HEAD_CODE = r"code (\S+?),"  # how the code commit appears in the first part log line (run_task.sh writes; regex)
 
@@ -624,7 +623,7 @@ WAIT_EXIT = dict(reached=0, other=1, usage=2, gone=4, unreadable=5, timeout=124)
 WAIT_POLL = (60, 600)  # first interval, cap (doubles each time)
 WAIT_TIMEOUT = 24 * 3600
 
-INVENTORY_COPY = ("source", "final", "epochs", "runs", "metrics", "debug", "resumable")
+INVENTORY_COPY = ("source", "final", "epochs", "runs", "metrics", "debug")
 INVENTORY_PART = ("name", "job", "part", "machine", "trained", "commit")  # part log: job, part number, machine, at least one round done, code commit
 PROBLEM_FIELDS = ("id", "msg", "level", "kind", "first", "active", "notified", "plain", "type",  # kind: event | state; plain: push text in plain words (plain.problem); type: alert_type(id)
                     "cause", "push", "members")  # cause: alert_cause (pushed as one line); push: this problem is pushed at all; members: problems with the same cause
@@ -1248,7 +1247,7 @@ API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "sinc
 # cause: a TASK_CAUSES code for a back or unobserved task, else null. observed: when the executor list it comes from was read.
 # main: a TASK_MAINS code, null while no current phase is proven (unobserved, or stopping without evidence); control: a
 # TASK_CONTROLS code or null; transfer: send or fetch while main is transferring, else null.
-# eta_source: progress (current rate), history (comparable completed tasks), declared (hours), or null.
+# eta_source: progress (current rate), history (comparable completed tasks), or null.
 # added: precise queue entry time without rounding. finished: observed change into its ended word (done, failed, missing, stopped, bad),
 # never inferred from first sight or an older entry.
 # last_site: last claimed executor for a finished task in the task list, distinct from a current assignment.

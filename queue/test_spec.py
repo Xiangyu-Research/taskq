@@ -43,14 +43,15 @@ ok("command: missing cmd is an error", raises(lambda: step({"key": "a", "env": "
 
 # ---------------- common spec fields ----------------
 G = dict(key="guest/x", cmd="python3 t.py", env="base", out="guest/x", done="DONE", log="train.log")
-g = step(dict(G, res={"mem": "16G"}, resume="ckpt_*.pt", progress="progress_json"))
-ok("spec: resume becomes a list, device alone selects GPU", g["inputs"] == []
-   and g["device"] == "gpu" and g["res"] == {"mem": "16G"} and g["resume"] == ["ckpt_*.pt"])
+g = step(dict(G, res={"mem": "16G"}, progress="progress_json"))
+ok("spec: device alone selects GPU", g["inputs"] == [] and g["device"] == "gpu" and g["res"] == {"mem": "16G"})
 g0 = step(G)
 ok("a new task cannot request an individual backup", raises(lambda: step(dict(G, archive=True))))
-ok("spec: command sends its inputs whole and checks only done markers (no pick, no verify), needs a GPU, empty res, no checkpoint, no archive, any machine",
-   "pick" not in g0 and "verify" not in g0 and g0["trained"] == [] and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and "archive" not in g0
-   and g0["place"] is None and g0["inputs"] == [])
+ok("spec: command sends its inputs whole and checks only done markers (no pick, no verify), needs a GPU, empty res, no archive",
+   "pick" not in g0 and "verify" not in g0 and g0["trained"] == [] and g0["device"] == "gpu" and g0["res"] == {} and "archive" not in g0
+   and g0["inputs"] == [] and not {"place", "hours", "resume", "resumable"} & set(g0))
+for retired in ({"place": ["site-res"]}, {"hours": 3}, {"resume": ["*.ckpt"]}, {"resumable": True}):
+    ok(f"retired field {next(iter(retired))} is rejected on submission", raises(lambda: step(dict(G, **retired))))
 p = {"env": "base, alt"}
 sent = S.sendable(step({**G, **p}))
 ok("comma-separated env names reach the worker in order",
@@ -59,8 +60,8 @@ ok("legacy backup flags stay out of worker specs and output inventories",
    "archive" not in S.sendable(dict(sent, archive=True)))
 invalid = {
     "key": ("..", "a/../b", "--help", "-x/y", "a\nb", "a b", "a//b", "/a", "a/", "./a"),
-    "res": [dict(gpus=n) for n in (2, "2", -1, 1.5)] + [dict(gpu=1), dict(cpus="many"), dict(mem="lots"),
-                                                       dict(gpu_mem="nan"), dict(cpus=2.5)],
+    "res": [dict(gpus=n) for n in (2, "2", -1, 1.5)] + [dict(gpu=1), dict(cpus=2), dict(mem="lots"),
+                                                       dict(gpu_mem="nan")],
     "device": ["gup"],
     "inputs": [["../etc"], [f"guest/in/{i:06d}.dat" for i in range(8000)]],
     "out": ("/abs/x", "../x", "a/../../x", "a/./b", "a\nb", "/etc"),
@@ -68,18 +69,16 @@ invalid = {
     "env": (["base", 7], [" "], "base,,alt"),
     "fetch": (dict(extra=["sub/*.json"]), dict(also=["../x"]), dict(exclude="x")),
     "out_gb": ("big", -1, "inf"),
-    "hours": ("nan", "inf", "0", -1, "long"),
     "quiet_min": ("0", -5, "1.5", 2.5, "x", True),
-    "resumable": ["maybe"],
 }
 for field, cases in invalid.items():
     for value in cases:
         override = {field: value}
         ok(f"invalid {field}={str(value)[:50]!r} is rejected both on submit and receipt",
            raises(lambda: step({**G, **override})) and raises(lambda: S.from_sent({**S.sendable(g), **override})))
-ok("fits: unstated items are not checked; CPU, memory or GPU memory over the limit -> not claimed", S.fits({"cpus": 64, "mem": "200G", "gpu_mem": 90})[0]
-   and not S.fits({"cpus": 64}, cpus=16)[0] and not S.fits({"mem": "200G"}, mem_mb=64 * 1024)[0]
-   and not S.fits({"gpu_mem": 40}, gpu_mem=32)[0] and S.fits({"cpus": 8, "mem": "32G", "gpu_mem": 20}, 16, 64 * 1024, 80)[0]
+ok("fits: unstated items are not checked; memory or GPU memory over the limit -> not claimed", S.fits({"mem": "200G", "gpu_mem": 90})[0]
+   and not S.fits({"mem": "200G"}, mem_mb=64 * 1024)[0]
+   and not S.fits({"gpu_mem": 40}, gpu_mem=32)[0] and S.fits({"mem": "32G", "gpu_mem": 20}, 64 * 1024, 80)[0]
    and C.memory_mb("2T") == 2 * 1024 ** 2)
 for removed in ("wait_gpu", "gpus"):
     bad = {removed: 1}
@@ -89,20 +88,16 @@ valid = step(dict(G, key="D101_alpha/V-save.n4+x/0", out="guest/x/", done=["sub/
                                   out_gb="5"))
 ok("valid key, relative paths and numeric text survive the round trip", S.from_sent(S.sendable(valid)) == S.sendable(valid)
    and valid["key"] == "D101_alpha/V-save.n4+x/0" and valid["out"] == "guest/x/" and valid["out_gb"] == "5")
-_q = step(dict(G, quiet_min="120", hours="80.5", resumable="true"))
-ok("quiet_min, hours and resumable: strings from k=v params become numbers and true / false; unset: none, none, false",
-   (_q["quiet_min"], _q["hours"], _q["resumable"]) == (120, 80.5, True)
-   and step(dict(G, resumable=False))["resumable"] is False
-   and [step(G)[k] for k in ("quiet_min", "hours", "resumable")] == [None, None, False])
+_q = step(dict(G, quiet_min="120"))
+ok("quiet_min: a string from k=v params becomes a number; unset: none", _q["quiet_min"] == 120 and step(G)["quiet_min"] is None)
 ok("the worker receives quiet_min directly with its frozen task", S.from_sent(S.sendable(_q))["quiet_min"] == 120)
 ok("a received spec keeps the task name", S.from_sent(S.sendable(g))["key"] == "guest/x")
 ok("params named data or repo (expanded at run time) -> error", raises(lambda: step(dict(G, data=["x"])))
    and raises(lambda: step(dict(G, repo="r"))))
 ok("a frozen step needs no local progress plugin to execute", S.from_sent(dict(g, progress="remote_reader"))["progress"] == "remote_reader")
 s = step(dict(G, out="s", done=["check/summary.json", "final.ckpt"], trained=[": Epoch time:"],
-              resume=["*.ckpt"], progress="toy_log"))
-ok("toy: also resume, one GPU, progress read by the plugin's reader", s["resume"]
-   and s["res"] == {} and s["device"] == "gpu" and s["progress"] == "toy_log"
+              progress="toy_log"))
+ok("toy: one GPU, progress read by the plugin's reader", s["res"] == {} and s["device"] == "gpu" and s["progress"] == "toy_log"
    and s["trained"] == [": Epoch time:"])
 ok("removed input options rejected on receipt", all(raises(lambda: S.from_sent(dict(g, **bad))) for bad in
    [dict(res={"local_inputs": 1}), dict(inputs_cmd="ls"), dict(input_manifest="path"), dict(inputs=["dir"])]))
@@ -114,15 +109,13 @@ gd = os.path.join(gr, "guest/x")
 os.makedirs(gd)
 open(os.path.join(gd, "train.log"), "w").write("starting\n")
 f0 = S.collect([gs], gr)["tasks"]["guest/x"]
-ok("collect: no PROGRESS.json, no checkpoint -> no progress", not f0["resumable"] and all(r["epochs_done"] == 0 for r in f0["runs"]))
+ok("collect: no PROGRESS.json -> no progress", "resumable" not in f0 and all(r["epochs_done"] == 0 for r in f0["runs"]))
 open(os.path.join(gd, "PROGRESS.json"), "w").write('{"done": 3, "total": 10}')
 f1 = S.collect([gs], gr)["tasks"]["guest/x"]
 ok("collect: PROGRESS.json -> 3 of 10 epochs done", max(r["epochs_done"] for r in f1["runs"]) == 3
    and any(r.get("total") == 10 for r in f1["runs"]))
 open(os.path.join(gd, "PROGRESS.json"), "w").write("{broken")
 ok("collect: broken PROGRESS.json -> no error, no progress", max(r["epochs_done"] for r in S.collect([gs], gr)["tasks"]["guest/x"]["runs"]) == 0)
-open(os.path.join(gd, "ckpt_0003.pt"), "w").close()
-ok("collect: a checkpoint in resume -> resumable", S.collect([gs], gr)["tasks"]["guest/x"]["resumable"])
 # A command without its own progress reader: the progress file it writes (TASKQ_PROGRESS) gives done/total, and the points seen
 # across collects (PROGRESS_CACHE) give the rate for an estimated finish
 cs = {k: step(dict(G, key="guest/c", out="guest/c")).get(k) for k in S.COLLECT_FIELDS}
@@ -310,11 +303,11 @@ r = subprocess.run(SP + ["done", "--spec", __import__("json").dumps(S.sendable(s
                    env=dict(os.environ, TASKQ_DATA=gone))
 ok("spec.py done: data dir unreadable -> one line, exit 5 (check again later)", r.returncode == 5 and "Traceback" not in r.stderr and r.stderr.strip())
 import refill as RF  # noqa: E402
-ok("refill.site_progress: a checkpoint alone (no epochs) counts as progress", RF.site_progress(dict(final=False, runs=[dict(epochs_done=0)], resumable=True))
-   and not RF.site_progress(dict(final=False, runs=[dict(epochs_done=0)], resumable=False)))
-src = {"src": {"res-host": {"tasks": {"guest/x": dict(final=False, runs=[dict(epochs_done=0, end=None)], resumable=True)}},
+ok("refill.site_progress: done epochs count as progress, none do not", RF.site_progress(dict(final=False, runs=[dict(epochs_done=2)]))
+   and not RF.site_progress(dict(final=False, runs=[dict(epochs_done=0)])))
+src = {"src": {"res-host": {"tasks": {"guest/x": dict(final=False, runs=[dict(epochs_done=1, end=None)])}},
                "slurm-login": {"tasks": {}}}}
-ok("refill.store_progress: a checkpoint alone counts as progress", RF.store_progress(src, "guest/x") is True and RF.store_progress(src, "guest/y") is False)
+ok("refill.store_progress: progress on the store's copy counts", RF.store_progress(src, "guest/x") is True and RF.store_progress(src, "guest/y") is False)
 
 # ---------------- template values in commands, env var names ----------------
 ok("executor expands only data and repo, quotes paths on request and leaves shell variables alone",

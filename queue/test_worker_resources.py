@@ -66,9 +66,7 @@ with patch.dict(os.environ, dict(SLURM_JOB_ID="1", SLURM_CPUS_PER_TASK="8", SLUR
 
 with patch.object(taskq.time, "time", return_value=100):
     fits = taskq.allocation_fits
-    ok("resident has no deadline, unknown Slurm time accepts only resumable or untimed work",
-       fits(None, 5000) and fits(0, 0) and not fits(0, 1))
-    ok("claim needs strictly more than MIN_LEFT, and no extra startup allowance",
-       not fits(200, 0, 100) and fits(201, 101, 100) and not fits(201, 102, 100))
-    ok("an expired allocation cannot start even resumable work", not fits(99, 0))
+    ok("resident has no deadline and an unknown Slurm time does not block", fits(None) and fits(0))
+    ok("claim needs strictly more than MIN_LEFT, and no extra startup allowance", not fits(200, 100) and fits(201, 100))
+    ok("an expired allocation cannot start", not fits(99) and not fits(100))
 fixture.finish()

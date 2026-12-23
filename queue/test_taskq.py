@@ -569,15 +569,15 @@ def addc(t, nice="40"):
 
 
 sheet = dict(key="guest/alice/toy", env="base", cmd="python3 train.py --data {data}/guest/alice/in --out {data}/guest/alice/toy",
-             out="guest/alice/toy", done=["DONE"], progress="progress_json", resume=["ckpt_*.pt"],
-             res=dict(cpus=8, mem="32G"))
+             out="guest/alice/toy", done=["DONE"], progress="progress_json",
+             res=dict(mem="32G"))
 rc, out, _ = addc(sheet)
 tf = records(TQF)
 check("add --recipe command: a command task with its params", rc == 0 and len(tf) == 1 and tf[0]["key"] == "guest/alice/toy"
       and tf[0]["recipe"] == "ws" and tf[0]["nice"] == 40)
 sf = S.from_sent(tf[0]["spec"])
-check("add --recipe command: res and resume go into the spec", sf["inputs"] == []
-      and sf["res"] == dict(cpus=8, mem="32G") and sf["device"] == "gpu" and sf["params"]["res"] == sheet["res"] and sf["resume"] == ["ckpt_*.pt"])
+check("add --recipe command: res goes into the spec", sf["inputs"] == []
+      and sf["res"] == dict(mem="32G") and sf["device"] == "gpu" and sf["params"]["res"] == sheet["res"])
 for k in ("b", "c"):
     addc(dict(sheet, key=f"guest/alice/{k}", out=f"guest/alice/{k}"), nice="7")
 # ---------------- a line of tasks.jsonl that cannot be read is never dropped by a rewrite ----------------
@@ -749,7 +749,7 @@ try:
     taskq._mark_released("r/rel", "W", "back")
     rel = taskq.released_info("r/rel")[0]
     at = time.time() - 30
-    f_r = dict(done=False, log_age=at - (rel - 1), out_age=None, resumable=False, ran=True, tag_age={}, at=at)
+    f_r = dict(done=False, log_age=at - (rel - 1), out_age=None, ran=True, tag_age={}, at=at)
     st_old = taskq.state(t_r, f_r)
     f_r2 = dict(f_r, log_age=at - (rel + 20))  # the log moved on 20 s after the release: someone outside the queue is training
     check("just released, facts read 30 s earlier: free (compared with the time the facts were measured, not now); "
@@ -837,7 +837,6 @@ tqs = runner(ENVS_, "split")
 
 
 sp_a = S.sendable(step(parse_kv(["key=sp/a", "cmd=python3 -c 1", "env=stats", "out=sp/a", 'done=["DONE|ALT"]'])))
-sp_a["hours"] = 8
 sp_b = S.sendable(step(dict(key="D101_alpha/V_save/2", cmd="true", out="results/x", done="DONE", env="base")))
 rc, out, _ = tqs("add", "--nice", "3", "--frozen-stdin", stdin=json.dumps([sp_a, sp_b]))
 ts = {t["key"]: t for t in records(TQS)}
@@ -847,8 +846,6 @@ check("add --frozen-stdin: records the spec, keeps recipe and params too (worker
 check("sendable: drops fields that only mean something on the hub", not set(S.SENT_DROP) & set(sp_a))
 nop = dict(ENVS_, TASKQ_PLUGINS=os.path.join(T, "no_plugins"))  # no recipe or experiment table plugins there
 os.makedirs(nop["TASKQ_PLUGINS"], exist_ok=True)
-rc, out, err = tqs("next", "--worker", "short", "--envs", "stats", env=dict(nop, TASKQ_ALLOC_END=str(int(time.time() + 7200))))
-check("next: a short allocation skips an eight-hour task that cannot resume", rc == taskq.NOTHING and not out)
 rc, out, err = tqs("next", "--worker", "s1", "--envs", "stats", env=dict(nop, TASKQ_ALLOC_END=str(int(time.time() + 30000))))
 lines = out.splitlines()
 check("next: a task with a spec gives run_task.sh --spec <JSON>, without looking up the recipe", rc == 0 and lines[0] == "sp/a" and lines[1].startswith("--spec ")
@@ -1087,27 +1084,7 @@ EP = dict(ENV, TASKQ_DIR=TQP, TASKQ_DATA=DATA)
 
 tqp = runner(EP, "stdout")
 
-
-def pspec(key):
-    return dict(S.sendable(step(dict(key=key, cmd="true", env="stats", out=f"p/{key}", done="DONE"))), resume=["ckpt_*.pt"])
-
-
-tqp("add", "--nice", "70", "--frozen-stdin", stdin=json.dumps([pspec("p/new1"), pspec("p/half"), pspec("p/new2")]))
-os.makedirs(os.path.join(DATA, "p/p/half"), exist_ok=True)
-open(os.path.join(DATA, "p/p/half", "ckpt_latest.pt"), "w").close()
-rc, out = tqp("next", "--worker", "p1", "--envs", "stats")
-rc2, out2 = tqp("next", "--worker", "p2", "--envs", "stats")
-check("next: within the same nice, a checkpointed task is claimed first (ahead of earlier unstarted ones), the rest by add order",
-      rc == 0 and out.startswith("p/half\n") and rc2 == 0 and out2.startswith("p/new1\n"))
-tqp("add", "--nice", "-100", "--frozen-stdin", stdin=json.dumps(pspec("p/urgent")))
-os.makedirs(os.path.join(DATA, "p/p/new2"), exist_ok=True)
-open(os.path.join(DATA, "p/p/new2", "ckpt_latest.pt"), "w").close()
-rc, out = tqp("next", "--worker", "p3", "--envs", "stats")
-rc2, out2 = tqp("next", "--worker", "p4", "--envs", "stats")
-check("next: an earlier nice (a new task without a checkpoint) is still claimed first; a checkpoint only moves a task up within its nice",
-      rc == 0 and out.startswith("p/urgent\n") and rc2 == 0 and out2.startswith("p/new2\n"))
-
-# steps without resume (inference and the like): one that ran here (has a part log) and was released is claimed first within its nice; ones that failed are not moved up; a/b's log does not count for a/b/c
+# one that ran here (has a part log) and was released is claimed first within its nice; ones that failed are not moved up; a/b's log does not count for a/b/c
 def sspec(key):
     return S.sendable(step(dict(key=key, cmd="true", env="stats", out=f"s/{key}", done="DONE")))
 
@@ -1129,7 +1106,7 @@ for k in ("s/half", "s/bad"):
 os.makedirs(os.path.join(TQP, "failtail"), exist_ok=True)
 write_json(os.path.join(TQP, "failtail", "s__bad"), dict(time="2026-11-07 10:00:00", job="p0", lines=[], why="exit code 1"))
 got = [tqp("next", "--worker", f"s{i}", "--envs", "stats")[1].split("\n")[0] for i in range(4)]
-check("next: steps without resume that ran and were released are claimed first within their nice; ones with only a sub-key log follow add order; failed ones are not claimed",
+check("next: steps that ran and were released are claimed first within their nice; ones with only a sub-key log follow add order; failed ones are not claimed",
       got[:3] == ["s/half", "s/new", "s/half/sub"] and "s/bad" not in got, got)
 
 # a redone task: logs from before it was added do not count as half-done; ones written after it was added do. Release records the reason; a missing-input release is not moved up
@@ -1276,7 +1253,7 @@ with patch.object(taskq, "TQ", TQX):
     saved = taskq.ST().get("failtail", "x/t1")
     taskq.ST().put("stopped", "x/t1", "2026-12-23 10:00:00\tuser\n")
     taskq.ST().put("failtail", "x/t1", "{")
-    ran = {"done": False, "resumable": False, "ran": True, "log_age": None, "at": time.time()}
+    ran = {"done": False, "ran": True, "log_age": None, "at": time.time()}
     stopped_state = taskq.state(t1[0], ran, ci=None)[0]
     no_progress = not taskq.has_progress(t1[0], ran)
     resumed = taskq._executor_edit("resume", "x/t1", added=t1[0]["added"], stopped="2026-12-23 10:00:00 user")["status"]
@@ -1384,7 +1361,7 @@ def counted_claim(rows, F, exclude=()):
     return picked, per, max(reads.values(), default=0)
 
 
-fresh = dict(at=time.time(), done=False, log_age=None, tag_age={}, out_age=None, resumable=False, ran=False)
+fresh = dict(at=time.time(), done=False, log_age=None, tag_age={}, out_age=None, ran=False)
 rows = [dict(key=f"c/{i}", spec=dict(key=f"c/{i}"), added=1000.0 + i, nice=5, order=i) for i in range(1000)]
 picked, per, most = counted_claim(rows, {t["key"]: fresh for t in rows})
 check("claiming the first free task of 1000 reads its three control records once, and no other task's",

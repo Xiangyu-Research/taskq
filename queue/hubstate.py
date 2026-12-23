@@ -210,7 +210,7 @@ def merge_progress(reports):
                         site["tail_clipped"].remove(key)
                 if old.get("claim_token") != row["claim_token"]:
                     old = {}
-                for field in ("debug", "resumable", "ran", "runs"):
+                for field in ("debug", "ran", "runs"):
                     if field in old:
                         row.setdefault(field, old[field])
                 tasks[key] = dict(row, observed=observed)

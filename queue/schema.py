@@ -76,7 +76,7 @@ PROJECT_PATHS = ("config", "plugins")  # relative to the dir holding .taskq.toml
 
 
 # Limits understood by the executor protocol. Pipeline resources are defined below.
-RESOURCE_KEYS = ("cpus", "mem", "gpu_mem")
+RESOURCE_KEYS = ("mem", "gpu_mem")
 
 
 # The runnable subset of the frozen worker protocol. This is not a second input language.

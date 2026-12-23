@@ -5,9 +5,7 @@ _MESSAGES = {
     "no_executors": "no executors configured",
     "targets": "configured targets could not be resolved",
     "unknown_site": "no such executor",
-    "place": "excluded by place",
     "no_worker": "no {device} worker",
-    "time": "needs about {hours:g} h plus worker startup time, longer than one job may run on {site} ({limit:g} h)",
     "managed_base": "env {env} needs a managed base {base}",
     "env_absent": "env {env} not configured",
     "env_not_ready": "env {env} not ready",
@@ -26,7 +24,7 @@ _MESSAGES = {
     "unconfirmed": "waiting until {key} on {site} is known not to be writing to this disk (missing: {missing})",
     "space": "no room (after {input_gb:.0f} GB input and {out_gb:.0f} GB output, {left_gb:.0f} GB left, need to keep {keep_gb:.0f} GB)",
     "moved": "moved to {site}, which cannot take it",
-    "no_match": "no executor can take it (its place and {device} workers do not intersect)",
+    "no_match": "no executor has {device} workers",
     "skipped": "skipped",
     "inventory": "cannot inventory workspace: {detail}",
     "unavailable": "unavailable this pass (unreachable or off)",
@@ -57,7 +55,7 @@ def text(reason):
         return ""
     code = reason["code"]
     if code == "limits":
-        units = {"cpus": "CPUs", "mem": "MB memory", "gpu_mem": "GB GPU memory"}
+        units = {"mem": "MB memory", "gpu_mem": "GB GPU memory"}
         return "; ".join(f"{worker}: {resource} needs {need} {units[resource]}, only {have}"
                          for worker, limits in reason["workers"].items() for resource, need, have in limits)
     if code in ("env_start", "env_building"):

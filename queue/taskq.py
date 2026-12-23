@@ -729,12 +729,13 @@ def _claim(a, pick):
 
 def has_progress(t, f, m=None):
     """This task is half-done on this machine: claim it first within the same nice, so released and adopted tasks are not queued behind unstarted ones. Same for training, inference and other steps:
-    the output dir has a checkpoint (the spec's resume), or this machine's data dir has a part log from after the task was added (it ran, then was stopped / hit the time limit / stalled and released),
-    no failure record, and the last release was not for missing inputs or skip (a redone task: logs from before `added` do not count). f: on-disk facts (facts())."""
+    this machine's data dir has a part log from after the task was added (it ran, then was stopped / hit the time limit / stalled and released),
+    no failure record, and the last release was not for missing inputs or skip (a redone task: logs from before `added` do not count). f: on-disk facts (facts(); a
+    split hub's saved facts carry the Store's progress instead)."""
     if f is None:
         return False
-    if f["resumable"] or not f["ran"]:
-        return f["resumable"]
+    if not f["ran"]:
+        return bool(f.get("progress"))
     m = Marks(t["key"]) if m is None else m
     rel = m.released
     if rel and rel[2] in (proto.RELEASE_WHY["missing"], proto.RELEASE_WHY["skip"]):
@@ -747,14 +748,9 @@ def run_args(t):
     return ["--spec", json.dumps(t["spec"], ensure_ascii=False, separators=(",", ":"))]
 
 
-def allocation_fits(deadline, required, min_left=0):
-    """No limit on resident workers. Unknown Slurm limits allow only untimed or resumable work."""
-    if deadline is None:
-        return True
-    if deadline == 0:
-        return required == 0
-    remaining = deadline - time.time()
-    return remaining > min_left and remaining >= required
+def allocation_fits(deadline, min_left=0):
+    """No limit on resident workers or an unknown Slurm limit; otherwise more than min_left must remain."""
+    return not deadline or deadline - time.time() > min_left
 
 
 def cmd_next(a):
@@ -785,14 +781,14 @@ def cmd_next(a):
 
     def pick(t):
         s = spec_of(t)
-        if S.kind_of(s) != a.device or not S.places(s, [me]):
+        if S.kind_of(s) != a.device:
             return None
         names = S.envs_of(s)
         if not {e for e in names if not proto.is_ws_env(e)} <= envs:
             return None
-        if not allocation_fits(deadline, S.uninterrupted_seconds(s), min_left):
+        if not allocation_fits(deadline, min_left):
             return None
-        if not S.fits(s.get("res"), a.cpus, a.mem_mb, a.gpu_mem)[0]:
+        if not S.fits(s.get("res"), a.mem_mb, a.gpu_mem)[0]:
             return None
         if s.get("env_pins") and not ready(tuple(names), tuple(s["env_pins"].items())):
             return None
@@ -900,9 +896,8 @@ def cmd_launch_check(a):
         control = data.get("control_worker_id")
         if control is not None and not isinstance(control, str):
             return _err("invalid worker identifier", REFUSED)
-        deadline, required = data.get("alloc_end"), data.get("required")
-        if deadline is not None and (type(deadline) is not int or deadline < 0 or type(required) not in (int, float)
-                                     or not 0 <= required < math.inf):
+        deadline = data.get("alloc_end")
+        if deadline is not None and (type(deadline) is not int or deadline < 0):
             return _err("invalid allocation in start permit", REFUSED)
         identity = SimpleNamespace(worker=data["worker"], token=data["token"])
         if S.bad_key(a.key):
@@ -917,7 +912,7 @@ def cmd_launch_check(a):
                 return _err("the task or executor was stopped or drained during preparation", REFUSED)
             if not proto.known_local_claim(lease) or not proto.claim_alive(lease, None, time.time(), stale=STALE_BEAT, fresh=FRESH_LOG):
                 return _err("the worker lease could not be confirmed for launch", REFUSED)
-            if not allocation_fits(deadline, required):
+            if not allocation_fits(deadline):
                 return _err("insufficient allocation time after preparing the task", REFUSED)
     except (OSError, ValueError, sqlite3.Error) as e:
         return _err(f"cannot check the queue before launching: {e}", REFUSED)
@@ -1606,7 +1601,7 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
     if idle is not None and by:
         # Match the executor progress reported to relay, including completed epochs without a checkpoint.
         run = S.one_task(by[key]["spec"], cfg.data_dir()) if key in F else None
-        if run and (run["final"] or run["resumable"] or S.progress_of(run)["epochs"]):
+        if run and (run["final"] or S.progress_of(run)["epochs"]):
             return _err(f"not removed: {key} has progress", REFUSED)
     try:
         return _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease if idle is not None and by else None,
@@ -1787,7 +1782,7 @@ def _saved_facts(tasks, snapshot):
             row = {}
         age = row.get("log_age")
         out[t["key"]] = dict(at=now, done=row.get("done", False), log_age=None if age is None else age + max(0, now - at),
-                             tag_age={}, out_age=None, resumable=row.get("progress", False), ran=False)
+                             tag_age={}, out_age=None, progress=row.get("progress", False), ran=False)
     return out
 
 
@@ -1990,7 +1985,7 @@ def _parser(alias):
     p.add_argument("--exclude", nargs="*", default=[])
     p.add_argument("--envs", required=True, help="envs available on this machine, comma separated (machines.py in the config dir)")
     p.add_argument("--device", default="gpu", choices=["gpu", "cpu"], help="claim only tasks whose spec has this device")
-    p.add_argument("--cpus", type=int, help="CPUs this worker gives each task; tasks with a larger res.cpus are not claimed (no check when omitted)")
+    p.add_argument("--cpus", type=int, help="accepted from older workers, not checked")
     p.add_argument("--mem-mb", type=int, help="memory per task (MB); tasks with a larger res.mem are not claimed")
     p.add_argument("--gpu-mem", type=float, help="GPU memory (GB); tasks with a larger res.gpu_mem are not claimed")
     p.add_argument("--log-tag", help="job name in the part log (run_task.sh TASK_JOBTAG), given when it differs from --worker; recorded as log in the claim")

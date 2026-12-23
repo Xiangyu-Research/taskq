@@ -268,7 +268,7 @@
   function taskRemaining(t, now, {ended = false} = {}) {
     if (!t || t.finished != null || !isRunning(t)) return ended ? relative(t?.finished,now) : "—";
     if (!t.eta) return blank(t.frac === 1 ? "阶段完成" : t.frac != null ? "等待测速" : t.epochs > 0 ? "总量未知" : "暂无估算");
-    const source = {history:"按同类任务历史耗时估算",declared:"按任务申报时长估算"}[t.eta_source] || "按当前阶段进度估算";
+    const source = {history:"按同类任务历史耗时估算"}[t.eta_source] || "按当前阶段进度估算";
     const title = source + " · 预计 " + full(t.eta);
     return clock(h("time",{title}),now,at => t.eta <= at ? blank("超出预计") : span(t.eta - at));
   }
@@ -964,11 +964,9 @@
       case "no_executors": return "未配置执行机器";
       case "targets": return "无法解析配置中的目标机器";
       case "unknown_site": return "执行机器不存在";
-      case "place": return "不在指定的执行位置中";
       case "no_worker": return `没有可用的 ${r.device} 工作进程`;
-      case "time": return `预计运行 ${r.hours} 小时，计入启动时间后超过 ${label(r.site)} 的作业时限（${r.limit} 小时）`;
       case "limits": {
-        const units = {cpus:"个 CPU",mem:"MB 内存",gpu_mem:"GB 显存"};
+        const units = {mem:"MB 内存",gpu_mem:"GB 显存"};
         return Object.entries(r.workers).flatMap(([worker,limits]) => limits.map(([res,need,have]) =>
           `${worker} 需要 ${need} ${units[res]}，仅有 ${have}`)).join("；");
       }
@@ -988,7 +986,7 @@
       case "staging": return "等待此磁盘上的输入传输完成后再预留空间";
       case "space": return `空间不足，输入占 ${r.input_gb.toFixed(0)} GB，输出占 ${r.out_gb.toFixed(0)} GB，剩余 ${r.left_gb.toFixed(0)} GB，需保留 ${r.keep_gb.toFixed(0)} GB`;
       case "moved": return `指定迁移目标 ${label(r.site)} 无法接收任务`;
-      case "no_match": return `指定位置没有 ${r.device} 工作进程`;
+      case "no_match": return `没有执行机器有 ${r.device} 工作进程`;
       case "skipped": return "已跳过";
       case "inventory": return `无法读取工作区文件清单（${r.detail}）`;
       case "unavailable": return "本轮无法连接或已关闭";
