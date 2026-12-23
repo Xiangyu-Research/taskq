@@ -13,7 +13,7 @@ import os
 import re
 import sys
 
-VERSION = 1  # included in cross-version command output (status --json, collect --json); fields are add-only, bump only when changed
+VERSION = 2  # included in cross-version command output (status --json, collect --json); fields are add-only, bump only when changed
 
 # ---------------- account layout (independent of project discovery and machine roles) ----------------
 BASE_DIR = "~/.taskq"
