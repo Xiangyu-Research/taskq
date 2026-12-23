@@ -490,6 +490,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
             stuck[alert_id("site", name, "orphan", key)] = alert(f"cannot map {key} in the {L} queue to a task (no placement record on the hub)", unknown=True, state=ast)
         elif ast == "done" and (m or {}).get("claim_token") and m["state"] == "done":
             return steps  # the current assignment must finish publishing before this copy can be retired
+        elif ast in ("claimed", "busy") and m is not None and k.get("claim_token"):
+            steps.append(act("rstop", key))
         elif ast in ("claimed", "busy") or ast == "done" and (m or {}).get("claim_token"):
             stuck[alert_id("site", name, "orphan", key)] = alert(f"{L} has {key}, but the hub queue does not have it claimed there; compare the hub queue and the {L} queue",
                                                                  unknown=False, state=ast, assigned=(m or {}).get("assigned"))
@@ -725,7 +727,7 @@ def site_for(name, c, s, now):
     disk = (conf["ssh"], rs.get("dev"))
     return refill.Site(name, room, ready, envs, (disk, rs.get("free", 0) / 1e9), conf["budget"][1],
                        refused=refused, idle=idle, busy=bool(reserved), reserved=sum(reserved.values()),
-                       drained=drained, ws=c["ws"], staging=staging)
+                       drained=drained, ws=c["ws"], staging=staging, refusing=refill.claim_refusal(rs))
 
 
 def held_all(ctxs):
@@ -796,6 +798,8 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     for k, d in decisions.items():
         t = s["by_key"][k]
         d["added"] = t.get("added")
+        if k in admissions:
+            d["claim"] = dict(site=admissions[k], since=t.get("since"))
         kind = d.setdefault("kind", d["op"])
         if dry:
             for n, reason in d.get("by_site", ()):
@@ -828,6 +832,8 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
                                    why=f"{kind} ready limit on {M.label(n)}"))
     back, problems = stranded(s, ctxs, now)
     stuck.update(problems)
+    for n in back.keys() - sites.keys():
+        out[n] = back[n]
     for n, site in sites.items():
         out[n].extend(back.get(n, ()))
         if n in builds:
@@ -840,7 +846,8 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
 
 
 def stranded(s, ctxs, now=None):
-    """Hand back only idle, unstarted assignments with a lasting eligibility problem."""
+    """Hand back every assignment of a paused executor, and otherwise only idle, unstarted assignments with a lasting eligibility
+    problem."""
     now = now or time.time()
     back, stuck, routes = {}, {}, {}
     active = {(r["name"], r["target"]): r for r in switches.rows(now)}
@@ -852,13 +859,8 @@ def stranded(s, ctxs, now=None):
             continue
         L, p = M.label(n), active.get(("pause", n))
         if p:
-            for t in mine if not p.get("until") else []:
-                h = (now - max(t.get("since") or 0, p["t"])) / 3600
-                if h * 3600 >= proto.STRANDED_WAIT:
-                    stuck[alert_id("site", n, "stranded", t["key"])] = alert(
-                        f"{t['key']} waits on {L}, paused for {h:.0f} h ({switches.why(p)}): the hub cannot see it, move it or hand it back"
-                        f" until the pause is cleared (taskq pause {n} --clear)",
-                        machine=n, key=t["key"], hours=round(h, 1), paused=True)
+            back[n] = [dict(op="release", key=t["key"], why=f"{L} is paused ({switches.why(p)}): handed back to the hub queue to start over elsewhere")
+                       for t in mine if t["key"] not in transferring and not t.get("control_error")]
             continue
         c = ctxs.get(n) or {}
         if c.get("rs") is None:
@@ -931,7 +933,10 @@ def remote_edit_current(name, action, planned):
     if not planned.get("assigned"):
         # A spare executor copy must not start while the Hub has no assignment for it.
         return op == "rstop" and taskq.ST().no_claim(key)
-    if planned["assigned"] != name or not proto.owns_assignment(taskq.claim_info(key), name, planned.get("claim_token")):
+    if planned["assigned"] != name:
+        # A copy left from an earlier assignment here stops while the Hub claim stays where it moved.
+        return op == "rstop" and (taskq.claim_info(key) or {}).get("assigned") == planned["assigned"]
+    if not proto.owns_assignment(taskq.claim_info(key), name, planned.get("claim_token")):
         return False
     if op in ("rresume", "rnice", "forget"):
         rec = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
@@ -992,6 +997,8 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         with store.read_snapshot() if store.db else taskq.Lock():
             if not remote_edit_current(name, action, planned):
                 return f"{L}: skipped outdated {op} for {key}"
+            if op in ("rresume", "forget") and (why := taskq.assignment_block(name, (planned or {}).get("spec"))):
+                return f"{L}: did not {'resume' if op == 'rresume' else 'retry'} {key}: {why}"
         if op == "forget":
             cmd, args = "forget", dict(failure=action["failure"])
             done = f"cleared the failure record of {key} on {L} so it runs again there ({action['why']})"
@@ -1393,7 +1400,16 @@ def run_all(s, dry=False, times=None):
         events += ev
         stuck.update(st_)
         lap(f"finish:{name}")
+    for name in more.keys() - ctxs.keys():
+        events += hand_back(s, name, more[name], stuck, dry)
     return events, stuck
+
+
+def hand_back(s, name, acts, stuck, dry):
+    """Release the Hub assignments of an executor the hub does not contact this pass (paused)."""
+    if dry:
+        return [f"{M.label(name)}: would release {a['key']} ({a['why']})" for a in acts]
+    return execute(name, acts, s, stuck=stuck)
 
 
 def read_progress(name, requested, deadline):

@@ -144,8 +144,12 @@ def action(o):
     w = o["word"]
     if o.get("control_error"):
         return None
+    if w == "stopped" and any(it["owns_stop"] for it in o.get("intents", ())):
+        return None
+    if w in ("stopped", "failed") and site_wait(o):
+        return "wait_site"
     if w == "stopped":
-        return None if any(it["owns_stop"] for it in o.get("intents", ())) else "resume"
+        return "resume"
     if w == "bad":
         return "wait_resend" if (o.get("claim") or {}).get("assigned") else "resubmit"
     if w == "failed" and (o.get("places_reason") or {}).get("code") == "no_spec":
@@ -165,11 +169,18 @@ def action(o):
     return None
 
 
+def site_wait(o):
+    """The hub planned to continue the claimed copy itself and its executor refused for now."""
+    p = o.get("placement") or {}
+    return p.get("op") == "wait" and p.get("kind") != "place" and (p.get("claim") or {}).get("site")
+
+
 def suggest(o):
     k = shlex.quote(o["key"])
     op = action(o)
     return op, {
         "resume": f"taskq resume {k}",
+        "wait_site": f"nothing: the hub continues it on {site_wait(o)} by itself once that executor accepts work again",
         "wait_retry": f"nothing: it runs again by itself (taskq retry {k} runs it now)",
         "wait_resend": "nothing: the executor could not read it, so the hub takes it back and sends it again at its next pass",
         "resubmit": "its definition on the hub is missing or invalid, so retry cannot run it; fix it and submit its workspace or file again",
@@ -202,6 +213,8 @@ def show(o, *, detail=False):
             why = ft.get("why") or o.get("failure_class")
         if reason := o.get("stopped") or why or o.get("note"):
             lines.append("  " + reason.strip())
+        if site_wait(o):
+            lines.append("  waiting: " + reasons.summary(o["placement"]))
         for it in o.get("intents", ()):
             lines.append(f"  under way: {it['kind']} ({it['note']})")
         if o.get("next"):
@@ -236,6 +249,9 @@ def show(o, *, detail=False):
     for n, t in sorted((o.get("retry_at") or {}).items()):
         lines.append(f"  runs again on {n} from {hm(t)} (automatic retry; taskq retry {o['key']} for now)")
     p = o.get("placement")
+    if p and site_wait(o):
+        lines.append(f"  last assignment ({hm(p['time'])}): {p['claim']['site']} cannot take it back yet")
+        lines += [f"    {n}: {reasons.text(r)}" for n, r in p.get("by_site", ())]
     if o["word"] in ("pending", "dependencies"):
         if p:
             lines.append(f"  last assignment ({hm(p['time'])}): {reasons.text(p.get('why'))}".rstrip())

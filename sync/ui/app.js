@@ -982,6 +982,8 @@
       case "env_building": return `正在构建环境 ${r.envs.join("、")}（taskq jobs）`;
       case "drained": return `匹配的 ${r.device} 工作进程已停止接收任务（${r.detail}）`;
       case "refused": return `执行端版本 ${r.bundle} 拒绝了任务配置（${r.detail}），等待版本更新`;
+      case "claims_refused": return "执行端队列拒绝领取任务（磁盘格式与代码不符，需在该机器上运行 taskq self migrate）";
+      case "unreadable_rows": return `执行端队列有 ${r.rows} 行无法读取`;
       case "full": return "槽位已满";
       case "staging": return "等待此磁盘上的输入传输完成后再预留空间";
       case "space": return `空间不足，输入占 ${r.input_gb.toFixed(0)} GB，输出占 ${r.out_gb.toFixed(0)} GB，剩余 ${r.left_gb.toFixed(0)} GB，需保留 ${r.keep_gb.toFixed(0)} GB`;
@@ -1012,6 +1014,7 @@
   function guidance(action) {
     return ({
       resume:"任务已停止，可恢复。",
+      wait_site:"已有副本等待执行端恢复接单，调度中心会自动继续。",
       wait_retry:"任务会自动重试。",
       wait_resend:"执行端无法读取任务定义，调度中心会收回并重新发送。",
       resubmit:"调度中心的任务定义缺失或无效，重试无法运行，请修正后重新提交。",
@@ -1044,7 +1047,7 @@
     for (const s of why.switches || []) rows.push([[said(s.name),s.target,said(s.value)].filter(Boolean).join(" · "),s.why]);
     for (const i of why.intents || []) rows.push(["进行中 · " + said(i.kind) + " #" + i.id,i.note ? taskText(i.note,t) : taskName(i.key===t?.key ? t : i)]);
     const parts = [section("调度详情",facts(rows))];
-    if (unassigned.includes(t?.word)) {
+    if (unassigned.includes(t?.word) || why.action==="wait_site") {
       const reasons = p?.by_site || [];
       const summary = p ? placementReason(p.why) : "本次提交尚无分配记录";
       parts.push(section("上次分配",[summary ? h("p",{class:"explanation"},summary) : null,

@@ -18,6 +18,8 @@ _MESSAGES = {
     "env_building": "env {env} being built here (taskq jobs)",
     "drained": "matching {device} workers drained ({detail})",
     "refused": "its queue refused this spec with the bundle {bundle} ({detail}); waits for its next bundle",
+    "claims_refused": "its queue refuses claims (on-disk format not this code's: taskq self migrate there)",
+    "unreadable_rows": "its queue has {rows} unreadable rows",
     "full": "full",
     "staging": "waiting for pending input transfers on this disk before reserving more space",
     "space": "no room (after {input_gb:.0f} GB input and {out_gb:.0f} GB output, {left_gb:.0f} GB left, need to keep {keep_gb:.0f} GB)",

@@ -239,6 +239,15 @@ got, res = pick([ctq("b/1")], [site("site-res", dict(gpu=1), refused={"b/1": dic
 ok("blocked executor is not used", got == {"b/1": "site-slurm"})
 ok("nice beats half-done", list(pick([ctq("o/1", nice=60), ctq("o/2", nice=50, order=2)], [site("site-res", dict(gpu=1))],
                                      held={"o/1": ["site-res"]})[0]) == ["o/2"])
+refusal = R.claim_refusal(dict(taskq=dict(paused=True)))
+got, res = pick([ctq("r/1", nice=10)], [site("site-res", dict(gpu=2), refusing=refusal), site("site-slurm", dict(gpu=1))])
+ok("an executor whose queue refuses claims is skipped for new work; the next usable one takes it",
+   got == {"r/1": "site-slurm"} and refusal == dict(code="claims_refused"))
+got, res = pick([ctq("r/2", nice=10)], [site("site-res", dict(gpu=2), refusing=refusal)], admissions={"r/2": "site-res"})
+ok("a resume or retry on such an executor waits with its reason",
+   not got and res["r/2"]["kind"] == "refusing" and res["r/2"]["by_site"] == [("site-res", refusal)], res)
+ok("only a refusal or unreadable rows count", R.claim_refusal(dict(taskq=dict(unreadable_rows=3))) == dict(code="unreadable_rows", rows=3)
+   and R.claim_refusal(dict(taskq=dict(tasks=[]))) is None and R.claim_refusal(None) is None)
 import hubstate as HS  # noqa: E402
 _sites, _paused = HS.sites, R.M.paused
 HS.sites = lambda: {"site-res": {"tasks": {"h/e": {"ran": True}}}, "site-slurm": {"tasks": {"h/b": {"resumable": True}, "h/d": {"ran": False}}},

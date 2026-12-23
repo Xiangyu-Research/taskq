@@ -303,7 +303,7 @@ DRAIN_FAILS = 3              # this many different tasks failing on one executor
 DRAIN_WINDOW = 3600          # the window of DRAIN_FAILS
 DRAIN_SKIP = ("stall", "oom")  # failure classes that lie in the task rather than the machine: not counted towards DRAIN_FAILS
 STRANDED_WAIT = 6 * 3600     # after this wait without a usable worker, relay.stranded returns an idle task with no progress
-                             # to the hub queue or reports a problem for a paused executor or a task with progress
+                             # to the hub queue or reports a problem for a task with progress
 DRAIN_BY = "relay"           # the switch's by for an automatic drain
 WINDOW_BY = "window"         # the switch's by for a drain outside a worker's window (WORKER_FIELDS window)
 JOB_CANCELS = 3              # this many worker jobs of an executor in a row cancelled by someone else before they started raise
@@ -900,7 +900,7 @@ SWITCHES = dict(
     queue=dict(scope=None, values=("off",), help="nothing is assigned or sent; running tasks keep running"),
     drain=dict(scope="worker", values=("on", "soft"), help="stop workers and release their tasks on the next pass; "
                "with --soft let running tasks finish. Drained workers take no new tasks"),
-    pause=dict(scope="machine", values=("on",), help="no connections or sends to that machine"),
+    pause=dict(scope="machine", values=("on",), help="no connections or sends to that machine; its tasks start over elsewhere"),
 )
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")

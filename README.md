@@ -202,7 +202,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq switches` | switches in force: drains, pauses, queue off, with reason and end ([--json]) |
 | `taskq queue` | the hub queue's master switch: off (nothing is assigned or sent; running tasks keep running) \| --clear |
 | `taskq drain` | stop a machine's or one worker's tasks now and start none (`machine[/worker]`; --soft: let them finish; --for / --until: ends by itself; --why; --clear) |
-| `taskq pause` | no connections or sends to a machine (--for / --until, --why; --clear) |
+| `taskq pause` | cut a machine off: no connections or sends, and its tasks go back to the hub queue to start over elsewhere; to keep their progress, `taskq drain` it first and pause once it is empty (--for / --until, --why; --clear) |
 
 **Executors**
 

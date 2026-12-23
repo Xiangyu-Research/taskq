@@ -139,7 +139,7 @@ def read_jobs():
 def observe(queue, now, sites=None, hub_jobs=None, *, pending=None, control=None):
     """Read any missing Hub observations once, then project the supplied queue or selected tasks."""
     import hubstate as HS
-    placement = HS.placement() if any(t.get("state") in P.UNCLAIMED for t in queue) else {}
+    placement = HS.placement() if any(t.get("state") in P.UNCLAIMED or t.get("assigned") for t in queue) else {}
     control = controls(queue) if control is None else control
     if not any(t.get("assigned") for t in queue):
         return compute(queue, {}, now, placement=placement, control=control)
@@ -224,6 +224,11 @@ def compute(queue, sites, now, *, pending=(), placement=None, hub_jobs=(), contr
                 reason = decision.get("why") or {}
                 if state == P.S_FREE and decision.get("op") == "wait" and reason.get("code") == "dependencies":
                     row["word"] = DEPENDENCIES
+        elif word in (STOPPED, FAILED) and state == P.S_CLAIMED and assigned:
+            decision = decisions.get(k)
+            if (P.same_submission(decision, row["added"]) and decision.get("claim") == dict(site=assigned, since=x.get("since"))
+                    and (decision.get("why") is None or isinstance(decision["why"], dict))):
+                row["placement"] = dict(decision, time=placement.get("t"))
         row["cause"], row["evidence"] = cause, evidence
         if f or word == UNOBSERVED and isinstance(site, dict):
             row["observed"] = (f or {}).get("observed", site.get("time"))

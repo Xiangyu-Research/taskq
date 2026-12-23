@@ -132,7 +132,7 @@ force; `proto.SWITCHES` lists the kinds:
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
-| `pause` (`taskq pause`) | machine | no connections or sends. Scheduled backups involving a paused machine wait |
+| `pause` (`taskq pause`) | machine | cut off: no connections or sends, and every task assigned there (not started, half done or running) goes back to the hub queue at the next pass and starts over elsewhere; its progress there is not used. To keep progress, `taskq drain` the machine first and pause it once it is empty. Scheduled backups involving a paused machine wait |
 
 Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
 (`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time, reason and who set it); a
@@ -288,7 +288,7 @@ table). This file and `../README.md` refer to them by name.
 | `RETRY_KEEP` | 3 d | automatic retries further apart than this count from zero again |
 | `DRAIN_FAILS` | 3 | this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last changed; steps of one pipeline count once, classes in DRAIN_SKIP not at all) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear |
 | `DRAIN_WINDOW` | 1 h | the window of DRAIN_FAILS |
-| `STRANDED_WAIT` | 6 h | after this wait without a usable worker, relay.stranded returns an idle task with no progress to the hub queue or reports a problem for a paused executor or a task with progress |
+| `STRANDED_WAIT` | 6 h | after this wait without a usable worker, relay.stranded returns an idle task with no progress to the hub queue or reports a problem for a task with progress |
 | `BEAT` | 5 min | worker heartbeat interval |
 | `MIN_LEFT` | 1 h | claim only with more than this many seconds remaining in the allocation |
 | `STALE_BEAT` | 20 min | a claim whose heartbeat has not been renewed for this long is stale |
@@ -628,7 +628,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      dropped and the claim is released without counting a failure; that executor does not take it again until it switches bundles
      (relay state `refused`, also listed as `held` per machine in `taskq status`); bad there (its bundle cannot read the queued spec)
      -> released without counting a failure and dropped there, to be sent again with a fresh spec;
-   - in that queue but no longer assigned to this machine in the hub queue (released, assigned elsewhere, removed): running -> reported;
+   - in that queue but no longer assigned to this machine in the hub queue (released, assigned elsewhere, removed): running -> stopped when the hub queue still has the task, otherwise reported;
      finished -> `fetch` first, and `drop` only once the store has the results; otherwise stopped or dropped there;
    - a failed `stage` / `fetch` / `restage` (mostly not the task's fault: tunnel down, busy disk timing out) is queued again by a pass
      after each wait in `XFER_WAITS` (from the failed run's end), and reported once those are used up, counting failures
@@ -652,13 +652,19 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      A move pins the target. Existing progress pins the task to its holders unless the move requests `--restart`.
      If every remaining executor skipped the task, the hub reports `tqblocked`.
    - Prefer a ready environment, then a free slot, then machine order. `Site.fit` needs an undrained matching worker,
-     a queue that accepts the spec and room under `ready` for this worker kind. A missing workspace environment can
+     an executor queue that hands out work (`refill.claim_refusal`: not refusing claims for its on-disk format, no unreadable
+     rows; the same evidence gives that executor no worker demand), a queue that accepts the spec and room under `ready` for
+     this worker kind. A resume or retry of a copy there competes the same way; when it is refused, its `placement` (with
+     `claim`: the executor and claim time) stays with that submission and claim while the copy is stopped or failed, and
+     `taskq show` says the hub continues it there by itself (action `wait_site`) instead of suggesting a resume. A missing workspace environment can
      trigger a build. A worker that claims an excess task before the conditional stop or removal keeps it.
    - `queue/budget.py` reserves inputs and remaining output on each physical disk, keeping at least the second `budget`
      value free. Executors sharing the disk count shared inputs once per executor. Pending staging delays new placements
      on that disk. Pending returns still reserve disk. Before sending data,
      staging checks free space again against the actual missing files.
 4. **Do** (`finish`). Recheck the task instance and requested change before assigning it or editing the executor queue.
+   A resume or retry also rechecks, right before it is sent, the live controls a new take checks (`switches.assignment_block`:
+   queue off, pause, drains of the machine or of every matching worker).
    Before starting workers, check that claimable executor tasks still have matching hub assignments. Each executor type
    plans its own starts. Resident workers need a staged task they can claim, no active job of their own and no
    outstanding restart wait. Slurm can also queue successors during training.
@@ -692,8 +698,13 @@ If an executor no longer matches the spec or all matching workers are drained in
 `STRANDED_WAIT` from the claim or latest applicable switch. It returns an idle assignment to the hub queue only if
 there is no progress on the executor or store and no transfer or other edit is pending. An existing executor copy
 must pass the same idle check as a capacity withdrawal. A task with progress stays there and `site:<executor>:stranded:<key>`
-suggests how to clear the drain or use `taskq move <key> --to <executor> --restart`. For an indefinite pause the hub
-can only report the problem, since workers might still be running. A timed pause or drain waits for its end.
+suggests how to clear the drain or use `taskq move <key> --to <executor> --restart`. A timed drain, such as a worker
+window, waits for its end. A paused executor is not stranded but cut off: `relay.stranded` releases each of its Hub
+assignments at once (a hub-only release; a task with a running transfer waits for it), whether the pause is timed or
+not, and the tasks are sent elsewhere from scratch. Its workers may still run the old copies while the hub cannot reach
+them. When the pause ends, the claim generation decides: a copy whose Hub claim is gone or has moved is stopped if it
+runs and then removed (`orphan` in `relay.plan`), and no new worker starts there while it could still claim such a copy
+(`unsafe_worker_targets`). A copy that finished meanwhile keeps its results until checked, as for any copy whose claim has moved.
 
 Alert when a machine is unreachable for more than `SITE_FRESH`. Tasks assigned to a
 name that is not an executor are reported by `relay.py`.

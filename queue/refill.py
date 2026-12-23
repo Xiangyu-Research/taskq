@@ -154,8 +154,8 @@ class Site:
     """Live observations and remaining capacity for one executor in one pass."""
 
     def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, refused=None, idle=None, busy=False, drained=None,
-                 ws=None, reserved=0, staging=False):
-        self.name, self.ready, self.envs = name, set(ready), set(envs)
+                 ws=None, reserved=0, staging=False, refusing=None):
+        self.name, self.ready, self.envs, self.refusing = name, set(ready), set(envs), refusing
         self.queues = {k: ReadyQueue(count, (idle or {}).get(k, ())) for k, count in room.items()}
         self.root, self.keep, self.busy, self.reserved = root, keep, busy, reserved
         self.staging_inputs = staging
@@ -189,6 +189,8 @@ class Site:
         kind = kind_of(sp)
         if kind not in self.queues:
             return Why("worker", dict(code="no_worker", device=kind))
+        if self.refusing:
+            return Why("refusing", self.refusing)
         if all(w in self.drained for w in workers):
             return Why("drained", dict(code="drained", device=kind, detail=self.drained[workers[0]]))
         if reason := self.refused.get(task["key"]):
@@ -320,6 +322,16 @@ def choose(tasks, sites, held=None, only=None, *, admissions=None):
 
 
 # ---------------- worker demand ----------------
+def claim_refusal(rs):
+    """Why an executor's own queue cannot hand out work now (its report), or None."""
+    tq = (rs or {}).get("taskq") or {}
+    if tq.get("unreadable_rows"):
+        return dict(code="unreadable_rows", rows=tq["unreadable_rows"])
+    if tq.get("paused"):
+        return dict(code="claims_refused")
+    return None
+
+
 def worker_drains(name, drains=None):
     """Worker name → reason, from the same site and worker controls as placement."""
     import switches
@@ -331,9 +343,9 @@ def worker_drains(name, drains=None):
 
 def worker_tasks(name, rs, worker, *, running=False):
     """Yield specs this worker can claim. Slurm can also queue successors for active jobs."""
-    tq = rs.get("taskq") or {}
-    if tq.get("paused") or tq.get("unreadable_rows"):
+    if claim_refusal(rs):
         return
+    tq = rs.get("taskq") or {}
     declared = M.machine(name).get("envs") or {}
     markers = rs.get("envs_st") or {}
     for t in tq.get("tasks", ()):

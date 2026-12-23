@@ -2,7 +2,7 @@
 """Tests for show.py (taskq show) on a temp hub database with the fixture config; no machine contacted.
   1. unknown key: exit 4; a task in the queue with no assignment recorded yet says so;
   2. the last pass's reasons per executor; all full: suggests a lower nice; --json carries the same;
-  3. stopped: the stop and taskq resume; claimed: who holds it; an intent on it and a drain of a machine it can go to are listed;
+  3. stopped: the stop and taskq resume, or waiting for its executor when the hub's own resume was refused; claimed: who holds it; an intent on it and a drain of a machine it can go to are listed;
   4. stop ownership for moves and removals, replaced tasks and unavailable metadata;
   5. --spec: the spec and state in the queue (--json: the resolved spec); --log: the task's history (--json); --data only with --log.
     python3 monitor/test_show.py
@@ -136,6 +136,17 @@ ok("a global pause concerns pending dispatch only; task diagnosis never suggests
    and all("--clear" not in v for v in _words.values()))
 ok("check skip reasons before retry clears their history",
    "--spec" in W.suggest(dict(key=k0, queued=True, word="pending", switches=[], placement=dict(kind="skipped")))[1])
+refused = dict(op="wait", kind="drained", why=None, by_site=[["site-res", dict(code="drained", device="gpu", detail="maintenance")]],
+               claim=dict(site="site-res", since=1.7e9), time=1.8e9)
+for word in ("stopped", "failed"):
+    o = dict(key=k0, queued=True, word=word, switches=[], intents=[], placement=refused, claim=dict(assigned="site-res"))
+    op, text = W.suggest(o)
+    shown = W.show(dict(o, text=word, next=text, stopped=None, fail_tail=None), detail=False)
+    ok("a resume or retry the hub planned and the executor refused (drained) waits for that executor instead of a manual resume",
+       op == "wait_site" and "resume" not in text and "by itself" in text and "site-res" in text and "maintenance" in shown, (op, text, shown))
+    for other in (dict(refused, op="admit"), dict(refused, kind="place"), None):
+        ok("only a refused plan for this claim replaces the manual action",
+           W.suggest(dict(o, placement=other))[0] == ("resume" if word == "stopped" else "retry"))
 HS.put_placement(dict(t=1.8e9, tasks={}, sites={"site-res": "fixture placement unavailable"}))
 rc, out = why(k0)
 ok("missing per-task scheduling evidence is not treated as already sending",
