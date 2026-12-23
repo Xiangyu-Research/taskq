@@ -373,6 +373,11 @@ Readable is not writable: `taskq wait` reports a published step done at once, bu
 the executor copy is retired too (no placement left). A copy still there, or one whose removal is unconfirmed, keeps protecting
 the workspace for as long as it takes; `advance` then reports `ws:held:<next step>` after an hour, naming the copy or the
 unpublished results, and never treats the wait itself as cleanup done.
+A copy whose removal is recorded (`drop_pending` or `dropped` on its placement) is no live copy: the relay only retries that
+removal, under the conditions it was first sent with, until the executor confirms it, and then releases the Hub claim and
+retires the placement. No worker may claim it, and no resume, priority edit, fetch or retry reaches it; a removal the executor
+refuses clears the record. An accepted copy that the executor no longer lists, with no Hub claim and no recorded removal, is
+kept and reported for a check by hand.
 Each task row also carries a main state (`main`, from `proto.TASK_MAINS`): waiting, transferring, running, stopped, failed,
 done or cancelled, derived from the status word and kept in no column. It is `transferring` only while a Hub send or fetch job
 runs for the same key, executor and claim token, started after the submission; `transfer` then names its direction. An active

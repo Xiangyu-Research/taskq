@@ -80,6 +80,14 @@ drop(key)
 assert not taskq.take(site, key, "fixture", expected=expected)[0]
 planned = dict(taskq.find_task(key), assigned=site, claim_token="fixture")
 snapshot = dict(taskq={"hub": dict(tasks=[planned])})
+placed = dict(claim_token="fixture", staged=planned["added"] + 1, accepted=True, remote_added=7.0, frozen=sample.frozen(key))
+
+
+def place(**kw):
+    relay.ST.update_state(lambda st: st.setdefault("keys", {}).setdefault(site, {}).update({key: dict(placed, **kw)}), "keys")
+
+
+place()
 
 
 def sent(op, **kw):
@@ -98,6 +106,10 @@ ok("an active delayed removal still issues the stop", sent("rstop"))
 drop(key)
 ok("cancelling removal before delivery cancels the stop", not sent("rstop"))
 ok("an authorized resume is sent outside the Hub transaction", sent("rresume"))
+place(drop_pending="fixture", drop_if_idle=[7.0, "stopped"])
+ok("a copy whose removal is recorded is never resumed, edited or retried",
+   not sent("rresume") and not sent("rnice", nice=planned["nice"]))
+place()
 assert not taskq.run(["stop", key])[0]
 ok("a later manual stop defeats the planned resume", not sent("rresume"))
 assert not taskq.run(["resume", key])[0]

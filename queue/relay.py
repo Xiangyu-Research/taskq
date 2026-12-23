@@ -400,10 +400,6 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
             return steps + placed_done(t, key, k, a, since)
         if not a and k and k.get("dropped") and k.get("claim_token") in (None, t.get("claim_token")):
             return steps + [act("drop", key, gone=True, release="remote task already removed")]
-        if not a and k and (token := t.get("claim_token")) and k.get("claim_token") == k.get("drop_pending") == token:
-            if running(history.last(STAGE, key, since)):
-                return steps
-            return steps + [act("drop", key, gone=True, release="confirming prior remote removal")]
         # Keep partial output acknowledgements separate from successful publication.
         # A failed step retains its original claim; never let a retry race the pull.
         mounted = (k or {}).get("frozen", {}).get("store", {}).get("params", {}).get("mounted")
@@ -523,6 +519,13 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
             steps.append(act("drop", key))
         return steps
 
+    def removing(t, key, k, a):
+        """A recorded removal only goes on: retried under its original conditions (refused once the copy no longer meets
+        them, then planned again from fresh evidence) or confirmed when the copy is gone. Never resumed, fetched or edited."""
+        if running(history.last(STAGE, key, k["staged"])):
+            return []
+        return [act("drop", key, gone=a is None, **(dict(release="confirming prior remote removal") if key in mine else {}))]
+
     # Plan each key once, including a remote copy with missing placement evidence.
     for key in mine | rt:
         t, a, k = mt.get(key), rt.get(key), keys.get(key)
@@ -535,6 +538,10 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
                     " until it is handled", state=(a or {}).get("state"))
                 continue
             rel = ST.copy_of(key, k, a) if a and k is not None else ST.SAME
+            if ((rel == ST.DROPPING or not a and k is not None and k.get("drop_pending"))
+                    and (key not in mine or proto.same_claim(k, t.get("claim_token")))):
+                acts.extend(removing(t, key, k, a))
+                continue
             if rel == ST.OTHER or rel == ST.UNCONFIRMED and key not in mine:
                 stuck[alert_id("site", name, "orphan", key)] = alert(
                     f"{key} on {L} is a different submission; keeping both the placement and the executor copy" if rel == ST.OTHER else
@@ -559,11 +566,15 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
             stuck[alert_id("site", name, "invalid", real)] = alert(
                 f"{real} on {L} has a placement record not in the current format; nothing is done with it until it is handled")
             continue
-        if k.get("dropped"):
+        if c_.dropping:
             acts.append(dict(op="drop", key=real, gone=True))
-        elif not c_.accepted and not c_.dropping and real not in history.staging:
+        elif not c_.accepted and real not in history.staging:
             # A claim may have gone away after placement but before remote add.
             acts.append(dict(op="abandon", key=real, placement=c_.placement))
+        elif c_.accepted:
+            stuck[alert_id("site", name, "orphan", real)] = alert(
+                f"{real} was accepted on {L}, but {L} no longer lists it, the hub queue holds no claim for it and nothing records its"
+                f" removal; its placement and any results on {L} are kept until it is checked there by hand", unknown=True)
     bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group"),
                                                occurred=taskq.failure_epoch(x["tail"]))
                                  for x in acts if x["op"] == "failtail"})
@@ -633,7 +644,7 @@ def retractable(t, c, name, now):
     key = t["key"]
     a = c["rt"].get(key)
     rec = ST.keys_of(c["st"], name).get(key)
-    return (a and rec is not None and ST.copy_of(key, rec, a) == ST.SAME and (not rec.get("drop_pending") or rec.get("drop_if_idle"))
+    return (a and rec is not None and ST.copy_of(key, rec, a) == ST.SAME
             and rec.get("claim_token") == t.get("claim_token") and not t.get("control_error")
             and not a.get("control_error") and a["state"] in proto.UNCLAIMED
             and not (a["state"] == proto.S_FREE and a.get("worker"))
@@ -907,7 +918,8 @@ def newer_tail(name, remote, hub):
 
 
 def remote_edit_current(name, action, planned):
-    """Check the assignment and desired edit inside the caller's Hub transaction."""
+    """Check the assignment and desired edit inside the caller's Hub transaction. A resume, priority edit or retry needs the
+    copy's placement current and not being removed."""
     if not planned:
         return False
     key, op = action["key"], action["op"]
@@ -919,6 +931,8 @@ def remote_edit_current(name, action, planned):
         # A spare executor copy must not start while the Hub has no assignment for it.
         return op == "rstop" and taskq.ST().no_claim(key)
     if planned["assigned"] != name or not proto.owns_assignment(taskq.claim_info(key), name, planned.get("claim_token")):
+        return False
+    if op in ("rresume", "rnice", "forget") and ((c := ST.record(key, ST.keys_of(ST.load_state("keys", site=name), name).get(key))) is None or c.dropping):
         return False
     if op == "rnice":
         return task["nice"] == action["nice"]

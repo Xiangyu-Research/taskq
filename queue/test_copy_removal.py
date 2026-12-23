@@ -1,0 +1,109 @@
+"""A copy whose removal is recorded: no worker authorization, resume, fetch, priority edit or retry; only the removal goes on,
+under its original conditions, with or without a Hub claim; an accepted copy gone with no removal record is kept and reported.
+Also the frozen definition cache and the executor acceptance time."""
+import copy
+import os
+import time
+from unittest.mock import patch
+
+from testdata import fixture
+
+fixture.use_hub()
+for sub in ("monitor", "sites", "sync"):
+    import sys
+    sys.path.insert(0, os.path.join(fixture.CORE, sub))
+import intents  # noqa: E402
+import relay as R  # noqa: E402
+import relay_store as G  # noqa: E402
+import taskq as Q  # noqa: E402
+import ws  # noqa: E402
+from relay_flow import ExecutorSubmission, Placement  # noqa: E402
+from testdata import sample  # noqa: E402
+
+ok = fixture.ok
+site = "site-res"
+fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
+k = sample.enqueue("removal/copy")
+assert not Q.run(["take", "--worker", site, "--token", "tok", k])[0]
+t = next(x for x in Q.local_status()["tasks"] if x["key"] == k)
+snap = dict(taskq={Q.queue_host(): dict(tasks=[t], enabled=True)}, jobs={R.M.hub(): []})
+worker = R.S.sendable(t["spec"])
+good = dict(accepted=True, claim_token="tok", staged=time.time(), remote_added=123.0, frozen=R.RT.frozen_placement(t["spec"], worker))
+deleting = dict(good, drop_pending="tok", drop_if_idle=[123.0, "free"])
+
+
+def put(rec):
+    G.update_state(lambda st: st.setdefault("keys", {}).setdefault(site, {}).update({k: rec}), "keys")
+
+
+def report(state=None):
+    rows = [] if state is None else [dict(key=k, added=123.0, state=state, nice=t["nice"], spec=worker)]
+    if state == "stopped":
+        rows[0].update(stopped="2026-12-23 01:02:03 user", worker_held=False)
+    return dict(taskq=dict(tasks=rows), tasks={})
+
+
+def plan(state, queue=snap):
+    st = G.load_state("keys")
+    return R.plan(queue, site, report(state), st), st
+
+
+put(deleting)
+for state in ("free", "stopped", "done"):
+    (acts, stuck), st = plan(state)
+    ok(f"a {state} copy being removed: only the removal, retried, and the claim released after it",
+       [(a["op"], a.get("gone"), bool(a.get("release"))) for a in acts] == [("drop", False, True)] and not stuck, (acts, stuck))
+    if state == "free":
+        ok("... no worker may claim it", k in R.unsafe_worker_targets(snap, site, report(state), st, live=True))
+    ok(f"... it is no live copy in the full view or the targeted refresh ({state})",
+       k not in R.site_view(site, report(state), st) and k not in R.HS.progress_ids().get(site, {}))
+(acts, _), _ = plan(None)
+ok("gone from a complete report: its removal is confirmed", [(a["op"], a.get("gone")) for a in acts] == [("drop", True)], acts)
+
+with patch.object(R.RM, "edit", return_value=R.RM.Edit("ok", "accepted", added=123.0)) as edit:
+    R.execute(site, [dict(op="rresume", key=k, added=123.0, stopped="2026-12-23 01:02:03 user")], snap)
+    R.execute(site, [dict(op="rnice", key=k, added=123.0, nice=t["nice"] + 1)], snap)
+    ok("a resume or priority edit planned before the removal is not sent", not edit.called, edit.call_args_list)
+
+calls = []
+
+
+def answer(*a, **kw):
+    calls.append((a[1], kw))
+    return replies.pop(0)
+
+
+with patch.object(R.RM, "edit", side_effect=answer), patch.object(R.RM, "op", return_value=True):
+    replies = [R.RM.Edit("refused", "not idle")]
+    msg = R.RT.drop_remote(site, k)
+    rec = G.load_state("keys")["keys"][site].get(k)
+    ok("the retry keeps the original idle condition; refused once the copy is no longer idle, the removal record is cleared",
+       calls[-1] == ("remove", dict(idle=[123.0, "free"])) and msg and rec and "drop_pending" not in rec, (calls, msg, rec))
+    put(deleting)
+    replies = [R.RM.Edit("absent")]
+    ok("a copy already gone confirms the removal and retires the placement",
+       R.RT.drop_remote(site, k, gone=True) is None and k not in G.load_state("keys")["keys"].get(site, {}))
+
+assert not Q.run(["release", "--worker", site, "--token", "tok", k])[0]
+assert not intents.main(["rm", k]) and Q.find_task(k) is None
+empty = dict(snap, taskq={Q.queue_host(): dict(tasks=[], enabled=True)})
+for name, rec, want in (("drop_pending", dict(good, drop_pending="tok"), [("drop", True)]),
+                        ("dropped", dict(good, dropped=time.time()), [("drop", True)])):
+    put(rec)
+    (acts, stuck), st = plan(None, empty)
+    ok(f"no Hub claim, a recorded removal ({name}): driven to its confirmation and cleanup",
+       [(a["op"], a.get("gone")) for a in acts] == want and not stuck, (acts, stuck))
+put(good)
+(acts, stuck), st = plan(None, empty)
+ok("no Hub claim, accepted, not listed, nothing records its removal: kept, protected and reported",
+   not acts and any("nothing records its removal" in v["msg"] for v in stuck.values()) and k in ws.blocking_keys([], [], st),
+   (acts, stuck))
+
+mutable = copy.deepcopy(good)
+ident = G.record(k, mutable)
+mutable["frozen"]["store"]["key"] = "different"
+ok("a definition changed in place is judged again", G.record(k, mutable) is None and not ident.same(k, mutable))
+fresh = dict(good, accepted=False, remote_added=None)
+ok("an acceptance time of 0 names no executor submission", not ExecutorSubmission(Placement.of(fresh), 0).matches(k, fresh)
+   and ExecutorSubmission(Placement.of(fresh), 5.0).matches(k, fresh))
+fixture.finish()

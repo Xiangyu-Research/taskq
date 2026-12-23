@@ -34,25 +34,30 @@ _PARSED = {}
 
 def _definition(key, frozen):
     """A frozen placement -> (digest, store spec, worker spec), parsed by the current reader; None when unusable or of another
-    key. Parsed once per stored object."""
-    hit = _PARSED.get(id(frozen))
-    if hit and hit[0] is frozen and hit[1] == key:
-        return hit[2]
+    key. Parsed once per content."""
+    if not isinstance(frozen, dict):
+        return None
+    try:
+        body = json.dumps(frozen, sort_keys=True, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        return None
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    if (digest, key) in _PARSED:
+        return copy.deepcopy(_PARSED[digest, key])
     import spec as S
     out = None
-    if isinstance(frozen, dict) and type(frozen.get("version")) is int and frozen["version"] == 1 and isinstance(frozen.get("store"), dict):
+    if type(frozen.get("version")) is int and frozen["version"] == 1 and isinstance(frozen.get("store"), dict):
         try:
-            store = S.from_sent(frozen["store"])
-            worker = S.from_sent(frozen["worker"] if "worker" in frozen else S.sendable(frozen["store"]))
+            store = S.from_sent(copy.deepcopy(frozen["store"]))
+            worker = S.from_sent(copy.deepcopy(frozen["worker"]) if "worker" in frozen else S.sendable(frozen["store"]))
             if store.get("key") == key and worker.get("key") == key:
-                body = json.dumps(frozen, sort_keys=True, separators=(",", ":"), default=str)
-                out = hashlib.sha256(body.encode()).hexdigest(), store, worker
+                out = digest, store, worker
         except (S.SpecError, KeyError, TypeError, ValueError):
             out = None
     if len(_PARSED) > 4096:
         _PARSED.clear()
-    _PARSED[id(frozen)] = (frozen, key, out)
-    return out
+    _PARSED[digest, key] = out
+    return copy.deepcopy(out)
 
 
 @dataclass(frozen=True)
@@ -101,7 +106,7 @@ class ExecutorSubmission:
     def matches(self, key, row):
         """The current placement it names, either still to accept (first acceptance) or accepted with exactly this entry time."""
         c = Copy.of(key, row)
-        if c is None or c.dropping or c.placement != self.placement:
+        if c is None or c.dropping or c.placement != self.placement or not proto.valid_stamp(self.remote_added):
             return False
         return proto.same_stamp(c.remote_added, self.remote_added) if c.accepted else c.remote_added is None
 

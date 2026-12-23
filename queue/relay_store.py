@@ -73,19 +73,23 @@ def orphan_receipt(name, key, placement, proof=None):
     update_state(update, "keys", site=name, key=key)
 
 
-SAME, UNCONFIRMED, OTHER, INVALID = "same", "unconfirmed", "other", "invalid"
+SAME, DROPPING, UNCONFIRMED, OTHER, INVALID = "same", "dropping", "unconfirmed", "other", "invalid"
 
 
 def copy_of(key, rec, row):
     """How the executor row under key relates to its placement: SAME only when the entry time recorded at acceptance
-    matches it exactly, OTHER when it does not, UNCONFIRMED while the acceptance is still to verify against the frozen
-    definition, INVALID for a placement not in the current format (reported, never acted on)."""
+    matches it exactly and the copy may go on, DROPPING for that same row while its removal is recorded (only the removal
+    itself, under its original conditions, may touch it), OTHER when the time does not match, UNCONFIRMED while the
+    acceptance is still to verify against the frozen definition, INVALID for a placement not in the current format
+    (reported, never acted on)."""
     c = record(key, rec)
     if c is None:
         return INVALID
-    if not c.accepted:
+    if not c.accepted and not c.dropping:
         return UNCONFIRMED
-    return SAME if proto.same_submission(row, c.remote_added) else OTHER
+    if not proto.same_submission(row, c.remote_added):
+        return OTHER
+    return DROPPING if c.dropping else SAME
 
 
 SEEN, ABSENT, CONFLICT, UNKNOWN = "seen", "absent", "conflict", "unknown"
