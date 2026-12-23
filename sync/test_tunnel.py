@@ -671,11 +671,13 @@ def backup(**kw):
 
 counts = {}
 first = backup(counts=counts)
+batch = counts.pop("batch")
 assert counts == dict(scanned=3, checked=3, reused=0, found=12)
+counts["batch"] = batch
 with patch.object(tunnel, "examine", side_effect=AssertionError("unchanged tree probed destination")):
     cached = backup(counts=counts)
-ok("scans accumulate across trees and distinguish fresh checks from reused records",
-   counts == dict(scanned=6, checked=3, reused=3, found=12))
+ok("scans accumulate across trees in one batch and distinguish fresh checks from reused records",
+   counts.pop("batch") == batch and counts == dict(scanned=6, checked=3, reused=3, found=12))
 ok("incremental scan also caches cross-tree links", first["full"] and cached["cached"] == 3 and cached["same"] == 2
    and os.readlink(dest / "symlink") == "../ws/w.txt")
 (dest / "a").unlink()
@@ -730,7 +732,7 @@ saved = (dest / "dir/b").read_bytes()
 (dest / "only-link").symlink_to("only-there/archive")
 audit = {}
 ok("forced audit checks all source entries from zero and keeps destination-only files, trees and links",
-   not backup(full=True, counts=audit)["bad"] and audit == dict(scanned=2, checked=2, reused=0, found=0)
+   not backup(full=True, counts=audit)["bad"] and isinstance(audit.pop("batch"), float) and audit == dict(scanned=2, checked=2, reused=0, found=0)
    and (dest / "dir/b").read_bytes() == saved and (dest / "only-there/archive").read_bytes() == b"keep"
    and os.readlink(dest / "only-link") == "only-there/archive")
 make(source_tree, {"dir/b": 7})
@@ -878,35 +880,40 @@ SLOW = dict(ENV, TUNNEL_TEST_SSH_SLEEP="0.2")
 
 
 def start(*args, env=SLOW):
-    return subprocess.Popen([sys.executable, os.path.join(HERE, "tunnel.py"), *args], env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
+    p = subprocess.Popen([sys.executable, os.path.join(HERE, "tunnel.py"), *args], env=dict(env, PYTHONUNBUFFERED="1"),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p.lines = []
+    p.reader = threading.Thread(target=lambda: p.lines.extend((time.monotonic(), ln) for ln in p.stdout), daemon=True)
+    p.reader.start()
+    return p
 
 
-def span(out):
-    """Time from "tunnel transfer of" to "done:" in the log (seconds)."""
-    ts = [time.mktime(time.strptime(ln[:19], "%Y-%m-%d %H:%M:%S")) for ln in out.splitlines() if "tunnel transfer of" in ln or "done:" in ln]
+def span(p):
+    """Arrival times of "tunnel transfer of" and the last "done:" line (seconds, monotonic)."""
+    ts = [t for t, ln in p.lines if "tunnel transfer of" in ln or "done:" in ln]
     return ts[0], ts[-1]
 
 
 def finish(p):
-    out = p.communicate(timeout=300)[0]
-    return p.returncode, out
+    p.wait(timeout=300)
+    p.reader.join(timeout=30)
+    return p.returncode, "".join(ln for _, ln in p.lines)
 
 
 cdst = {h: os.path.join(HOME, f"st/conc_{h}") for h in (HOST, HOST2)}
 ps = [start("push", h, src, f"st/conc_{h}", lst) for h in (HOST, HOST2)]
 (r1, o1), (r2, o2) = finish(ps[0]), finish(ps[1])
-(s1, e1), (s2, e2) = span(o1), span(o2)
+(s1, e1), (s2, e2) = map(span, ps)
 ok("two different machines transfer at once: both finish, all match", r1 == 0 and r2 == 0 and all(same(src, d, FILES) for d in cdst.values()))
 b0 = min(s1, s2)
-ok(f"two different machines transfer at once: times overlap ({s1 - b0:.0f}-{e1 - b0:.0f} s, {s2 - b0:.0f}-{e2 - b0:.0f} s), no queueing",
+ok(f"two different machines transfer at once: times overlap ({s1 - b0:.1f}-{e1 - b0:.1f} s, {s2 - b0:.1f}-{e2 - b0:.1f} s), no queueing",
    s1 < e2 and s2 < e1 and "waiting for it" not in o1 + o2)
 
 for d in cdst.values():
     shutil.rmtree(d)
 ps = [start("push", HOST, src, f"st/conc_{h}", lst) for h in (HOST, HOST2)]
 (r1, o1), (r2, o2) = finish(ps[0]), finish(ps[1])
-(s1, e1), (s2, e2) = span(o1), span(o2)
+(s1, e1), (s2, e2) = map(span, ps)
 ok("two transfers to the same machine: both finish, all match", r1 == 0 and r2 == 0 and all(same(src, d, FILES) for d in cdst.values()))
 ok("two transfers to the same machine: queue, one starts after the other ends", (s2 >= e1 or s1 >= e2) and "another tunnel transfer to plainhost is running, waiting for it" in o1 + o2)
 
@@ -915,7 +922,7 @@ inbound = os.path.join(T, "duplex")
 push = start("push", HOST, src, outbound, lst)
 pull = start("pull", HOST, "st/remote", inbound, items)
 (r1, o1), (r2, o2) = finish(push), finish(pull)
-(s1, e1), (s2, e2) = span(o1), span(o2)
+(s1, e1), (s2, e2) = span(push), span(pull)
 ok("a push and pull for one peer overlap and verify both payloads",
    r1 == r2 == 0 and same(src, outbound, FILES) and same(rsrc, inbound, FILES)
    and s1 < e2 and s2 < e1 and "waiting for it" not in o1 + o2, o1 + o2)

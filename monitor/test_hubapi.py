@@ -363,15 +363,27 @@ def fake_job(jid, step, key, log=None, pid=me, rc=None):
             f.write(log)
 
 
-def update(jid, row):
-    with patch.dict(os.environ, TASKQ_XFER=json.dumps([J.path(JD, jid, "xfer"), 1_800_000_000.0])):
+def update(jid, row, at=None):
+    at = row.get("last", 1_800_000_000) if at is None else at
+    with patch.dict(os.environ, TASKQ_XFER=json.dumps([J.path(JD, jid, "xfer"), 1_800_000_000.0])), \
+            patch.object(J.time, "time", return_value=at), patch.object(J.time, "monotonic", return_value=at - 1_700_000_000):
         J.transfer_update(row)
+
+
+def view(jid):
+    return HA.progress(J.read_json(J.path(JD, jid, "xfer")))
 
 
 def frame(channel, began, receiving=False, total=2_000_000_000, **changes):
     row = dict(channel=channel, phase="copying", receiving=receiving, round=0, total=total, moved=0, speed=None,
                traffic=0, average=None, last=began, stream_started=began, waiting=None)
     return dict(row, **changes)
+
+
+def files(jid, op, at, **counts):
+    phase = dict(scan="scanning", verify="finalizing").get(op, "checking")
+    update(jid, dict(phase=phase, op=op, channel="site-slurm", last=at, **counts))
+    return view(jid)["files"]
 
 
 update(14, dict(phase="waiting", channel="site-slurm", last=1_800_000_001, waiting="allocation"))
@@ -382,41 +394,117 @@ update(14, dict(phase="finalizing", channel="site-slurm", last=1_800_002_000, ve
 timed = J.read_json(J.path(JD, 14, "xfer"))
 ok("publication preserves the traffic-weighted rate across streams without queue and verification time",
    (timed["sent"], timed["active_seconds"], timed["average"]) == (5000, 5, 1000), timed)
+update(14, dict(outcome="shipped"))
+update(14, dict(outcome="published"))
+ok("only a known business result is recorded", view(14)["outcome"] == "published", view(14))
 
 update(13, dict(phase="waiting", channel="site-slurm", last=1_800_000_001, waiting="foreground"))
-for phase in ("scanning", "checking"):
-    update(13, dict(phase=phase, channel="site-slurm", last=1_800_000_010, scanned=800, checked=600, check_total=800))
-    held = J.read_json(J.path(JD, 13, "xfer"))
-    assert held["waiting"] == "foreground" and held["phase"] == "waiting" and held["checked"] == 600
+ok("a wait reason without a producer is not accepted", view(13) is None or not view(13)["wait"])
+update(13, dict(phase="waiting", channel="site-slurm", last=1_800_000_001, waiting="allocation"))
+files(13, "scan", 1_800_000_010, scanned=800)
+held = view(13)
+ok("a scan during a wait updates the count and keeps the wait reason",
+   held["wait"] == dict(why="allocation", at=1_800_000_001) and held["files"]["n"] == 800 and "total" not in held["files"])
 update(13, frame("site-slurm", 1_800_000_012, speed=100, traffic=100, moved=100))
-resumed = J.read_json(J.path(JD, 13, "xfer"))
-ok("checks preserve foreground priority until file transmission resumes",
-   resumed["phase"] == "copying" and not resumed["waiting"] and resumed["scanned"] == 800)
+resumed = view(13)
+ok("bytes end the wait and keep the file reading", not resumed["wait"] and resumed["bytes"]["moved"] == 100
+   and resumed["files"]["n"] == 800, resumed)
 
-update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_000,
-                scanned=100, checked=3, reused=90, check_total=10))
-update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_001, checked=11, check_total=10))
-assert J.read_json(J.path(JD, 12, "xfer"))["checked"] == 3
+grow = [files(20, "check", 1_800_000_000 + i, checked=10, scanned=n) for i, n in enumerate((10, 20, 50))]
+ok("backup: an open enumeration has no denominator while it grows, only the counts",
+   all("total" not in f and f["n"] == 10 for f in grow) and grow[-1]["scanned"] == 50, grow)
+listed = files(20, "check", 1_800_000_004, checked=50, scanned=50, check_total=50)
+ok("backup: the denominator appears once the listing is complete", (listed["n"], listed["total"]) == (50, 50), listed)
+files(20, "check", 1_800_000_005, checked=40, scanned=50, check_total=50)
+files(20, "check", 1_800_000_006, checked=60, check_total=50)
+ok("file counts never go back within one operation and never exceed their total", view(20)["files"]["at"] == 1_800_000_004)
+update(21, dict(phase="checking", channel="site-slurm", last=1_800_000_000, scanned=10, checked=10, check_total=10))
+ok("an older producer's check total is not trusted: it may still grow",
+   view(21)["files"] == dict(op="check", n=10, at=1_800_000_000, rate=None, scanned=10), view(21))
+
+update(22, frame("site-slurm", 1_800_000_000, total=None, moved=20, traffic=20, speed=5))
+seen = files(22, "scan", 1_800_000_001, scanned=30)
+both = view(22)
+ok("scanning while copying: both counts, no byte total", seen["n"] == 30 and both["bytes"]["moved"] == 20
+   and "total" not in both["bytes"], both)
+for later in (9, 61):
+    files(22, "scan", 1_800_000_000 + later, scanned=30 + later)
+late = view(22)
+ok("file events never renew the byte reading or turn its speed into zero",
+   (late["bytes"]["at"], late["bytes"]["speed"], late["files"]["at"], late["files"]["n"]) == (1_800_000_000, 5, 1_800_000_061, 91), late)
+
+update(23, frame("site-slurm", 1_800_000_000, total=None, moved=0, traffic=0, phase="preparing"))
+ok("a stream without bytes has no rate yet", view(23)["bytes"]["speed"] is None)
+
 for ack in (0, 4, 4, 0):
     update(12, frame("site-slurm", 1_800_000_002, total=None, moved=8, traffic=8, confirmed=ack))
-sample = J.read_json(J.path(JD, 12, "xfer"))
-ok("pending checks stay visible during a quiet stream and only new acknowledgments count",
-   (sample["phase"], sample["scanned"], sample["checked"], sample["reused"], sample["sent"], sample["confirmed"]) ==
-   ("checking", 100, 3, 90, 8, 4), sample)
-update(12, frame("site-slurm", 1_800_000_002, total=None, moved=9, traffic=9, speed=1, confirmed=8))
-update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_003, checked=8, check_total=10))
-sample = J.read_json(J.path(JD, 12, "xfer"))
-ok("inventory updates coexist with active traffic and its own clock",
-   (sample["phase"], sample["checked"], sample["last"], sample["confirmed"]) == ("copying", 8, 1_800_000_002, 8))
-update(12, dict(phase="checking", channel="site-slurm", last=1_800_000_007, checked=10, check_total=10, found=40))
-sample = J.read_json(J.path(JD, 12, "xfer"))
-ok("an idle open stream keeps its bytes while the inventory moves on: no speed, the inventory's clock, checking rate",
-   (sample["moved"], sample["speed"], sample["last"], sample["checked"], sample["found"]) == (9, 0, 1_800_000_007, 10, 40)
-   and 0 < sample["check_speed"] <= 10, sample)
-for i in (0, 3):
-    update(12, dict(phase="finalizing", channel="site-slurm", last=1_800_000_010+i, verified=i, verify_total=5))
-    sample = J.read_json(J.path(JD, 12, "xfer"))
-    assert (sample["phase"], sample["verified"], sample["verify_total"], sample["checked"]) == ("finalizing", i, 5, 10), sample
+update(12, frame("site-slurm", 1_800_000_002, total=10, round=1, moved=8, traffic=18, confirmed=8, speed=1))
+update(12, frame("site-slurm", 1_800_000_002, total=10, round=0, moved=9, traffic=19, confirmed=9))
+sample, retry = J.read_json(J.path(JD, 12, "xfer")), view(12)["bytes"]
+ok("acknowledgments count once, retries add traffic but not useful bytes, older rounds are ignored",
+   (sample["sent"], sample["confirmed"], retry["round"], retry["moved"], retry["traffic"], retry["total"]) == (18, 8, 1, 8, 18, 10), sample)
+
+files(24, "scan", 1_800_000_000, scanned=60)
+update(24, frame("site-slurm", 1_800_000_001, receiving=True, total=1 << 30, moved=1 << 30, traffic=1 << 30, phase="finished"))
+files(24, "compare", 1_800_000_002, checked=58, check_total=58)
+final = files(24, "verify", 1_800_000_003, verified=42, verify_total=58)
+end = view(24)
+ok("results: the final check is the one live denominator, the copy stays closed and nothing claims publication",
+   (final["op"], final["n"], final["total"]) == ("verify", 42, 58) and end["bytes"]["closed"] and not end["outcome"], end)
+
+update(25, frame("site-res", 1_800_000_000, receiving=True, total=None, moved=500, traffic=500))
+update(25, frame("site-slurm", 1_800_000_001, total=None, moved=200, traffic=200))
+update(25, frame("site-res", 1_800_000_000, receiving=True, total=None, moved=900, traffic=900, last=1_800_000_062))
+relay = J.read_json(J.path(JD, 25, "xfer"))
+ok("relayed backup: the newer leg is the current reading, both legs count in their own direction",
+   (relay["bytes"]["channel"], relay["bytes"]["moved"], relay["sent"]) == ("site-slurm", 200, 1100)
+   and [b[1:] for b in relay["traffic_bins"]] == [["site-res", True, 500], ["site-slurm", False, 200], ["site-res", True, 400]], relay)
+
+ok("relayed backup: the route belongs to the reading's own stream, not to the last event's", HA.route(relay, dict(step="backup", to="x"))
+   == ("site-slurm", False) and view(25)["lanes"] == 2 and view(12)["lanes"] == 1)
+update(25, frame("site-slurm", 1_800_000_001, phase="finished", total=None, moved=300, traffic=300, confirmed=300, last=1_800_000_063))
+update(25, frame("site-res", 1_800_000_000, receiving=True, total=None, moved=950, traffic=950, last=1_800_000_064))
+late = J.read_json(J.path(JD, 25, "xfer"))
+ok("a late event of a still open stream after the current one closed reads with its own direction",
+   (late["bytes"]["moved"], HA.route(late, dict(step="backup", to="x"))) == (950, ("site-res", True)), late)
+
+update(26, dict(body="none"))
+update(26, dict(body="nothing"))
+ok("nothing to send is recorded as such, not as zero bytes", view(26)["body"] == "none" and view(26)["bytes"] is None)
+
+def batch_files(jid, op, at, batch, **counts):
+    phase = dict(scan="scanning", verify="finalizing").get(op, "checking")
+    update(jid, dict(phase=phase, op=op, channel="site-slurm", last=at, batch=batch, **counts))
+    return view(jid)["files"]
+
+batch_files(28, "check", 1_800_000_001, 1.0, checked=30, check_total=50)
+held = batch_files(28, "check", 1_800_000_002, 1.0, checked=40)
+restart = batch_files(28, "check", 1_800_000_003, 2.0, checked=3)
+stale = batch_files(28, "check", 1_800_000_004, 1.0, checked=45, check_total=50)
+ok("file counts: a fixed total holds within its batch, a new batch may start from zero, an older batch is ignored",
+   (held["n"], held["total"], restart["n"], "total" in restart, stale["n"]) == (40, 50, 3, False, 3), (held, restart, stale))
+batch_files(29, "verify", 1_800_000_001, 1.0, verified=42, verify_total=58)
+late = batch_files(29, "compare", 1_800_000_002, 1.0, checked=58, check_total=58)
+ok("a late earlier step of the same batch does not replace the final check", (late["op"], late["n"]) == ("verify", 42), late)
+
+update(30, dict(phase="waiting", channel="site-slurm", waiting="transfer", last=1_800_000_001))
+files(30, "check", 1_800_000_002, checked=5)
+update(30, frame("site-res", 1_800_000_003, total=None, moved=5, traffic=5))
+kept = view(30)["wait"]
+update(30, dict(channel="site-res", waited="transfer", last=1_800_000_004))
+update(30, dict(channel="site-slurm", waited="transfer", last=1_800_000_005))
+ok("a wait ends where it is released, not with file events or another channel's bytes",
+   kept and kept["why"] == "transfer" and view(30)["wait"] is None, kept)
+
+J.write_json(J.path(JD, 27, "xfer"), dict(started=1_800_000_000.0, phase="finished", channel="site-slurm", receiving=False,
+                                         stream_started=1_799_999_990, moved=1000, total=None, traffic=1000, round=0,
+                                         speed=None, last=1_800_000_020, sent=1000, checked=40, check_total=40, scanned=40,
+                                         reused=0, verified=None, verify_total=None))
+old = view(27)
+ok("an older snapshot: only its reliable counts, no invented totals",
+   old["model"] == 1 and old["files"]["op"] == "check" and "total" not in old["files"]
+   and "total" not in old["bytes"] and old["bytes"]["closed"], old)
+
 before_rollback = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc).timestamp()
 with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as stream, patch.object(
         tunnel.time, "time", side_effect=[before_rollback - 600, before_rollback - 600, before_rollback - 400,
@@ -426,12 +514,13 @@ with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as stream, patch.object(
     progress.sample(8)
     progress.sample(200_000_008)
     progress.sample(500_000_008)
-    for line in stream.getvalue().splitlines():
-        update(11, json.loads(line[len(P.XFER_MARK):]))
-    q = J.read_json(J.path(JD, 11, "xfer"))
-    ok("absolute time and monotonic speed survive DST rollback and include earlier traffic",
-       (q["stream_started"], q["last"], q["speed"], q["average"], q["sent"]) ==
-       (before_rollback - 600, before_rollback + 1800, 166666, 208333, 500000008), q)
+lines = [json.loads(line[len(P.XFER_MARK):]) for line in stream.getvalue().splitlines()]
+for row in lines:
+    update(11, row)
+q = J.read_json(J.path(JD, 11, "xfer"))
+ok("absolute time and monotonic speed survive DST rollback and include earlier traffic",
+   (q["bytes"]["stream"], q["bytes"]["at"], q["bytes"]["speed"], q["sent"]) ==
+   (before_rollback - 600, before_rollback + 1800, 166666, 500000008) and lines[0]["speed"] is None, q)
 
 LOG = "backup of /srv/a to site-slurm:/st/a\nremote at login01: download\n"
 fake_job(1, P.BACKUP, "site-slurm", LOG)
@@ -466,12 +555,13 @@ ok("a transfer: its job's id, name, step, machine, label and start", (b["name"],
    == (f"{P.BACKUP}:site-slurm", P.BACKUP, "site-slurm", f"{P.BACKUP} of site-slurm", 1_800_000_000), b)
 ok("the latest complete sample survives delayed or malformed events",
    (b["moved"], b["total"], b["last"]) == (4_200_000_000, 12_500_000_000, 1_800_000_630), b)
-ok("rolling speed and average since transfer start", (b["speed"], b["average"])
-   == (50_000_000, 35_000_000), b)
+ok("rolling speed, and no job average without measured body time", (b["speed"], b["average"]) == (50_000_000, None), b)
 ok("duplicate and delayed receipts do not inflate job traffic", b["sent"] == 24_200_000_000, b)
 ok("a transfer with no progress line yet: nothing moved, its size, no speed",
-   (X[3]["moved"], X[3]["total"], X[3]["speed"], X[3]["average"], X[3]["sent"]) == (0, 1_500_000_000, None, None, 0), X[3])
-ok("a job with no log yet: nothing known", all(X[5][k] is None for k in ("moved", "total", "speed", "average", "last")) and X[5]["sent"] is None, X[5])
+   (X[3]["moved"], X[3]["total"], X[3]["speed"], X[3]["average"], X[3]["sent"]) == (0, 1_500_000_000, None, None, 0)
+   and X[3]["progress"]["bytes"]["speed"] is None, X[3])
+ok("a job with no log yet: nothing known", all(X[5][k] is None for k in ("moved", "total", "speed", "average", "last", "progress"))
+   and X[5]["sent"] is None, X[5])
 ok("transfer polling never includes logs or past transfers", "history" not in x and "log" not in b
    and HA.job_page(NOW, "1", b["record"], JD)["log"] == LOG.rstrip()
    and HA.job_page(NOW, "5", X[5]["record"], JD)["log"] == "")
@@ -597,7 +687,7 @@ try:
     while time.monotonic() < end:
         running = HA.transfers(NOW,stream_dir)["transfers"]
         if any(x["id"] == live and HA.job_page(NOW, str(live), x["record"], stream_dir)["log"] == "first live fixture line" and x["sent"] == 123
-               and x["phase"] == "verifying" and x["total"] == 1000 for x in running):
+               and x["progress"]["bytes"]["total"] == 1000 and not x["progress"]["bytes"]["closed"] and x["total"] == 1000 for x in running):
             seen = True
             break
         time.sleep(.04)
@@ -717,6 +807,8 @@ ok("each own pipeline step lists its changes oldest first, with a machine only w
    [(x["at"], x["site"], x["word"]) for x in staged["nodes"][1]["changes"]]
    == [(1, None, "pending"), (2, "site-a", "running"), (3, None, "pending"), (4, "site-b", "running"), (5, None, "done")]
    and staged["nodes"][0]["changes"] is None)
+back = WF.detail(c, "work/demo@1", {"work/demo@1": dict(added=7)}, lambda k: dict(word="back", cause="partial"), full=False)[0]
+ok("a pipeline step carries why its results are coming back", {n["cause"] for n in back["nodes"]} == {"partial"}, back)
 nodes = {n["key"]: n for n in WF.pipeline(c, "work/demo@1", True)[0]}
 ok("workspace dependencies include the required final step and the previous step",
    nodes["work/demo@1"]["deps"] == ["work/parent@3"] and nodes["work/demo@2"]["deps"] == ["work/demo@1"])

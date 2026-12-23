@@ -77,12 +77,6 @@ summary { padding:6px 0 12px }
 .line { white-space:nowrap; display:flex; align-items:center; gap:8px; min-width:0 }
 .meter { height:4px; display:block; width:100%; background:var(--line); overflow:hidden }
 .meter i { background:var(--ink); display:block; height:100% }
-.twin { display:grid; grid-template-columns:4.5em minmax(0,1fr) 19em; gap:10px; align-items:center; margin-top:6px }
-.twin > small:last-child { display:grid; grid-template-columns:minmax(0,1fr) 7em; gap:10px; text-align:right; white-space:nowrap }
-@media(max-width:520px) {
-  .twin { grid-template-columns:4.5em minmax(0,1fr); row-gap:2px }
-  .twin > small:last-child { grid-column:2; grid-template-columns:auto auto; justify-content:space-between; text-align:left }
-}
 .empty,.loading { padding:20px 0; color:var(--muted) }
 .detail .section-title { border-top:1px solid var(--line) }
 .activity,.notice > div,.route strong { overflow-wrap:anywhere; min-width:0 }
@@ -91,10 +85,7 @@ summary { padding:6px 0 12px }
 .caution { font-size:13px; padding:0 10px 10px; overflow-wrap:anywhere }
 .route { font-size:14px; overflow-wrap:anywhere }
 .route small { white-space:nowrap }
-.transfer .task-name,.detail-dialog .task-name { margin-left:10px; font-size:13px; font-weight:400; color:var(--muted) }
-.transfer.panel .route { margin-bottom:6px }
-.transfer.panel .route > small:not(.caution) { color:var(--ink) }
-.transfer.panel .route > .caution + small { margin-left:12px }
+.detail-dialog .task-name { margin-left:10px; font-size:13px; font-weight:400; color:var(--muted) }
 .detail-dialog { width:min(980px,calc(100vw - 24px)); max-height:calc(100vh - 48px); overflow:auto; padding:16px 20px 20px;
   border:1px solid var(--edge); border-radius:10px; background:var(--bg); color:var(--ink) }
 .detail-dialog::backdrop { background:rgb(0 0 0 / .35) }
@@ -105,18 +96,17 @@ summary { padding:6px 0 12px }
 .detail-dialog .route > .caution + small { margin-left:12px }
 .detail-dialog .route > small:not(.caution) { color:var(--ink) }
 .detail-dialog .facts { margin-top:10px; border-top:1px solid var(--line); padding-top:12px }
-.x-ends { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
-.x-ends h3 { font-size:13px; font-weight:600; margin:12px 0 0 }
-.x-ends .facts { grid-template-columns:minmax(0,1fr); gap:6px; border-top:0; padding-top:6px; margin-top:0 }
 .detail-dialog .job-log { margin-top:14px; border-top:1px solid var(--line); padding-top:12px }
 .detail-dialog .job-log pre { max-height:45vh; overflow:auto }
 @media(max-width:520px) {
   .detail-dialog { padding:12px }
-  .x-ends { grid-template-columns:minmax(0,1fr); gap:0 }
 }
 .grid-table > .section-title { padding:6px 0 4px; min-height:0 }
-.grid-table > .grid-row + .section-title,.grid-table > .empty + .section-title { margin-top:28px; padding-top:14px; border-top:1px solid var(--edge) }
 .transfers .more { margin-top:14px; width:100% }
+.transfers > .panel + .panel { margin-top:16px }
+.transfer-table .lead { display:flex; flex-direction:column; gap:2px; white-space:normal }
+.transfer-table .lead .task-name,.transfer-table .note { color:var(--muted); font-weight:400 }
+.note { font-size:12px; color:var(--muted) }
 .controls { display:flex; flex-direction:column; gap:12px; margin-bottom:10px }
 .search { flex:1; min-width:0 }
 .search input { width:100%; font-size:14px }
@@ -143,11 +133,6 @@ dd { font-weight:500; overflow-wrap:anywhere }
 .hint,pre { background:var(--wash); margin-top:10px; padding:10px; overflow-wrap:anywhere }
 .hint strong { margin-right:10px }
 pre { font:13px/1.5 ui-monospace,monospace }
-.transfer.panel { display:block; padding:14px 18px 8px; border:1px solid var(--line); border-radius:8px }
-.transfer.panel + .transfer { margin-top:14px }
-.transfer.panel .route { flex-wrap:wrap }
-.transfer.panel:hover { background:var(--wash) }
-.transfer.panel .route small { white-space:normal }
 .job-log { margin-top:8px }
 .job-log .section-title { min-height:0; padding-bottom:6px }
 .job-log pre { margin:0; max-height:17em; overflow:auto; tab-size:4 }
@@ -317,7 +302,6 @@ nav.presets { margin-bottom:16px }
   .tabs { justify-content:space-between; gap:0 }
   .tools { gap:0 16px }
   .tools button,.tools .jump,.filter-options summary { min-height:44px }
-  .transfer.panel { padding:12px 12px 6px }
   .task-row .update { display:block }
   .update .estimate { display:block; margin-top:4px }
 }

@@ -94,7 +94,7 @@ fixture.write(copy / "scratch", "unrelated")
 idle = (left["added"], 123)
 
 
-def meta(name, what, request, n):
+def meta(name, what, request, n, check="precheck"):
     if what == "inventory":
         return export
     assert what == "prepare_copy"

@@ -127,13 +127,13 @@ def compute(queue, sites, now, *, pending=(), placement=None):
         state = effective_state(x, now)
         word = HUB_WORDS.get(state, UNOBSERVED)
         assigned = x.get("assigned")
-        f = None
+        f, site, cause = None, None, None
         if state == P.S_DONE and k in pending:
-            state, word = P.S_CLAIMED, UNOBSERVED
+            state, word, cause = P.S_CLAIMED, UNOBSERVED, "publication"
         elif state == P.S_CLAIMED and assigned:
             site = sites.get(claim_site(x))
             if not x.get("claim_token") or stale_observation(site, now, k):
-                word = UNOBSERVED
+                word, cause = UNOBSERVED, "stale"
             elif k not in site["tasks"]:
                 word = SENDING
             else:
@@ -141,6 +141,12 @@ def compute(queue, sites, now, *, pending=(), placement=None):
                 word = SITE_WORDS.get(effective_state(f, now), UNOBSERVED) if f else UNOBSERVED
                 if word == STOPPED and f.get("ready_hold"):
                     word = BACK
+                if word == BACK:
+                    cause = "partial" if f.get("state") == P.S_STOPPED else "results"
+                elif word == UNOBSERVED:
+                    cause = "unconfirmed" if f else "claim"
+        elif word == UNOBSERVED:
+            cause = "unknown"
         if word != DONE:
             rank += 1
         if w := WS.of_task(sp):
@@ -158,8 +164,12 @@ def compute(queue, sites, now, *, pending=(), placement=None):
                 reason = decision.get("why") or {}
                 if state == P.S_FREE and decision.get("op") == "wait" and reason.get("code") == "dependencies":
                     row["word"] = DEPENDENCIES
-        if f:
-            row["observed"] = f.get("observed", site.get("time"))
+        row["cause"] = cause
+        if f or word == UNOBSERVED and isinstance(site, dict):
+            row["observed"] = (f or {}).get("observed", site.get("time"))
+        if f and word == BACK:
+            pg = S.progress_of(f)
+            row.update(frac=pg["frac"], epochs=pg["epochs"], total=pg["total"])
         if f and word == RUNNING:
             row["worker"] = f.get("worker")
             pg = S.progress_of(f)

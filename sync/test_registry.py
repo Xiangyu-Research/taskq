@@ -222,15 +222,18 @@ skipped = tunnel.transfer_summary(sizes, [], 0, 1)
 fixture.ok("a fully skipped transfer has zero measured body traffic",
            "2 files match (5.00 GB)" in skipped and "0.00 GB sent" in skipped and "average 0.0 MB/s" in skipped)
 with patch.object(tunnel, "transfer_event") as emit:
-    with patch.object(tunnel.time, "monotonic", side_effect=[0, 0, 10, 20]):
+    with patch.object(tunnel.time, "monotonic", side_effect=[0, 0, 10, 20, 30]):
         progress = tunnel.Progress("fixture", True, 4_000_000_000)
         progress.sample(4_000_000_000)
         progress.number, progress.confirmed = 1, 1_000_000_000
         progress.sample(5_000_000_000)
+        first = emit.call_args.kwargs
+        progress.sample(6_000_000_000)
     event = emit.call_args.kwargs
-    fixture.ok("only confirmed files advance progress on retry, actual traffic still informs speed",
-               event["round"] == 1 and event["traffic"] == 5_000_000_000 and event["moved"] == 1_000_000_000
-               and event["total"] == 4_000_000_000 and event["average"] == 250_000_000 and event["speed"] == 100_000_000)
+    fixture.ok("only confirmed files advance progress on retry; the speed window starts again with the round",
+               first["round"] == 1 and first["traffic"] == 5_000_000_000 and first["moved"] == 1_000_000_000
+               and first["total"] == 4_000_000_000 and first["average"] == 250_000_000 and first["speed"] is None
+               and event["speed"] == 100_000_000)
 
 import proto  # noqa: E402
 with patch.object(tunnel, "transfer_event") as emit, patch.object(

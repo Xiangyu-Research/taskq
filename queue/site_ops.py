@@ -962,6 +962,9 @@ def copy_trees(target, into, groups, host, cache, full):
                 errs.append(f"{label}: {len(bad)} not copied ({', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''})")
     if errs:
         raise Bad("; ".join(errs))
+    if not any(r["bytes"] for r in out):
+        body = "empty" if any(r["files"] for r in out) else "links" if any(r["links"] for r in out) else "none"
+        T.transfer_event(channel=target, body=body, last=time.time())
     return out
 
 

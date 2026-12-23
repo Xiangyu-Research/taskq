@@ -143,8 +143,10 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             return True
         return unwanted(name, key, say)
 
-    if cancelled() or waiting(key, say):
-        return
+    if cancelled():
+        return outcome("cancelled")
+    if waiting(key, say):
+        return outcome("deferred")
     mounted = pipeline_mounts(real)
     ex = meta_op(None, "inventory", dict(spec=real), None)
     if ex.get("out") != real["out"]:
@@ -163,8 +165,10 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
     inventory = inventory_id(ex)
 
     with transfer_job.scope(name, sending=True), target_lock(name, say, who=key, give_up=cancelled) as held:
-        if not held or cancelled() or waiting(key, say):
-            return
+        if not held or cancelled():
+            return outcome("cancelled")
+        if waiting(key, say):
+            return outcome("deferred")
         staged = ST.keys_of(ST.load_state("keys", site=name), name)
         old = staged.get(key)
         if old:
@@ -201,6 +205,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                 if proto.same_claim(old, token):
                     verify_baseline(name, old, real, ex)
                     accept(name, {key: ExecutorSubmission(Placement.of(old), reply.added)})
+                    outcome("delivered")
                     return key
                 if (old.get("accepted") is False or not proto.same_stamp(old.get("remote_added", reply.added), reply.added)
                         or not previous.issuperset(shared)):
@@ -211,7 +216,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                     raise RelayError(f"{key}: cannot confirm the stopped copy")
                 check_stopped(name, request, ex)
                 if cancelled():
-                    return
+                    return outcome("cancelled")
                 confirm_sent(name, real, old["claim_token"], ex, new_token=token)
                 def rebind(st):
                     row = ST.keys_of(st, name)[key]
@@ -222,6 +227,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                         row.pop(field, None)
                     ST.chill(st, name, previous - set(shared))
                 ST.update_state(rebind, "keys", "cold", site=name)
+                outcome("delivered")
                 return key
             if reply.status != "absent" or old.get("accepted") is not False or not proto.same_claim(old, token):
                 raise RelayError(f"{key}: cannot confirm the earlier placement: {reply.message}")
@@ -230,7 +236,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
         if users := first.get("busy"):
             if key not in users:
                 hold(name, key, users, say)
-            return
+            return outcome("deferred")
         kept = False
         try:
             reply = place_inputs(name, key, real, request, ex, first, staged, cancelled, say)
@@ -254,19 +260,20 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
         if idle is None:
             confirm_sent(name, real, token, ex)
         if cancelled():
-            return
+            return outcome("cancelled")
         if idle is None:
             reply = RM.edit(name, "add", key, spec=submitted, nice=int(nice))
             if reply.status == "spec_refused":
                 task = taskq.find_task(key)
                 check_claim(name, key, token)
                 refuse(name, key, RM.err_tail(reply.message), say, bundle=reply.bundle, task=task)
-                return
+                return outcome("refused")
         else:
             reply = RM.edit(name, "input-ok", key, added=idle[0], input_since=idle[1])
         if reply.status != "ok":
             raise RelayError(f"{key}: executor did not confirm the queue edit: {reply.message}")
         accept(name, {key: ExecutorSubmission(Placement(token, staged_at), reply.added)})
+        outcome("delivered")
         say(reply.message)
         return key
 
@@ -279,15 +286,17 @@ def place_inputs(name, key, real, request, ex, check, staged, cancelled, say):
     if issue := budget.transfer_issue(check, files, real, M.machine(name)["budget"][1]):
         raise RelayError(f"{key}: {issue} on {M.label(name)} before transfer")
     if cancelled():
-        return
+        return outcome("cancelled")
     if not miss:
+        import jobs
+        jobs.transfer_update(dict(body="none"))
         return check
     if "repair" not in request:
         changed = {"/".join(r.split("/")[:2]) for r in miss} & set(request["shared"])
         users = sorted(r for r, k in staged.items() if r != key and changed & ST.inputs_of(k))
         if users:
             hold(name, key, users, say)
-            return
+            return outcome("deferred")
     src = {r: (p, ct) for r, _, _, p, _, ct in ex["files"]}
     bad = RM.store_op("send", dict(to=name, files=[[r, src[r][0]] for r in miss], into="data",
                                    versions={r: src[r][1] for r in miss if src[r][1] is not None}),
@@ -295,22 +304,30 @@ def place_inputs(name, key, real, request, ex, check, staged, cancelled, say):
     if bad:
         raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
     if cancelled():
-        return
+        return outcome("cancelled")
     started = time.monotonic()
-    reply = meta_op(name, "prepare_copy", request, len(src))
+    reply = meta_op(name, "prepare_copy", request, len(src), check="recheck")
     say(f"input verification after transfer: {time.monotonic() - started:.3f}s")
-    if reply.get("busy") or cancelled():
-        return
+    if reply.get("busy"):
+        return outcome("deferred")
+    if cancelled():
+        return outcome("cancelled")
     if left := reply["missing"]:
         raise RelayError(f"{len(left)} input files of {key} are missing after transfer: {left[:3]}")
     return reply
 
 
-def meta_op(name, what, data, n):
+def outcome(what):
+    """Record the result this call site confirmed on the Hub job's transfer snapshot."""
+    import jobs
+    jobs.transfer_update(dict(outcome=what))
+
+
+def meta_op(name, what, data, n, check="precheck"):
     """Bound the check by file count, using META_MAX for an inventory of unknown size."""
     t = min(proto.META_MAX, proto.META_TIMEOUT + proto.META_PER_FILE * n) if n is not None else proto.META_MAX
     try:
-        return RM.store_op(what, data, timeout=t) if name is None else RM.op(name, what, data, timeout=t)
+        return RM.store_op(what, data, timeout=t) if name is None else RM.op(name, what, data, timeout=t, check=check)
     except RM.OldBundle:
         raise
     except RuntimeError as e:
@@ -342,7 +359,7 @@ def target_lock(name, say=print, wait=True, who=None, give_up=None):
                     break
                 asked = time.time()
         if f is not None:
-            jobs.transfer_update(dict(channel=name, phase="preparing", last=time.time()))
+            jobs.transfer_update(dict(channel=name, waited="staging", last=time.time()))
     if f is None:
         yield False
         return
@@ -515,6 +532,8 @@ def resend(name, say=print, *, only=None, token=None):
             say(reply.message)
         if matched:
             accept(name, matched)
+        if only is not None:
+            outcome("checked")
         return only
 
 
@@ -681,6 +700,7 @@ def _fetch(name, key, say, token, placement, partial, stack):
     if full_fetch:
         check_claim(name, key, token)
         ST.fetch_receipt(name, key, record, confirmed=True)
+    outcome("partial" if partial else "published")
     say(f"{key} fetched {r['files']} files and {r['links']} links" + (f", deleted {len(r['deleted'])}" if r.get("deleted") else ""))
 
 

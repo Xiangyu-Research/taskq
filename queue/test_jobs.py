@@ -434,5 +434,59 @@ class Jobs(unittest.TestCase):
         self.assertEqual([(j["id"], j["state"]) for j in js], [(1, "done"), (3, "failed")])
 
 
+
+class Merge(unittest.TestCase):
+    base = dict(started=1.0, model=P.XFER_MODEL)
+
+    def test_pure_and_rejecting(self):
+        old = dict(self.base)
+        row = dict(channel="m", phase="copying", receiving=False, round=0, moved=5, traffic=5, total=None, speed=None,
+                   stream_started=2.0)
+        new = J.merge(old, row, 10.0, 1.0)
+        self.assertEqual(old, self.base)
+        self.assertEqual((new["sent"], new["bytes"]["moved"], new["bytes"]["at"]), (5, 5, 10.0))
+        for bad in (dict(row, moved=6), dict(row, traffic=4), dict(row, receiving=None), dict(row, phase="moving"),
+                    dict(channel="m", phase="checking", op="check", checked=-1), dict(channel="m", phase="waiting", waiting="x"),
+                    dict(outcome="done")):
+            self.assertIsNone(J.merge(new, bad, 11.0, 2.0), bad)
+        self.assertEqual(J.merge(new, row, 12.0, 3.0)["sent"], 5)
+
+    def test_file_rate_restarts_with_the_operation(self):
+        s = dict(self.base)
+        for i, n in enumerate((0, 10, 20)):
+            s = J.merge(s, dict(channel="m", phase="checking", op="check", checked=n), 10.0 + i, float(i))
+        self.assertEqual(s["files"]["rate"], 10.0)
+        s = J.merge(s, dict(channel="m", phase="checking", op="recheck", checked=0, check_total=5), 13.0, 3.0)
+        self.assertEqual((s["files"]["op"], s["files"]["rate"], s["files"]["total"]), ("recheck", None, 5))
+
+    def checks(self, events):
+        s = dict(self.base)
+        for i, (batch, op, n, total) in enumerate(events):
+            s = J.merge(s, dict(channel="m", phase="checking", op=op, checked=n, check_total=total, batch=batch),
+                        10.0 + i, float(i)) or s
+        return s["files"]["op"], s["files"]["n"], s["files"]["total"]
+
+    def test_batches_follow_arrival_not_machine_clocks(self):
+        hub = [(100.0, "check", 10, 10)]
+        recheck = [(102.0, "recheck", 1, 10), (102.0, "recheck", 10, 10)]
+        for store in (110.0, 50.0):
+            self.assertEqual(self.checks(hub + [(store, "send", 2, 2)] + recheck), ("recheck", 10, 10), store)
+        self.assertEqual(self.checks(hub + [(103.0, "recheck", 0, 10), (103.0, "recheck", 10, 10)]), ("recheck", 10, 10))
+        self.assertEqual(self.checks(hub + recheck + [(100.0, "check", 4, 10)]), ("recheck", 10, 10))
+
+    def test_traffic_and_no_body_exclude_each_other(self):
+        row = dict(channel="m", phase="finished", receiving=True, round=0, moved=8, traffic=8, total=8, stream_started=2.0)
+        first = J.merge(J.merge(dict(self.base), dict(body="none"), 10.0, 1.0), row, 11.0, 2.0)
+        self.assertEqual((first["body"], first["sent"]), (None, 8))
+        self.assertIsNone(J.merge(J.merge(dict(self.base), row, 10.0, 1.0), dict(body="none"), 11.0, 2.0))
+
+    def test_reading_follows_the_latest_stream_to_arrive(self):
+        a = dict(channel="m", phase="copying", receiving=False, round=0, moved=1, traffic=1, stream_started=50.0)
+        b = dict(a, channel="n", stream_started=40.0)
+        s = J.merge(J.merge(dict(self.base), a, 10.0, 1.0), b, 11.0, 2.0)
+        self.assertEqual(s["bytes"]["channel"], "n")
+        self.assertEqual(J.merge(s, dict(a, moved=2, traffic=2), 12.0, 3.0)["bytes"]["channel"], "n")
+
+
 if __name__ == "__main__":
     unittest.main()

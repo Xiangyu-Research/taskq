@@ -927,7 +927,21 @@ The read-only console at `<public address>/ui/` shares its status documents with
   `job job=ID record=RECORD` reads the matching job and its bounded log preview. Always pass the exact record
   from the listing. Task display names are matched by key and full-precision submission timestamp.
   Transfers sample local byte counts every second, independently of remote process checks. Each Hub job keeps its
-  latest sample in an atomic `.xfer` file. Missing samples leave the counters unknown. Logs remain available for diagnostics.
+  latest sample in an atomic `.xfer` file (`jobs.merge`, model `proto.XFER_MODEL`): the wait reason, the current file step
+  (`proto.XFER_OPS`) with a total only once that total is fixed, the bytes sent and confirmed (retries are counted in sent only),
+  per-stream handoff, and the business outcome (`proto.XFER_OUTCOMES`) reported by the step that owns it. A wait ends only
+  with a `waited` event for the same reason and channel, or with bytes on that channel. File counts carry a `batch` label
+  from the machine that ran the step; the Hub orders batches by when it first saw each label, never by machine clocks: a
+  label seen earlier is ignored, a new one may start again from zero, and inside one batch a step does not go back
+  (`proto.XFER_STAGES`), its count does not fall and a fixed total is kept. The byte reading follows the stream that
+  started reporting last. A job that moved no bytes says why (`body`, `proto.XFER_BODIES`), set by the call that knows the
+  whole operation: a skip after a precheck, links only, empty files only, a shared-disk copy. A `body` is refused once
+  bytes were sent and cleared when they are. A backup mirror's stream ends where it closes, so its reading is closed and
+  keeps its receipt. The byte reading, its channel and direction are one record, so the route shown with it
+  (`hubapi.route`) is that stream's. `transfers` returns this as `progress`, with `lanes` (the directions that carried
+  traffic: with one, confirmed bytes are the job's delivered bytes); the older fields are derived from it, and samples of
+  the earlier model are converted on read.
+  Missing samples leave the counters unknown. Logs remain available for diagnostics.
   Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`), 4 (`not_found`), or 5 (`failed`: the queue could not be read to confirm whether the task exists).

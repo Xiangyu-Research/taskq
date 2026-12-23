@@ -2,6 +2,8 @@
 const assert = require("node:assert/strict");
 const { chromium, webkit } = require("playwright");
 const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+const cases = JSON.parse(execFileSync("python3",[path.join(__dirname,"..","queue","testdata","transfer_cases.py")],{encoding:"utf8"}));
 const now = 1800000000;
 const base = { version:10, now, checked: now - 30, queue_ok: true, labels: { one: "First", two: "Second" },
   words: ["overdue", "running", "ready", "pending", "dependencies", "failed", "done"].map(w => [w, w]) };
@@ -42,7 +44,7 @@ Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},s
     {job:"101",state:"PENDING",node:null,elapsed:null,left:null,reason:"(Priority)",start_eta:now+7200,gpu:null,tasks:[],
     gpu_util:null,gpu_used:null,gpu_total:null,cpu:null,cpus:null,mem_used:null,mem_limit:null,sampled:null}]});
 const backups = [{machine:"two",state:"done",success:now-600,next:now+600}];
-const transfer = { id:7, record:"777777777777777777777777", source:"store", destination:"one", started:now-600, step:"backup", name:"backup:one", label:"backup of store:/secret to First:/archive", channel:"one", to:"one", total:200, moved:50, sent:650, speed:1, phase:"copying", last:now-2, clocked:true,
+const transfer = { id:7, record:"777777777777777777777777", source:"store", destination:"one", started:now-600, step:"backup", name:"backup:one", label:"backup of store:/secret to First:/archive", channel:"one", to:"one", state:"running", progress:cases.copying, last:now-2, clocked:true,
   log:"reading files\n".repeat(35) + "transferred <b>50</b> bytes" };
 
 async function test(browser) {
@@ -125,6 +127,12 @@ async function test(browser) {
       return r.fulfill({headers:{Age:"0"},json:{...base,task:{key:"waiting",word:"pending"},why:{queued:true,state:"free",places:["one","two"],
         placement:{op:"wait",kind:"mixed",why:null,
           by_site:[["one",{code:"full"}],["two",{code:"unavailable"}]]}}}});
+    const coming = {"back-partial":"partial","back-results":"results"}[url.searchParams.get("key")];
+    if (coming) {
+      const back = {key:url.searchParams.get("key"),stage_title:"回收样本",word:"back",cause:coming,where:"one"};
+      return r.fulfill({headers:{Age:"0"},json:{...base,task:back,pipeline:{nodes:[{...back,title:back.stage_title,own:true,known:true}],has_links:false},
+        why:{queued:true,state:"claimed",claim:{assigned:"one",since:now-100},places:["one"],timeline:[]}}});
+    }
     if (url.searchParams.get("key")==="eval/small")
       return r.fulfill({headers:{Age:"0"},json:{...base,task:null,pipeline,why:{word:"planned",queued:false}}});
     if (!task) return r.fulfill({status:404,json:{error:{kind:"not_found", text:"No such task"}}});
@@ -156,7 +164,7 @@ async function test(browser) {
         assert.match(await text("#banner"), /刷新延迟/);
         assert.equal(await p.locator("#banner-act").isVisible(),false);
       }
-      assert.equal(await liveCount(),3);
+      assert.equal(await liveCount(),4);
       const current = await p.locator(selector).first().innerText();
       assert.match(current,expected);
       assert.doesNotMatch(current,/预计完成时间|1 B\/s/);
@@ -165,15 +173,7 @@ async function test(browser) {
     assert.equal(await original.evaluate(n => n.isConnected),true,"the cached row stays mounted");
     assert.match(await original.innerText(),expected);
   }
-  // Transfer rows above the "已结束" heading are the ongoing ones.
-  const liveCount = () => p.evaluate(() => {
-    let n = 0;
-    for (const e of document.querySelector(".transfer-table")?.children || []) {
-      if (e.classList.contains("section-title") && /已结束/.test(e.textContent)) break;
-      if (e.classList.contains("grid-row") && !e.classList.contains("headings")) n++;
-    }
-    return n;
-  });
+  const liveCount = () => p.locator(".transfer-table:not(.ended-table) .grid-row:not(.headings)").count();
   const rowsOf = sel => p.locator(sel + " .grid-row:not(.headings)");
   const dialog = p.locator("dialog.detail-dialog");
   const title = () => text("dialog .dialog-bar strong");
@@ -213,8 +213,8 @@ async function test(browser) {
   assert.equal(await p.locator(".overview .section-title a, .overview .disclosure").count(),0);
   assert.equal(await p.locator(".overview h1").count(),0);
   assert.equal(await p.locator(".history,.job-log").count(),0);
-  assert.deepEqual(await p.locator(".metric").allTextContents(),["运行中2","已就绪1","待分配0","等待依赖1","预计剩余时间3 分钟（部分）"]);
-  assert.match(await p.locator(".metric").filter({hasText:"等待依赖"}).getAttribute("href"),/word=dependencies/);
+  assert.deepEqual(await p.locator(".metric").allTextContents(),["运行2","等待2","回收0","受阻0","预计剩余时间3 分钟（部分）"]);
+  assert.match(await p.locator(".metric").filter({hasText:/^等待/}).getAttribute("href"),/word=pending%2Cdependencies%2Csending%2Cready/);
   assert.equal(await p.locator(".metrics").evaluate(e => getComputedStyle(e).borderBottomWidth),"0px");
   assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
   assert.equal(await p.locator(".backup-status").count(),0);
@@ -233,7 +233,7 @@ async function test(browser) {
   await ready();
   assert.equal(await p.locator("#banner").isVisible(),false);
   overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:3,count:{pending:3}}]};
-  await p.locator(".metric").filter({hasText:"待分配"}).locator("strong").filter({hasText:"3"}).waitFor({timeout:9000});
+  await p.locator(".metric").filter({hasText:/^等待/}).locator("strong").filter({hasText:"5"}).waitFor({timeout:9000});
   assert.equal(await p.locator(".overview .notice").count(),0,"historical failures alone need no action");
   assert.doesNotMatch(await text(".overview"),/完成趋势|等待分布|看事件|查看全部|全部运行中任务/);
   overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:1,count:{failed:1}}]};
@@ -247,7 +247,7 @@ async function test(browser) {
 
   // A task opens over the page it was clicked on, with everything at once.
   assert.equal(await p.locator(".chart-controls select").inputValue(),"week");
-  await p.locator(".metric").filter({hasText:"运行中"}).click();
+  await p.locator(".metric").filter({hasText:/^运行\d/}).click();
   await p.locator(".task-row .identity").filter({hasText:"Verification"}).click();
   await dialog.locator("pre").waitFor();
   assert.match(p.url(),/#tasks/);
@@ -315,15 +315,15 @@ async function test(browser) {
   await p.click('[aria-label="按此列排序：预计剩余"]');
   assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[0].stage_title);
   await p.click('.presets [aria-label="已就绪"]');
-  assert.equal(await text(".task-row .state"),"已就绪");
+  assert.equal(await text(".task-row .state"),"等待 · 已就绪待领取");
   await p.click('.presets [aria-label="等待依赖"]');
-  assert.equal(await text(".task-row .state"),"等待依赖");
+  assert.equal(await text(".task-row .state"),"等待 · 等待依赖");
   await p.locator(".task-row .identity").click();
   await dialog.locator(".explanation").filter({hasText:"upstream"}).waitFor();
   assert.match(await text("dialog"),/等待依赖/);
   assert.doesNotMatch(await text("dialog"),/待分配|日志/);
   await closeDialog();
-  await p.click('.presets [aria-label="运行中"]');
+  await p.click('.presets [aria-label="运行"]');
   assert.equal(await p.locator(".task-row:not(.headings) .identity").count(),2);
   await p.click('[aria-label="按此列排序：进度"]');
   assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[0].stage_title);
@@ -363,6 +363,14 @@ async function test(browser) {
   await dialog.locator('table.pipeline a').filter({hasText:"评估"}).click();
   await p.waitForFunction(() => /评估|eval\/small/.test(document.querySelector("dialog .dialog-bar strong")?.textContent || ""));
   await closeDialog();
+  for (const [key,said,other] of [["back-partial","保存部分进度","结果回传"],["back-results","结果回传","保存部分进度"]]) {
+    await p.evaluate(k => { location.hash = "task?key=" + k; }, key);
+    await dialog.locator("table.pipeline").waitFor();
+    assert.match(await text("dialog table.pipeline"),new RegExp("回收 · " + said),key);
+    assert.match(await text("dialog"),new RegExp("^[\\s\\S]*回收 · " + said + "[\\s\\S]*流水线"),key);
+    assert.doesNotMatch(await text("dialog"),new RegExp(other),key);
+    await closeDialog();
+  }
   await p.evaluate(() => { location.hash = "task?key=waiting"; });
   await dialog.locator(".explanation").first().waitFor();
   assert.deepEqual(await dialog.locator(".explanation").allTextContents(), ["暂无可用机器。","First · 槽位已满","Second · 本轮无法连接或已关闭"]);
@@ -390,29 +398,30 @@ async function test(browser) {
   assert.equal(await p.locator('option[value="relay"]').innerText(),"任务中转");
   await fits(390);
 
-  // Transfers: one table, ongoing first, then the ended ones; a row opens its details.
+  // Transfers: the ongoing table, then the ended one; a row opens its details.
   transfers = [transfer,
-    {id:8,record:"888888888888888888888888", name:"stage:one", key:"workspace/jobs/suite/train@1", stage_title:"训练 · 精调 · 折 3",label:"staging for runs/worker/train to First", step:"relay_stage", source:"store", destination:"one", to:"one", channel:"one", waiting:"transfer",sent:0},
+    {id:8,record:"888888888888888888888888", name:"stage:one", key:"workspace/jobs/suite/train@1", stage_title:"训练 · 精调 · 折 3",label:"staging for runs/worker/train to First", step:"relay_stage", source:"store", destination:"one", to:"one", channel:"one", state:"running", started:now-60, progress:cases.queued},
     {id:9,record:"999999999999999999999999", name:"fetch:two", key:"a/very/long/parent/experiment/score", step:"relay_fetch", source:"two", destination:"store",
-      to:"two", scanned:500, checked:400, check_total:400, total:12e9, moved:3e9, sent:3e9, confirmed:2e9, speed:30e6, phase:"copying", last:now, clocked:true},
-    {id:10,record:"101010101010101010101010", name:"fetch:one", key:"runs/broken", stage_title:"失败样本", step:"relay_fetch", source:"one", destination:"store", to:"one", phase:"failed", last:now, clocked:true}];
+      to:"two", state:"running", started:now-300, progress:cases.handoff},
+    {id:10,record:"101010101010101010101010", name:"fetch:one", key:"runs/final", stage_title:"最终样本", step:"relay_fetch", source:"one", destination:"store", to:"one", state:"running", started:now-900, progress:cases.final}];
   await p.setViewportSize({width:1280,height:830});
   await p.click('[data-view="transfers"]');
   await p.waitForSelector(".transfer-table");
   await ready();
-  await p.waitForFunction(() => /已结束/.test(document.querySelector(".transfer-table")?.innerText || ""));
-  assert.equal(await liveCount(),3);
-  const table = await text(".transfer-table");
-  assert.match(table,/正在传输[\s\S]*状态[\s\S]*路线[\s\S]*任务[\s\S]*核对[\s\S]*传输[\s\S]*速度[\s\S]*用时[\s\S]*剩余/);
-  assert.match(table,/store → First[\s\S]*25%[\s\S]*1 B\/s[\s\S]*2 分钟/);
-  assert.equal(await p.locator('.transfer-table [title="50 B / 200 B"]').count(),1);
-  assert.match(table,/训练 · 精调 · 折 3/);
-  assert.match(table,/25%[\s\S]*28.6 MiB\/s/);
-  assert.equal(await p.locator('.transfer-table [title="2.8 GiB / 11.2 GiB"]').count(),1);
-  assert.match(table,/已结束[\s\S]*失败样本/);
-  assert.doesNotMatch(table,/备份计划|作业 #|secret|archive|\[object |undefined|NaN/);
+  await p.waitForFunction(() => /已结束/.test(document.querySelector(".transfers")?.innerText || ""));
+  assert.equal(await liveCount(),4);
+  assert.deepEqual(await p.locator(".transfer-table:not(.ended-table) .headings span").allInnerTexts(),["路线与任务","核对","传输","实时速度","总用时"]);
+  const table = await text(".transfer-table:not(.ended-table)");
+  assert.match(await text(".transfers"),/^进行中/);
+  assert.match(table,/store → First[\s\S]*核对 40 \/ 40 项[\s\S]*50 B \/ 200 B · 25%[\s\S]*1 B\/s[\s\S]*10 分钟/);
+  assert.match(table,/训练 · 精调 · 折 3[\s\S]*正在等待传输通道 · First[\s\S]*待开始[\s\S]*待开始/);
+  assert.match(table,/Second → store[\s\S]*500 B \/ 3.9 KiB · 12%[\s\S]*250 B\/s/);
+  assert.match(table,/最终样本[\s\S]*最终校验 42 \/ 58 项 · 72%[\s\S]*100 B \/ 100 B/);
+  assert.deepEqual(await p.locator(".transfer-table:not(.ended-table) .grid-row:not(.headings)").evaluateAll(rows => rows.map(r => r.querySelectorAll(".meter").length)),[1,0,1,1]);
+  assert.doesNotMatch(table,/状态|备份计划|作业 #|secret|archive|\[object |undefined|NaN/);
   assert.equal(await p.locator(".transfers a[href^='#job']").count(),0);
-  assert.doesNotMatch(table,/very|experiment|score|runs\/broken/);
+  assert.doesNotMatch(table,/very|experiment|score|runs\/final/);
+  assert.equal(await p.locator(".transfers .caution").count(),0);
   await rowsOf(".transfer-table").filter({hasText:"训练 · 精调"}).click();
   assert.equal(await dialog.locator("a.identity").innerText(),"训练 · 精调 · 折 3");
   assert.equal(await dialog.locator("a.identity").getAttribute("href"),"#task?key=workspace%2Fjobs%2Fsuite%2Ftrain%401");
@@ -420,31 +429,40 @@ async function test(browser) {
   assert.equal(await p.locator('[title*="workspace/jobs/"]').count(),0);
   await closeDialog();
   for (const width of [320,390,768,1024,1440]) await fits(width);
-  await agePage("transfers",".transfer-table", /2 分钟/, 4);
+  await p.setViewportSize({width:320,height:830});
+  assert.match(await text(".transfer-table:not(.ended-table)"),/store → First[\s\S]*传输[\s\S]*50 B \/ 200 B · 25%[\s\S]*实时速度[\s\S]*1 B\/s/);
+  assert.equal(await p.locator(".transfer-table .lead .note").first().isVisible(),true,"wait reasons stay visible on a phone");
+  await p.setViewportSize({width:1280,height:830});
+  await agePage("transfers",".transfer-table", /10 分钟/, 4);
   await agePage("transfers",".transfer-table", /—/, 9);
   await agePage("transfers",".transfer-table", /—/);
-  await rowsOf(".transfer-table").first().click();
+  await rowsOf(".transfer-table").first().focus();
+  await p.keyboard.press("Enter");
   await dialog.waitFor();
   assert.equal(await title(),"store → First");
-  assert.match(await text("dialog"),/核对[\s\S]*传输[\s\S]*25%/);
-  assert.equal(await dialog.locator('[title="50 B / 200 B"]').count(),1);
+  assert.match(await text("dialog"),/核对[\s\S]*传输[\s\S]*50 B \/ 200 B[\s\S]*已传出（含重试）\s*50 B/);
   assert.equal(await p.locator("dialog pre").count(),0);
+  await agePage("transfers","dialog",/6 秒前/,4);
+  await agePage("transfers","dialog",/实时速度\s*—/,9);
   await closeDialog();
-  Object.assign(transfers[2],{phase:"finalizing",last:now-120,verified:120,verify_total:400,moved:12e9});
+  await rowsOf(".transfer-table").filter({hasText:"最终样本"}).click();
+  assert.match(await text("dialog"),/最终校验 42 \/ 58 项/);
+  transfers[3] = {...transfers[3],progress:{...cases.final,files:{...cases.final.files,n:50}}};
   await refresh();
-  await rowsOf(".transfer-table").filter({hasText:"写入中"}).click();
-  assert.match(await text("dialog"),/最终校验中/);
-  assert.equal(await dialog.locator('[title="120 / 400 项"]').count(),1);
-  transfers[2].verified = 240;
-  await refresh();
-  await p.waitForFunction(() => document.querySelector('dialog [title="240 / 400 项"]'),null,{timeout:9000});
-  assert.doesNotMatch(await text("dialog"),/停止更新/);
+  await p.waitForFunction(() => /最终校验 50 \/ 58 项/.test(document.querySelector("dialog")?.innerText || ""),null,{timeout:9000});
   await closeDialog();
+  const finished = {...transfer,state:"done",ended:now,progress:cases.published};
+  const leaving = transfers.slice(1).map(x => ({...x,state:"done",ended:now}));
   transfers=[];
-  history.unshift({id:7,record:"717171717171717171717171",step:transfer.step,to:transfer.to,name:transfer.name,state:"done",started:now-20,ended:now});
-  ended = [{...transfer,...history[0],phase:"finished"}];
-  await p.waitForFunction(() => /暂无正在进行的传输[\s\S]*已结束[\s\S]*100%/.test(document.querySelector(".transfer-table")?.innerText || ""),null,{timeout:9000});
-  ended.push(...Array.from({length:9}, (_, i) => ({...ended[0],id:100+i,ended:now-i-1})));
+  await p.waitForFunction(() => /确认结果中/.test(document.querySelector(".transfers")?.innerText || ""),null,{timeout:9000});
+  assert.doesNotMatch(await text(".transfer-table:not(.ended-table)"),/1 B\/s|25%/);
+  ended = [finished,...leaving];
+  await p.waitForFunction(() => !/确认结果中/.test(document.querySelector(".transfers")?.innerText || "") &&
+    /暂无正在进行的传输[\s\S]*已结束[\s\S]*已发布/.test(document.querySelector(".transfers")?.innerText || ""),null,{timeout:9000});
+  ended = [finished];
+  assert.deepEqual(await p.locator(".ended-table .headings span").allInnerTexts(),["结果","路线与任务","文件摘要","数据量","总用时"]);
+  assert.equal(await p.locator(".ended-table .meter").count(),0);
+  ended.push(...Array.from({length:9}, (_, i) => ({...finished,id:100+i,ended:now-i-1,progress:i % 2 ? cases.partial : cases.copying})));
   const reopen = async () => {
     await p.click('[data-view="overview"]');
     await p.waitForSelector(".overview");
@@ -452,12 +470,13 @@ async function test(browser) {
   };
   await reopen();
   await p.waitForSelector(".transfers .more");
-  assert.equal(await rowsOf(".transfer-table").count(),5);
+  assert.equal(await rowsOf(".ended-table").count(),5);
+  assert.match(await text(".ended-table"),/部分回收[\s\S]*正常结束/);
   await p.click(".transfers .more");
-  assert.equal(await rowsOf(".transfer-table").count(),10);
+  assert.equal(await rowsOf(".ended-table").count(),10);
   ended=[];
   await reopen();
-  await p.waitForFunction(() => /暂无已结束的传输/.test(document.querySelector(".transfer-table")?.innerText || ""));
+  await p.waitForFunction(() => /暂无已结束的传输/.test(document.querySelector(".transfers")?.innerText || ""));
   overview = {...summary,queue_ok:false,attention:[{id:"overdue:"+running[0].key,text:"Delayed",more:[]}]};
   await p.click('[data-view="overview"]');
   await p.waitForSelector(".notice");

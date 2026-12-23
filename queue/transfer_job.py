@@ -120,11 +120,16 @@ def foreground(name, sending):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path + ".waiting", "a") as waiting:
         fcntl.flock(waiting, fcntl.LOCK_SH)
+        waited = []
         def report_wait():
             import jobs
+            waited.append(True)
             jobs.transfer_update(dict(channel=name, receiving=not sending, phase="waiting", waiting="transfer", last=time.time()))
         direction = C.flock(path + (".push" if sending else ".pull"), waiting=report_wait)
     with direction, open(path, "a+") as slot:
+        if waited:
+            import jobs
+            jobs.transfer_update(dict(channel=name, waited="transfer", last=time.time()))
         yield slot
 
 
@@ -216,7 +221,7 @@ def connect(box, d, root, address, name, profile, adapter, stack):
             check = time.monotonic() + 30
         time.sleep(1)
     print(f"{name}: transfer job {job} connected", file=sys.stderr, flush=True)
-    box.tunnel().transfer_event(channel=name, phase="preparing", last=time.time())
+    box.tunnel().transfer_event(channel=name, waited="allocation", last=time.time())
     return job
 
 
@@ -299,7 +304,6 @@ def allocation(name, slot, entry, adapter):
     resources = entry.get("backup_transfer_job") if slot is None else None
     profile = dict(resources=resources or entry["transfer_job"], root=entry["root"], url=box.tunnel().url(), ssh=entry.get("ssh"))
     with contextlib.ExitStack() as stack:
-        box.tunnel().transfer_event(channel=name, phase="preparing", last=time.time())
         address, job = acquire(box, d, slot, name, profile, adapter, stack)
         success = False
         try:

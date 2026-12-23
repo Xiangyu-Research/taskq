@@ -97,7 +97,7 @@ filename = jobs.path(directory, 42, "xfer")
 
 
 def send(ago, start, n, receiving):
-    with patch.dict(os.environ, TASKQ_XFER=json.dumps([filename, live["started"]])):
+    with patch.dict(os.environ, TASKQ_XFER=json.dumps([filename, live["started"]])), patch.object(jobs.time, "time", return_value=at-ago):
         jobs.transfer_update(dict(phase="copying", channel="site-slurm", last=at-ago, stream_started=at-start,
                                   traffic=n, moved=n, receiving=receiving, round=0))
 

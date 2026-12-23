@@ -97,7 +97,7 @@ def detail(db, key, queue, row_for, *, full):
         origin, actor = origins.get((k, added), (None, None))
         result.append(dict(key=k, own=n["own"], known=True, step=n["rule"],
                            title=row.get("stage_title") or stage_title(n["spec"]),
-                           word=row.get("word") or "planned", where=row.get("where"), frac=row.get("frac"),
+                           word=row.get("word") or "planned", cause=row.get("cause"), where=row.get("where"), frac=row.get("frac"),
                            device=n["spec"].get("device"), origin=origin, actor=actor, deps=n["deps"],
                            changes=changes(db, k, added) if full and added is not None else None))
     return (dict(nodes=result, has_links=linked), selected) if selected else (None, {})

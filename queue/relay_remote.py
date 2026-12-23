@@ -156,17 +156,19 @@ def verify(name, specs):
     return _edits(name, "verify", {spec["key"]: dict(spec=spec) for spec in specs})
 
 
-def op(name, what, data=None, timeout=600, say=None, on_items=None):
+def op(name, what, data=None, timeout=600, say=None, on_items=None, check="precheck"):
     """Run one site_ops.py operation in the bundle in use on that machine (data as JSON on stdin) → its result.
     Failure → RuntimeError; the bundle there has no such script, or there is none → OldBundle. Local machines
     (ssh=None) run the bundle in their own root too, same as remote ones.
-    say: if given, pass remote progress (stderr) to it line by line while running."""
+    say: if given, pass remote progress (stderr) to it line by line while running.
+    check: the file operation a prepare_copy reports (proto.XFER_OPS), which only the caller knows."""
     sh = cfg.bundle_rel("queue", "site_ops.py")
     cd = code_dir(name)
     guard = f"[ -f {shlex.quote(sh)} ] || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
     cmd = f"{prefix(name, guard)} python3 {sh} {what}"
     import transfer_job
     release = transfer_job.on_received(data["frm"], data.get("transfer_session")) if what == "publish" else None
+    batch = time.time()
 
     def forward(line):
         if line.startswith(proto.XFER_MARK):
@@ -180,12 +182,17 @@ def op(name, what, data=None, timeout=600, say=None, on_items=None):
             if release and event.get("received_session") == data["transfer_session"]:
                 release()
                 return
-            if what == "list" and on_items and "items" in event:
-                on_items(event["items"])
-                return
-            if what in ("inventory", "list", "prepare_copy", "publish") and event.get("phase") in ("scanning", "checking", "finalizing"):
+            files = event.get("phase") in ("scanning", "checking", "finalizing")
+            if what == "list" and on_items:
+                if "items" in event:
+                    on_items(event["items"])
+                if files or "items" in event:
+                    return
+            if what in ("inventory", "list", "prepare_copy", "publish") and files:
                 channel = data["frm"] if what == "publish" else "" if what == "inventory" else name
-                event.update(channel=channel, receiving=what in ("list", "publish"), last=time.time())
+                count = (check if what == "prepare_copy" else "scan" if event["phase"] == "scanning"
+                         else "verify" if event["phase"] == "finalizing" else "compare")
+                event.update(channel=channel, receiving=what in ("list", "publish"), op=count, batch=batch, last=time.time())
             jobs.transfer_update(event)
         elif say:
             say(line)

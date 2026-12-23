@@ -73,127 +73,167 @@ def write_json(p, o):
     C.atomic_write(p, json.dumps(o, ensure_ascii=False))
 
 
-def paced(old, new):
-    """The checking rate over the last XFER_PACE seconds, from the samples this job has written."""
-    final = new.get("phase") == "finalizing"
-    if final != (old.get("phase") == "finalizing"):
-        old = {}
-    t, n = new.get("last"), new.get("verified" if final else "checked")
-    if type(t) not in (int, float) or type(n) is not int:
-        return new
-    marks = [m for m in old.get("check_marks") or () if isinstance(m, list) and len(m) == 2
-             and type(m[0]) in (int, float) and type(m[1]) is int and t - P.XFER_PACE <= m[0] <= t and m[1] <= n]
-    if not marks or t - marks[-1][0] >= 1:
-        marks.append([t, n])
+def _count(v):
+    return v is None or (type(v) is int and v >= 0)
+
+
+def _files(old, event, at, mono):
+    op = event.get("op")
+    legacy = op is None
+    if legacy:
+        op = dict(scanning="scan", checking="check", finalizing="verify")[event["phase"]]
+    field = P.XFER_OPS.get(op)
+    n, batch = event.get(field) if field else None, event.get("batch")
+    if (type(n) is not int or n < 0 or not all(_count(event.get(k)) for k in P.XFER_COUNTS)
+            or batch is not None and type(batch) not in (int, float)):
+        return None
+    if old is not None and None not in (batch, old.get("batch")) and batch < old["batch"]:
+        return None
+    within = old is not None and old.get("batch") == batch
+    same = within and old["op"] == op
+    if within and P.XFER_STAGES.index(field) < P.XFER_STAGES.index(P.XFER_OPS[old["op"]]):
+        return None
+    if same and n < old["n"]:
+        return None
+    total = event.get(P.XFER_TOTALS.get(field, ""))
+    if legacy and op != "verify":
+        total = None
+    if total is None and same:
+        total = old.get("total")
+    if total is not None and n > total:
+        return None
+    files = dict(op=op, n=n, at=at, channel=event["channel"])
+    if batch is not None:
+        files["batch"] = batch
+    if total is not None:
+        files["total"] = total
+    for k in ("scanned", "reused", "found"):
+        v = event.get(k, old.get(k) if same else None)
+        if v is not None:
+            files[k] = v
+    marks = [m for m in (old.get("marks") or ()) if mono - P.XFER_PACE <= m[0] <= mono] if same else []
+    if not marks or mono - marks[-1][0] >= 1:
+        marks.append([mono, n])
     t0, n0 = marks[0]
-    return dict(new, check_marks=marks, check_speed=round((n - n0) / (t - t0), 1) if t > t0 else old.get("check_speed") or 0)
+    files["marks"] = marks
+    files["rate"] = round((n - n0) / (mono - t0), 1) if mono > t0 else (old.get("rate") if same else None)
+    return files
+
+
+def merge(old, event, at, mono):
+    """The job's snapshot after one event, or None when the event is invalid, out of date or changes nothing.
+    Pure: no clock, no files."""
+    phase = event.get("phase")
+    if "outcome" in event:
+        if event["outcome"] not in P.XFER_OUTCOMES:
+            return None
+        return dict(old, outcome=event["outcome"], wait=None, last=at)
+    if "body" in event:
+        if event["body"] not in P.XFER_BODIES or old.get("sent"):
+            return None
+        return dict(old, body=event["body"], wait=None, last=at)
+    if not isinstance(event.get("channel"), str):
+        return None
+    wait = old.get("wait")
+    if "waited" in event:
+        if wait and wait["why"] == event["waited"] and wait["channel"] == event["channel"]:
+            return dict(old, wait=None, last=at)
+        return None
+    new = dict(old, last=at)
+    if phase in ("scanning", "checking", "finalizing"):
+        if (label := event.get("batch")) is not None:
+            if type(label) not in (int, float):
+                return None
+            seen = list(old.get("batches") or ())
+            if label not in seen:
+                seen.append(label)
+            event, new["batches"] = dict(event, batch=seen.index(label)), seen
+        files = _files(old.get("files"), event, at, mono)
+        if files is None:
+            return None
+        new["files"] = files
+        return new
+    if phase == "waiting":
+        if event.get("waiting") not in P.XFER_WAIT_REASONS:
+            return None
+        new["wait"] = dict(why=event["waiting"], at=at, channel=event["channel"])
+        if type(event.get("receiving")) is bool:
+            new["wait"]["receiving"] = event["receiving"]
+        return new
+    started = event.get("stream_started")
+    if wait and wait["channel"] == event["channel"]:
+        new["wait"] = None
+    if phase not in P.XFER_PHASES:
+        return None
+    row = {k: event.get(k) for k in ("moved", "traffic", "round", "total", "speed", "average", "receiving", "confirmed", "active_seconds")}
+    if (type(started) not in (float, int) or not 0 < started < 1e11
+            or any(type(row[k]) is not int or row[k] < 0 for k in ("moved", "traffic", "round"))
+            or not all(_count(row[k]) for k in ("total", "speed", "average"))
+            or row["moved"] > row["traffic"] or type(row["receiving"]) is not bool):
+        return None
+    key = str(started)
+    streams, durations = dict(old.get("streams") or {}), dict(old.get("stream_seconds") or {})
+    previous, number, closed, accepted = streams.get(key, (0, 0, False, 0))
+    done = row["confirmed"] or 0
+    if closed or row["traffic"] < previous or row["round"] < number or type(done) is not int or done < accepted:
+        return None
+    elapsed = row["active_seconds"]
+    if elapsed is not None:
+        if type(elapsed) not in (int, float) or not durations.get(key, 0) <= elapsed < 1e11:
+            return None
+        durations[key] = elapsed
+    ended = phase in ("finished", "failed")
+    streams[key] = (row["traffic"], row["round"], ended, done)
+    delta = row["traffic"] - previous
+    sent = (old.get("sent") or 0) + delta
+    bins = [list(b) for b in old.get("traffic_bins") or ()]
+    if delta:
+        lane = [int(at // 60) * 60, event["channel"], row["receiving"]]
+        if bins and bins[-1][:3] == lane:
+            bins[-1][3] += delta
+        else:
+            bins.append([*lane, delta])
+    if sent:
+        new["body"] = None
+    new.update(streams=streams, stream_seconds=durations, sent=sent, traffic_bins=bins,
+               confirmed=(old.get("confirmed") or 0) + done - accepted)
+    if sent and all(not s[0] or durations.get(k) for k, s in streams.items()):
+        new["active_seconds"] = sum(durations[k] for k, s in streams.items() if s[0])
+        new["average"] = int(sent / new["active_seconds"])
+    else:
+        new["active_seconds"] = new["average"] = None
+    current = old.get("bytes")
+    order = list(streams)
+    shown = str(current["stream"]) if current else None
+    if current is None or shown == key or current["closed"] or shown not in order or order.index(key) > order.index(shown):
+        reading = dict(stream=started, round=row["round"], moved=row["moved"], traffic=row["traffic"], confirmed=done,
+                       speed=row["speed"] if phase == "copying" else None, at=at, closed=ended, bad=phase == "failed",
+                       channel=event["channel"], receiving=row["receiving"])
+        if row["total"] is not None:
+            reading["total"] = row["total"]
+        new["bytes"] = reading
+    return new
 
 
 _sample_lock = threading.Lock()
 
 
 def transfer_update(event):
-    """Serialize inventory and byte samples from the Hub job's concurrent readers."""
-    with _sample_lock:
-        _transfer_update(event)
-
-
-def _transfer_update(event):
+    """Merge one event into the running Hub job's snapshot. Serialized across the job's concurrent readers."""
     target = os.environ.get("TASKQ_XFER")
     if not target:
         return
-    try:
-        filename, started = json.loads(target)
-        old = read_json(filename) or {}
-        if old.get("started") != started:
-            old = {}
-        phase = event["phase"]
-        if phase not in P.XFER_PHASES or not isinstance(event["channel"], str):
-            return
-        row = {k: event.get(k) for k in P.XFER_FIELDS}
-        if type(row["last"]) not in (int, float) or not 0 < row["last"] < 1e11:
-            return
-        counts = {k: old.get(k) for k in P.XFER_COUNTS}
-        if phase in ("scanning", "checking", "finalizing"):
-            counts.update((k, event[k]) for k in counts if k in event)
-            if any(v is not None and (type(v) is not int or v < 0) for v in counts.values()):
-                return
-            if phase == "scanning" and counts["scanned"] is None:
-                return
-            if phase == "checking" and not 0 <= counts["checked"] <= counts["check_total"]:
-                return
-            if phase == "finalizing" and not 0 <= counts["verified"] <= counts["verify_total"]:
-                return
-            # Scanning and checking continue while the data channel yields to
-            # a task. Only a new channel event can release that wait.
-            if old.get("waiting") == "foreground":
-                write_json(filename, paced(old, dict(old, **counts, last=max(old["last"], row["last"]))))
-                return
-            # Inventory events of a later file must not hide the open copy stream's bytes.
-            stream = (old.get("streams") or {}).get(str(old.get("stream_started")))
-            if phase != "finalizing" and stream and not stream[2]:
-                # An active stream keeps its own clock for its rate; an idle one reports the inventory's.
-                idle = row["last"] - (old.get("copied") or old["last"]) >= 2
-                write_json(filename, paced(old, dict(old, **counts, **(dict(last=max(old["last"], row["last"]), speed=0) if idle else {}))))
-                return
-        elif phase == "waiting":
-            if row["waiting"] not in ("staging", "foreground", "transfer", "allocation"):
-                return
-        elif phase != "preparing" or row["stream_started"] is not None:
-            if (type(row["stream_started"]) not in (float, int) or not 0 < row["stream_started"] < 1e11
-                    or any(type(row[k]) is not int or row[k] < 0 for k in ("moved", "traffic", "round"))
-                    or any(row[k] is not None and (type(row[k]) is not int or row[k] < 0) for k in ("total", "speed", "average"))
-                    or row["moved"] > row["traffic"] or type(row["receiving"]) is not bool):
-                return
-        streams, sent = old.get("streams", {}), old.get("sent")
-        durations = old.get("stream_seconds", {})
-        confirmed = old.get("confirmed")
-        traffic_bins = old.get("traffic_bins", [])
-        if row["stream_started"] is not None:
-            key = str(row["stream_started"])
-            previous, number, closed, accepted = streams.get(key, (0, 0, False, 0))
-            if closed or row["traffic"] < previous or row["round"] < number:
-                return
-            elapsed = row["active_seconds"]
-            if elapsed is not None:
-                if type(elapsed) not in (int, float) or not durations.get(key, 0) <= elapsed < 1e11:
-                    return
-                durations[key] = elapsed
-            done = event.get("confirmed", 0)
-            if type(done) is not int or done < accepted:
-                return
-            streams[key] = (row["traffic"], row["round"], phase in ("finished", "failed"), done)
-            confirmed = (confirmed or 0) + done - accepted
-            delta = row["traffic"] - previous
-            sent = (sent or 0) + delta
-            if delta:
-                # A job may switch direction or peer. Charge each newly observed byte once.
-                lane = [int(row["last"] // 60) * 60, row["channel"], row["receiving"]]
-                if traffic_bins and traffic_bins[-1][:3] == lane:
-                    traffic_bins[-1][3] += delta
-                else:
-                    traffic_bins.append([*lane, delta])
-        # Samples are cumulative per stream. Keep the measured duration and
-        # average through subsequent scans, waits and the final Store commit.
-        # Older streams with bytes but no clock cannot be timed retroactively.
-        if sent and all(not s[0] or durations.get(k) for k, s in streams.items()):
-            row["active_seconds"] = sum(durations[k] for k, s in streams.items() if s[0])
-            row["average"] = int(sent / row["active_seconds"])
-        else:
-            row["active_seconds"] = None
-        if counts["reused"] is not None and row["total"] is not None:
-            prior = sent - row["traffic"]
-            row["total"] += prior
-            row["moved"] += prior
-        # A transfer worker can be idle while a new destination listing runs.
-        if (phase == "copying" and not row["speed"] and counts["checked"] is not None and counts["check_total"] is not None
-                and counts["checked"] < counts["check_total"]):
-            row["phase"] = "checking"
-        copied = row["last"] if phase not in ("scanning", "checking") else None
-        write_json(filename, paced(old, dict(row, started=started, sent=sent, confirmed=confirmed, streams=streams,
-                                              stream_seconds=durations, traffic_bins=traffic_bins, copied=copied, **counts)))
-    except (OSError, TypeError, ValueError, KeyError, AttributeError):
-        pass  # progress reporting cannot interrupt the command or its diagnostics
+    with _sample_lock:
+        try:
+            filename, started = json.loads(target)
+            old = read_json(filename) or {}
+            if old.get("started") != started or old.get("model") != P.XFER_MODEL:
+                old = dict(started=started, model=P.XFER_MODEL)
+            new = merge(old, event, time.time(), time.monotonic())
+            if new is not None:
+                write_json(filename, new)
+        except (OSError, TypeError, ValueError, KeyError, AttributeError):
+            pass  # progress reporting cannot interrupt the command or its diagnostics
 
 
 def ticks(pid, *, strict=False):

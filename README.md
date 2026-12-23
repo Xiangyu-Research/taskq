@@ -125,14 +125,29 @@ with a whole percentage and the amounts on hover, sizes in binary units (KiB, Mi
 
 - **概览** shows the queue, cumulative completions and GPU hours, CPU and GPU utilization by machine,
   and transfer volume and average bandwidth by direction. One time range applies to all charts. Open `/ui/#activity` for the event log.
-- **任务** lists tasks by state (all, running, ready, pending, waiting for dependencies, ended) with priority, machine, progress, start, and either time remaining or the recorded end.
+- **任务** lists tasks with priority, machine, progress, start, and either time remaining or the recorded end. Every task has one
+  main state with its reason, the same in lists, details, pipelines, counts, sorting and filters: 运行 (超出预计 when past its
+  estimate), 等待 (待分配, 等待依赖, 已分配待接收 or 输入传输中, 已就绪待领取), 回收 (结果回传 or 保存部分进度), 正在停止, 受阻
+  (缺少输入, 配置无法读取), 待确认, 失败, 已停止, 已完成. Quick views pick a main state, or one waiting reason.
   **等待依赖** shows tasks waiting for upstream work in the latest scheduling pass. **待分配** lists the other unassigned tasks.
   The time remaining uses live progress first; hover over it to see whether it comes from progress, historical runtimes or declared hours. A task's
   details give its waiting reason or failure, its pipeline steps with the machines each ran on and for how long, its events and log.
 - **机器** lists machines with running and ready task counts, capacity and GPU use. Resident totals cover workers open for new tasks.
   A partial drain shows open and free slots separately. A machine's details show all physical GPUs, CPU and
   memory, or for a Slurm cluster its jobs (with the predicted start of queued ones), what each running job uses, and its tasks.
-- **传输** lists ongoing transfers, then ended ones, with checking and copying progress, speed, time taken and time left.
+- **传输** has two tables. 进行中 shows route and task, checking, copying, live speed and total time; each row draws at most
+  one bar, for an unfinished step with a fixed total (copying first), and writes the other as numbers. Copying amount,
+  percentage and speed come from the same stream. A speed reading counts for
+  8 seconds; after 60 seconds without one the row says how long ago the last update came. Total time is wall-clock time.
+  A row's details give active copying time, average speed, items per second, the last sample and the time left.
+  A running job without a sample says 等待上报. A row's route is the direction of the stream its numbers come from.
+  已结束 shows the result, route and task, files, data and total time, five rows at first. Data names what it counts: 已确认 for
+  bytes the receiver confirmed, 累计流量 for traffic that includes retries or more than one direction, or, only when no
+  bytes moved, why (无需传输, 仅更新链接, 仅写入空文件, 共享盘复制); 未记录 means the job left no sample. When an ongoing row ends it stays as
+  确认结果中, without speed or running time, until the history records its result; if two fresh history readings, or
+  30 seconds, pass without it, it is shown as 结果暂不可用 above the recorded rows (at most three, for two minutes), so
+  the five newest recorded results stay in view. Open details follow the same rows. When the history cannot be read, or the
+  hub marks it delayed, its title says how old the shown copy is, and a delayed copy confirms nothing.
 
 New submissions record `TASKQ_BY` (defaults to `user@host`). Set it to a distinct name for each agent that shares an account.
 Automatic stages are attributed to TaskQ. Historical submissions without a recorded caller have no submitter label.

@@ -59,9 +59,8 @@
   const percent = x => Number.isFinite(x) ? Math.round(x) + "%" : "—";
   const blank = why => why && why !== "—" ? h("span",{title:why},"—") : "—";
   const label = m => m == null ? "" : legend.labels[m] || m;
-  const said = w => glossary[w] || legend.words[w] || w;
+  const said = w => Object.hasOwn(mains,w) ? taskText1({word:w}) : glossary[w] || legend.words[w] || w;
   const badge = (word, text, why) => h("span", {class:"state", "data-state":word, title:why || null}, text);
-  const state = w => badge(w, said(w));
 
   function meter(frac) {
     const m = h("span", {class: "meter", "aria-hidden": "true"}), i = m.appendChild(h("i"));
@@ -203,8 +202,24 @@
   const fmt = n => n.toLocaleString("zh-CN");
   const count = n => h("span", {class:"muted"}, "(" + fmt(n) + ")");
   const jump = (href, text) => h("a", {class:"jump", href}, text);
-  const active = ["running", "overdue"], underway = ["sending", ...active];
+  const active = ["running", "overdue"], endedWords = ["done", "failed", "stopped"], blockedWords = ["missing", "bad"];
   const unassigned = ["pending", "dependencies"];
+  const waitingWords = ["pending", "dependencies", "sending", "ready"];
+  // A task's main state and its reason, for every place that shows, counts, sorts or filters tasks.
+  const mains = {pending:["waiting","等待","待分配"], dependencies:["waiting","等待","等待依赖"],
+    sending:["waiting","等待","已分配待接收"], ready:["waiting","等待","已就绪待领取"],
+    running:["running","运行"], overdue:["running","运行","超出预计"], back:["back","回收"],
+    stopping:["stopping","正在停止"], missing:["blocked","受阻","缺少输入"], bad:["blocked","受阻","配置无法读取"],
+    unobserved:["unobserved","待确认"], failed:["failed","失败"], stopped:["stopped","已停止"], done:["done","已完成"]};
+  const mainOrder = ["running","back","stopping","waiting","blocked","unobserved","failed","stopped","done"];
+  const mainRank = t => (i => i < 0 ? mainOrder.length : i)(mainOrder.indexOf(mains[t.word]?.[0]));
+  function taskWhy(t, moving) {
+    if (t.word === "back") return {partial:"保存部分进度",results:"结果回传"}[t.cause];
+    if (t.word === "sending" && moving) return "输入传输中";
+    return mains[t.word]?.[2];
+  }
+  const taskText1 = (t, moving) => mains[t.word] ? [mains[t.word][1],taskWhy(t,moving)].filter(Boolean).join(" · ") : said(t.word);
+  const taskState = (t, moving) => badge(mains[t.word]?.[0] || t.word,taskText1(t,moving));
   const taskList = (words, extra) => link("tasks", {word:words.join(",") || "all", ...extra});
   function notice(text, action) {
     return h("div", {class:"notice"}, icon("alert"), h("div", null, text), action);
@@ -235,7 +250,7 @@
       title:name, "aria-label":name}, h("strong", null, keyText(name)), sub.length ? h("small", null, sub.join(" · ")) : null);
   }
 
-  const progressValue = t => ["done","back"].includes(t.word) ? 1 : Number.isFinite(t.frac) ? t.frac : null;
+  const progressValue = t => t.word === "done" ? 1 : Number.isFinite(t.frac) ? t.frac : null;
   function taskProgress(t) {
     if (!t) return "—";
     const frac = progressValue(t);
@@ -325,10 +340,10 @@
     const duration = clock(h("span"),d.now,at => f.eta > at ? span(f.eta - at) + (partial ? "（部分）" : "") :
       f.tasks || f.unknown ? "未知" : f.stuck ? "受阻" : left ? "未知" : "已完成");
     return h("section", {class:"panel metrics", "aria-label":"队列统计"},
-      metric("运行中", fmt(sum(active)), underway),
-      metric("已就绪", fmt(n.ready || 0), ["ready"]),
-      metric("待分配", fmt(n.pending || 0), ["pending"]),
-      metric("等待依赖", fmt(n.dependencies || 0), ["dependencies"]),
+      metric("运行", fmt(sum(active)), active),
+      metric("等待", fmt(sum(waitingWords)), waitingWords),
+      metric("回收", fmt(n.back || 0), ["back"]),
+      metric("受阻", fmt(sum(blockedWords)), blockedWords),
       metric("预计剩余时间", duration, null, hint));
   }
 
@@ -363,7 +378,7 @@
     if (d.checked && d.now - d.checked > 900) issues.unshift(notice("距上次调度已过去 " + span(d.now - d.checked) + "，数据可能已过期。"));
     if (!d.queue_ok) issues.unshift(notice("调度中心队列不可用，任务统计可能不完整。"));
     if (blocked.length) {
-      const facts = blocked.map(w => `${said(w)} ${n[w]} 个`);
+      const facts = blocked.map(w => `${taskText1({word:w})} ${n[w]} 个`);
       issues.push(notice(facts.join(" · ")));
     }
     if (!issues.length && machineIssues.length) issues.push(notice("请检查机器 · " + machineIssues.map(m => m.label).join(", ")));
@@ -836,8 +851,8 @@
     let doc, limit = history.state?.limit || PAGE;
     const presets = h("div",{class:"presets",role:"group","aria-label":"快捷视图"});
     const views = [
-      ["全部",[]],["运行中",underway,"eta"],["已就绪",["ready"],"rank"],["待分配",["pending"],"rank"],
-      ["等待依赖",["dependencies"],"rank"],["已结束",["done",...problemWords],"end","desc"],
+      ["全部",[]],["运行",active,"eta"],["等待",waitingWords,"rank"],["回收",["back"]],["受阻",blockedWords,"rank"],
+      ["已结束",endedWords,"end","desc"],["已就绪",["ready"],"rank"],["待分配",["pending"],"rank"],["等待依赖",["dependencies"],"rank"],
     ];
     const valid = states => states.filter(w => legend.order.includes(w));
     const matches = states => words.size === valid(states).length && valid(states).every(w => words.has(w));
@@ -869,14 +884,14 @@
     }
 
     function order(a,b) {
-      const read = t => f.sort === "word" ? legend.order.indexOf(t.word) : f.sort === "where" ? label(place(t)) :
+      const read = t => f.sort === "word" ? mainRank(t) * 100 + legend.order.indexOf(t.word) : f.sort === "where" ? label(place(t)) :
         f.sort === "frac" ? progressValue(t) : f.sort === "eta" ? taskEta(t) :
         f.sort === "end" ? t.finished ?? taskEta(t) : f.sort === "key" ? taskName(t) : t[f.sort];
       if (f.sort) {
         const diff = compareOrder(read(a),read(b),f.dir);
         if (diff) return diff;
       }
-      return legend.order.indexOf(a.word) - legend.order.indexOf(b.word) || compare(a.nice,b.nice) || compare(a.rank,b.rank) || compare(a.key,b.key);
+      return mainRank(a) - mainRank(b) || legend.order.indexOf(a.word) - legend.order.indexOf(b.word) || compare(a.nice,b.nice) || compare(a.rank,b.rank) || compare(a.key,b.key);
     }
 
     function draw() {
@@ -894,7 +909,7 @@
         heading("where","机器"),heading("frac","进度"),heading("eta","预计剩余"));
       const cell = (name, label, body, extra) => h("span",{class:"cell " + name,...extra},h("small",null,label),body);
       body.replaceChildren(headers,...rows.slice(0,limit).map(t=>h("div",{class:layout},
-        cell("nice","优先级",t.nice ?? "—"),state(t.word),identity(t),cell("where","机器",machineLink(place(t)) || "—"),
+        cell("nice","优先级",t.nice ?? "—"),taskState(t),identity(t),cell("where","机器",machineLink(place(t)) || "—"),
         cell("progress","进度",taskProgress(t)),
         cell("eta","预计剩余",taskRemaining(t,doc.now)))));
       if (!rows.length) body.replaceChildren(empty(!doc.queue_ok ? "调度中心队列不可用，无法确认任务。" :
@@ -909,10 +924,6 @@
       paint(d) {
         doc = d;
         const known = cleanTaskWords(words, legend.order);
-        if (words.size && !views.some(([,states]) => matches(states))) {
-          words.clear();
-          normalize = true;
-        }
         if (known || normalize) {
           history.replaceState(history.state, "", link("tasks", {...f, word:[...words].join(",") || "all"}));
           normalize = false;
@@ -991,7 +1002,7 @@
 
   function scheduling(why, t) {
     const claim = why.claim || {}, p = why.placement, failure = why.fail_tail;
-    const rows = [["调度中心队列",why.queued ? why.state==="claimed" ? "已分配" : said(t?.word || why.word || why.state) : "未入队"]];
+    const rows = [["调度中心队列",why.queued ? why.state==="claimed" ? "已分配" : (t?.word ? taskText1(t) : said(why.word || why.state)) : "未入队"]];
     const machines = list => list.map(label).join(", ");
     if (why.queued) rows.push(["配置匹配的机器",machines(why.places || []) || placementReason(why.places_reason)]);
     if (claim.assigned || claim.host) rows.push(["领取机器",machineLink(claim.assigned || claim.host)]);
@@ -1045,10 +1056,11 @@
       p?.why ? placementReason(p.why) : sites.length ? "暂无可用机器。" :
       placementReason(p?.by_site?.[0]?.[1] || why.places_reason) || "本次提交尚无分配记录";
     const explanation=pending ? reason : word==="ready" ? "已就绪，等待工作进程领取。" :
+      causes[t?.cause] ? causes[t.cause] + (t.observed ? "最近一次观测于 " + full(t.observed) + "。" : "") :
       word==="unobserved" ? "暂时无法确认执行状态。" :
       problemWords.includes(word) ? why.stopped || failure?.why || said(why.failure_class) : null;
     const hint=guidance(why.action);
-    dialog.replaceChildren(...[closeBar(keyText(name),dialog,step && step!==name ? h("span",{class:"task-name"},step) : null,state(word)),
+    dialog.replaceChildren(...[closeBar(keyText(name),dialog,step && step!==name ? h("span",{class:"task-name"},step) : null,taskState(t || {word},!!d.transfer)),
       checkQueue(d),
       explanation ? h("p",{class:"explanation"},taskText(explanation,t)) : null,
       sites.map(([n,r]) => h("p",{class:"explanation"},h("strong",null,label(n))," · ",placementReason(r))),
@@ -1056,7 +1068,7 @@
       resourceTable(["优先级","机器","进度","开始",active.includes(word) ? "预计剩余" : "结束","最近进展","加入"],
         [[t?.nice ?? "—",machineLink(machine) || "—",taskProgress(t),relative(t?.since,d.now),taskRemaining(t,d.now,{ended:true}),
         relative(t?.last,d.now),relative(t?.added ?? d.execution?.added,d.now)]]),
-      d.transfer ? section("传输",transferTable([transfer(d.transfer,{...d,transfers:[d.transfer]},"row")])) : null,
+      d.transfer ? section("传输",transferTable([transferRow(d.transfer,d)])) : null,
       contextPanel(d,key),
       d.jobs===null ? section("传输记录",empty("无法获取传输记录")) :
         d.jobs?.length ? section("传输记录",jobRows([...d.jobs].reverse(),d.now,drawTask)) : null,
@@ -1107,120 +1119,132 @@
 
   const jobTask = j => j.key || j.stage_title ? taskName(j) : null;
 
-  const currentSample = (x, now) => x.clocked && Number.isFinite(x.last) && now - x.last <= 8 && x.last <= now + 2;
+  const FRESH = 8, SKEW = 2, LATE = 60;
+  const fresh = (at, now) => Number.isFinite(at) && now - at <= FRESH && at <= now + SKEW;
+  const fixed = (n, total) => Number.isFinite(n) && Number.isFinite(total) && n >= 0 && total > 0 && n <= total;
+  const outcomes = {published:"已发布",delivered:"已交付",deferred:"暂缓",cancelled:"已取消",refused:"被拒",partial:"部分回收",checked:"仅检查"};
+  const waits = {allocation:"排队中，等待 Slurm 分配传输节点",staging:"正在等待输入文件就绪",transfer:"正在等待传输通道"};
+  const historyResult = x => x.state==="done" ? "已完成" : said(x.state) + (x.rc ? "（退出码 "+x.rc+"）" : "");
+  const endedResult = x => x.state === "done" ? outcomes[x.progress?.outcome] || "正常结束" : historyResult(x);
+  const endedWord = x => x.state === "done" ? "done" : x.state === "stopped" ? "stopped" : "failed";
+  const ago = s => s < 120 ? Math.round(s) + " 秒前" : span(s) + "前";
+  const bodies = {none:"无需传输",links:"仅更新链接",empty:"仅写入空文件",shared:"共享盘复制（未采样）"};
+  function traffic(p) {
+    const sent = p?.sent, confirmed = p?.confirmed;
+    if (!(sent > 0)) return null;
+    if (p.lanes > 1) return "累计流量 " + size(sent) + "（" + p.lanes + " 个方向）";
+    if (confirmed > 0) return "已确认 " + size(confirmed) + (sent > confirmed ? " · 累计流量 " + size(sent) : "");
+    return "累计流量 " + size(sent);
+  }
 
-  const STALLED = 60;
-  const ongoing = d => d.transfers.filter(x => x.phase !== "failed");
+  // One reading of a transfer for its row, its history line and its details: texts, and at most one bar.
+  function reading(x, d, mode) {
+    const ended = mode !== "live", past = mode === "ended" || mode === "unavailable";
+    const p = x.progress, f = p?.files, b = p?.bytes, unknown = p ? null : past ? "未记录" : "等待上报";
+    const hold = !ended && p?.wait ? waits[p.wait.why] || "等待中" : null;
+    const quiet = past ? "—" : hold ? "待开始" : "等待上报";
+    const op = f?.op;
+    const done = f && fixed(f.n,f.total);
+    const files = unknown || !f ? unknown || quiet :
+      op === "scan" ? "已扫描 " + fmt(f.n) + " 项" :
+      f.total === 0 ? "无需核对" :
+      done ? ({recheck:"复核 ",verify:"最终校验 "}[op] || "核对 ") + fmt(f.n) + " / " + fmt(f.total) + " 项" :
+      "已" + ({recheck:"复核",verify:"校验"}[op] || "核对") + " " + fmt(f.n) + " 项";
+    const sized = b && b.total > 0 && fixed(b.moved,b.total);
+    const stream = b && (sized ? size(b.moved) + " / " + size(b.total) : "已传 " + size(b.moved));
+    const exempt = !unknown && !(p.sent > 0) && !(b?.total > 0) && bodies[p.body];
+    const bytes = unknown || exempt || (past ? traffic(p) || stream || "无字节记录" : stream || traffic(p) || quiet);
+    const live = !ended && !d.stale;
+    const meterOn = live && b && !b.closed && sized && b.moved < b.total ? "bytes" : live && done && f.n < f.total ? "files" : null;
+    const last = Math.max(f?.at ?? -Infinity, b?.at ?? -Infinity);
+    return {p, f, b, files, bytes, hold, meterOn, last: Number.isFinite(last) ? last : null,
+      fileFrac: done ? f.n / f.total : null, byteFrac: sized ? b.moved / b.total : null,
+      ended, live};
+  }
+  function speedAt(r, at) {
+    const b = r.b;
+    if (!r.live || r.hold || !b || b.closed || !fresh(b.at,at)) return "—";
+    return b.speed == null ? "—" : size(b.speed) + "/s";
+  }
+  function lateAt(r, at) {
+    return r.live && !r.hold && r.last != null && at - r.last > LATE ? "上次更新 " + ago(at - r.last) : null;
+  }
+  const wall = (x, at) => x.started == null ? "—" : x.ended != null ? span(x.ended - x.started) :
+    x.state === "lost" ? "未知" : x.state && x.state !== "running" ? "—" : span(at - x.started);
+  function finishAt(r, at) {
+    const b = r.b, f = r.f;
+    if (!r.live || r.hold) return null;
+    if (r.meterOn === "bytes" && !b.round && fresh(b.at,at) && b.speed > 0) return b.at + (b.total - b.moved) / b.speed - at;
+    if (r.meterOn === "files" && fresh(f.at,at) && f.rate > 0) return f.at + (f.total - f.n) / f.rate - at;
+    return null;
+  }
+  const progressLine = (frac, text) => h("span",{class:"line"},meter(frac),h("span",null,text + " · " + pct(frac)));
 
-  function transfer(x, d, mini, detail) {
-    const fraction = x.phase !== "finished" && x.total > 0 && Number.isFinite(x.moved) && x.moved >= 0
-      ? Math.min(1,x.moved/x.total) : null;
-    const copying = x.phase === "copying";
-    const finalizing = x.phase === "finalizing";
-    const queued = x.waiting === "allocation";
-    const current = !d.stale && currentSample(x,d.now);
-    const source = d.labels[x.source] || x.source || "源端";
-    const destination = d.labels[x.destination] || x.destination || "目标端";
-    const scanning = x.scanned != null && x.total == null && (x.phase === "scanning" || (copying && current && !x.speed && !x.sent));
-    const recheck = x.step !== "backup" && x.phase === "checking" && x.sent > 0;
-    const returning = x.step === "relay_fetch";
-    const writing = returning && (recheck || finalizing || x.phase === "finished");
-    // Keep the source inventory visible across publication. The detail view
-    // exposes the independent counters without restarting the overview bar.
-    const inventory = returning && !detail && x.scanned != null;
-    const checked = x.checked == null ? "等待核对" : (recheck ? "已复核 " : "已核对 ") + fmt(x.checked) + " 项";
-    const scanned = x.scanned == null ? "等待扫描" : "已扫描 " + fmt(x.scanned) + " 项";
-    const phase = writing && !detail ? "写入中" : finalizing ? "最终校验中" :
-      writing && x.checked === x.check_total ? "写入中" :
-      x.phase === "checking" ? (mini ? destination + " " + checked : recheck ? "复核中" : "核对中") :
-      scanning ? (mini ? source + " " + scanned : "扫描中") :
-      copying && current && x.total == null ? (!x.sent ? "准备传输" : mini ? "已传 " + size(x.sent) : "传输中") :
-      copying ? (!current ? "等待进度更新" : x.round ? "第 " + x.round + " 次重试" : "") :
-      ({preparing:"准备中",verifying:"正在校验",finished:"已校验",failed:"失败",waiting:"等待中"})[x.phase] || "正在等待进度";
-    // The channel is known for a tunnel wait, but parallel jobs on the same
-    // machine do not identify a holder of a different staging/priority lock.
-    const wait = queued ? "排队中，等待 Slurm 分配传输节点" : x.waiting === "staging" ? "正在等待输入文件就绪" :
-      x.waiting === "foreground" ? "文件传输暂停，优先传输任务数据" : x.waiting === "transfer" ?
-      "正在等待传输通道" + (x.channel ? " · " + (d.labels[x.channel] || x.channel) : "") : "";
-    const rate = copying && current && !wait ? x.speed ?? x.average : null;
-    const name = jobTask(x) || jobType(x);
+  function routeOf(x, d) {
+    const labels = d.labels || {};
+    return [labels[x.source] || x.source || "源端", labels[x.destination] || x.destination || "目标端"];
+  }
+  function lead(x, d, r, note) {
+    const [source, destination] = routeOf(x,d), end = (n, text) => n ? machineLink(n,text) : text;
+    const name = x.key ? identity({key:x.key,title:x.title,stage_title:x.stage_title}) : jobTask(x) || jobType(x);
+    const wait = r.hold && (r.p.wait.why === "transfer" && x.channel ? r.hold + " · " + (d.labels?.[x.channel] || x.channel) : r.hold);
+    const retry = r.b?.round ? "第 " + r.b.round + " 次重试" : null;
+    return [h("span",{class:"route-line"},end(x.source,source)," → ",end(x.destination,destination)),
+      h("span",{class:"task-name"},name),
+      ...[note, wait, retry].filter(Boolean).map(t => h("span",{class:"note"},t))];
+  }
 
-    const moving = Number.isFinite(x.moved) ? x.moved : x.sent;
-    const twin = (title, done, all, text, pace) => h("div",{class:"twin",title:text},h("small",null,title),
-      meter(all > 0 ? Math.min(1,done / all) : 0),h("small",null,h("span",null,all > 0 ? pct(Math.min(1,done / all)) : "—"),h("span",null,pace)));
-    const over = x.ended != null || x.phase === "failed";
-    const checkedAll = inventory ? (writing ? x.scanned : null) : finalizing ? x.verify_total : x.check_total;
-    const checkedNow = inventory ? x.scanned : finalizing ? x.verified : x.checked;
-    const checkLabel = inventory ? "扫描" : finalizing ? "最终校验" : recheck ? "复核" : "核对";
-    const checkText = inventory ? scanned : checkedAll > 0 ? fmt(checkedNow ?? 0) + " / " + fmt(checkedAll) + " 项" :
-      checkedAll === 0 && !scanning ? "无需" + checkLabel : checkedNow > 0 ? "已核对 " + fmt(checkedNow) + " 项" :
-      scanning ? "等待源端扫描" : "—";
-    const movedAll = x.total ?? (over || recheck || finalizing || x.phase === "finished" ? x.confirmed ?? x.found : null);
-    const movedNow = x.phase === "finished" && x.total > 0 ? x.total : moving ?? 0;
-    const moveText = movedAll > 0 ? size(movedNow) + " / " + size(movedAll) :
-      movedNow > 0 ? "已传 " + size(movedNow) : movedAll === 0 ? "无需传输" : "—";
-    const elapsed = x.active_seconds > 0 ? durationText(x.active_seconds) : "—";
-    const checkRate = (over || current && !wait) && Number.isFinite(x.check_speed) ? x.check_speed : 0;
-    const checkingInputs = !over && recheck && x.step === "relay_stage";
-    const finish = checkingInputs && checkRate > 0 && checkedAll > checkedNow ? x.last + (checkedAll-checkedNow)/checkRate :
-      fraction != null && rate > 0 && x.total > x.moved ? x.last + (x.total-x.moved)/rate : null;
-    const showAverage = over || checkingInputs || writing;
-    const moveRate = showAverage ? x.average : rate ?? 0;
-    const speedText = Number.isFinite(moveRate) ? (showAverage ? "平均 " : "") + size(moveRate) + "/s" : "—";
-    const checkSpeed = checkRate > 0 ? fmt(Math.round(checkRate)) + " 项/s" : "—";
-    const stalled = !over && !wait && !finalizing && !writing && x.phase !== "finished" && !d.stale &&
-      x.clocked && Number.isFinite(x.last) && d.now - x.last > STALLED;
-    const trouble = over && x.state !== "done" ? h("small",{class:"caution"},x.state ? historyResult(x) : phase) :
-      stalled ? h("small",{class:"caution"},"进度已停止更新") : null;
-    const times = at => {
-      const left = !over && finish > at ? finish - at : null;
-      return "传输用时 " + elapsed +
-        " / 剩余 " + (left == null ? "—" : durationText(left));
-    };
-    if (mini === "row") {
-      const short = over ? (x.state ? historyResult(x) : phase) : stalled ? "进度已停止更新" : queued ? "排队中" :
-        wait ? "等待中" : finalizing || writing ? phase :
-        x.phase === "checking" ? (recheck ? "复核中" : "核对中") : scanning ? "扫描中" :
-        copying ? "传输中" : ({preparing:"准备中",verifying:"校验中",finished:"已校验",waiting:"等待中"})[x.phase] || "等待中";
-      const word = over ? (x.state === "done" ? "done" : "failed") : stalled ? "failed" : copying && !wait && current ? "running" : "waiting";
-      const end = (n, text) => n ? machineLink(n,text) : text;
-      return gridRow(source + " → " + destination,[
-        ["状态",badge(word,short)],
-        ["路线",[end(x.source,source)," → ",end(x.destination,destination)],"lead"],["任务",x.key ? identity({key:x.key,title:x.title,stage_title:x.stage_title}) : name],
-        [checkLabel,bar(checkedNow,checkedAll,checkText)],
-        ["传输",bar(movedNow,movedAll,moveText)],
-        ["速度",checkingInputs || finalizing && !over && !writing ? checkSpeed : speedText],
-        ["用时",elapsed],
-        ["预计剩余",over ? "—" : clock(h("span"),d.now,at => finish > at ? durationText(finish - at) : "—")]],
-        () => openTransfer(x,d));
-    }
-    const body = [
-      h("div",{class:"route"},h("h2",null,source," → ",destination,h("span",{class:"task-name",title:name},name)),
-        trouble,over ? h("small",null,times()) : clock(h("small"),d.now,times)),
-      twin(checkLabel,checkedNow,checkedAll,checkText,inventory ? "" : (over ? "末次 " : "") + fmt(Math.round(checkRate)) + " 项/s"),
-      twin("传输",movedNow,movedAll,moveText,speedText)];
-    if (detail) {
-      const left = checkedAll == null || checkedNow == null ? null : Math.max(0,checkedAll - checkedNow);
-      const count = n => n == null ? "—" : fmt(n) + " 项", bytes = n => n == null ? "—" : size(n);
-      const state = over ? (x.state ? historyResult(x) : phase) : stalled ? "进度已停止更新" : wait || phase || (copying ? "传输中" : "等待中");
-      body[0] = h("div",{class:"route"},h("span",{class:"task-name",title:name},name),trouble,
-        over ? h("small",null,times()) : clock(h("small"),d.now,times));
-      return {title:source + " → " + destination, body:[...body,
-        facts([["状态",state],["类型",jobType(x)],["任务",x.key ? identity({key:x.key,title:x.title,stage_title:x.stage_title}) : "—"],
-          ["任务启动",tinyTime(x.started)],[over ? "结束时间" : "上次更新",tinyTime(over ? x.ended ?? x.last : x.last)],
-          ["重试",x.round ? "第 " + x.round + " 次" : "无"]]),
-        h("div",{class:"x-ends"},
-          h("div",null,h("h3",null,"源端 · ",source),facts([["已扫描",count(x.scanned)],["复用核对记录",count(x.reused)],
-            ["已传出（含重试）",bytes(x.sent)]])),
-          h("div",null,h("h3",null,"目标端 · ",destination),facts([[finalizing ? "已校验" : "已" + checkLabel,count(checkedNow)],
-            [finalizing ? "待校验" : "待" + checkLabel,scanning && !checkedNow && !checkedAll ? "等待源端扫描" : count(left)],["已接收并校验",bytes(x.confirmed)]])))]};
-    }
-    const open = e => {
-      if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;
-      e.preventDefault();
-      openTransfer(x,d);
-    };
-    return h("div",{class:"transfer panel",role:"button",tabindex:0,onclick:open,onkeydown:open},...body);
+  const notes = {confirming:"确认结果中", unavailable:"结果暂不可用"};
+  function transferRow(x, d, mode = "live") {
+    const r = reading(x,d,mode), [source, destination] = routeOf(x,d);
+    const open = () => openTransfer(x,d,mode);
+    if (mode === "ended" || mode === "unavailable") return gridRow(source + " → " + destination,[
+      ["结果",mode === "ended" ? badge(endedWord(x),endedResult(x)) : badge("unobserved",notes[mode])],
+      ["路线与任务",lead(x,d,r),"lead"],
+      ["文件摘要",r.files],
+      ["数据量",r.bytes],
+      ["总用时",mode === "ended" ? wall(x,d.now) : "—"]],open);
+    const cell = which => r.meterOn === which ? progressLine(which === "bytes" ? r.byteFrac : r.fileFrac,which === "bytes" ? r.bytes : r.files) :
+      which === "files" ? r.files : r.bytes;
+    const still = mode === "confirming";
+    return gridRow(source + " → " + destination,[
+      ["路线与任务",lead(x,d,r,notes[mode]),"lead"],
+      ["核对",cell("files")],
+      ["传输",cell("bytes")],
+      ["实时速度",still ? "—" : clock(h("span"),d.now,at => {
+        const late = lateAt(r,at);
+        return late ? [speedAt(r,at)," ",h("span",{class:"note"},late)] : speedAt(r,at);
+      })],
+      ["总用时",still ? "—" : clock(h("span"),d.now,at => wall(x,at))]],open);
+  }
+
+  function transferDetail(x, d, mode = "live") {
+    const r = reading(x,d,mode), [source, destination] = routeOf(x,d), moving = mode === "live";
+    const rate = r.f?.rate > 0 ? fmt(Math.round(r.f.rate)) + " 项/s" : "—";
+    const timing = at => moving ? [
+      ["实时速度",speedAt(r,at)],
+      ["总用时",wall(x,at)],
+      ["预计剩余",(left => left > 0 ? span(left) : "—")(finishAt(r,at))],
+      ["最后采样",r.last == null ? "—" : full(r.last) + "（" + ago(Math.max(0,at - r.last)) + "）"]] : [
+      ["总用时",mode === "ended" ? wall(x,at) : "—"],
+      ["最后采样",r.last == null ? "—" : full(r.last)]];
+    const result = mode === "ended" ? endedResult(x) : notes[mode] || r.hold || "进行中";
+    const facts1 = at => facts([
+      ["结果",result],
+      ["类型",jobType(x)],
+      ["核对",r.meterOn === "files" ? progressLine(r.fileFrac,r.files) : r.files],
+      ["传输",r.meterOn === "bytes" ? progressLine(r.byteFrac,r.bytes) : r.bytes],
+      ...timing(at),
+      ["正文活跃用时",r.p?.active_seconds > 0 ? span(r.p.active_seconds) : "—"],
+      ["均速",Number.isFinite(r.p?.average) ? size(r.p.average) + "/s" : "—"],
+      ["核对速度",rate],
+      ["任务启动",x.started ? full(x.started) : "—"],
+      ["结束时间",x.ended ? full(x.ended) : mode === "ended" && x.state === "lost" ? "未知" : "—"],
+      ["重试",r.b?.round ? "第 " + r.b.round + " 次" : "无"],
+      ["已传出（含重试）",Number.isFinite(r.p?.sent) ? size(r.p.sent) : "—"],
+      ["已确认接收",Number.isFinite(r.p?.confirmed) ? size(r.p.confirmed) : "—"]]);
+    return {title:source + " → " + destination,
+      body:[h("div",{class:"route"},lead(x,d,r,notes[mode]).slice(1)),moving ? clock(h("div"),d.now,facts1) : facts1(d.now)]};
   }
 
   // One transfer's details over the page: what its card shows, both ends and the job log, kept current while open.
@@ -1258,70 +1282,129 @@
     if (!dialog.open) dialog.showModal?.();
   }
 
-  const shownTransfer = {id:null, record:null,
-    closed() { Object.assign(this,{id:null,record:null}); }};
-  function drawTransfer(x, d) {
-    const dialog = popupFor(shownTransfer,"传输详情"), {title, body} = transfer(x,d,false,true);
+  const shownTransfer = {key:null, mode:null, closed() { this.key = this.mode = null; }};
+  const transferKey = x => x.id + ":" + x.record;
+  function drawTransfer(x, d, mode) {
+    const dialog = popupFor(shownTransfer,"传输详情"), {title, body} = transferDetail(x,d,mode);
+    shownTransfer.mode = mode;
     dialog.replaceChildren(closeBar(title,dialog),...body);
   }
-  function openTransfer(x, d) {
-    Object.assign(shownTransfer,{id:x.id,record:x.record});
-    drawTransfer(x,d);
+  function openTransfer(x, d, mode) {
+    shownTransfer.key = transferKey(x);
+    drawTransfer(x,d,mode);
     openPopup(popup.dialog);
   }
-  function refreshTransfer(rows, d) {
-    const x = showing(shownTransfer) && rows.find(y => y.id === shownTransfer.id && y.record === shownTransfer.record);
-    if (x) drawTransfer(x,d);
-  }
 
-  const historyResult = x => x.state==="done" ? "已完成" : said(x.state) + (x.rc ? "（退出码 "+x.rc+"）" : "");
-
-  const ENDED_SHOWN = 5, ENDED_EVERY = 10000;
+  const ENDED_SHOWN = 5, ENDED_EVERY = 10000, CONFIRM_ROUNDS = 2, CONFIRM_MAX = 30000, LOST_KEEP = 120000, LOST_SHOWN = 3;
   const transferTable = rows => gridTable("transfer-table",
-    "max-content max-content minmax(0,max-content) 170px 190px max-content max-content max-content",
-    ["状态","路线","任务","核对","传输","速度","用时","预计剩余"],rows);
+    "minmax(0,max-content) 220px 220px max-content max-content",
+    ["路线与任务","核对","传输","实时速度","总用时"],rows);
+  const endedTable = rows => gridTable("transfer-table ended-table",
+    "max-content minmax(0,max-content) max-content max-content max-content",
+    ["结果","路线与任务","文件摘要","数据量","总用时"],rows);
+  // One merge of the live list and the history, by job and record, for the rows and the open details alike:
+  // a recorded end wins; a job gone from the live list waits for fresh history, then is marked unavailable.
   function Transfers() {
     const root=h("div",{class:"transfers"});
-    let shown=null, past=null, fetching=false, next=0, seen=new Set();
-    const title=(text,n)=>h("div",{class:"section-title"},h("h2",null,text),n == null ? null : count(n));
-    function draw(d) {
-      const open=history.state?.ended, rows=ongoing(d);
-      const live=new Set(d.transfers.map(x=>x.id));
-      const ended=past ? [...d.transfers.filter(x=>x.phase==="failed"),...past.filter(x=>!live.has(x.id))]
-        .sort((a,b)=>(b.ended ?? b.last ?? 0)-(a.ended ?? a.last ?? 0) || b.id-a.id) : [];
-      const all=[...(rows.length ? rows.map(x=>transfer(x,d,"row")) : [empty("暂无正在进行的传输")]),
-        title("已结束",past ? ended.length : null),
-        ...(!past ? [empty(past===null ? "正在读取已结束的传输…" : "无法获取已结束的传输")] :
-          ended.length ? (open ? ended : ended.slice(0,ENDED_SHOWN)).map(x=>transfer(x,d,"row")) : [empty("暂无已结束的传输")]),
-        ...(ended.length > ENDED_SHOWN ? [btn("more",open ? "收起" : `展开其余 ${ended.length-ENDED_SHOWN} 个`,()=>{
-          remember({ended:!open});
-          draw(d);
-        })] : [])];
-      const table=transferTable(all);
-      table.prepend(title("正在传输",rows.length));
-      root.replaceChildren(h("section",{class:"panel"},table));
+    let shown=null, past=null, pastAt=null, failed=false, delayed=false, fetching=false, next=0, live=new Map();
+    const gone=new Map();
+    const title=(text,n,...after)=>h("div",{class:"section-title"},h("h2",null,text),n == null ? null : count(n),...after);
+    function expire() {
+      let changed=false;
+      const at=performance.now();
+      for (const [k,g] of gone) {
+        if (!g.expired && at-g.started > CONFIRM_MAX) g.expired=true;
+        if (g.expired && g.expiredAt == null) changed=g.expiredAt=at;
+        if (g.expired && at-g.expiredAt > LOST_KEEP) changed=gone.delete(k);
+      }
+      return Boolean(changed);
     }
-    return {root,need:()=>["transfers"],paint(d) {
+    function merged() {
+      const ended=new Map((past || []).map(x=>[transferKey(x),x]));
+      const active=[...live].filter(([k])=>!ended.has(k)).map(([,x])=>[x,"live"]);
+      const waiting=[...gone.values()].filter(g=>!g.expired).map(g=>[g.x,"confirming"]);
+      const lost=[...gone.values()].filter(g=>g.expired).slice(-LOST_SHOWN).map(g=>[g.x,"unavailable"]);
+      return {active:[...active,...waiting],ended:[...ended.values()].map(x=>[x,"ended"]),lost};
+    }
+    function draw(d) {
+      const open=history.state?.ended, m=merged();
+      const rows=m.active.map(([x,mode])=>transferRow(x,d,mode));
+      const active=transferTable(rows.length ? rows : [empty("暂无正在进行的传输")]);
+      active.prepend(title("进行中",m.active.length));
+      const ended=m.ended, listed=[...m.lost,...(open ? ended : ended.slice(0,ENDED_SHOWN))];
+      const finished=listed.length ? endedTable(listed.map(([x,mode])=>transferRow(x,d,mode))) :
+        empty(past===null ? failed ? "无法获取已结束的传输" : "正在读取已结束的传输…" : "暂无已结束的传输");
+      const why=failed ? "刷新失败" : delayed ? "刷新延迟" : null;
+      const late=why && pastAt!=null ? clock(h("span",{class:"note"}),d.now,at=>why + " · 上次更新 " + ago(Math.max(0,at-pastAt))) : null;
+      root.replaceChildren(h("section",{class:"panel"},active),
+        h("section",{class:"panel"},title("已结束",past ? ended.length : null,late),finished,
+          ended.length > ENDED_SHOWN ? btn("more",open ? "收起" : `展开其余 ${ended.length-ENDED_SHOWN} 条`,()=>{
+            remember({ended:!open});
+            draw(d);
+          }) : null));
+      if (!showing(shownTransfer)) return;
+      const hit=[...m.active,...m.lost,...m.ended].find(([x])=>transferKey(x)===shownTransfer.key);
+      if (hit) drawTransfer(hit[0],d,hit[1]);
+      else if (shownTransfer.mode === "live" || shownTransfer.mode === "confirming") closePopup();
+    }
+    return {root,need:()=>["transfers"],advance(now) {
+      if (shown) shown={...shown,now};
+    },paint(d) {
       document.title="传输";
+      const now=new Map(d.transfers.map(x=>[transferKey(x),x]));
+      const recorded=new Set((past || []).map(transferKey));
+      let vanished=false;
+      for (const [k,x] of live) {
+        if (!now.has(k) && !recorded.has(k) && !gone.has(k)) {
+          gone.set(k,{x,since:d.now-d.age,seen:new Set(),rounds:0,started:performance.now(),expired:false});
+          vanished=true;
+        }
+      }
+      for (const k of now.keys()) gone.delete(k);
+      live=now;
       shown=d;
-      const ids=new Set(d.transfers.map(x=>x.id));
-      if ([...seen].some(id=>!ids.has(id))) next=0;
-      seen=ids;
       draw(d);
-      refreshTransfer([...d.transfers,...(past || [])],d);
+      if (vanished) {
+        next=0;
+        this.secondary();
+      }
     },
     async secondary() {
+      if (expire() && shown && this === S.view) draw(shown);
       if (fetching || performance.now() < next) return;
       fetching=true;
       try {
         const read=await get("ended");
         if (this !== S.view) return;
-        if (!Array.isArray(read.ended)) throw new Refused("document","传输数据无效");
-        past=read.ended;
-        next=performance.now()+ENDED_EVERY;
-      } catch {
+        if (!Array.isArray(read.ended) || !Number.isFinite(read.now)) throw new Refused("document","传输数据无效");
+        delayed=Boolean(read.stale);
+        if (!delayed || past === null) {
+          past=read.ended;
+          pastAt=read.now;
+        }
+        failed=false;
+        const have=new Set(read.ended.map(transferKey));
+        for (const [k,g] of gone) {
+          if (have.has(k)) {
+            if (!delayed) gone.delete(k);
+          } else if (!delayed && !g.expired && read.now >= g.since && !g.seen.has(read.now)) {
+            g.seen.add(read.now);
+            if (++g.rounds >= CONFIRM_ROUNDS) g.expired=true;
+          }
+        }
+        expire();
+        next=[...gone.values()].some(g=>!g.expired) ? 0 : performance.now()+ENDED_EVERY;
+      } catch (e) {
         if (this !== S.view) return;
-        past=past || false;
+        if (e.kind === "signed_out") {
+          past=null;
+          pastAt=null;
+          gone.clear();
+          live=new Map();
+          return;
+        }
+        failed=true;
+        expire();
         next=performance.now()+EVERY;
       } finally {
         fetching=false;
@@ -1342,11 +1425,12 @@
     backup:"备份"};
   const jobType = j => jobTypes[j.step] || j.step?.replaceAll("_"," ") || j.name;
   const problemWords = ["failed","bad","missing","stopped"];
+  const causes = {results:"任务已结束，结果正在回传，进度按实际回传前的记录显示。",partial:"任务已在执行端停止，正在回收已产生的部分结果。",
+    publication:"结果已回传，等待发布确认。",stale:"执行端的观测已过期，暂时无法确认状态。",claim:"已领取，执行端尚未确认收到任务。",
+    unconfirmed:"执行端有此任务的记录，但状态无法确认。",unknown:"暂时无法确认执行状态。"};
   // Keep protocol values intact for URLs, filtering and sorting.
   const glossary = {
-    overdue:"超出预计", running:"运行中", sending:"传输中", ready:"已就绪", back:"结果回传中",
-    failed:"失败", missing:"缺少输入", stopping:"正在停止", stopped:"已停止", bad:"配置无法读取", pending:"待分配", dependencies:"等待依赖",
-    done:"已完成", unobserved:"状态待确认", planned:"已计划", observed:"仅有观测记录",
+    planned:"已计划", observed:"仅有观测记录",
     unknown:"未知", blocked:"受阻", waiting:"等待中", lost:"已失联", queued:"排队中", cancelled:"已取消",
     claimed:"已分配", free:"待分配", stale:"领取已过期", busy:"忙碌", input:"缺少输入",
     ok:"已就绪", "not spec-built":"外部环境", "invalid spec or lock":"环境定义或锁文件无效", "no space":"空间不足", "check failed":"检查失败",
@@ -1389,7 +1473,7 @@
     for (const n of steps) {
       const parts = stints(n,d.now), places = new Set(parts.filter(p => p.site).map(p => p.site)), begun = parts[0]?.start, ended = n.word === "done" ? (n.changes || []).findLast(c => c.word === "done")?.at : null;
       const took = begun != null ? (ended ?? d.now) - begun : null;
-      rows.push(h("tr",{class:n.key === key ? "current" : null},h("td",null,identity(n,{current:n.key === key,linked:n.known})),h("td",null,state(n.word)),
+      rows.push(h("tr",{class:n.key === key ? "current" : null},h("td",null,identity(n,{current:n.key === key,linked:n.known})),h("td",null,taskState(n)),
         h("td",null,n.device?.toUpperCase() || "—"),h("td",null,places.size > 1 ? places.size + " 台" : machineLink(n.where || n.last_site || parts[0]?.site) || "—"),
         h("td",null,took == null ? "—" : durationText(took))));
       if (places.size > 1) for (const p of parts) rows.push(h("tr",{class:"stint"},
@@ -1685,15 +1769,13 @@
       const d = await get(...need);
       if (seq !== S.seq) return;
       const now = d.now + d.age;
-      const changed = view.redraw || !d[VALIDATED] || view.stale !== d.stale ||
-        (view.name === "transfers" && !d.stale && d.transfers.some(x =>
-          x.phase === "copying" && currentSample(x,now) !== currentSample(x,d.now + S.docs[id].age)));
+      const changed = view.redraw || !d[VALIDATED] || view.stale !== d.stale;
       view.redraw = false;
       delete d[VALIDATED];
       if (changed || (view.name === "overview" && view.minute !== Math.floor(now / 60))) paint(view, d);
       else {
         view.advance?.(now);
-        for (const el of view.root.querySelectorAll("[data-clock]")) {
+        for (const el of [view.root, popup.dialog].flatMap(r => r ? [...r.querySelectorAll("[data-clock]")] : [])) {
           if (el.isConnected) clocks.get(el)?.(now);
         }
       }

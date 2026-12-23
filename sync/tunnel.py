@@ -107,6 +107,7 @@ class Progress:
         self.channel, self.receiving = channel, receiving
         self.stream_started, self.traffic = time.time(), 0
         self.number, self.total, self.confirmed = 0, total, 0
+        self.counted = 0
         self.start = self.previous = time.monotonic()
         self.active_seconds = 0
         self.window = deque([(0, 0)])
@@ -122,6 +123,8 @@ class Progress:
         if phase == "copying" and delta < proto.XFER_SAMPLE:
             return
         elapsed = self.active_seconds
+        if self.number != self.counted:
+            self.counted, self.window = self.number, deque([(elapsed, traffic)])
         while len(self.window) > 1 and self.window[1][0] <= elapsed - 10:
             self.window.popleft()
         then, previous = self.window[0]
@@ -132,7 +135,7 @@ class Progress:
         moved = self.confirmed if self.number else traffic
         if self.total is not None:
             moved = min(moved, self.total)
-        speed = int((traffic - previous) / (elapsed - then)) if advanced and elapsed > then else 0
+        speed = int((traffic - previous) / (elapsed - then)) if advanced and elapsed > then else 0 if len(self.window) > 1 else None
         transfer_event(channel=self.channel, receiving=self.receiving, phase=phase, round=self.number, waiting=None,
                        last=time.time(), stream_started=self.stream_started, total=self.total, moved=moved, traffic=traffic, confirmed=self.confirmed,
                        speed=speed if phase == "copying" else None, active_seconds=elapsed,
@@ -1135,12 +1138,17 @@ def lock_path(name=None, *, sending=True, background=False):
 @contextmanager
 def take_lock(name, background=False, *, sending=True):
     """Only transfers of the same kind and direction queue behind each other."""
+    waited = []
+
     def waiting():
+        waited.append(True)
         transfer_event(channel=name, receiving=not sending, phase="waiting", waiting="transfer", last=time.time())
         kind = "backup" if background else "tunnel transfer"
         log(f"another {kind} {'to' if sending else 'from'} {name} is running, waiting for it")
 
     with core().flock(lock_path(name, sending=sending, background=background), waiting=waiting):
+        if waited:
+            transfer_event(channel=name, waited="transfer", last=time.time())
         yield
 
 
@@ -1497,7 +1505,8 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
     counts = dict(scanned=0, checked=0, reused=0, found=0)
     if not inventory:
         counts = XFER_COUNTS.setdefault(name, counts)
-    last_report = 0
+    counts["batch"] = time.time()
+    last_report, listed = 0, False
 
     def report(force=False):
         nonlocal last_report
@@ -1508,11 +1517,11 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
         now = time.monotonic()
         if force or now - last_report >= 1:
             last_report = now
-            phase = "checking" if counts["checked"] < counts["scanned"] else "scanning"
             if inventory:
-                transfer_event(channel=name, phase="scanning", receiving=True, last=time.time(), check_total=None, **counts)
+                transfer_event(channel=name, phase="scanning", op="scan", receiving=True, last=time.time(), **counts)
             else:
-                transfer_event(channel=name, phase=phase, last=time.time(), check_total=counts["scanned"], **counts)
+                transfer_event(channel=name, phase="checking", op="check", last=time.time(),
+                               check_total=counts["scanned"] if listed else None, **counts)
 
     def discover(emit, stop):
         def found(item):
@@ -1597,13 +1606,16 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
     with transfer_job.scope(name, sending=sending, background=background), take_lock(name, background, sending=sending):
         if background and here:
             # A shared-filesystem mirror has already scanned and checked this file.
+            transfer_event(channel=name, body="shared", last=time.time())
             return local_copy(src, home_path(dst), files, resolution=resolution)
         try:
             # Local copies check through the opened destination fd. Writable
             # inputs always replace. Publication selects against its live tree.
             pipeline(discover, check if inspect_target else None, consume, idle=advance)
+            listed = True
             report(force=True)
             if not progress:
+                transfer_event(channel=name, body="none", last=time.time())
                 if selected:
                     log(transfer_summary(selected, bad, 0, 0))
                 return []
@@ -1616,6 +1628,8 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
                 stream.close()
         traffic = stream.serve.moved if stream else progress.traffic
         progress.sample(traffic, "failed" if bad else "finished")
+        if not traffic and not bad and progress.total == 0:
+            transfer_event(channel=name, body="empty", last=time.time())
         log(transfer_summary(selected, bad, traffic, progress.active_seconds))
         return bad
 
@@ -2272,17 +2286,18 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
         counts = {}
     for key in ("scanned", "checked", "reused", "found"):
         counts.setdefault(key, 0)
+    counts.setdefault("batch", time.time())
 
     last_report = last_commit = 0
+    listed = False
 
     def report(*, force=False):
         nonlocal last_report
         now = time.monotonic()
         if force or now - last_report >= 1:
             last_report = now
-            total = counts["scanned"] - counts["reused"]
-            phase = "checking" if counts["checked"] < total else "scanning"
-            transfer_event(channel=name, phase=phase, last=time.time(), check_total=total, **counts)
+            transfer_event(channel=name, phase="checking", op="check", last=time.time(),
+                           check_total=counts["scanned"] - counts["reused"] if listed else None, **counts)
 
     def discover(emit, stop):
         entries = peer_files(source, src, stop) if source else walk_files(src)
@@ -2368,7 +2383,13 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
     changes = {}
     with tempfile.TemporaryDirectory(dir=staging) if source else nullcontext(src) as here, ExitStack() as stack:
         reader = Stream(source, src, here, False) if source else None
-        writer = Stream(name, here, dst, True)
+        writer, ended = Stream(name, here, dst, True), []
+
+        def close():
+            if writer.serve:
+                writer.serve.progress.sample(writer.serve.moved, "finished" if ended else "failed",
+                                             getattr(writer.serve, "active_seconds", None))
+        stack.callback(close)
         stack.callback(writer.close)
         if reader:
             stack.callback(reader.close)
@@ -2379,6 +2400,7 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
         finally:
             if cache:
                 cache.flush()
+        listed = final
         report(force=True)
         if final and not source and writer.serve:
             writer.serve.progress.total = out["bytes"] + sum(row[0] for row in inflight.values())
@@ -2386,6 +2408,9 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
             advance(True)
         if cache:
             cache.flush()
+        ended.append(True)
+    if shared and out["bytes"]:
+        transfer_event(channel=name, body="shared", last=time.time())
     return out
 
 

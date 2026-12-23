@@ -133,7 +133,8 @@ def rower(d, times):
                                     word=t["word"], where=t["where"],
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
-                                    rank=t["rank"], note=None if t["state"] == P.S_CLAIMED else x.get("note") or None))
+                                    rank=t["rank"], note=None if t["state"] == P.S_CLAIMED else x.get("note") or None,
+                                    cause=t.get("cause"), observed=epoch(t.get("observed"))))
     return row
 
 
@@ -403,9 +404,100 @@ def recent_log(data):
 def transfer_sample(d, job):
     import jobs
     sample = jobs.read_json(jobs.path(d, job["id"], "xfer"))
-    if not isinstance(sample, dict) or sample.get("started") != job["started"] or sample.get("phase") not in P.XFER_PHASES:
+    if (not isinstance(sample, dict) or sample.get("started") != job["started"]
+            or sample.get("model") != P.XFER_MODEL and sample.get("phase") not in P.XFER_PHASES):
         return {}
     return sample
+
+
+def _legacy_progress(sample):
+    """A model 1 snapshot keeps only its reliable counts: no totals a later stream or a growing scan could have changed."""
+    at, phase = sample.get("last"), sample.get("phase")
+    out = dict(model=1, wait=None, files=None, bytes=None, body=None, outcome=None, lanes=_lanes(sample),
+               **{k: sample.get(k) for k in ("sent", "confirmed", "active_seconds", "average")})
+    if phase == "waiting" and sample.get("waiting"):
+        out["wait"] = dict(why="transfer" if sample["waiting"] == "foreground" else sample["waiting"], at=at)
+    if sample.get("verify_total") is not None and sample.get("verified") is not None:
+        out["files"] = dict(op="verify", n=sample["verified"], total=sample["verify_total"])
+    elif sample.get("checked") is not None:
+        out["files"] = dict(op="check", n=sample["checked"])
+    elif sample.get("scanned") is not None:
+        out["files"] = dict(op="scan", n=sample["scanned"])
+    if out["files"]:
+        out["files"].update(at=at, rate=sample.get("check_speed"))
+        out["files"].update((k, sample[k]) for k in ("scanned", "reused", "found") if sample.get(k) is not None)
+    if sample.get("stream_started") is not None and type(sample.get("moved")) is int:
+        closed = phase in ("finished", "failed")
+        out["bytes"] = dict(round=sample.get("round") or 0, moved=sample["moved"], traffic=sample.get("traffic"),
+                            confirmed=sample.get("confirmed") or 0, speed=sample.get("speed") if phase == "copying" else None,
+                            at=sample.get("copied") or at, closed=closed, bad=phase == "failed")
+        if sample.get("total") is not None and sample.get("reused") is None:
+            out["bytes"]["total"] = sample["total"]
+    return out
+
+
+def _lanes(sample):
+    """How many directions carried traffic: with one, confirmed bytes are the job's delivered bytes; with more, only a total."""
+    return len({(b[1], b[2]) for b in sample.get("traffic_bins") or () if isinstance(b, list) and len(b) == 4})
+
+
+def progress(sample):
+    """The one reading of a snapshot, old or new, that pages and tasks show."""
+    if not sample:
+        return None
+    if sample.get("model") != P.XFER_MODEL:
+        return _legacy_progress(sample)
+    files, reading, wait = sample.get("files"), sample.get("bytes"), sample.get("wait")
+    out = dict(model=P.XFER_MODEL, wait=wait and dict(why=wait["why"], at=wait["at"]), body=sample.get("body"),
+               outcome=sample.get("outcome"), lanes=_lanes(sample),
+               **{k: sample.get(k) for k in ("sent", "confirmed", "active_seconds", "average")})
+    out["files"] = {k: v for k, v in files.items() if k not in ("marks", "channel", "batch")} if files else None
+    out["bytes"] = {k: v for k, v in reading.items() if k not in ("stream", "channel", "receiving")} if reading else None
+    return out
+
+
+def route(sample, j):
+    """The direction shown with a reading: the selected byte stream's own, else the awaited channel's, else the job's."""
+    if sample.get("model") == P.XFER_MODEL:
+        for part in (sample.get("bytes"), sample.get("wait"), sample.get("files")):
+            if part and part.get("channel"):
+                receiving = part.get("receiving")
+                return part["channel"], j.get("step") == "relay_fetch" if receiving is None else receiving
+    channel, receiving = sample.get("channel") or j.get("to"), sample.get("receiving")
+    return channel, j.get("step") == "relay_fetch" if receiving is None else receiving
+
+
+_WIRE = ("traffic", "receiving", "channel", "stream_started")
+
+
+def _projected(sample, view):
+    """Older pages read these fields. They are derived from the progress reading and never feed back into it."""
+    if not sample:
+        return {}
+    if view["model"] != P.XFER_MODEL:
+        fields = {k: sample.get(k) for k in P.XFER_FIELDS if k not in _WIRE}
+        fields.update((k, sample.get(k)) for k in ("check_speed", *P.XFER_COUNTS))
+        return fields
+    files, reading, wait = view["files"] or {}, view["bytes"] or {}, view["wait"]
+    count = P.XFER_OPS.get(files.get("op"))
+    if wait:
+        phase = "waiting"
+    elif files and (not reading or files["at"] >= reading["at"]) and (not reading or reading["closed"]):
+        phase = dict(scanned="scanning", verified="finalizing").get(count, "checking")
+    elif reading:
+        phase = ("failed" if reading["bad"] else "finished") if reading["closed"] else "copying"
+    else:
+        phase = "preparing"
+    fields = dict(phase=phase, round=reading.get("round"), waiting=wait and wait["why"], moved=reading.get("moved"),
+                  total=reading.get("total"), speed=reading.get("speed"), average=view["average"],
+                  active_seconds=view["active_seconds"], last=sample.get("last"), check_speed=files.get("rate"))
+    fields.update(dict.fromkeys(P.XFER_COUNTS))
+    fields.update((k, files[k]) for k in ("scanned", "reused", "found") if k in files)
+    if count:
+        fields[count] = files["n"]
+        if count in P.XFER_TOTALS:
+            fields[P.XFER_TOTALS[count]] = files.get("total")
+    return fields
 
 
 def name_records(records):
@@ -465,15 +557,14 @@ def transfer_row(d, j, ref):
     import cfg
     host = cfg.mtab().backup_host()
     sample = transfer_sample(d, j)
-    channel = sample.get("channel") or j.get("to")
-    receiving = sample.get("receiving")
-    if receiving is None:
-        receiving = j.get("step") == "relay_fetch"
+    view = progress(sample)
+    channel, receiving = route(sample, j)
     source, destination = (channel, host) if receiving else (host, channel)
-    fields = {k: sample.get(k) for k in P.XFER_FIELDS if k not in ("traffic", "receiving", "channel", "stream_started")}
+    fields = dict.fromkeys(k for k in (*P.XFER_FIELDS, "check_speed", *P.XFER_COUNTS) if k not in _WIRE)
+    fields.update(_projected(sample, view))
     fields["last"] = epoch(fields["last"])
-    fields.update((k, sample.get(k)) for k in ("sent", "confirmed", "check_speed", *P.XFER_COUNTS))
-    return cut(P.API_TRANSFER, dict(job_row(j, ref), **fields,
+    fields.update((k, sample.get(k)) for k in ("sent", "confirmed"))
+    return cut(P.API_TRANSFER, dict(job_row(j, ref), **fields, progress=view,
                                          clocked=bool(sample), channel=channel,
                                          source=source, destination=destination))
 

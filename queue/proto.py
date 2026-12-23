@@ -885,6 +885,17 @@ XFER_ENDED = 50  # most ended transfer jobs the ended document lists
 XFER_PHASES = ("scanning", "checking", "waiting", "preparing", "copying", "verifying", "finalizing", "finished", "failed")
 XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "active_seconds",
                "last", "stream_started", "traffic")
+XFER_MODEL = 2  # .xfer snapshot layout: separate wait, files and bytes readings; snapshots without it are read as model 1
+# file operation -> its count: scan lists a source, precheck and recheck compare an input list with the target before and after
+# sending, check compares the files a copy sends, compare matches results with the store before publishing, verify is the final check
+XFER_OPS = dict(scan="scanned", precheck="checked", check="checked", recheck="checked", compare="checked", verify="verified")
+XFER_TOTALS = dict(checked="check_total", verified="verify_total")  # count -> its fixed total, sent only once the list is complete
+XFER_STAGES = ("scanned", "checked", "verified")  # within one batch of file events a later count never yields to an earlier one
+XFER_WAIT_REASONS = ("staging", "transfer", "allocation")
+# how a job moved no sampled body: none (nothing to send), links (only links changed), empty (only empty files written),
+# shared (copied on a shared disk, unsampled)
+XFER_BODIES = ("none", "links", "empty", "shared")
+XFER_OUTCOMES = ("delivered", "deferred", "cancelled", "refused", "published", "partial", "checked")  # business results the caller confirmed
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env prints them) ----------------
 ENV_STATE = dict(
@@ -1170,7 +1181,11 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
 # unfinished) and note are the hub queue's, null for a task not in it; note is null too for a claimed task (it would only say where)
 API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
-            "title", "group", "stage_title", "added", "finished", "last_site", "eta_source")
+            "title", "group", "stage_title", "added", "finished", "last_site", "eta_source", "cause", "observed")
+# cause: why a back or unobserved task is so: results (the executor finished, results come back), partial (a stopped task's
+# progress comes back), publication (done, results not yet published), stale (no fresh executor list), claim (the list does not
+# hold this claim), unconfirmed (the executor could not confirm its state), unknown; else null. observed: when the executor
+# list it comes from was read.
 # eta_source: progress (current rate), history (comparable completed tasks), declared (hours), or null.
 # added: precise queue entry time without rounding. finished: observed change into its ended word (done, failed, missing, stopped, bad),
 # never inferred from first sight or an older entry.
@@ -1193,7 +1208,12 @@ API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups")
 API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started", "record")
 # key: associated task, if any. source and destination: machine IDs for the current leg.
 API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "confirmed", *XFER_COUNTS, "waiting", "channel", "clocked",
-                                   "key", "source", "destination", "phase", "round", "stage_title", "check_speed", "active_seconds")
+                                   "key", "source", "destination", "phase", "round", "stage_title", "check_speed", "active_seconds",
+                                   "progress")
+# progress: {model, wait: {why, at}, files: {op, n, total, scanned, reused, found, at, rate}, bytes: {round, moved, total, traffic,
+# confirmed, speed, at, closed, bad}, body, lanes, outcome, sent, confirmed, active_seconds, average}; a total is present only when
+# fixed, at is the hub's arrival time, body says why no body bytes moved (XFER_BODIES, never with sent > 0), lanes counts the
+# directions that carried bytes, outcome is the caller's confirmed result. The other fields are projected from it for older pages.
 # ended: [API_ENDED_TRANSFER] newest end first, at most XFER_ENDED; state and rc: the job's, ended: when it ended
 API_ENDED = ("version", "now", "hub", "labels", "ended")
 API_ENDED_TRANSFER = API_TRANSFER + ("state", "ended", "rc")
