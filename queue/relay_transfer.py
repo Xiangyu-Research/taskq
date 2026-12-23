@@ -727,7 +727,7 @@ def abandon(name, key, placement):
         retire_placement(name, key, placement)
 
 
-def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, held_stop=None):
+def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, held_stop=None, retry_of=None):
     """Remove this executor row, then its private files. Failed cleanup retains the placement."""
     with target_lock(name, wait=False) as held:
         if not held:
@@ -739,19 +739,22 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
         current = ST.record(key, rec)
         if current is None:
             return "the placement record is not in the current format"
+        if retry_of is not None and current != retry_of:
+            return "the removal changed after planning"
+        removal = current.removal
+        if removal and removal.dropped and not gone:
+            return "the executor lists a previously removed task; check its identity"
         placement = current.placement
         token = placement.claim_token
-        retry = rec.get("drop_pending") == token
+        retry = removal is not None and removal.dropped is None
         # A lost reply never turns an idle handback into an unconditional removal.
-        if retry and "drop_if_held" in rec:
-            held_stop = rec["drop_if_held"]
+        if retry:
+            idle = list(removal.idle) if removal.idle else None
+            held_stop = removal.held
         if held_stop is not None and rec.get("synced_failure") != partial_return(None, held_stop):
             return "missing Store acknowledgement for the capacity stop"
-        retry_idle = retry and "drop_if_idle" in rec
-        if retry_idle:
-            idle = rec["drop_if_idle"]
-        if idle is not None or retry_idle:
-            if not isinstance(idle, (list, tuple)) or len(idle) != 2:
+        if idle is not None:
+            if held_stop is not None or not isinstance(idle, (list, tuple)) or len(idle) != 2:
                 return "invalid idle check"
             added, state = idle
             if state not in proto.UNCLAIMED:
@@ -784,7 +787,7 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
                         row["dropped"] = time.time()
             ST.update_state(update, "keys", site=name, key=key)
 
-        if not gone or (retry and added is not None) or idle is not None:
+        if not gone or retry or idle is not None:
             if not proto.valid_stamp(added):
                 return "cannot confirm the executor task"
             mark("pending")
@@ -795,7 +798,7 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
                 reply = RM.edit(name, "remove", key, **guard)
             if reply.status == "unknown":
                 raise Unconfirmed(f"{key}: executor did not confirm removal")
-            if reply.status != "ok" and not (reply.status == "absent" and (idle is None or retry_idle)):
+            if reply.status != "ok" and not (reply.status == "absent" and (idle is None or retry)):
                 mark("refused")
                 return f"task not removed, paths left: {reply.message or reply.status}"
         elif not executor_absent(name, key):

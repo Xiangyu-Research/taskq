@@ -524,7 +524,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
         them, then planned again from fresh evidence) or confirmed when the copy is gone. Never resumed, fetched or edited."""
         if running(history.last(STAGE, key, k["staged"])):
             return []
-        return [act("drop", key, gone=a is None, **(dict(release="confirming prior remote removal") if key in mine else {}))]
+        return [act("drop", key, gone=a is None, retry_of=ST.record(key, k),
+                    **(dict(release="confirming prior remote removal") if key in mine else {}))]
 
     # Plan each key once, including a remote copy with missing placement evidence.
     for key in mine | rt:
@@ -567,7 +568,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
                 f"{real} on {L} has a placement record not in the current format; nothing is done with it until it is handled")
             continue
         if c_.dropping:
-            acts.append(dict(op="drop", key=real, gone=True))
+            acts.append(dict(op="drop", key=real, gone=True, retry_of=c_))
         elif not c_.accepted and real not in history.staging:
             # A claim may have gone away after placement but before remote add.
             acts.append(dict(op="abandon", key=real, placement=c_.placement))
@@ -932,8 +933,11 @@ def remote_edit_current(name, action, planned):
         return op == "rstop" and taskq.ST().no_claim(key)
     if planned["assigned"] != name or not proto.owns_assignment(taskq.claim_info(key), name, planned.get("claim_token")):
         return False
-    if op in ("rresume", "rnice", "forget") and ((c := ST.record(key, ST.keys_of(ST.load_state("keys", site=name), name).get(key))) is None or c.dropping):
-        return False
+    if op in ("rresume", "rnice", "forget"):
+        rec = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
+        if (not proto.same_claim(rec, planned.get("claim_token")) or ST.copy_of(key, rec, action) != ST.SAME
+                or "copy_id" in action and ST.placement_id(name, key, rec) != action["copy_id"]):
+            return False
     if op == "rnice":
         return task["nice"] == action["nice"]
     if op == "failtail":
@@ -1058,7 +1062,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 raise RelayError(f"{key}: planned result cleanup is for another assignment")
             try:
                 err = RT.drop_remote(name, key, gone=a.get("gone"), expected=expected, idle=a.get("idle"),
-                                     added=a.get("added"), held_stop=a.get("held_stop"))
+                                     added=a.get("added"), held_stop=a.get("held_stop"), retry_of=a.get("retry_of"))
             except RT.PathsLeft as e:
                 msgs.append(f"dropped the task for {key} on {L} but not its results ({e}); will retry next pass")
                 if why is not None:
@@ -1786,6 +1790,8 @@ def finish(s, name, c, more, why, dry):
         if a["op"] in ("drop", "rstop", "rresume", "rnice", "forget"):
             remote = c.get("rt", {}).get(key, {})
             a = dict(a, added=remote.get("added"))
+            if a["op"] in ("rresume", "rnice", "forget"):
+                a["copy_id"] = ST.placement_id(name, key, keys.get(key))
             if a["op"] == "rresume":
                 a["stopped"] = remote.get("stopped")
         if a["op"] == "drop" and (k := keys.get(key)) is not None:

@@ -60,6 +60,13 @@ def _definition(key, frozen):
     return copy.deepcopy(out)
 
 
+class Removal(NamedTuple):
+    """The original request's conditions, or the time its removal was confirmed."""
+    idle: tuple | None = None
+    held: str | None = None
+    dropped: float | None = None
+
+
 @dataclass(frozen=True)
 class Copy:
     """One placement record in the current format: its assignment, its executor acceptance and the definition frozen at
@@ -67,10 +74,14 @@ class Copy:
     placement: Placement
     accepted: bool
     remote_added: float | None
-    dropping: bool
+    removal: Removal | None
     definition: str
     store: dict = field(compare=False, repr=False)
     worker: dict = field(compare=False, repr=False)
+
+    @property
+    def dropping(self):
+        return self.removal is not None
 
     @classmethod
     def of(cls, key, rec):
@@ -80,16 +91,33 @@ class Copy:
             return None
         placement = Placement.of(rec)
         accepted, remote = rec.get("accepted"), rec.get("remote_added")
-        dropping = bool(rec.get("drop_pending") or rec.get("dropped"))
         if not placement.valid() or type(accepted) is not bool:
             return None
+        removal = None
+        if "drop_pending" in rec:
+            if rec["drop_pending"] != placement.claim_token or "dropped" in rec or not proto.valid_stamp(remote):
+                return None
+            idle, held = rec.get("drop_if_idle"), rec.get("drop_if_held")
+            if "drop_if_idle" in rec:
+                if ("drop_if_held" in rec or not isinstance(idle, (list, tuple)) or len(idle) != 2
+                        or not proto.same_stamp(idle[0], remote) or idle[1] not in proto.UNCLAIMED):
+                    return None
+            elif "drop_if_held" in rec and (not isinstance(held, str) or not proto.ready_held(held)):
+                return None
+            removal = Removal(tuple(idle) if idle else None, held)
+        elif "drop_if_idle" in rec or "drop_if_held" in rec:
+            return None
+        elif "dropped" in rec:
+            if not proto.valid_stamp(rec["dropped"]):
+                return None
+            removal = Removal(dropped=rec["dropped"])
         if accepted or remote is not None:
-            if not proto.valid_stamp(remote) or not accepted and not dropping:
+            if not proto.valid_stamp(remote) or not accepted and removal is None:
                 return None
         parsed = _definition(key, rec.get("frozen"))
         if parsed is None:
             return None
-        return cls(placement, accepted, remote, dropping, *parsed)
+        return cls(placement, accepted, remote, removal, *parsed)
 
     def same(self, key, row):
         return Copy.of(key, row) == self

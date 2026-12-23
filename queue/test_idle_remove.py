@@ -13,12 +13,12 @@ root = Path(fixture.tmpdir())
 data = root / "data"
 data.mkdir()
 os.environ.update(TASKQ_ROOT=str(root), TASKQ_DATA=str(data), TASKQ_DIR=str(root / "queue"),
-                  TASKQ_STATE=str(root / "state"), TASKQ_MACHINE="slurm-login")
+                  TASKQ_STATE=str(root / "state"), TASKQ_MACHINE="site-res")
 import relay_transfer as RT  # noqa: E402
 import taskq  # noqa: E402
 from testdata.sample import enqueue, frozen  # noqa: E402
 
-site, key = "slurm-login", "experiment/one"
+site, key = "site-res", "experiment/one"
 out = data / key
 
 
@@ -105,3 +105,23 @@ with patch.object(RT.RM, "op", return_value=True) as paths:
     paths.assert_called_once()
     assert taskq.find_task(key) is None
 fixture.passed("only a guarded retry accepts absence and lost requests retain the executor idle check")
+
+# A running worker on the executor can still win the race if the removal request never arrived.
+idle = plan()
+row = dict(placement, accepted=True, remote_added=idle[0])
+RT.ST.update_state(lambda st: st.update(keys={site: {key: row}}), "keys")
+with patch.object(RT.RM, "op", return_value=True) as paths:
+    with patch.object(RT.RM, "edit", return_value=RT.RM.Edit("unknown")), TestCase().assertRaises(RT.Unconfirmed):
+        RT.drop_remote(site, key, expected=expected, idle=idle)
+    pending = RT.ST.record(key, RT.ST.keys_of(RT.ST.load_state("keys"), site)[key])
+    assert pending.dropping
+    rc, text, err = taskq.run(["next", "--worker", "712", "--envs", "base"])
+    assert rc == 0 and text.startswith(key + "\n"), (rc, text, err)
+    with patch.object(RT.RM, "edit", remote):
+        assert RT.drop_remote(site, key, expected=expected, retry_of=pending)
+        assert RT.drop_remote(site, key, expected=expected, retry_of=pending)
+    paths.assert_not_called()
+    current = RT.ST.keys_of(RT.ST.load_state("keys"), site)[key]
+    assert RT.ST.copy_of(key, current, taskq.public_status()["tasks"][0]) == RT.ST.SAME
+    assert taskq.claim_info(key)["worker"] == "712"
+fixture.passed("a resident worker won before delivery: the retry keeps its lease, placement and files; a replay is harmless")

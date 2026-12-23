@@ -106,6 +106,11 @@ ok("an active delayed removal still issues the stop", sent("rstop"))
 drop(key)
 ok("cancelling removal before delivery cancels the stop", not sent("rstop"))
 ok("an authorized resume is sent outside the Hub transaction", sent("rresume"))
+for change in (dict(remote_added=8.0), dict(accepted=False, remote_added=None), dict(claim_token="other")):
+    place(**change)
+    ok("another or unconfirmed placement cannot receive a planned edit",
+       not sent("rresume") and not sent("rnice", nice=planned["nice"])
+       and not sent("forget", failure=dict(job="job1", occurred=3), why="automatic retry"), change)
 place(drop_pending="fixture", drop_if_idle=[7.0, "stopped"])
 ok("a copy whose removal is recorded is never resumed, edited or retried",
    not sent("rresume") and not sent("rnice", nice=planned["nice"]))

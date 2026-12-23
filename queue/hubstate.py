@@ -150,7 +150,7 @@ def _progress_ids(db):
     if db is None:
         return {}
     ids = {}
-    fields = ("claim_token", "staged", "accepted", "remote_added", "drop_pending", "dropped", "frozen")
+    fields = ("claim_token", "staged", "accepted", "remote_added", "drop_pending", "drop_if_idle", "drop_if_held", "dropped", "frozen")
     for site, key, added, *values in db.execute(f"""
             SELECT p.site, p.key, t.added, {", ".join(f"p.body -> '$.{f}'" for f in fields)}
               FROM placed p JOIN task t USING(key) JOIN claim c USING(key)

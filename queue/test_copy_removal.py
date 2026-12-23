@@ -48,13 +48,20 @@ def plan(state, queue=snap):
     return R.plan(queue, site, report(state), st), st
 
 
+for bad in (dict(deleting, drop_pending="other"), dict(deleting, drop_if_idle=[456., "free"]),
+            dict(deleting, drop_if_held="other"), dict(good, drop_if_idle=[123., "free"]),
+            dict(deleting, dropped=time.time())):
+    put(bad)
+    (acts, stuck), _ = plan("stopped")
+    ok("an inconsistent removal is only reported", G.record(k, bad) is None and not acts and bool(stuck))
+
 put(deleting)
 for state in ("free", "stopped", "done"):
     (acts, stuck), st = plan(state)
     ok(f"a {state} copy being removed: only the removal, retried, and the claim released after it",
        [(a["op"], a.get("gone"), bool(a.get("release"))) for a in acts] == [("drop", False, True)] and not stuck, (acts, stuck))
     if state == "free":
-        ok("... no worker may claim it", k in R.unsafe_worker_targets(snap, site, report(state), st, live=True))
+        ok("... the Hub cannot start workers for it", k in R.unsafe_worker_targets(snap, site, report(state), st, live=True))
     ok(f"... it is no live copy in the full view or the targeted refresh ({state})",
        k not in R.site_view(site, report(state), st) and k not in R.HS.progress_ids().get(site, {}))
 (acts, _), _ = plan(None)
@@ -74,11 +81,16 @@ def answer(*a, **kw):
 
 
 with patch.object(R.RM, "edit", side_effect=answer), patch.object(R.RM, "op", return_value=True):
+    (retry, _), _ = plan("free")
+    retry = [dict(a, placement=R.Placement.of(good), added=123.) for a in retry]
     replies = [R.RM.Edit("refused", "not idle")]
     msg = R.RT.drop_remote(site, k)
     rec = G.load_state("keys")["keys"][site].get(k)
     ok("the retry keeps the original idle condition; refused once the copy is no longer idle, the removal record is cleared",
        calls[-1] == ("remove", dict(idle=[123.0, "free"])) and msg and rec and "drop_pending" not in rec, (calls, msg, rec))
+    replies = [R.RM.Edit("refused", "stale plan")]
+    R.execute(site, retry, snap)
+    ok("a refused retry cannot be replayed as an unconditional removal", len(calls) == 1 and Q.claim_info(k), calls)
     put(deleting)
     replies = [R.RM.Edit("absent")]
     ok("a copy already gone confirms the removal and retires the placement",

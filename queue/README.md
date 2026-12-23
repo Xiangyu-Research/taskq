@@ -375,8 +375,10 @@ the workspace for as long as it takes; `advance` then reports `ws:held:<next ste
 unpublished results, and never treats the wait itself as cleanup done.
 A copy whose removal is recorded (`drop_pending` or `dropped` on its placement) is no live copy: the relay only retries that
 removal, under the conditions it was first sent with, until the executor confirms it, and then releases the Hub claim and
-retires the placement. No worker may claim it, and no resume, priority edit, fetch or retry reaches it; a removal the executor
-refuses clears the record. An accepted copy that the executor no longer lists, with no Hub claim and no recorded removal, is
+retires the placement. The Hub blocks new workers for a claimable row and sends no resume, priority edit, fetch or failure
+retry. A resident worker can win the claim before an idle removal reaches the executor. The executor then refuses the
+removal, the Hub clears only the removal request and the next pass rechecks the copy. Once removal is accepted the row
+cannot be claimed. An accepted copy that the executor no longer lists, with no Hub claim and no recorded removal, is
 kept and reported for a check by hand.
 Each task row also carries a main state (`main`, from `proto.TASK_MAINS`): waiting, transferring, running, stopped, failed,
 done or cancelled, derived from the status word and kept in no column. It is `transferring` only while a Hub send or fetch job
@@ -441,7 +443,8 @@ File queues support local removal, stop and resume. Moves and intent changes req
   history in the transaction that deletes it, by its key and exact entry time, or nothing is removed: one last progress sample
   with no state, progress or site and `closed: true`, worded `done` when its results are in the Store and its history has not
   ended done yet, `cancelled` when this user removal takes an unfinished one. Stops, moves, retries, executor cleanup, dry runs
-  and refused or revoked removals record nothing. A history that already ended is not written again, and a later submission of
+  and refused or revoked removals record nothing. Only the last valid sample can end a submission. An earlier done followed
+  by a return to waiting cannot override a cancellation. A history that already ended is not written again, and a later submission of
   the same key does not inherit it. `taskq progress --key <key>`, `taskq show <key>`, the Hub's `task` document and
   `taskq wait` read back only that submission's own end: a key no longer queued shows its latest submission (by its queueing
   record or its samples) as `cancelled`, `done` or `unknown` (removed with no end recorded), never an older submission's end;
