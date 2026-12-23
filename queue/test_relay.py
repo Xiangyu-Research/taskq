@@ -273,6 +273,11 @@ class LiveControls:
         return getattr(relay.switches.Controls.read(), name)
 
 
+def drained_s(s, drains):
+    """s with a switch snapshot holding only these drains {target: row}."""
+    return dict(s, controls=relay.switches.Controls([dict(dict(value="on", until=None), **r, name="drain", target=t) for t, r in drains.items()]))
+
+
 def S0(mt, hub_jobs=()):
     return dict(taskq={Q: dict(enabled=True, tasks=mt)}, jobs={M.hub(): list(hub_jobs)}, ok={M.hub(): True},
                 src={n: dict(tasks={}) for n in M.executors()}, controls=LiveControls())
@@ -295,7 +300,6 @@ def RS(*ts, **kw):
 def observed(s, name, dry):
     s.setdefault("controls", LiveControls())
     c, st = relay.prepare(s, name, dry), relay.pass_state()
-    c["drains"] = s["controls"].drains()
     relay.project_report(s, name, c, st, dry)
     s["blocking"] = relay.pass_blocking(dict(s, st=st), {name: c}, time.time())
     return relay.reconcile(s, name, c, st)
@@ -306,14 +310,13 @@ def context(name, c):
     if rs is None:
         return c
     rt = relay.remote_rows(rs)
-    return dict(dict(drains={r["target"]: r for r in relay.switches.rows() if r["name"] == "drain"},
-                     acts=[], ws={}, envs=relay.EV.site_states(name, rs), rt=rt, view=relay.site_view(name, rs, c["st"], rt=rt),
+    return dict(dict(acts=[], ws={}, envs=relay.EV.site_states(name, rs), rt=rt, view=relay.site_view(name, rs, c["st"], rt=rt),
                      editing={a["key"] for a in c.get("acts", ())}), **c)
 
 
 def fixture_site(name, rs, st, mtq, states=None, drains=None):
-    s = relay.index_queue(S0(mtq.get("tasks", [])))
-    c = context(name, dict(rs=rs, st=st, envs=states or {}, drains=drains or {}))
+    s = relay.index_queue(drained_s(S0(mtq.get("tasks", [])), drains or {}))
+    c = context(name, dict(rs=rs, st=st, envs=states or {}))
     return relay.site_for(name, c, s, time.time())
 
 
@@ -970,12 +973,12 @@ def test_assign():
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
         out, why, _ = run([mtask(K)] + cands, {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: [("take", K2), ("take", K3)]}, (out, why)
-        ctx = dict(rs=RS(), st={}, drains={NAME: dict(why="outside its window", until=None)})
+        ctx = dict(rs=RS(), st={})
         stopped, shown = {}, {}
-        out, why = assign(S0(cands), {NAME: ctx}, placed=shown)
+        out, why = assign(drained_s(S0(cands), {NAME: dict(why="outside its window")}), {NAME: ctx}, placed=shown)
         assert not out[NAME] and "outside its window" in why[NAME] and shown["tasks"][K2]["kind"] == "mixed", (out, why, shown)
-        ctx.update(drains={}, acts=[dict(op="drop", key=K2, gone=True)])
-        out, _ = assign(S0(cands), {NAME: ctx}, placed=stopped)
+        ctx.update(acts=[dict(op="drop", key=K2, gone=True)])
+        out, _ = assign(drained_s(S0(cands), {}), {NAME: ctx}, placed=stopped)
         assert ops(out[NAME]) == [("take", K3)] and stopped["tasks"][K2]["kind"] == "copy", (out, stopped)
         ok("a window drain rules out a site even before it is persisted; pending cleanup holds that key back")
         for state in ("claimed", "busy", "done", "stopped", "bad"):
@@ -1016,7 +1019,7 @@ def test_assign():
             if jobs is None:
                 s_["jobs"] = {M.hub(): None}
             s_ = relay.index_queue(s_)
-            site = relay.site_for(NAME, context(NAME, dict(rs=rs_, st=st_, envs={}, drains={})), s_, time.time())
+            site = relay.site_for(NAME, context(NAME, dict(rs=rs_, st=st_, envs={})), s_, time.time())
             return [(w["code"], w["key"], w.get("evidence")) for w in site.writers], site.reserved
 
         assert writers_for({}, RS()) == ([], 10.0)
@@ -1801,7 +1804,7 @@ def test_log_site():
     seen, asked = [], []
     with patched(events, lines=lambda src, msgs, **kw: seen.append((src, msgs, kw))), \
             patched(relay, topup=lambda n, rs, **kwargs: ([], "", {}), execute=lambda *a, **k: [], submit=lambda n, subs: (["submitted"], {})):
-        relay.finish({}, NAME, dict(rs={}, acts=[], stuck={}, notes=["a note"], drains={}), [], "", False)
+        relay.finish(drained_s({}, {}), NAME, dict(rs={}, acts=[], stuck={}, notes=["a note"]), [], "", False)
     assert seen == [("relay", ["a note", "submitted"], {"site": NAME})], seen
     ok("a machine's relay lines go to the event log with its key in the site field")
     with patched(relay, remote_status=lambda n, ws=(), errors=None: asked.append(n)), contextlib.redirect_stderr(io.StringIO()):
@@ -2047,11 +2050,10 @@ def test_decision_safety():
     ok("a resume or retry planned before a drain or pause is not sent once the control is on (the same check as a new take)")
 
     hub = [mtask(K)]
-    drained = dict(rs=RS(rtask(K, "stopped")), st=keymap(K), acts=[relay.Candidate(NAME, None, op="rresume", key=K)],
-                   drains={NAME: dict(why="maintenance", until=None)})
+    drained = dict(rs=RS(rtask(K, "stopped")), st=keymap(K), acts=[relay.Candidate(NAME, None, op="rresume", key=K)])
     with sites_as({}):
         placed = {}
-        out, _ = assign(S0(hub), {NAME: drained}, {}, placed)
+        out, _ = assign(drained_s(S0(hub), {NAME: dict(why="maintenance")}), {NAME: drained}, {}, placed)
     d = placed["tasks"][K]
     assert not out[NAME] and d["op"] == "wait" and d["claim"] == dict(site=NAME, since=hub[0]["since"]), d
     with patch.object(HS, "put_site") as put:
@@ -3115,7 +3117,7 @@ def test_worker_start_authorization():
                 patched(ST, load_state=lambda *a, **kw: state), \
                 patched(relay.taskq, stopped_info=lambda k: None,
                         claim_info=lambda k: dict(assigned=NAME, token="good")):
-            return relay.finish(S0([master or mt]), NAME, dict(rs=rs, acts=list(actions), stuck={}, notes=[], st=state, drains={}), [], "", False)
+            return relay.finish(S0([master or mt]), NAME, dict(rs=rs, acts=list(actions), stuck={}, notes=[], st=state), [], "", False)
 
     for rs, state in ((mixed, current), (status, old), (RS(rtask(orphan, "free")), current)):
         _, problems = run(rs, state=state)
@@ -3257,7 +3259,7 @@ def test_displace_transfer():
 
     def run(records, jid, token="tok"):
         released.clear()
-        c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={}, drains={})
+        c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={})
         action = dict(op="withdraw", key=K, why="X (nice 1) takes its gpu ready slot", transfer=jid, unstaged=True)
         with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: records})), \
                 patched(relay.RT, check_claim=lambda *a: None), \
@@ -3371,7 +3373,7 @@ def test_directed_move():
                   plan_worker_start=lambda *a, **kw: ([], "", {}), submit=lambda *a: ([], {}), log=lambda *a: None)
     for ok_release in (True, False):
         recorded.clear()
-        c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={}, drains={})
+        c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={})
         action = dict(op="withdraw", key=A, why="moves", unstaged=True, direct=Y)
         with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: {}})), \
                 patched(relay.RT, check_claim=lambda *a: None), patched(intents, direct=lambda *a: recorded.append(a[1:3]) or True), \

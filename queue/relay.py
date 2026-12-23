@@ -598,6 +598,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
     if bad:
         acts.append(dict(op="drain", key=name, why=f"{len(bad)} different tasks failed here within {proto.hours(proto.DRAIN_WINDOW)}: "
                                                    + ", ".join(bad[:5]) + (", ..." if len(bad) > 5 else "")))
+        pass_controls(s).drain(name, dict(value="soft", why=acts[-1]["why"], until=None, by=proto.DRAIN_BY))
     d = dict(why=acts[-1]["why"], by=proto.DRAIN_BY) if bad else drain or {}
     if d.get("by") == proto.DRAIN_BY:
         stuck[alert_id("site", name, "drained")] = alert(f"{L} was drained automatically ({d['why']}): running tasks finish, nothing new goes"
@@ -738,10 +739,7 @@ def site_for(name, c, s, now, entered=()):
     slots = {kind: refill.Ready(kind, conf["ready"], **cl) for kind, cl in classes.items()}
     refused = {key: dict(code="refused", bundle=r["bundle"], detail=r.get("err"))
                for key, r in RT.refused(c["st"], name, tasks=s["by_key"], bundle=rs.get("bundle")).items()}
-    drained = refill.worker_drains(name, c["drains"])
-    for a in c["acts"]:
-        if a["op"] == "drain":
-            drained = {w["name"]: a["why"] for w in M.workers(name)}
+    drained = refill.worker_drains(name, pass_controls(s).drains())
     envs = M.ready_envs(name, c["envs"]) | {k for k, d in c["ws"].items() if d == proto.ENV_STATE["ok"]}
     cached, missing = set(), set()
     for key, rec in keys.items():
@@ -797,7 +795,7 @@ def movers(s, ctxs, sites, entering, moves, stuck):
     for n in sites:
         c = ctxs[n]
         try:
-            idle[n] = {} if any(a["op"] == "drain" for a in c.get("acts", ())) else EX.of(n).idle(n, c["rs"], drains=c["drains"])
+            idle[n] = EX.of(n).idle(n, c["rs"], drains=pass_controls(s).drains())
         except Exception as e:  # noqa: BLE001  one executor's report stays with it
             idle[n] = {}
             stuck[alert_id("relay", "idle", n)] = f"{M.label(n)}: free workers unreadable: {type(e).__name__}: {e}"[:300]
@@ -1480,7 +1478,6 @@ def prepare_pass(s, dry, stuck, lap):
     """Read all executor reports before joining them to one snapshot of the Hub's records."""
     s = index_queue(s)
     s["wse"] = EV.ws_of(s["by_key"].values())
-    drains = pass_controls(s).drains()
     wanted = s.get("wanted") or cache(wanted_bundle)
     observed, ctxs = {}, {}
     for name in s["unread"]:
@@ -1494,7 +1491,6 @@ def prepare_pass(s, dry, stuck, lap):
     projected = {}
     for name, c in observed.items():
         try:
-            c["drains"] = drains
             project_report(s, name, c, s["st"], dry)
             projected[name] = c
         except Exception as e:  # noqa: BLE001
@@ -2021,9 +2017,7 @@ def finish(s, name, c, more, why, dry):
         if a["op"] in ("withdraw", "rhold") and not a.get("unstaged"):
             a = guard_idle(a)
         wanted.append(a)
-    drains = c["drains"]
-    if any(a["op"] == "drain" for a in wanted):
-        drains = drains | {name: dict(why="automatic drain", until=None)}
+    drains = pass_controls(s).drains()
     if dry:
         desc = ", ".join(f"{a['op']} {a['key']}" for a in wanted)
         subs, swhy, failed = plan_worker_start(s, name, rs, state, drains=drains)
