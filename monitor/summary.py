@@ -384,7 +384,8 @@ def capacity(name, enabled, running, known):
 
 def credible_capacity(machines, relay, controls, now):
     """{executor: {worker: [offsets from now when a worker job can take work]}} from this pass's records only (no remote
-    calls), over the workers telemetry.enabled_workers leaves open (working hours aside: slot_end applies them): a resident
+    calls), from when telemetry.worker_opening says each worker takes work again (working hours aside: slot_end applies
+    them; a pause or drain without an end: never, so absent): a resident
     template now; a Slurm template its observed workers of that device now and, for gpu (the only template taskq submits
     worker jobs for), its pending worker jobs from their predicted start (taskq site eta). A stale executor or unreadable
     switches prove nothing (absent)."""
@@ -397,7 +398,8 @@ def credible_capacity(machines, relay, controls, now):
         n = m["name"]
         if m["stale"]:
             continue
-        templates = telemetry.enabled_workers(n, controls, now, windows=False)
+        opening = telemetry.worker_opening(n, controls, now, windows=False)
+        templates = [w for w in M.workers(n) if opening[w["name"]] is not None]
         if m["scheduler"] == "slurm":
             # squeue includes other jobs of this account. Only observed workers and taskq's own pending worker jobs count.
             reports = telemetry.worker_reports(relay[n])
@@ -409,9 +411,10 @@ def credible_capacity(machines, relay, controls, now):
             pending = [str(j[0]) for j in m["squeue"] or () if j[2] == "PENDING" and slurm.worker_job(str(j[1]))]
             starts = slurm_eta.latest(n, now) if pending else {}
             queued = sorted(starts[j] - now for j in pending if type(starts.get(j)) in (int, float))
-            out[n] = {w["name"]: [0] * seen[w["kind"]] + (queued if w["kind"] == "gpu" else []) for w in templates}
+            jobs = {w["name"]: [0] * seen[w["kind"]] + (queued if w["kind"] == "gpu" else []) for w in templates}
         else:
-            out[n] = {w["name"]: [0] for w in templates}
+            jobs = {w["name"]: [0] for w in templates}
+        out[n] = {w: [max(o, opening[w] - now) for o in offsets] for w, offsets in jobs.items()}
     return out
 
 

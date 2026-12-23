@@ -25,11 +25,22 @@ def mean(pairs):
     return round(total / weight, 2) if weight else None
 
 
+def worker_opening(name, controls, at, *, windows=True):
+    """{worker name: when it takes new work again as far as pauses and drains go: at when none holds it, the latest end of
+    those on it or its executor, None when one has no end}; windows=False leaves out a window's own drain."""
+    out = {}
+    for w in M.workers(name):
+        rows = [r for r in controls if r["name"] in ("pause", "drain") and r["target"] in (name, f"{name}/{w['name']}")
+                and (windows or r.get("by") != P.WINDOW_BY)]
+        out[w["name"]] = None if any(not r.get("until") for r in rows) else max((r["until"] for r in rows), default=at)
+    return out
+
+
 def enabled_workers(name, controls, at, *, windows=True):
     """Workers accepting new work, including between window changes and the next pass; windows=False: apart from their working
     hours (a window's own drain included), which the caller accounts for itself."""
-    blocked = {r["target"] for r in controls if r["name"] in ("pause", "drain") and (windows or r.get("by") != P.WINDOW_BY)}
-    return [w for w in M.workers(name) if name not in blocked and f"{name}/{w['name']}" not in blocked
+    opening = worker_opening(name, controls, at, windows=windows)
+    return [w for w in M.workers(name) if opening[w["name"]] is not None and opening[w["name"]] <= at
             and (not windows or switches.in_window(w.get("window"), at))]
 
 

@@ -374,8 +374,13 @@ _ctl = [dict(name="drain", target="site-res/" + _w[0], until=t0 + 100, by="x"),
         dict(name="drain", target="site-res/" + _w[1], until=None, by="x"),
         dict(name="drain", target="site-res/" + _w[2], until=t0 + 100, by=TS.P.WINDOW_BY)]
 _cap = SU.credible_capacity(_m, {}, _ctl, t0)
-ok("credible capacity: the workers telemetry.enabled_workers leaves open, working hours aside; a stale executor proves nothing",
-   _cap == {"site-res": {w: [0] for w in _w[2:]}} and SU.credible_capacity(_m, {}, None, t0) == {}, _cap)
+ok("credible capacity: a drain with an end opens its worker then, one without removes it, a window's own drain is left to the "
+   "schedule, a stale executor proves nothing", _cap == {"site-res": {_w[0]: [100], **{w: [0] for w in _w[2:]}}}
+   and SU.credible_capacity(_m, {}, None, t0) == {}, _cap)
+_pcap = SU.credible_capacity(_m[:1], {}, [dict(name="pause", target="site-res", until=t0 + 300, by="x"), _ctl[0]], t0)
+ok("credible capacity: an executor pause with an end opens every worker from the later end",
+   _pcap == {"site-res": {w: [300] for w in _w}} and SU.credible_capacity(_m[:1], {}, [dict(name="pause", target="site-res", until=None, by="x")], t0)
+   == {"site-res": {}}, _pcap)
 _slurm = [dict(name="site-slurm", stale=False, paused=None, scheduler="slurm", running=[],
                squeue=[["11", "x", "RUNNING", "1:00", "q", "n1"], ["12", "x", "PENDING", "0:00", "q", "Priority"]])]
 _kinds = {w["kind"]: w["name"] for w in SU.M.workers("site-slurm")}

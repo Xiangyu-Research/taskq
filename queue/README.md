@@ -1327,8 +1327,9 @@ physical inventory and mark each device's eligibility. Slurm aggregates cover ru
 
 The finish forecast (`summary.forecast`) uses historical stage runtimes, observed transfer durations, and for each pending task
 the executors the last pass allowed it (`placement.targets`), so skips, maintenance and pinned owners come from the
-scheduler's own answer; a decision older than `PLAN_FRESH` gives neither. Capacity is credible only over the workers that
-are neither paused nor drained (`telemetry.enabled_workers`; working hours are applied by the schedule itself): a resident
+scheduler's own answer; a decision older than `PLAN_FRESH` gives neither. Capacity is credible only from when each worker takes work
+again (`telemetry.worker_opening`: now, the end of a timed pause or drain, never for one without an end; working hours are
+applied by the schedule itself): a resident
 worker now, a Slurm template its observed workers of that device now and, for gpu, taskq's pending worker jobs from their
 predicted start (`sites/slurm_eta.py`); a stale executor contributes none. A step starts after its upstream steps' estimated
 finish, results returned included; once they are done it is free to start. Tasks that need someone (skipped, error, no
