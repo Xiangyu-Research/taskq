@@ -465,13 +465,8 @@ def local_status():
     if status.get("unreadable_rows"):
         raise Bad("cannot read a complete task queue")
     for row in status["tasks"]:
-        if row["state"] == proto.S_STOPPED:
-            try:
-                row["stopped"] = taskq.stopped_info(row["key"], strict=True)
-            except (OSError, ValueError):
-                row["stopped"] = None
-            if not row["stopped"]:
-                row["control_error"] = True
+        if row["state"] == proto.S_STOPPED and not row.get("stopped"):
+            row["control_error"] = True
     status.pop("version")
     return status
 
@@ -495,7 +490,7 @@ def op_progress(added):
             continue
         item = {k: row[k] for k in ("added", "state", "worker", "worker_held", "since", "idle_since") if k in row}
         if row["state"] == proto.S_STOPPED:
-            item["stopped"] = taskq.stopped_info(key, strict=True)
+            item["stopped"] = row["stopped"]
         if row.get("worker"):
             try:
                 item["runs"] = spec.task_runs(s, data, spec.out_dir(s, data), seen)

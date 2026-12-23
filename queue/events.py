@@ -168,7 +168,14 @@ def retries(key, site, now=None, *, added=None):
 
 def retry_times(sites, now=None, *, added=None):
     """{task key: executor} → automatic retry times; one connection, exact indexed keys only."""
-    out = {k: [] for k in sites}
+    return {k: v["done"] for k, v in retry_log(sites, now, added=added).items()}
+
+
+def retry_log(sites, now=None, *, added=None):
+    """{task key: executor} → {key: dict(done=automatic retry times since the last taskq retry, asked=[the failure each taskq
+    retry of this submission named])}; one connection, exact indexed keys only. A retry resets the budget by time, but only the
+    failure it named, on the submission it named, may be cleared on its behalf."""
+    out = {k: dict(done=[], asked=[]) for k in sites}
     added = added or {}
     if not sites:
         return out
@@ -179,24 +186,23 @@ def retry_times(sites, now=None, *, added=None):
         keys = list(sites)
         for offset in range(0, len(keys), 500):
             batch = keys[offset:offset + 500]
-            sql = (f"SELECT key, site, kind, t FROM log WHERE key IN ({','.join('?' * len(batch))}) "
+            sql = (f"SELECT key, site, kind, t, data FROM log WHERE key IN ({','.join('?' * len(batch))}) "
                    "AND t>=? AND ((kind=? AND source='relay') OR (kind=? AND source='taskq')) ORDER BY key, t, id")
-            for key, site, kind, at in db.execute(sql, [*batch, since, proto.EV_RETRY, proto.EV_RETRY_CLEAR]):
+            for key, site, kind, at, data in db.execute(sql, [*batch, since, proto.EV_RETRY, proto.EV_RETRY_CLEAR]):
                 start = added.get(key)
                 if type(start) in (int, float) and at < start:
                     continue
                 if kind == proto.EV_RETRY_CLEAR and site in (None, "", sites[key]):
-                    out[key].clear()
+                    out[key]["done"].clear()
+                    try:
+                        ask = json.loads(data or "null")
+                    except ValueError:
+                        ask = None
+                    if isinstance(ask, dict) and isinstance(ask.get("failure"), dict) and proto.same_submission(ask, start):
+                        out[key]["asked"].append(ask["failure"])
                 elif kind == proto.EV_RETRY and site == sites[key]:
-                    out[key].append(at)
+                    out[key]["done"].append(at)
         return out
-
-
-def retried(key, site, since):
-    """Whether taskq retry was asked for key on site (an EV_RETRY_CLEAR naming that site, or none) at or after since; no database
-    -> False."""
-    with D.reader() as db:
-        return any(r.get("key") == key and r.get("site") in (None, "", site) for r in query(db, since=since, key=key, kind=proto.EV_RETRY_CLEAR, source="taskq"))
 
 
 def _drain_reset(db, site, since):

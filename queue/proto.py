@@ -1046,6 +1046,7 @@ def log_line(line):
 # (why: release's reason; lines: the end of the run's part log); while it is there nobody claims the task. The relay copies it into
 # the hub queue (machine: the executor) and drops the copy once it retries the task or the task leaves that executor
 FAIL_TAIL_FIELDS = ("time", "job", "log", "machine", "lines", "why", "occurred")
+RETRY_FAILURE = ("time", "job", "machine", "occurred")  # what a taskq retry records of the failure it clears (EV_RETRY_CLEAR data)
 LIVE_TAIL_LINES = 8      # per active task, refreshed on each executor probe
 LIVE_TAIL_LIMIT = 64 * 1024  # maximum UTF-8 text bytes per executor snapshot
 FAIL_TAIL_LINES = 50     # at most this many lines

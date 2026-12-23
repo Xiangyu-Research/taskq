@@ -326,6 +326,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
     refused = RT.refused(st, name, tasks=mt, bundle=rs.get("bundle"))
     switch = st.get("site_code", {}).get(name, {})
     history = History(s["jobs_by_site"].get(name, ()), mt, name, switch.get("since", 0))
+    failing = {k: name for k, a in rt.items() if a.get("state") == proto.S_FAILED}
+    retry = events.retry_log(failing, now, added={k: (mt.get(k) or {}).get("added") for k in failing})
 
     def complaint(op, job, key, kept="claim kept"):
         stuck[alert_id(op.alert, key)] = transfer_failure(op, job, name, L, key, kept)
@@ -344,17 +346,17 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
             stuck[alert_id("relayfetch", key)] = alert(f"{key} on {L} was fetched successfully ({M.hub()} job {ft['id']}), but {M.hub()} still does not see it as done;"
                                                        f" check the result dir on {M.hub()}", machine=name, step="late", job=ft["id"])
 
-    def placed_done(t, k, since, remote_done):
+    def placed_done(t, key, k, a, since):
         """Retire only the assignment whose results the store has published."""
-        key, token = t["key"], t.get("claim_token")
-        if k and k.get("claim_token") != token:
+        if k and k.get("claim_token") != t.get("claim_token"):
             stuck[alert_id("site", name, "orphan", key)] = alert(f"{key} on {L} has a different placement; keeping its results")
             return []
         ft = history.last(FETCH, key, since)
-        if ST.publication_pending(t, k, ft, remote_done=remote_done):
+        verdict = ST.publication(t, k, view.get(key), ft, now, unmatched=a is not None and key not in view)
+        if verdict != ST.PUBLISHED:
             # A visible marker without publication acknowledgement only protects
             # the remote result. Recheck exactly this placement on ordinary retry.
-            if token and k:
+            if verdict == ST.FETCH_DUE and k:
                 if transfer(FETCH, key, since)[0] in (Phase.START, Phase.DONE):
                     return [act(FETCH.op, key)]
             elif failed(ft):
@@ -381,15 +383,13 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
                     f"{key} on {L} is not confirmed for this assignment; keeping its results there", state=ast)
                 return steps
             at = taskq.fail_time(a.get("fail_tail")) if ast == proto.S_FAILED else None
-            asked = at is not None and events.retried(key, name, at)
+            asked = at is not None and any(same_failure(name, a["fail_tail"], ask) for ask in retry[key]["asked"])
             if not asked and newer_tail(name, a.get("fail_tail"), t.get("fail_tail")):
                 steps.append(act("failtail", key, tail=dict(a["fail_tail"], machine=name), group=fail_group(t)))
         else:
             ast = None
         if tstate == "done":
-            if ast in (proto.S_CLAIMED, proto.S_BUSY):
-                return steps
-            return steps + placed_done(t, k, since, ast == proto.S_DONE)
+            return steps + placed_done(t, key, k, a, since)
         if not a and k and k.get("dropped") and k.get("claim_token") in (None, t.get("claim_token")):
             return steps + [act("drop", key, gone=True, release="remote task already removed")]
         if not a and k and (token := t.get("claim_token")) and k.get("claim_token") == k.get("drop_pending") == token:
@@ -466,7 +466,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
 
     def failed_remote(t, a, key, steps):
         ft = a.get("fail_tail") or {}
-        why, cls, done = taskq.tail_reason(ft), proto.fail_class(ft), events.retries(key, name, now, added=t.get("added"))
+        why, cls, done = taskq.tail_reason(ft), proto.fail_class(ft), retry[key]["done"]
         due = taskq.retry_due(ft, done)
         if due is not None and now >= due:
             steps.append(act("forget", key, failure=ft, why=f"failed on {L} ({cls}); retry {len(done) + 1} of {len(proto.RETRY_WAITS)}"))

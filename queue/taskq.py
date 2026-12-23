@@ -21,7 +21,6 @@ import sys
 import threading
 import time
 from collections import Counter
-from typing import NamedTuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
@@ -540,38 +539,51 @@ def released_info(key):
         return None
 
 
-def released_at(key):
-    r = released_info(key)
-    return r and r[0]
+_MARK_READS = dict(stopped=stopped_info, inputs=input_info, failtail=fail_tail, released=lambda key, strict: released_info(key))
 
 
-class Marks(NamedTuple):
-    stop: object = None
-    input: object = None
-    fail: object = None
-    error: bool = False
+class Marks:
+    """One observation of a task's control records: each is read when a decision first needs it and reused after that, so one
+    decision never mixes two versions of a record. An unreadable record reads as None and counts in broken()."""
+    __slots__ = ("key", "_seen")
+
+    def __init__(self, key):
+        self.key, self._seen = key, {}
+
+    def _read(self, kind):
+        if kind not in self._seen:
+            try:
+                self._seen[kind] = _MARK_READS[kind](self.key, strict=True), False
+            except (OSError, ValueError):
+                self._seen[kind] = None, True
+        return self._seen[kind]
+
+    def broken(self, *kinds):
+        return any([self._read(k)[1] for k in kinds])
+
+    stop = property(lambda self: self._read("stopped")[0])
+    input = property(lambda self: self._read("inputs")[0])
+    fail = property(lambda self: self._read("failtail")[0])
+    released = property(lambda self: self._read("released")[0])
 
 
-def marks(key):
-    """A task's control records, each read once per observation; error: one of them could not be read (a stop record still counts)."""
-    try:
-        stop = stopped_info(key, strict=True)
-    except (OSError, ValueError):
-        return Marks(error=True)
-    try:
-        return Marks(stop, input_info(key, strict=True), fail_tail(key, strict=True))
-    except (OSError, ValueError):
-        return Marks(stop, error=True)
+class Seen(dict):
+    """Marks per task key for one observation."""
+    def __missing__(self, key):
+        self[key] = m = Marks(key)
+        return m
 
 
 def _mark_released(key, worker, why):
     ST().put("released", key, f"{time.time()} {worker} {proto.RELEASE_WHY[why]}\n")
 
 
-def recent_failures(window=proto.DRAIN_WINDOW):
-    """Tasks whose failure record was written in the last window seconds."""
+def recent_failures(window=proto.DRAIN_WINDOW, seen=None):
+    """Tasks whose failure record was written in the last window seconds; seen: this observation's Seen."""
     cut = time.time() - window
-    return sum(t is not None and t >= cut for t in (fail_time(fail_tail(name)) for name in ST().names("failtail")))
+    seen = Seen() if seen is None else seen
+    key = {proto.safe(k): k for k in seen}
+    return sum(t is not None and t >= cut for t in (fail_time(seen[key.get(n, n)].fail) for n in ST().names("failtail")))
 
 
 _OBSERVE_CLAIM = object()
@@ -587,18 +599,20 @@ def unreadable(st, f):
 
 def state(t, f, ci=_OBSERVE_CLAIM, m=None):
     """-> (state, note): done / stopped (taskq.py stop) / input (missing inputs, taskq.py missing) / claimed / busy / failed / free / stale (claim expired, can be claimed again) / bad (spec cannot be resolved, or unreadable()).
-    f: facts for the same validated definition, or None if validation failed. m: marks() already read in this observation."""
+    f: facts for the same validated definition, or None if validation failed. m: this observation's Marks."""
     if f is None:
         return "bad", t.get("bad", "")
     if f["done"]:
         return "done", ""
     key = t["key"]
     ci = claim_info(key) if ci is _OBSERVE_CLAIM else ci
-    m = marks(key) if m is None else m
+    m = Marks(key) if m is None else m
+    if m.broken("stopped"):
+        return proto.S_BAD, CONTROL_ERROR
     if m.stop is not None:
         owner = (ci or {}).get("assigned") or (ci or {}).get("worker")
         return "stopped", f"stopped ({m.stop})" + (f", job {owner} still holds it and is stopping" if owner else "")
-    if m.error:
+    if m.broken("inputs", "failtail"):
         return proto.S_BAD, CONTROL_ERROR
     inp, ft = m.input, m.fail
     cs = claim_state(key, f["log_age"], ci)
@@ -608,7 +622,7 @@ def state(t, f, ci=_OBSERVE_CLAIM, m=None):
     if cs and cs[0] != "stale":
         return cs
     if age is not None and age < FRESH_LOG:
-        rel = released_at(key)
+        rel = m.released and m.released[0]
         if rel is None or f["at"] - age > rel + 5:  # the log moved on after the release (or was never released): someone outside the queue is training
             # (at and age come from the same measurement: time.time() here would drift by however long reading the facts took)
             return "busy", f"part log updated {age / 60:.0f} minutes ago"
@@ -675,7 +689,7 @@ def _claim(a, pick):
         return PAUSED, None
     with Lock():
         tasks = [t for t in read_tasks() if t["key"] in F]  # a task added meanwhile has no facts yet: claimed next time
-        M = {k: marks(k) if F[k] and not F[k]["done"] else Marks() for k in (t["key"] for t in tasks)}
+        M = Seen()
         for t in sorted(tasks, key=lambda t: (t["nice"], not has_progress(t, F[t["key"]], M[t["key"]]), t["order"], t["key"])):
             if t["key"] in a.exclude or checked[t["key"]] != t:
                 continue  # a removed key may have been queued again after we checked the files
@@ -718,11 +732,11 @@ def has_progress(t, f, m=None):
         return False
     if f["resumable"] or not f["ran"]:
         return f["resumable"]
-    rel = released_info(t["key"])
+    m = Marks(t["key"]) if m is None else m
+    rel = m.released
     if rel and rel[2] in (proto.RELEASE_WHY["missing"], proto.RELEASE_WHY["skip"]):
         return False
-    m = marks(t["key"]) if m is None else m
-    return m.fail is None and not m.error
+    return m.fail is None and not m.broken("failtail")
 
 
 def run_args(t):
@@ -1075,6 +1089,12 @@ def cmd_clear_mark(a):
     return 0
 
 
+def _retry_names(key):
+    """The failure a taskq retry asks to clear: the Hub's copy of an executor's failure, which names its attempt."""
+    tail = fail_tail(key)
+    return {f: tail.get(f) for f in proto.RETRY_FAILURE} if tail and tail.get("machine") else None
+
+
 def cmd_retry(a):
     """Let failed or skipped tasks run again: remove their skip lines and failure record here, and on the hub also remove the key's
     failed hub jobs (stage, fetch: the next pass starts them again) and log an EV_RETRY_CLEAR event: the next pass clears a
@@ -1084,19 +1104,20 @@ def cmd_retry(a):
     keys = list(dict.fromkeys(a.keys))
     if not keys:
         return _err("nothing to retry (give keys)", GONE)
-    sites, summaries = {}, []
+    sites, summaries, rows = {}, [], []
     central = at_hub()
     if central:
         import events
-        rows = [events._row("taskq", f"taskq retry {k}: automatic retries count from here",
-                            kind=proto.EV_RETRY_CLEAR, key=k) for k in keys]
     try:
         with Lock():
             if why := ST().check_keys(keys):
                 return _err(why, REFUSED)
-            have = _DB.keys(keys) if _DB else {t["key"] for t in read_tasks(keys=keys)}
-            if central and _DB is not None:
-                events.record(_DB.conn(), rows)
+            have = {t["key"]: t.get("added") for t in read_tasks(keys=keys)}
+            if central:
+                rows = [events._row("taskq", f"taskq retry {k}: automatic retries count from here", kind=proto.EV_RETRY_CLEAR, key=k,
+                                    data=dict(added=have.get(k), failure=_retry_names(k)) if k in have else None) for k in keys]
+                if _DB is not None:
+                    events.record(_DB.conn(), rows)
             for k in keys:
                 with queue_publish_fence():
                     n = ST().keep_lines("skips", k, lambda ln: False)
@@ -1436,8 +1457,8 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
                 with queue_publish_fence():
                     write_stop(key, "stopped-from-hub-queue")
         else:
-            kind, m = _MARK_EDITS[action][0], marks(key)
-            if m.error or action != "resume" and m.stop is not None:
+            kind, m = _MARK_EDITS[action][0], Marks(key)
+            if action != "resume" and (m.broken("stopped") or m.stop is not None):
                 matches = False
             elif action == "input-ok":
                 matches = m.input and m.input[0] == input_since and ST().no_claim(key)
@@ -1567,7 +1588,7 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
                     print(f"not in queue: {k}", file=sys.stderr)
         bad = []
         for k, t in by.items():
-            f, ci, m = F.get(k), claim_info(k), marks(k)
+            f, ci, m = F.get(k), claim_info(k), Marks(k)
             cs = claim_state(k, f["log_age"] if f else None, ci)
             if ci and ci.get("assigned"):
                 bad.append(f"{k}: assigned to {ci['assigned']}, stop it first, remove after it is released")
@@ -1735,16 +1756,16 @@ def local_status(full=None, *, snapshot=None):
     return status
 
 
-def status_rows(tasks, full=(), snapshot=None):
-    """The same task and lease projection for full status and targeted executor reads."""
+def status_rows(tasks, full=(), snapshot=None, seen=None):
+    """The same task and lease projection for full status and targeted executor reads; seen: this observation's Seen."""
     specs = {t["key"]: spec_of(t) for t in tasks}
     if snapshot is None:
         F = facts(tasks, full, specs=specs)
     else:
         F = _saved_facts((t for t in tasks if specs[t["key"]] is not None), snapshot)
     out = []
-    M = {t["key"]: marks(t["key"]) for t in tasks}
-    failures = {k: m.fail for k, m in M.items() if m.fail is not None and (full is None or k in full)}
+    M = Seen() if seen is None else seen
+    failures = {t["key"]: M[t["key"]].fail for t in tasks if (full is None or t["key"] in full) and M[t["key"]].fail is not None}
     history = {}
     # Executor bundles report local failures but have no Hub event log.
     if failures and not cfg.on_executor():
@@ -1757,6 +1778,8 @@ def status_rows(tasks, full=(), snapshot=None):
         m = M[t["key"]]
         st, note = state(t, f, ci, m)
         row = dict(t, spec=specs[t["key"]], state=st, note=note)
+        if st == proto.S_STOPPED:
+            row["stopped"] = m.stop
         if st in proto.TERMINAL:
             lease = claim_state(t["key"], f["log_age"] if f else None, ci)
             row["worker_held"] = bool(lease and lease[0] == proto.S_CLAIMED and not (ci or {}).get("assigned"))
@@ -1783,10 +1806,11 @@ def status_rows(tasks, full=(), snapshot=None):
 
 
 def _status(tasks, full, snapshot):
-    out = status_rows(tasks, full, snapshot)
+    seen = Seen()
+    out = status_rows(tasks, full, snapshot, seen)
     cut = time.time() - 86400
     day = Counter(w for ts, w, _ in skips() if ts >= cut)
-    return dict(enabled=ST().enabled(), tasks=out, recent_failures=recent_failures(), paused=bool(format_problem()),
+    return dict(enabled=ST().enabled(), tasks=out, recent_failures=recent_failures(seen=seen), paused=bool(format_problem()),
                 recent_skips=dict(day))
 
 

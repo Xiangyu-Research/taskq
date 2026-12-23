@@ -355,7 +355,8 @@ Local workers keep their distinct `worker`, `host` and heartbeat fields. A worke
 the task can be writing results. Missing, stale or mismatched observations show as `unobserved`.
 Only a fresh executor report with no entry for the task can confirm that it is still being sent: a row there of another
 submission, or one the Hub has no placement for, is `unobserved` with cause `unmatched`. A done assignment stays `unobserved`
-(cause `publication`) until the Store confirms its results, judged exactly as the relay judges whether to fetch them.
+(cause `publication`) until the Store confirms its results, judged exactly as the relay judges whether to fetch them: while the
+executor's copy is claimed, running, held by a worker, of another claim or unreadable, the Hub waits and neither fetches nor reports it done.
 `taskq status --all --json` reads the Hub's `tasks` document (`proto.API_TASKS`, `proto.API_TASK`).
 The CLI and Web use the same state codes, machine keys, fractional progress and Unix timestamps.
 For result evidence, `taskq status --inventory` reports copies and logs under `proto.INVENTORY_*`.
@@ -369,9 +370,9 @@ it into the hub queue (with the machine), so it stays after the executor drops t
 the task's line, and the hub's event and alert for the failure name it too.
 
 `taskq retry <key>...` clears the skips and the failure record in the hub queue, and logs an `EV_RETRY_CLEAR` event from which
-automatic retries count again;
-the next pass clears a failure that ended before that event in the queue of the executor holding the task, without waiting for
-`RETRY_WAITS` and whatever its class. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
+automatic retries count again; the event records the task's submission and the failure it cleared (`proto.RETRY_FAILURE`).
+The next pass clears that same failure of that same submission in the queue of the executor holding the task, without waiting for
+`RETRY_WAITS` and whatever its class; a later failure, or one of a new submission of the name, needs its own `taskq retry`. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
 used up: a worker whose job failed is started again by a pass after each wait in `WORKER_WAITS`, then reported. `taskq retry <key>`
 also removes that key's failed hub jobs, so the next pass queues its staging or fetch again.
 
@@ -562,7 +563,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      Lost replies replay that receipt rather than republishing the same result. A legacy Store that cannot acknowledge the
      generation must update its bundle before the executor's copy is dropped;
    - failed there: keep the claim and follow the retry policy (see "Failures" below): `forget` there once its wait has passed, or report
-     it; `forget` at once when `taskq retry` was asked after the failure ended (`EV_RETRY_CLEAR` later than the failure record's time;
+     it; `forget` at once when a `taskq retry` of this submission named this failure (`EV_RETRY_CLEAR`;
      not counted as an automatic retry); a failure record there that the hub queue does not have yet and that no such `taskq retry`
      covers -> `failtail` (copied into the hub queue, then `EV_FAILED` logged);
    - stopped in the hub queue, stop undone, nice changed -> `rstop`, `rresume`, `rnice`; missing inputs there -> `restage`. These

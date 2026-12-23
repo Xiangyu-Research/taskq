@@ -211,9 +211,12 @@ ok("notes can share categories with automation and remain visible without changi
    len(EV.query(db, key=key, source="note")) == 2 and not EV.retries(key, site) and key not in EV.failures(site, now - 10))
 EV.add("relay", "ordinary retry", db=db, kind=proto.EV_RETRY, key=key, site=site)
 assert EV.cmd_note(["--key", key, "--site", site, "--kind", proto.EV_RETRY_CLEAR, "operator annotation"]) == 0
-ok("only a control-produced reset clears a retry budget", len(EV.retries(key, site)) == 1 and not EV.retried(key, site, now - 10))
-EV.add("taskq", "ordinary taskq reset", db=db, kind=proto.EV_RETRY_CLEAR, key=key, site=site)
-ok("a genuine control reset still applies", not EV.retries(key, site) and EV.retried(key, site, now - 10))
+ok("only a control-produced reset clears a retry budget", len(EV.retries(key, site)) == 1 and not EV.retry_log({key: site})[key]["asked"])
+failure = dict(time="2026-12-23 10:00:00", job="w", machine=site, occurred=now - 30)
+EV.add("taskq", "ordinary taskq reset", db=db, kind=proto.EV_RETRY_CLEAR, key=key, site=site, data=dict(added=now - 60, failure=failure))
+ok("a genuine control reset still applies, and names its failure only for its own submission",
+   not EV.retries(key, site) and EV.retry_log({key: site}, added={key: now - 60})[key]["asked"] == [failure]
+   and EV.retry_log({key: site}, added={key: now - 61})[key]["asked"] == [])
 rc, _, err = fixture.capture(EV.cmd_note, ["--source", "taskq", "annotation"])
 ok("note CLI cannot choose a protected producer", rc == 2 and "reserved" in err)
 rc, _, err = fixture.capture(EV.cmd_note, ["--data", "[1]", "note"])

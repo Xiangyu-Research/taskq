@@ -188,7 +188,7 @@ tq("release", "--worker", "120", key2)
 claim("121", key2, "just released with a log update in the last 15 minutes: also claimable at once")
 tq("release", "--worker", "121", key2)
 rel = os.path.join(TQ, "released", taskq.safe(key2))
-check("release records the time (released/<key>)", taskq.released_at(key2) is not None)
+check("release records the time (released/<key>)", taskq.released_info(key2) is not None)
 open(rel, "w").write(f"{time.time() - 10} 121\n")  # release recorded 10 seconds ago; the log updated after that
 open(os.path.join(part("D121_x", "V_save", "2"), "train_log_y.txt"), "w").write("y2")
 claim("122", 10, "log moved after the release (someone outside the queue is training): not claimed")
@@ -747,7 +747,7 @@ try:
     taskq.ST().drop("failtail", "r/rel")
     t_r = taskq.read_tasks()[0]
     taskq._mark_released("r/rel", "W", "back")
-    rel = taskq.released_at("r/rel")
+    rel = taskq.released_info("r/rel")[0]
     at = time.time() - 30
     f_r = dict(done=False, log_age=at - (rel - 1), out_age=None, resumable=False, ran=True, tag_age={}, at=at)
     st_old = taskq.state(t_r, f_r)
@@ -1166,8 +1166,8 @@ check("missing: records reason missing; a missing-input release (with a log) is 
       out.startswith("m/plain\n") and out2.startswith("m/miss\n") and rel("m/miss")[2:] == ["missing"] and got == ["m/plain", "m/miss"])
 tq_orig, taskq.TQ = taskq.TQ, TQP
 ri = taskq.released_info("r/new")
-check("released_info: (time, worker, reason); released_at is the time in it",
-      ri is not None and ri[1] == who.get("r/new", "r0") and ri[2] == "back" and taskq.released_at("r/new") == ri[0]
+check("released_info: (time, worker, reason)",
+      ri is not None and ri[1] == who.get("r/new", "r0") and ri[2] == "back"
       and taskq.released_info("nosuch/key") is None)
 taskq.TQ = tq_orig
 
@@ -1266,13 +1266,23 @@ with patch.object(taskq, "TQ", TQX):
     check("status_rows reads each control record once: a retry clearing the failure meanwhile cannot mix two observations",
           reads["failtail", "x/t1"] == 1 and reads["inputs", "x/t1"] == 1
           and row["state"] == "failed" and row["failures"] == 1 and row["fail_tail"]["lines"] == ft["lines"] and not row["progress"])
-def bad_tail(key, strict=False):
-    raise ValueError("torn record")
-with patch.object(taskq, "stopped_info", lambda key, strict=False: "user"), patch.object(taskq, "fail_tail", bad_tail):
-    m = taskq.marks("x/t1")
-check("a stopped task with an unreadable failure record stays stopped and counts no progress",
-      m.stop == "user" and m.error and taskq.state(t1[0], {"done": False}, ci=None, m=m)[0] == "stopped"
-      and not taskq.has_progress(t1[0], {"done": False, "resumable": False, "ran": True}, m))
+with patch.object(taskq, "TQ", TQX):
+    saved = taskq.ST().get("failtail", "x/t1")
+    taskq.ST().put("stopped", "x/t1", "2026-12-23 10:00:00\tuser\n")
+    taskq.ST().put("failtail", "x/t1", "{")
+    ran = {"done": False, "resumable": False, "ran": True, "log_age": None, "at": time.time()}
+    stopped_state = taskq.state(t1[0], ran, ci=None)[0]
+    no_progress = not taskq.has_progress(t1[0], ran)
+    resumed = taskq._executor_edit("resume", "x/t1", added=t1[0]["added"], stopped="2026-12-23 10:00:00 user")["status"]
+    blocked = taskq.state(t1[0], ran, ci=None)
+    taskq.ST().drop("stopped", "x/t1")
+    if saved is None:
+        taskq.ST().drop("failtail", "x/t1")
+    else:
+        taskq.ST().put("failtail", "x/t1", saved)
+check("a stopped task with a torn failure record stays stopped and counts no progress; its stop can be undone, and the torn"
+      " record then blocks it as unreadable instead of making it runnable",
+      stopped_state == "stopped" and no_progress and resumed == "ok" and blocked == (proto.S_BAD, taskq.CONTROL_ERROR))
 rc, _ = tqx("remove", "x/t1", "x/t2")
 check("remove deletes failtail too", rc == 0 and not os.path.exists(xp("failtail", "x/t1")) and not os.path.exists(xp("failtail", "x/t2")))
 
@@ -1338,5 +1348,72 @@ with open(old_log, "w") as f:
 check("part log lookup requires the complete key and never revives historical stall events",
       old_log in S.parts_of(DATA, "x/a/b") and old_log not in S.parts_of(DATA, "x/a")
       and status(ENVX, rows=True)["x/a"]["stall"] is None)
+
+
+class CountStore(qstore.FileStore):
+    def get(self, kind, key, **kw):
+        reads[kind, key] += 1
+        body = super().get(kind, key, **kw)
+        if kind == "failtail" and body is not None:
+            super().put(kind, key, json.dumps(dict(json.loads(body), job="changed")))
+        return body
+
+
+reads = Counter()
+cdir = os.path.join(T, "counted")
+os.makedirs(cdir)
+cs = CountStore(cdir)
+from types import SimpleNamespace  # noqa: E402
+
+
+def counted_claim(rows, F, exclude=()):
+    cs.write_tasks(rows)
+    reads.clear()
+    with patch.object(taskq, "TQ", cdir), patch.object(taskq, "_DB", None), patch.object(taskq, "ST", lambda: cs), \
+            patch.object(taskq, "facts", lambda tasks: F):
+        rc, picked = taskq._claim(SimpleNamespace(worker="w", exclude=set(exclude), free_slots=1, patience_until=0), lambda t: t["key"])
+    if picked:
+        cs.claim_drop(picked)
+    per = Counter(kind for kind, _ in reads)
+    return picked, per, max(reads.values(), default=0)
+
+
+fresh = dict(at=time.time(), done=False, log_age=None, tag_age={}, out_age=None, resumable=False, ran=False)
+rows = [dict(key=f"c/{i}", spec=dict(key=f"c/{i}"), added=1000.0 + i, nice=5, order=i) for i in range(1000)]
+picked, per, most = counted_claim(rows, {t["key"]: fresh for t in rows})
+check("claiming the first free task of 1000 reads its three control records once, and no other task's",
+      picked == "c/0" and per == Counter(stopped=1, inputs=1, failtail=1) and most == 1)
+picked, per, most = counted_claim(rows, {t["key"]: fresh for t in rows}, exclude=[f"c/{i}" for i in range(10)])
+check("tasks the job excludes cost no reads", picked == "c/10" and per == Counter(stopped=1, inputs=1, failtail=1) and most == 1)
+F = {t["key"]: fresh for t in rows}
+F["c/999"] = dict(fresh, ran=True, log_age=7200)
+picked, per, most = counted_claim(rows, F)
+check("a half-done task is claimed first; its release and failure records are read once for both the order and the claim",
+      picked == "c/999" and per == Counter(stopped=1, inputs=1, failtail=1, released=1) and most == 1)
+cs.claim_new("c/0", dict(worker="gone", host="h", beat=1.0, token="t"))
+picked, per, most = counted_claim(rows, {t["key"]: fresh for t in rows})
+check("an expired claim is taken over with one read of each control record", picked == "c/0" and most == 1
+      and per == Counter(stopped=1, inputs=1, failtail=1))
+one = [dict(rows[0], key="s/1")]
+cs.write_tasks(one)
+cs.put("failtail", "s/1", json.dumps(dict(occurred=time.time() - 3, lines=[], why="x", job="w")))
+seen_log = dict(fresh, ran=True, log_age=60)
+reads.clear()
+with patch.object(taskq, "TQ", cdir), patch.object(taskq, "_DB", None), patch.object(taskq, "ST", lambda: cs), \
+        patch.object(taskq, "spec_of", lambda t: t["spec"]), patch.object(taskq, "facts", lambda *a, **kw: {"s/1": seen_log}):
+    import site_ops
+    pub = taskq.public_status()
+    cs.put("stopped", "s/1", "2026-12-23 10:00:00\tuser\n")
+    reads_pub, reads = Counter(reads), Counter()
+    loc = site_ops.local_status()
+    reads_loc, reads = Counter(reads), Counter()
+    with patch.object(site_ops, "root", lambda: cdir):
+        prog = site_ops.op_progress({"s/1": one[0]["added"]})
+check("one status observation reads each control record once, even when a record changes between reads; the site's stop text"
+      " and targeted progress come from that same read",
+      max(reads_pub.values()) == 1 and pub["tasks"][0]["fail_tail"]["job"] == "w" and pub["recent_failures"] == 1
+      and max(reads_loc.values()) == 1 and max(reads.values()) == 1
+      and loc["tasks"][0]["stopped"] == "2026-12-23 10:00:00 user" and not loc["tasks"][0].get("control_error")
+      and prog["s/1"]["stopped"] == loc["tasks"][0]["stopped"])
 
 fixture.finish()

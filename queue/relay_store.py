@@ -59,24 +59,34 @@ def orphan_receipt(name, key, placement, proof=None):
     update_state(update, "keys", site=name, key=key)
 
 
-def publication_pending(task, placement, fetch, *, remote_done=False):
-    """A visible Store marker can precede the exact placement's committed receipt."""
-    token = task.get("claim_token")
-    if not token or fetch and fetch["state"] == "running":
-        return True
-    receipt = placement.get("fetch_status") if proto.same_claim(placement, token) else None
-    return receipt != "confirmed" and (remote_done or receipt == "pending" or failed(fetch))
+PUBLISHED, FETCH_DUE, HOLD = "published", "fetch", "hold"
 
 
-def remote_done(task, placement, seen):
-    """The executor reported this exact placement's copy done: its results must still reach the Store."""
+def publication(task, placement, seen, fetch, now, *, unmatched=False):
+    """Where a Hub-done assignment's results stand, judged the same way by relay.plan and every view -> PUBLISHED (the Store has
+    them and the executor copy may go), FETCH_DUE (the executor finished exactly this placement, or a fetch is unconfirmed: the
+    results still have to reach the Store) or HOLD (still being written there, not confirmed as this placement, or unreadable).
+    seen: the executor's lease projection of the key (relay.lease_view), None when it has no copy; unmatched: it has a copy no
+    placement accounts for."""
     token = task.get("claim_token")
-    return proto.same_claim(placement, token) and proto.same_claim(seen, token) and seen.get("state") == proto.S_DONE
+    if not token or unmatched or fetch and fetch["state"] == "running":
+        return HOLD
+    if placement is None and seen is not None or placement is not None and not proto.same_claim(placement, token):
+        return HOLD
+    if seen is not None and (not proto.same_claim(seen, token) or seen.get("control_error")
+                             or seen.get("state") in (proto.S_CLAIMED, proto.S_BUSY) or proto.worker_holds(seen, now)):
+        return HOLD
+    receipt = (placement or {}).get("fetch_status")
+    if receipt == "confirmed":
+        return PUBLISHED
+    if (seen or {}).get("state") == proto.S_DONE or receipt == "pending" or failed(fetch):
+        return FETCH_DUE
+    return PUBLISHED
 
 
 def pending_publications(queue, hub_jobs=None, *, placements=None, sites=None):
-    """Check only done assignments, sharing one snapshot of Hub jobs, placement receipts and executor reports per view;
-    the same judgement as relay.plan's for each task."""
+    """Hub-done assignments whose results are not yet published(), sharing one snapshot of Hub jobs, placement receipts and
+    executor reports per view."""
     tasks = {t["key"]: t for t in queue if t.get("state") == proto.S_DONE and t.get("assigned")}
     if not tasks:
         return set()
@@ -91,14 +101,15 @@ def pending_publications(queue, hub_jobs=None, *, placements=None, sites=None):
         placements = load_state("keys")
     if sites is None:
         sites, _ = HS.view_sites()
+    now = time.time()
     pending = set()
     for key, t in tasks.items():
         try:
             fetch = history.last(FETCH, key, t.get("since") or t.get("added") or 0)
-            place = keys_of(placements, t["assigned"]).get(key)
-            seen = ((sites.get(t["assigned"]) or {}).get("tasks") or {}).get(key)
-            held = publication_pending(t, place, fetch, remote_done=remote_done(t, place, seen))
-        except (KeyError, TypeError):
+            site = sites.get(t["assigned"]) or {}
+            held = publication(t, keys_of(placements, t["assigned"]).get(key), (site.get("tasks") or {}).get(key), fetch, now,
+                               unmatched=key in (site.get("unmatched") or ())) != PUBLISHED
+        except (KeyError, TypeError, AttributeError):
             # Relay diagnoses malformed transfer records. Only this key is uncertain.
             held = True
         if held:
