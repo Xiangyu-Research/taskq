@@ -372,11 +372,6 @@ def claim_info(key):
     return ST().claim(key)
 
 
-def failed(key):
-    """Has key a failure record here (failtail/<key>)?"""
-    return ST().get("failtail", key) is not None
-
-
 def read_tail(path, limit=proto.FAIL_TAIL_LINES):
     """Redacted lines from the latest attempt. A Slurm job may append several attempts to one log."""
     out, left = [], proto.FAIL_TAIL_BYTES

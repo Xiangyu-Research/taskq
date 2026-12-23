@@ -169,14 +169,14 @@ for worker, description, good in [
 tq("release", "--worker", "999", key2)
 check("another worker cannot release", log_busy.exists())
 tq("release", "--worker", "100", key2, "--failed", "exit code 1")
-check("release --failed deletes the claim and writes the failure record", not log_busy.exists() and taskq.failed(key2)
+check("release --failed deletes the claim and writes the failure record", not log_busy.exists() and taskq.fail_tail(key2) is not None
       and json.load(open(os.path.join(TQ, "failtail", taskq.safe(key2))))["why"] == "exit code 1")
 tq("release", "--worker", "104", "D103_y/V_save/0", "--failed", "exit code 1")
 for f in os.listdir(part("D121_x", "V_save", "2")):
     os.utime(os.path.join(part("D121_x", "V_save", "2"), f), (time.time() - 3600,) * 2)
 claim("110", 10, "failed tasks are not claimed and failures do not stop the queue")
 rc, out = tq("forget", key2)
-check("forget: removes the failure record", rc == 0 and "removed the failure record" in out and not taskq.failed(key2))
+check("forget: removes the failure record", rc == 0 and "removed the failure record" in out and taskq.fail_tail(key2) is None)
 claim("106", key2, "without its failure record it is claimed again")
 tq("release", "--worker", "106", key2)
 claim("106", 10, "a task this job failed on (--exclude) is not claimed again", "--exclude", key2)

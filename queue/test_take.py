@@ -154,7 +154,7 @@ with patch.object(relay.RM, "edit", side_effect=update_during_retry):
 assert taskq.write_fail_tail(key, copy["tail"])
 with patch.object(relay.RM, "edit", return_value=relay.RM.Edit("ok")):
     relay.execute(site, [forget], snapshot)
-    ok("a confirmed retry clears only the observed failure and records one attempt", not taskq.failed(key) and len(relay.events.retries(key, site)) == 1)
+    ok("a confirmed retry clears only the observed failure and records one attempt", taskq.fail_tail(key) is None and len(relay.events.retries(key, site)) == 1)
 
 
 def replace_claim(*args, **kwargs):
@@ -165,7 +165,7 @@ def replace_claim(*args, **kwargs):
 
 with patch.object(relay.RM, "edit", side_effect=replace_claim):
     relay.execute(site, [copy, forget], snapshot)
-    ok("a late receipt cannot clear a successor's record or charge it a retry", taskq.failed(key) and len(relay.events.retries(key, site)) == 1)
+    ok("a late receipt cannot clear a successor's record or charge it a retry", taskq.fail_tail(key) is not None and len(relay.events.retries(key, site)) == 1)
 with taskq.Lock():
     taskq.ST().claim_put(key, dict(taskq.claim_info(key), token="fixture"))
     taskq.clear_mark("failtail", key)
