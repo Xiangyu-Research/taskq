@@ -1217,10 +1217,12 @@ API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words"
 # submission of the key is known. cancelled_counts: series window -> every cancellation since its first boundary.
 API_HISTORY = ("version", "now", "labels", "series", "incomplete", "samples", "since", "cancelled", "cancelled_counts")
 API_CANCELLED = ("key", "added", "at", "latest")
-# Queue forecast (monitor/summary.py finish). eta schedules tasks on compatible worker slots with serial transfers.
+# Queue forecast (monitor/summary.py finish). eta schedules tasks on the executors the last pass allowed them, on credible worker
+# capacity, after their upstream steps, with serial transfers; with unknown or stuck tasks it is the finish of the estimable part.
 # tasks counts the steps in that schedule and work sums their remaining runtime in seconds.
 # pace reports historical running seconds per day within SUMMARY_PACE.
-# unknown counts stopping or unobserved tasks and steps without a duration or eligible executor.
+# unknown counts stopping or unobserved tasks and steps without a duration, an allowed executor or credible capacity, that need
+# someone, or whose upstream has no evidence of finishing.
 # stuck counts failed, missing-input, stopped and unreadable tasks.
 API_FINISH = ("eta", "work", "pace", "over", "tasks", "unknown", "stuck")  # over: SUMMARY_PACE
 # what needs someone: a problem (id as in taskq problems; more: ids of further problems with the same cause), an overdue task

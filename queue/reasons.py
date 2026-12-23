@@ -34,7 +34,7 @@ _MESSAGES = {
     "store_unknown": "cannot verify results on the store",
     "store_done": "its results are already complete on the store",
     "planned": "planned for {site}",
-    "not_taken": "the last pass chose {site}, but it was not claimed there; the next pass decides again",
+    "not_taken": "the last pass chose {site}, but it has not started there; the next pass decides again",
     "wait_site": "its copy waits for {site} to accept work again ({detail}); the hub continues it by itself",
     "stale_plan": "no current assignment decision (the last one was made at {at})",
     "direct_idle": "moves from {frm} to {site}: {site} can start it sooner (a free {device} worker there)",

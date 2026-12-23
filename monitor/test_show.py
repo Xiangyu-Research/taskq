@@ -100,7 +100,7 @@ for previous in (added - 1, None):
 HS.put_placement(dict(t=1.8e9, tasks={k0: dict(added=added, op="take", kind="take", site="site-res", why=dict(code="planned", site="site-res"), by_site=[])}))
 current = W.gather(k0)
 ok("a chosen executor the task was not claimed on never reads as planned or done",
-   "not claimed there" in W.show(current) and "planned" not in W.show(current) and not current["claim"] and not current["next"])
+   "has not started there" in W.show(current) and "planned" not in W.show(current) and not current["claim"] and not current["next"])
 
 # ---- 3 ----
 taskq.run(["stop", "--why", "testing", "--", k1])

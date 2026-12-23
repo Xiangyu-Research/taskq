@@ -63,7 +63,7 @@ function init(handler, clipboard = {writeText:async () => {}}) {
     setTimeout(fn,ms) { const id = ++nextTimer; pending.set(id,[clock+ms,fn]); return id; },
     clearTimeout(id) { pending.delete(id); },
   });
-  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, taskProgress, taskRemaining, compareOrder, cleanTaskWords, machineTable, Tasks, learn, transferRow, transferDetail, Transfers, openTransfer, popup, taskText1, historyResult, copyButton, clearCopyFeedback};\n})();"), ctx);
+  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, taskProgress, taskRemaining, compareOrder, cleanTaskWords, machineTable, Tasks, learn, transferRow, transferDetail, Transfers, openTransfer, popup, taskText1, historyResult, copyButton, clearCopyFeedback, placementReason, guidance};\n})();"), ctx);
   return { ...ctx.fixture, document, history, el:id => document.getElementById(id), advance(ms) {
     clock += ms;
     for (const [id,[when,fn]] of [...pending]) if (when <= clock) { pending.delete(id); fn(); }
@@ -458,6 +458,15 @@ function seed(f) {
   assert.equal(f.taskText1({word:"stopping",main:"running",control:"stopping"}),"运行中 · 停止中","a control overlays the last evidenced main");
   assert.equal(f.taskText1({word:"stopping",main:null,control:"cancelling"}),"取消中","without evidence only the control shows");
   assert.equal(f.taskText1({word:"unobserved",main:null,cause:"stale"}),"待确认");
+  const sites = [["site-a",2,2],["site-b",2,2],["site-c",2,2]];
+  assert.equal(f.placementReason({code:"full_all",device:"gpu",sites,ahead:0,yields:null}),"等待 GPU 预备位，三个站点均为 2/2。已有任务被领取后再分配。");
+  assert.match(f.placementReason({code:"full_all",device:"gpu",sites:[["site-a",1,2],["site-b",2,2]]}),/site-a 1\/2，.*site-b 2\/2/);
+  assert.equal(f.placementReason({code:"full",device:"gpu",occupied:2,limit:2}),"已满 2/2");
+  assert.match(f.placementReason({code:"wait_site",site:"site-a",reason:{code:"drained",device:"gpu",detail:"维护"}}),/已有副本等待 .*site-a.* 恢复接单（.*维护.*），系统会自动继续。/);
+  assert.doesNotMatch(f.placementReason({code:"not_taken",site:"site-a"}),/计划|已分配|完成/,"an old intent never reads as success");
+  assert.match(f.placementReason({code:"stale_plan",at:1.8e9}),/^没有当前的分配决定（上一次在 /);
+  assert.match(f.guidance("nice",{code:"full_all",ahead:0,yields:60}),/60 以下/);
+  assert.match(f.guidance("nice",{code:"full_all",ahead:2,yields:null}),/前面 2 个/);
   assert.equal(f.taskText1({word:"sending",main:"waiting"}),"等待中 · 已分配待接收","speed or job fields are never read to guess a transfer");
   assert.equal(f.progressValue({word:"back",frac:0.4}),0.4,"results on the way back are not counted as complete");
   assert.equal(f.progressValue({word:"back"}),null);

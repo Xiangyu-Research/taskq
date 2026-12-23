@@ -342,14 +342,14 @@
       h("span", {class:"metric-name"}, title), h("strong", null, d.queue_ok ? value : "—"));
     const partial = f.unknown || f.stuck;
     const hint = "已估算 " + fmt(f.tasks || 0) + " 个任务，缺少估算 " + fmt(f.unknown || 0) + " 个，受阻 " + fmt(f.stuck || 0) + " 个";
-    const duration = clock(h("span"),d.now,at => f.eta > at ? span(f.eta - at) + (partial ? "（部分）" : "") :
+    const duration = clock(h("span"),d.now,at => f.eta > at ? span(f.eta - at) :
       f.tasks || f.unknown ? "未知" : f.stuck ? "受阻" : left ? "未知" : "已完成");
     return h("section", {class:"panel metrics", "aria-label":"队列统计"},
       metric("运行", fmt(m.running || 0), {main:["running"]}),
       metric("等待", fmt(m.waiting || 0), {main:["waiting"]}),
       metric("传输", fmt(m.transferring || 0), {main:["transferring"]}),
       metric("受阻", fmt(sum(legend.blocked)), {word:legend.blocked}),
-      metric("预计剩余时间", duration, null, hint));
+      metric(partial && f.tasks ? "可估算部分预计完成" : "预计剩余时间", duration, null, hint));
   }
 
   function alertText(text) {
@@ -993,7 +993,17 @@
       case "refused": return `执行端版本 ${r.bundle} 拒绝了任务配置（${r.detail}），等待版本更新`;
       case "claims_refused": return "执行端队列拒绝领取任务（磁盘格式与代码不符，需在该机器上运行 taskq self migrate）";
       case "unreadable_rows": return `执行端队列有 ${r.rows} 行无法读取`;
-      case "full": return "槽位已满";
+      case "full": return r.limit == null ? "槽位已满" : `已满 ${r.occupied}/${r.limit}`;
+      case "full_all": {
+        const same = new Set(r.sites.map(([,used,limit]) => used + "/" + limit));
+        const where = same.size === 1 ? (r.sites.length === 1 ? "唯一站点为 " : `${chineseCount(r.sites.length)}个站点均为 `) + [...same][0] :
+          r.sites.map(([n,used,limit]) => `${label(n)} ${used}/${limit}`).join("，");
+        return `等待 ${r.device.toUpperCase()} 预备位，${where}。已有任务被领取后再分配。`;
+      }
+      case "not_taken": return `上一轮选择了 ${label(r.site)}，但尚未在那里开始，下一轮重新决定`;
+      case "planned": return "计划分配至 " + label(r.site);
+      case "wait_site": return `已有副本等待 ${label(r.site)} 恢复接单（${placementReason(r.reason) || "暂不接单"}），系统会自动继续。`;
+      case "stale_plan": return r.at ? `没有当前的分配决定（上一次在 ${full(r.at)}）` : "没有当前的分配决定";
       case "staging": return "等待此磁盘上的输入传输完成后再预留空间";
       case "space": return `空间不足，输入占 ${r.input_gb.toFixed(0)} GB，输出占 ${r.out_gb.toFixed(0)} GB，剩余 ${r.left_gb.toFixed(0)} GB，需保留 ${r.keep_gb.toFixed(0)} GB`;
       case "moved": return `指定迁移目标 ${label(r.site)} 无法接收任务`;
@@ -1005,7 +1015,6 @@
       case "copy": return "等待上一份副本回传或移除";
       case "store_unknown": return "无法核实存储端的任务结果";
       case "store_progress": return "存储端已有任务进度";
-      case "planned": return "计划分配至 " + label(r.site);
       case "workspace": return "等待释放工作区";
       case "mount": return "等待释放挂载目录";
       case "held": return `暂缓分发（${r.detail}）`;
@@ -1020,7 +1029,10 @@
       default: return r.code;
     }
   }
-  function guidance(action) {
+  function chineseCount(n) { return "零一二三四五六七八九十"[n] || String(n); }
+  function guidance(action, brief) {
+    if (action === "nice") return brief?.yields != null ? `把优先级数值调到 ${brief.yields} 以下，可占用较不紧急副本的预备位。` :
+      `调低优先级数值，可排到前面 ${brief?.ahead ?? 0} 个等待任务之前。`;
     return ({
       resume:"任务已停止，可恢复。",
       wait_site:"已有副本等待执行端恢复接单，调度中心会自动继续。",
@@ -1057,8 +1069,8 @@
     for (const i of why.intents || []) rows.push(["进行中 · " + said(i.kind) + " #" + i.id,i.note ? taskText(i.note,t) : taskName(i.key===t?.key ? t : i)]);
     const parts = [section("调度详情",facts(rows))];
     if (unassigned.includes(t?.word) || why.action==="wait_site") {
-      const reasons = p?.by_site || [];
-      const summary = p ? placementReason(p.why) : "本次提交尚无分配记录";
+      const stale = why.brief?.code === "stale_plan", reasons = stale ? [] : p?.by_site || [];
+      const summary = stale ? placementReason(why.brief) : p ? placementReason(p.why) : "本次提交尚无分配记录";
       parts.push(section("上次分配",[summary ? h("p",{class:"explanation"},summary) : null,
         ...reasons.map(([n,reason]) => h("p",{class:"explanation"},h("strong",null,label(n)), " · ",placementReason(reason)))],p?.time ? h("small",null,full(p.time)) : null));
     }
@@ -1088,15 +1100,15 @@
     const step=t?.phase || (t?.stage_title ? null : stepName(shortGroup(t?.step || planned?.step)));
     const machine=t?.where || t?.last_site || planned?.last_site;
     const failure=why.fail_tail, pending=unassigned.includes(word), p=why.placement, shown=t || {word};
-    const sites=!p?.why && p?.by_site?.length>1 ? p.by_site : [];
+    const sites=!why.brief && !p?.why && p?.by_site?.length>1 ? p.by_site : [];
     const reason=p?.why?.code==="dependencies" && d.pipeline?.has_links ? "等待上游任务完成。" :
-      p?.why ? placementReason(p.why) : sites.length ? "暂无可用机器。" :
+      why.brief ? placementReason(why.brief) : p?.why ? placementReason(p.why) : sites.length ? "暂无可用机器。" :
       placementReason(p?.by_site?.[0]?.[1] || why.places_reason) || "本次提交尚无分配记录";
     const explanation=pending ? reason : word==="ready" ? "已就绪，等待工作进程领取。" :
       causes[t?.cause] ? causes[t.cause] + (t.observed ? "最近一次观测于 " + full(t.observed) + "。" : "") :
       word==="unobserved" ? "暂时无法确认执行状态。" :
       problemWords.includes(word) ? why.stopped || failure?.why || said(why.failure_class) : null;
-    const hint=guidance(why.action);
+    const hint=why.brief?.code === "wait_site" ? null : guidance(why.action, why.brief);
     dialog.replaceChildren(...[closeBar(keyText(name),dialog,step && step!==name ? h("span",{class:"task-name"},step) : null,taskState(shown)),
       checkQueue(d),
       explanation ? h("p",{class:"explanation"},taskText(explanation,t)) : null,
