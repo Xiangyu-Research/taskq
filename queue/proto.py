@@ -446,6 +446,12 @@ def failure_id(tail, machine=None):
     return (m, *a) if a is not None and isinstance(m, str) and m else None
 
 
+def rank(nice, progress, order):
+    """The one priority order, the executor's taskq next and the hub's scheduling alike: lower nice first, then progress
+    first, then queue order. Displacement reads it backwards."""
+    return nice, not progress, order
+
+
 def same_submission(row, added):
     """Callers select by key first. Only the exact entry time in that queue identifies the submission."""
     return isinstance(row, dict) and same_stamp(row.get("added"), added)
@@ -640,7 +646,8 @@ TASK_MAINS = dict(running=("running", ACTIVE_WORDS), transferring=("transferring
                   cancelled=("cancelled", ("cancelled",)))
 TASK_MAIN = {w: m for m, (_, words) in TASK_MAINS.items() for w in words}
 TASK_BLOCKED = ("missing", "bad")  # failed main, but a fault the user clears (inputs, spec), not an execution failure
-TASK_TRANSFERS = dict(relay_stage="send", relay_fetch="fetch")  # Hub job step -> direction a transferring task shows
+TRANSFER_STEPS = dict(stage="relay_stage", fetch="relay_fetch")  # Hub job step of each transfer verb (relay_flow.Transfer.step)
+TASK_TRANSFERS = {TRANSFER_STEPS["stage"]: "send", TRANSFER_STEPS["fetch"]: "fetch"}  # Hub job step -> direction a transferring task shows
 # control operation under way, shown over the main of the last evidence: stopping (a stop not yet in effect), cancelling (taskq rm
 # of a task in use), moving (taskq move)
 TASK_CONTROLS = dict(stopping="stopping", cancelling="being removed", moving="being moved")

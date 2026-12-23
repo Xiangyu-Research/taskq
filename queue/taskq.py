@@ -693,7 +693,7 @@ def _claim(a, pick):
     with Lock():
         tasks = [t for t in read_tasks() if t["key"] in F]  # a task added meanwhile has no facts yet: claimed next time
         M = Seen()
-        for t in sorted(tasks, key=lambda t: (t["nice"], not has_progress(t, F[t["key"]], M[t["key"]]), t["order"], t["key"])):
+        for t in sorted(tasks, key=lambda t: proto.rank(t["nice"], has_progress(t, F[t["key"]], M[t["key"]]), t["order"]) + (t["key"],)):
             if t["key"] in a.exclude or checked[t["key"]] != t:
                 continue  # a removed key may have been queued again after we checked the files
             st, note = state(t, F[t["key"]], m=M[t["key"]])

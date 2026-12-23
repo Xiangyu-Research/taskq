@@ -815,14 +815,14 @@ def movers(s, ctxs, sites, entering, moves, stuck):
         """A copy's place in its executor's own claim order (taskq next)."""
         c, t = ctxs[n], s["by_key"].get(key) or {}
         a = c["rt"].get(key) or {}
-        return (a.get("nice", t.get("nice", 0)), not refill.site_progress(c["view"].get(key)), a.get("order", float("inf")))
+        return proto.rank(a.get("nice", t.get("nice", 0)), refill.site_progress(c["view"].get(key)), a.get("order", float("inf")))
 
     def arrival(key):
         return (s["by_key"].get(key) or {}).get("order", float("inf"))
 
     def starts(n, task, progress):
         r = sites[n].slots[refill.kind_of(task["spec"])]
-        mine = (task["nice"], not progress, arrival(task["key"]))
+        mine = proto.rank(task["nice"], progress, arrival(task["key"]))
         before = sum(local(n, k)[:2] + (arrival(k),) < mine for k in r.waiting + r.inbound + r.protected if k != task["key"])
         return free(n, task["spec"]), before + len(r.chosen)
 
@@ -837,7 +837,7 @@ def movers(s, ctxs, sites, entering, moves, stuck):
                 t = s["by_key"].get(key)
                 if not t or not t.get("spec") or key in moves or key in arrived and not refill.site_progress(c["view"].get(key)):
                     continue
-                mine = local(n, key) if entry.get("transfer") is None else (t["nice"], not entry["hold"], float("inf"))
+                mine = local(n, key) if entry.get("transfer") is None else proto.rank(t["nice"], entry["hold"], float("inf"))
                 ahead = {k for k in r.waiting if k != key and local(n, k) < mine}
                 if free(n, t["spec"]) <= len(ahead):
                     out[key] = dict(frm=n, ahead=ahead, free=free(n, t["spec"]), progress=entry["hold"], entry=entry)
@@ -850,7 +850,7 @@ def movers(s, ctxs, sites, entering, moves, stuck):
             continue
         r = sites[n].slots.get(refill.kind_of(t["spec"]))
         progress = bool(refill.store_progress(s, key))
-        ahead = {k for k in (r.waiting if r else ()) if local(n, k)[:2] <= (t["nice"], not progress)}
+        ahead = {k for k in (r.waiting if r else ()) if local(n, k)[:2] <= proto.rank(t["nice"], progress, None)[:2]}
         if free(n, t["spec"]) <= len(ahead):
             out[key] = dict(frm=n, ahead=ahead, free=free(n, t["spec"]), progress=progress, entry=None)
     return out, starts

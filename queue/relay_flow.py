@@ -168,7 +168,7 @@ class Transfer(NamedTuple):
 
     @property
     def step(self):
-        return "relay_" + self.verb
+        return proto.TRANSFER_STEPS[self.verb]
 
     @property
     def alert(self):
@@ -210,7 +210,6 @@ RESTAGE = Transfer("restage", STAGE.verb, "restaging missing inputs for {key} to
 FETCH = Transfer("fetch", "fetch", "fetching {key} from {label}", "fetch of {key} from {label}",
                  "fetch a finished task, verify it and put it in the store data dir", "{key} is done on {label}; started its fetch ({job})")
 TRANSFERS = {op.op: op for op in (STAGE, RESTAGE, FETCH)}
-assert set(proto.TASK_TRANSFERS) == {STAGE.step, FETCH.step}
 
 
 class Op(NamedTuple):

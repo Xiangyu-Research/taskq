@@ -158,13 +158,8 @@ def holders(fresh, stored, paused):
     return out
 
 
-def rank(nice, progress, order):
-    """The one priority order: lower nice first, then progress first, then queue order. Displacement reads it backwards."""
-    return nice, not progress, order
-
-
 def priority(t, held):
-    return rank(t["nice"], t["key"] in held, t["order"])
+    return proto.rank(t["nice"], t["key"] in held, t["order"])
 
 
 class Ready:
@@ -181,7 +176,7 @@ class Ready:
         self.waiting, self.inbound, self.protected, self.chosen = list(waiting), list(inbound), list(protected), []
         self.reserved = []
         over = max(0, self.used - limit)
-        ranked = sorted(retractable, key=lambda x: rank(x["nice"], x["hold"], x["order"]), reverse=True)
+        ranked = sorted(retractable, key=lambda x: proto.rank(x["nice"], x["hold"], x["order"]), reverse=True)
         self.excess = [x for x in ranked if not x.get("transfer")][:over]
         self.pool = [x for x in ranked if x not in self.excess]
 
