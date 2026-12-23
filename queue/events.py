@@ -201,7 +201,7 @@ def retry_log(sites, now=None, *, added=None):
                         ask = json.loads(data or "null")
                     except ValueError:
                         ask = None
-                    if isinstance(ask, dict) and isinstance(ask.get("failure"), dict) and proto.same_submission(ask, start):
+                    if isinstance(ask, dict) and proto.failure_id(ask.get("failure")) is not None and proto.same_submission(ask, start):
                         out[key]["asked"].append(ask["failure"])
                 elif kind == proto.EV_RETRY and site == sites[key] and at >= since:
                     out[key]["done"].append(at)
@@ -233,7 +233,7 @@ def failures(site, since):
                 d = json.loads(r.get("data") or "{}")
                 d = d if isinstance(d, dict) else {}
                 occurred = d.get("occurred")
-                if type(occurred) in (int, float) and since <= occurred <= r["t"] + 60 and occurred >= by_time.get(r["key"], since):
+                if proto.valid_stamp(occurred) and since <= occurred <= r["t"] + 60 and occurred >= by_time.get(r["key"], since):
                     by_time[r["key"]] = occurred
                     out[r["key"]] = d
         return out

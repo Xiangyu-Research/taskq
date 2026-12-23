@@ -385,9 +385,12 @@ the task's line, and the hub's event and alert for the failure name it too.
 automatic retries count again; the event records the task's submission and the failure it cleared (`proto.RETRY_FAILURE`, no
 log text). The next pass clears that same failure of that same submission in the queue of the executor holding the task, without
 waiting for `RETRY_WAITS` and whatever its class, however long ago the retry was asked; a later failure, or one of a new submission
-of the name, needs its own `taskq retry`. A failure has one identity everywhere (`taskq.same_failure`: copying it to the hub once,
-ordering old and new copies, a retry clearing it): the executor, the job and the exact executor time (`occurred`). A failure without
-that time is not copied and is never cleared on anyone's behalf; the command says so and that record needs handling by hand. The
+of the name, needs its own `taskq retry`. A failure has one identity everywhere (`proto.failure_id`: copying it to the hub once,
+ordering old and new copies, an automatic or manual retry clearing it): the executor it was read from, a non-empty job and the exact
+executor time (`occurred`). A record missing any of them, or holding one of the wrong type, matches nothing, not even another such
+record: it is not copied, not retried automatically and never cleared on anyone's behalf; the alert and the command say so, suggest
+no retry, and that record needs handling by hand on the executor. Writable mounts of such a task are still returned first. The
+budget reset does not depend on it, and budgets are counted per executor. The
 command says separately that the budget was reset, what it removed here, and whether the executor's failure will be cleared: only
 when the Hub holds an exact copy of it. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
 used up: a worker whose job failed is started again by a pass after each wait in `WORKER_WAITS`, then reported. `taskq retry <key>`

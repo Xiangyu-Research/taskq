@@ -540,13 +540,21 @@ def test_plan():
     import events
     quiet = dict(retry_log=rlog([]), failures=lambda site, since: {})
     with patched(relay.events, **quiet):
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "failed")), st)
+        full = dict(time="2026-11-27 08:00:00", occurred=1795766400.0, job="w1", lines=["ValueError: x"])
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(dict(rtask(A, "failed"), fail_tail=full)), st)
         al = stuck.get(f"site:{NAME}:fail:{K}") or {}
-        assert ops(acts) == [] and al["data"]["cls"] == "error" and f"taskq retry {K}" in al["msg"] and f"taskq move {K} --to" in al["msg"], (acts, stuck)
+        assert ops(acts) == [("failtail", K)] and al["data"]["cls"] == "error" and f"taskq retry {K}" in al["msg"] \
+            and f"taskq move {K} --to" in al["msg"], (acts, stuck)
+        for broken in ({}, dict(full, job=None), dict(full, job=" "), dict(full, job=7), dict(full, occurred=None),
+                       dict(full, occurred="1795766400"), dict(full, occurred=True)):
+            acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(dict(rtask(A, "failed"), fail_tail=broken)), st)
+            al = stuck.get(f"site:{NAME}:fail:{K}") or {}
+            assert ops(acts) == [] and f"taskq retry {K}" not in al["msg"] and "by hand" in al["msg"], (broken, acts, stuck)
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "bad")), st)
         assert ops(acts) == [("drop", K)] and acts[0]["release"] and not stuck, (acts, stuck)
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "claimed", "123"), paused=True), st)
         assert not [i for i in stuck if i.startswith(f"site:{NAME}:fail")], stuck
+    ok("a failure record without a job or an exact time is only reported: not copied, not retried, no taskq retry suggested")
     ok("remote FAIL of a class not in RETRY_CLASSES (error here): keep the claim and alert site:<name>:fail:<key> at once (taskq retry, taskq move);"
        " bad (its queue cannot read the spec): hand back without a failure and drop; a queue refusing claims raises no failure alert")
 
@@ -558,7 +566,7 @@ def test_plan():
 
     def failed_at(ago, lines=oom, key=A, **tail):
         when = time.strftime("%F %T", time.localtime(base - ago))
-        return dict(rtask(key, "failed"), fail_tail=dict(dict(time=when, occurred=base - ago, lines=list(lines)), **tail))
+        return dict(rtask(key, "failed"), fail_tail=dict(dict(time=when, occurred=base - ago, job="w1", lines=list(lines)), **tail))
     first = proto.RETRY_WAITS[0]
     mounted = keymap(K)
     rec = mounted["keys"][NAME][K]
@@ -587,6 +595,12 @@ def test_plan():
         acts, _ = relay.plan(S0([hub]), NAME, RS(held), mounted)
         assert nf(acts) == [("drop", K)] and acts[-1]["held_stop"] == stopped and acts[-1]["release"], acts
     ok("failed or stopped mounted tasks sync before release or retry; a partial receipt never completes a step")
+    rec.pop("synced_failure", None)
+    with patched(relay.events, **quiet):
+        for broken in (dict(job=None), dict(job=" "), dict(occurred=None)):
+            acts, stuck = relay.plan(S0([hub]), NAME, RS(failed_at(first + 60, **broken)), mounted)
+            assert nf(acts) == [("fetch", K)] and acts[-1]["partial"], (broken, acts)
+    ok("progress of a failed mounted task is returned even when its failure record is incomplete")
     with patched(relay.events, **quiet):
         for task, retry, error in (
             (failed_at(first + 60), ("(oom)", "retry 1 of 3"), None),
@@ -691,7 +705,7 @@ def test_plan():
     with patched(relay, remote_edit_current=lambda *a: True), patched(relay.taskq, write_fail_tail=lambda k, r: wrote.append((k, r)) or True), \
             patched(events, add=lambda *a, **kw: logged.append((a, kw))):
         relay.execute(NAME, ft, S0([]))
-    assert wrote == [(K, ft[0]["tail"])] and [kw["kind"] for _, kw in logged] == [proto.EV_FAILED] and logged[0][1]["data"] == dict(why=why, cls="oom", group=K, occurred=1795766400.0) \
+    assert wrote == [(K, ft[0]["tail"])] and [kw["kind"] for _, kw in logged] == [proto.EV_FAILED] and logged[0][1]["data"] == dict(why=why, cls="oom", group=K, job="w9", occurred=1795766400.0) \
         and logged[0][0][1].endswith(why), (wrote, logged)
     logged = []
     with patched(relay, remote_edit_current=lambda *a: True), patched(relay.taskq, write_fail_tail=lambda k, r: False), \

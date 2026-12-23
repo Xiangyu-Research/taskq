@@ -66,13 +66,35 @@ ok("a request names its machine: the same failure elsewhere is not cleared", ("f
 place["keys"][site] = place["keys"].pop("site-other")
 out = retry(legacy)
 ok("a Hub copy without the executor time authorizes nothing and says the record needs handling",
-   "no exact executor time" in out and "clears the failure" not in out and "again" not in out, out)
+   "no exact executor time" in out and "by hand" in out and "clears the failure" not in out and "again" not in out, out)
 ok("and the executor's matching record is not cleared", ops(legacy)[0] == [], ops(legacy))
+for why, broken in (("no job", {k: v for k, v in modern.items() if k != "job"}), ("a blank job", dict(modern, job="  ")),
+                    ("a numeric job", dict(modern, job=7)), ("a text time", dict(modern, occurred=str(modern["occurred"])))):
+    out = retry(broken)
+    ok(f"a Hub copy with {why} promises no clear", "by hand" in out and "clears the failure" not in out, out)
+    ok(f"and with {why} the executor record is neither cleared nor copied", ops(broken) == ([], False), ops(broken))
+    log = events.retry_log({key: site}, added={key: 900.0})[key]
+    ok(f"a retry naming a failure with {why} still resets the budget but authorizes no clear",
+       log["done"] == [] and all(P.failure_id(a) is not None for a in log["asked"]), log)
+bare = dict(occurred=90.0)
+ok("two records without a job never match", not Q.same_failure(site, bare, dict(bare, machine=site)))
+ok("nor two blank jobs", not Q.same_failure(site, dict(bare, job=""), dict(bare, job="", machine=site)))
+full = dict(bare, job="w1")
+ok("a complete record matches its Hub copy from the same machine", Q.same_failure(site, full, dict(full, machine=site)))
+ok("but not a copy that names another machine or none", not Q.same_failure(site, full, dict(full, machine="site-other"))
+   and not Q.same_failure(site, full, full))
+ok("the record's own machine field is not trusted over where it was read",
+   P.failure_id(dict(full, machine="site-other"), site) == (site, "w1", 90.0))
+ok("an incomplete record has no retry time", Q.retry_due(dict(bare, lines=["CUDA out of memory"]), [], site) is None
+   and Q.retry_due(dict(full, lines=["RuntimeError: CUDA out of memory"]), [], site) is not None)
 ok("the retry digest is gone", not hasattr(Q, "failure_digest") and not hasattr(P, "FAILURE_DIGEST"))
 
 events.add("taskq", f"taskq retry {key}", kind=P.EV_RETRY_CLEAR, key=key, t=time.time())
 log = events.retry_log({key: site}, added={key: Q.find_task(key)["added"]})[key]
 ok("an old request without a failure only resets the budget", log["done"] == [] and all(isinstance(a, dict) for a in log["asked"]), log)
+events.add("relay", f"{key} retried elsewhere", kind=P.EV_RETRY, key=key, site="site-other", t=time.time())
+events.add("relay", f"{key} retried here", kind=P.EV_RETRY, key=key, site=site, t=time.time())
+ok("automatic retry budgets stay per machine", len(events.retry_log({key: site}, added={key: Q.find_task(key)["added"]})[key]["done"]) == 1)
 with patch.object(events.D, "reader") as reader:
     reader.return_value.__enter__.return_value = None
     ok("no database: no budget and no authorization", events.retry_log({key: site}) == {key: dict(done=[], asked=[])})

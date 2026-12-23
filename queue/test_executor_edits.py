@@ -49,8 +49,9 @@ stamp = site_ops.local_status()["tasks"][0]["stopped"]
 assert stamp and RM.edit(site, "resume", key, added=added, stopped="old").status == "refused"
 assert RM.edit(site, "resume", key, added=added, stopped=stamp).status == "ok"
 assert RM.edit(site, "resume", key, added=added, stopped=stamp).status == "refused"
-failure = {"time": "2026-01-01 00:00:00", "lines": ["new failure"], "job": "123"}
+failure = {"time": "2026-01-01 00:00:00", "lines": ["new failure"], "job": "123", "occurred": 1767225600.0}
 assert taskq.write_fail_tail(key, failure)
+assert RM.edit(site, "forget", key, added=added, failure=dict(failure, occurred=None)).status == "refused"
 assert RM.edit(site, "forget", key, added=added, failure=failure).status == "refused"
 assert RM.edit(site, "forget", key, added=added, failure=taskq.fail_tail(key)).status == "ok"
 assert taskq.fail_tail(key) is None

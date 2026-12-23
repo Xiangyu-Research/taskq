@@ -445,19 +445,20 @@ def failure_epoch(tail):
 
 
 def same_failure(name, remote, named):
-    """The one identity of an executor failure: named (the Hub's copy, or the failure a taskq retry named) comes from executor
-    name, the same job and the same exact executor time. Without that time nothing matches."""
-    return (isinstance(remote, dict) and isinstance(named, dict) and named.get("machine") == name
-            and remote.get("job") == named.get("job") and proto.same_stamp(failure_epoch(remote), failure_epoch(named)))
+    """remote, read from executor name, is the failure named (the Hub's copy, or the one a taskq retry named). Two incomplete
+    records never match."""
+    rid = proto.failure_id(remote, name)
+    return rid is not None and rid == proto.failure_id(named)
 
 
-def retry_due(tail, done):
+def retry_due(tail, done, machine=None):
     """When the hub runs a failed task again on its executor (proto.RETRY_CLASSES, RETRY_WAITS) -> epoch seconds; None: it needs
-    you (a class that is not retried, or the waits are used up). tail: its failure record; done: times of its automatic retries."""
-    at = failure_epoch(tail)
-    if proto.fail_class(tail) not in proto.RETRY_CLASSES or len(done) >= len(proto.RETRY_WAITS) or at is None:
+    you (a class that is not retried, the waits are used up, or the record has no complete identity). tail: its failure record;
+    done: times of its automatic retries; machine: as in proto.failure_id."""
+    fid = proto.failure_id(tail, machine)
+    if proto.fail_class(tail) not in proto.RETRY_CLASSES or len(done) >= len(proto.RETRY_WAITS) or fid is None:
         return None
-    return max([at] + list(done[-1:])) + proto.RETRY_WAITS[len(done)]
+    return max([fid[2]] + list(done[-1:])) + proto.RETRY_WAITS[len(done)]
 
 
 def retry_at(key, tail, history=None, *, added=None):
@@ -1156,9 +1157,9 @@ def cmd_retry(a):
                 failure = named.get(k) or {}
                 if failure.get("machine") != s:
                     print(f"{k}: assigned to {s}, with no failure from there on the hub; nothing is cleared there")
-                elif failure_epoch(failure) is None:
-                    print(f"{k}: the failure from {s} on the hub has no exact executor time, so nothing is cleared there;"
-                          " that record needs handling by hand")
+                elif proto.failure_id(failure) is None:
+                    print(f"{k}: the failure from {s} on the hub has no job or no exact executor time, so nothing is cleared"
+                          f" there; handle it on {s} by hand")
                 else:
                     print(f"{k}: the hub clears the failure recorded on {s} at its next pass")
     return 0
@@ -1476,7 +1477,7 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
             elif action == "input-ok":
                 matches = m.input and m.input[0] == input_since and ST().no_claim(key)
             elif action == "forget":
-                matches = failure and frozen.identical(failure, m.fail)
+                matches = proto.attempt(failure) is not None and frozen.identical(failure, m.fail)
             else:
                 matches = stopped and stopped == m.stop
             if not matches or not clear_mark(kind, key):

@@ -388,8 +388,9 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
                 stuck[alert_id("site", name, "orphan", key)] = alert(
                     f"{key} on {L} is not confirmed for this assignment; keeping its results there", state=ast)
                 return steps
-            at = taskq.failure_epoch(a.get("fail_tail")) if ast == proto.S_FAILED else None
-            asks = retry[key]["asked"] if at is not None else []
+            fid = proto.failure_id(a.get("fail_tail"), name) if ast == proto.S_FAILED else None
+            at = fid[2] if fid else None
+            asks = retry[key]["asked"] if fid else []
             asked = any(taskq.same_failure(name, a["fail_tail"], ask) for ask in asks)
             if not asked and newer_tail(name, a.get("fail_tail"), t.get("fail_tail")):
                 steps.append(act("failtail", key, tail=dict(a["fail_tail"], machine=name), group=fail_group(t)))
@@ -472,14 +473,17 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
     def failed_remote(t, a, key, steps):
         ft = a.get("fail_tail") or {}
         why, cls, done = taskq.tail_reason(ft), proto.fail_class(ft), retry[key]["done"]
-        due = taskq.retry_due(ft, done)
+        due = taskq.retry_due(ft, done, name)
         if due is not None and now >= due:
             steps.append(act("forget", key, failure=ft, why=f"failed on {L} ({cls}); retry {len(done) + 1} of {len(proto.RETRY_WAITS)}"))
         elif due is None:
+            known = proto.failure_id(ft, name) is not None
             stuck[alert_id("site", name, "fail", key)] = alert(
                 f"{key} ({a['key']}) failed on {L} ({cls})" + (f" after {len(done)} automatic retries" if done else "") + "; claim kept."
                 + (f" {'Reason' if why == taskq.tail_reason(dict(why=ft.get('why'))) else 'Last log line'}: {why}." if why else "")
-                + f" taskq show {key} has the end of its log; once fixed: taskq retry {key}; to run it elsewhere: taskq move {key} --to <executor>",
+                + (f" taskq show {key} has the end of its log; once fixed: taskq retry {key}" if known else
+                   f" Its failure record on {L} has no job or no exact time, so neither the hub nor taskq retry clears it; handle it on"
+                   f" {L} by hand") + f"; to run it elsewhere: taskq move {key} --to <executor>",
                 state="failed", progress=bool(refill.site_progress(view.get(key))), failures=a.get("failures"), why=why or None, cls=cls,
                 retries=len(done))
 
@@ -896,14 +900,11 @@ def topup(name, rs, run=None, *, drains=None):
 
 
 def newer_tail(name, remote, hub):
-    """Copy each failed attempt once, and only one with its exact executor time. A stale observation must not replace a newer
-    failure."""
-    if not isinstance(remote, dict) or not isinstance(remote.get("lines"), list) or taskq.failure_epoch(remote) is None:
+    """Copy each failed attempt once, and only one with its full identity. A stale observation must not replace a newer failure."""
+    if not isinstance(remote, dict) or not isinstance(remote.get("lines"), list) or (rid := proto.failure_id(remote, name)) is None:
         return False
-    if not isinstance(hub, dict) or hub.get("machine") != name:
-        return True
-    ht = taskq.failure_epoch(hub)
-    return not taskq.same_failure(name, remote, hub) and (ht is None or taskq.failure_epoch(remote) >= ht)
+    hid = proto.failure_id(hub) if isinstance(hub, dict) and hub.get("machine") == name else None
+    return hid is None or rid != hid and rid[2] >= hid[2]
 
 
 def remote_edit_current(name, action, planned):
@@ -1080,7 +1081,8 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                     store = taskq.ST()
                     events.add("relay", f"{k} failed on {L} ({cls})" + (f": {why}" if why else ""), kind=proto.EV_FAILED, key=k, site=name,
                                db=store.conn() if store.db else None,
-                               data=dict(why=why or None, cls=cls, group=a.get("group"), occurred=taskq.failure_epoch(a["tail"])))
+                               data=dict(why=why or None, cls=cls, group=a.get("group"), job=a["tail"].get("job"),
+                                         occurred=taskq.failure_epoch(a["tail"])))
             elif op == "drain":
                 try:
                     committed = switches.put("drain", name, "soft", why_=a["why"], who=proto.DRAIN_BY, automatic=True)

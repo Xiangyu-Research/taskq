@@ -430,6 +430,22 @@ def same_stamp(actual, expected):
     return valid_stamp(actual) and valid_stamp(expected) and actual == expected
 
 
+def attempt(tail):
+    """The executor's own name for one failed attempt: (job, exact executor time); None unless both are well-formed."""
+    if not isinstance(tail, dict):
+        return None
+    job, at = tail.get("job"), tail.get("occurred")
+    return (job, float(at)) if isinstance(job, str) and job.strip() and valid_stamp(at) else None
+
+
+def failure_id(tail, machine=None):
+    """The one identity of an executor failure: (executor, job, exact executor time); None when any part is missing or malformed.
+    machine: the executor the record was just read from; without it the record (a Hub copy) must name its executor."""
+    a = attempt(tail)
+    m = tail.get("machine") if a and machine is None else machine
+    return (m, *a) if a is not None and isinstance(m, str) and m else None
+
+
 def same_submission(row, added):
     """Callers select by key first. Only the exact entry time in that queue identifies the submission."""
     return isinstance(row, dict) and same_stamp(row.get("added"), added)
