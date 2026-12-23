@@ -3307,6 +3307,18 @@ def test_directed_move():
         assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["why"]["code"] == "direct_first", (out, shown["tasks"].get(A))
         out, _ = run(hub + lower, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (RS(rtask(L, "free")), keymap(L, name=Y))})
         assert out == {NAME: [], Y: []}, out
+        real_of, stuck = relay.EX.of, {}
+        broken = lambda n: type("T", (), dict(idle=staticmethod(lambda *a, **kw: 1 / 0)))() if n == Y else real_of(n)  # noqa: E731
+        with patched(relay.EX, of=broken):
+            out, _ = assign(S0(hub), {NAME: dict(rs=busy_x(rtask(A, "free")), st=keymap(A, B)), Y: dict(rs=idle_y(), st={})}, stuck, {})
+        assert out == {NAME: [], Y: []} and "ZeroDivisionError" in stuck[proto.alert_id("relay", "idle", Y)], (out, stuck)
+        ok("one executor's unreadable free workers raise an alert for it and move nothing there; assignment goes on")
+        older = [mtask(L, assigned=Y, nice=5, order=0), mtask(C, assigned=Y, nice=5, order=0)]
+        same = [mtask(A, nice=5, order=3), mtask(B, "busy"), mtask(U, nice=1)]
+        with mpatch(Y, ready=3):
+            out, _ = run(same + older, {NAME: x_behind, Y: (RS(rtask(L, "free"), dict(rtask(C, "free"), order=2)), keymap(L, C, name=Y))})
+        assert out == {NAME: [], Y: []}, out
+        ok("no directed move past equal-nice copies that arrived earlier on the other executor, even with a free ready slot there")
         lower2 = lower + [mtask(C, assigned=Y, nice=9, order=2)]
         out, _ = run(behind + lower2, {NAME: x_behind, Y: (RS(rtask(L, "free"), dict(rtask(C, "free"), order=2)), keymap(L, C, name=Y))}, shown)
         assert out == {NAME: [], Y: [("withdraw", C)]} and shown["tasks"][A]["kind"] == "displacing", (out, shown["tasks"].get(A))

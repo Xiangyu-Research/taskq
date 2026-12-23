@@ -793,7 +793,7 @@ def arrivals(s):
     return s["arrived"]
 
 
-def movers(s, ctxs, sites, entering, moves):
+def movers(s, ctxs, sites, entering, moves, stuck):
     """Ready copies that cannot start soon where they are, for directed moves (refill.choose movers), and starts(name, task,
     progress) for the executors they could go to. A copy is ready when it waits unclaimed on its executor, its input transfer
     runs, or it was never sent; a running copy never moves, nor one on an executor whose workers cannot be read. One that came
@@ -802,7 +802,11 @@ def movers(s, ctxs, sites, entering, moves):
     idle = {}
     for n in sites:
         c = ctxs[n]
-        idle[n] = {} if any(a["op"] == "drain" for a in c.get("acts", ())) else EX.of(n).idle(n, c["rs"], drains=c["drains"])
+        try:
+            idle[n] = {} if any(a["op"] == "drain" for a in c.get("acts", ())) else EX.of(n).idle(n, c["rs"], drains=c["drains"])
+        except Exception as e:  # noqa: BLE001  one executor's report stays with it
+            idle[n] = {}
+            stuck[alert_id("relay", "idle", n)] = f"{M.label(n)}: free workers unreadable: {type(e).__name__}: {e}"[:300]
 
     def free(n, sp):
         kind = refill.kind_of(sp)
@@ -814,10 +818,13 @@ def movers(s, ctxs, sites, entering, moves):
         a = c["rt"].get(key) or {}
         return (a.get("nice", t.get("nice", 0)), not refill.site_progress(c["view"].get(key)), a.get("order", float("inf")))
 
+    def arrival(key):
+        return (s["by_key"].get(key) or {}).get("order", float("inf"))
+
     def starts(n, task, progress):
         r = sites[n].slots[refill.kind_of(task["spec"])]
-        mine = (task["nice"], not progress)
-        before = sum(local(n, k)[:2] < mine for k in r.waiting + r.inbound + r.protected if k != task["key"])
+        mine = (task["nice"], not progress, arrival(task["key"]))
+        before = sum(local(n, k)[:2] + (arrival(k),) < mine for k in r.waiting + r.inbound + r.protected if k != task["key"])
         return free(n, task["spec"]), before + len(r.chosen)
 
     out = {}
@@ -930,7 +937,7 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
             continue
         sites[n] = site_for(n, c, s, now, {k for k, a in competing.items() if a.site == n})
     entering = {k: a for k, a in competing.items() if a.site in sites and k in s["by_key"]}
-    mobile, starts = movers(s, ctxs, sites, entering, moves)
+    mobile, starts = movers(s, ctxs, sites, entering, moves, stuck)
     tasks = candidates(s, ctxs, held, now, decisions, sites, entering, moves, routes, base_of, mobile)
     decisions.update(refill.choose(tasks, sites, held, only=moves, candidates=entering, routes=routes, base_of=base_of,
                                    movers=mobile, starts=starts))
