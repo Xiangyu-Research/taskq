@@ -50,9 +50,9 @@ def event_preview(event, key, limit=240):
 
 
 def gone(key, last):
-    """A key no longer queued, from its latest submission's last sample: cancelled, done and then removed, or removed with no end
-    recorded."""
-    word = last["word"] if last["word"] in (P.CANCELLED, "done") else None
+    """A key no longer queued, from its latest submission's own end: cancelled, done and then removed, or removed with no end
+    recorded (never an older submission's)."""
+    word = last["word"] if last["word"] in P.ENDED else None
     return dict(key=key, word=word or "unknown", text=P.TASK_WORDS[word] if word else "removed from the queue; no end recorded",
                 main=P.TASK_MAIN.get(word), queued=False, added=last["added"], ended=last["t"])
 
@@ -292,8 +292,8 @@ def main(argv):
         last = last_submission(a.key)
         if last:
             o = gone(a.key, last)
-            print(f"{a.key}: not in the hub queue; its last submission ({hm(o['added'])}) ended {o['text']} at "
-                  f"{hm(o['ended'])}", file=sys.stderr)
+            end = f"ended {o['text']} at {hm(o['ended'])}" if o["ended"] is not None else o["text"]
+            print(f"{a.key}: not in the hub queue; its last submission ({hm(o['added'])}) {end}", file=sys.stderr)
         else:
             print(f"{a.key}: not in the hub queue", file=sys.stderr)
         return taskq.GONE

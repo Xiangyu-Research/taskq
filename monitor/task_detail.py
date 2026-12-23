@@ -58,7 +58,7 @@ def actors(db):
         return {}
     return {(k, t): (kind, actor) for k, t, kind, actor in db.execute(
         "SELECT l.key,l.t,l.kind,json_extract(l.data,'$.by') FROM log l JOIN task ON task.key=l.key AND task.added=l.t "
-        "WHERE source='taskq' AND kind IN ('submitted','advanced') AND json_valid(l.data)") if isinstance(actor, str)}
+        "WHERE source='taskq' AND kind IN (?,?) AND json_valid(l.data)", (P.EV_SUBMITTED, P.EV_ADVANCED)) if isinstance(actor, str)}
 
 
 def progress(db, key, added):

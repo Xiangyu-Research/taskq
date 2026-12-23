@@ -101,4 +101,33 @@ ok("priority inherited", last["key"] == key and last["nice"] == 42)
 for state in ("free", "failed", proto.S_DONE):
     both = snap([dict(task, state=proto.S_DONE), dict(last, state=state)])
     ok("second step "+state+" cannot duplicate or advance", A.plan(both) == ([], {}))
+import intents  # noqa: E402
+import contextlib  # noqa: E402
+import io  # noqa: E402
+
+
+def rm(k):
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return intents.main(["rm", k])
+
+
+def chain(*steps):
+    return snap([dict(task, state=proto.S_DONE), *steps])
+
+
+stale = dict(nice=42, spec=ws.next_spec(task), predecessor_added=task["added"])
+ok("the user removes the advanced step", rm(key) == 0 and TQ.find_task(key) is None)
+ok("a removed successor is not advanced again by the same predecessor", A.plan(chain()) == ([], {}))
+ok("nor by the next pass after a hub restart", A.run(chain()) == ([], {}) and TQ.find_task(key) is None)
+errors = TQ.add_tasks([stale], partial=True)[2]
+ok("a candidate planned before the removal is dropped under the queue lock", errors == {key: None} and TQ.find_task(key) is None, errors)
+regenerated = dict(task, state=proto.S_DONE, added=time.time() + 5)
+todo, stuck = A.plan(snap([regenerated]))
+ok("a new submission of the predecessor advances again", [t["spec"]["key"] for t in todo] == [key] and not stuck, (todo, stuck))
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    rc = pipeline.execute(pipeline.parse(["--nice", "42", root]))
+ok("an explicit resubmission queues the removed step", rc == 0 and TQ.find_task(key) is not None, rc)
+touch("work/chain/" + ws.done_rel(2))
+ok("a finished step removed by the user", rm(key) == 0 and TQ.find_task(key) is None)
+ok("is not run again by advance", A.plan(chain()) == ([], {}))
 fixture.finish()

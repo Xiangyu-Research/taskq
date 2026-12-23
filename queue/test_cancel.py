@@ -109,9 +109,9 @@ ok("rm of an unclaimed task: removed and cancelled once, before any sample", rm(
 t, a, state, progress, site, data = rows(k)[0]
 ok("the cancellation keeps the real key, the original entry time and the removal time, and claims no state, progress or site",
    proto.same_stamp(a, a0) and t >= a0 and state is None and progress is None and site is None
-   and json.loads(data) == dict(word=proto.CANCELLED, why=proto.CANCEL_WHY))
+   and json.loads(data) == dict(word=proto.CANCELLED, why=proto.CLOSE_WHY[proto.CANCELLED], closed=True))
 ok("repeated rm: not in queue, still one cancellation", rm(k) == taskq.GONE and len(rows(k)) == 1)
-ok("a direct repeat (restart replay) writes nothing", events.cancel(db, [dict(key=k, added=a0)]) == 0 and len(rows(k)) == 1)
+ok("a direct repeat (restart replay) writes nothing", events.close(db, [(dict(key=k, added=a0), proto.CANCELLED)]) == 0 and len(rows(k)) == 1)
 late = dict(key=k, added=a0, state=proto.S_CLAIMED, progress=0.5, site="site-res", data=dict(word="running"))
 ok("a late report of the cancelled submission is not written after it", events.snapshot(db, [late]) == 0 and len(rows(k)) == 1)
 
@@ -217,14 +217,14 @@ with patch.object(taskq, "state", return_value=("busy", "part log updated")):
     ok("a refused rm (an active writer) records nothing", rm(k) == taskq.REFUSED and queued(k) and not rows(k))
 
 # rollback when the history write fails
-with patch.object(events, "cancel", side_effect=sqlite3.OperationalError("disk I/O error")):
+with patch.object(events, "close", side_effect=sqlite3.OperationalError("disk I/O error")):
     ok("a failed history write rolls back the removal", rm(k) == taskq.REFUSED and queued(k) and not rows(k))
 k2 = "c/rollback-held"
 enqueue(k2)
 tq("take", "--worker", "site-res", k2)
 rm(k2)
 tq("release", "--worker", "site-res", k2)
-with patch.object(events, "cancel", side_effect=sqlite3.OperationalError("disk I/O error")):
+with patch.object(events, "close", side_effect=sqlite3.OperationalError("disk I/O error")):
     run()
 ok("... also on the intent's removal: task and active intent kept", queued(k2) and intent(k2) == I.ACTIVE and not rows(k2))
 run()
@@ -243,7 +243,7 @@ with D.tx(db):
     db.execute("INSERT INTO progress(t,key,added,state,progress,site,data) VALUES(?,?,?,?,?,?,?)",
                (a4 + 5, k4, a4, proto.S_FREE, None, None, json.dumps(dict(word="pending"))))
 with D.tx(db):
-    events.cancel(db, [dict(key=k4, added=a4)], t=a4 + 5)
+    events.close(db, [(dict(key=k4, added=a4), proto.CANCELLED)], t=a4 + 5)
 ok("a cancellation at an existing sample's time is moved just after it", len(rows(k4)) == 1 and rows(k4)[0][0] > a4 + 5
    and db.execute("SELECT COUNT(*) FROM progress WHERE key=?", (k4,)).fetchone()[0] == 2)
 
@@ -263,8 +263,8 @@ ok("cancelled settles a wait; waiting for done or failed it ends as another word
    and W.verdict("failed", proto.CANCELLED) == "other")
 page = HA.task(datetime.now(), k)
 ok("the new submission's page is the queued one", page["why"]["queued"] and page["task"]["word"] == "pending")
-ok("the new submission has no cancellation of its own", not events.cancelled(db, [(k, second)])
-   and events.cancelled(db, [(k, first)]) == {(k, first)})
+ok("the new submission has no cancellation of its own", not events.ended(db, [(k, second)])
+   and events.ended(db, [(k, first)]) == {(k, first): proto.CANCELLED})
 
 with patch.object(W, "poll", side_effect=[({k: ["pending", first]}, []), ({k: [proto.CANCELLED, first]}, [])]), \
         contextlib.redirect_stdout(io.StringIO()) as out:
@@ -279,13 +279,90 @@ with D.tx(db):
     db.execute("INSERT INTO progress(t,key,added,state,progress,site,data) VALUES(?,?,?,?,?,?,?)",
                (a5 + 10, k, a5, proto.S_CLAIMED, 0.2, "site-res", json.dumps(dict(word="running", gpu_share=1.0))))
 with D.tx(db):
-    events.cancel(db, [dict(key=k, added=a5)], t=a5 + 3600)
+    events.close(db, [(dict(key=k, added=a5), proto.CANCELLED)], t=a5 + 3600)
 done, failed = events.outcomes(db, 0)
 ok("cancellations are neither completions nor failures", not any(x["key"].startswith("c/") for x in done + failed))
 intervals, _ = events.runs(db, 0)
 run5 = next(r for r in intervals if r["key"] == k)
 ok("a cancelled run ends at its last observation, not at the removal, and is not done or failed",
    run5["end"] == a5 + 10 and not run5["done"] and not run5["failed"])
+# done and removed before its completion was sampled
+def ends(k):
+    return db.execute(f"SELECT t, added, state, data FROM progress WHERE key=? AND {events.WORD} IN (?,?) ORDER BY t",
+                      (k, *proto.ENDED)).fetchall()
+
+
+def observe(k, t, word, progress=None):
+    return events.snapshot(db, [dict(key=k, added=added(k), state=proto.S_CLAIMED if word == "running" else proto.S_FREE,
+                                      progress=progress, site="site-res", data=dict(word=word))], t=t)
+
+
+k = "c/reused"
+old = enqueue(k)
+rm(k)
+new = enqueue(k)
+finish(k)
+ok("a reused key finished and removed before any sample", rm(k) == 0 and not queued(k))
+last = events.last_submission(db, k)
+ok("its history ends done, by its own entry time, as no completion", last["added"] == new and last["word"] == "done"
+   and [(a, st) for _, a, st, _ in ends(k)] == [(old, None), (new, None)], (last, ends(k)))
+page = HA.task(datetime.now(), k)
+ok("the Hub page shows the new submission done, never the older one cancelled", page["why"]["word"] == "done"
+   and page["why"]["added"] == new, page["why"])
+ok("wait following it reports done", W.snapshot({k}, {k: new})[0][k] == ["done", new])
+ok("repeated rm writes nothing", rm(k) == taskq.GONE and len(ends(k)) == 2)
+done, _ = events.outcomes(db, 0)
+ok("the end written at removal is no completion (the removal time is not when it finished)", not any(x["key"] == k for x in done))
+
+k = "c/pending-done"
+start = enqueue(k)
+observe(k, start, "pending")
+finish(k)
+rm(k)
+ok("a finished task with a pending sample ends done, not pending", events.last_submission(db, k)["word"] == "done"
+   and W.snapshot({k}, {k: start})[0][k] == ["done", start])
+
+k = "c/sampled-done"
+start = enqueue(k)
+observe(k, start + 1, "running", 0.5)
+observe(k, start + 2, "done", 1.0)
+finish(k)
+rm(k)
+ok("an existing done sample is reused: nothing more written", len(ends(k)) == 1 and ends(k)[0][2] is not None)
+
+k = "c/nowrite"
+enqueue(k)
+finish(k)
+with patch.object(events, "close", side_effect=sqlite3.OperationalError("disk I/O error")):
+    rc = rm(k)
+ok("a failed end write keeps a finished task queued", rc == taskq.REFUSED and queued(k) and not ends(k))
+
+k = "c/unknown"
+start = enqueue(k)
+ok("a submission with no recorded end", taskq.remove_keys([k]) == 0 and not ends(k))
+last = events.last_submission(db, k)
+ok("is removed with no end recorded, never an older one's", last == dict(added=start, t=None, word=None), last)
+ok("and the page says so", HA.task(datetime.now(), k)["why"]["word"] == "unknown")
+
+k = "c/before"
+enqueue(k)
+rm(k)
+ok("a key cancelled before the wait started is gone, with how it ended", W.snapshot({k})[0][k] == [None, None, proto.CANCELLED])
+with patch.object(W, "poll", return_value=({k: [None, None, proto.CANCELLED]}, [])), \
+        contextlib.redirect_stdout(io.StringIO()) as out:
+    rc = W.main([k, "--every", "0.01"])
+ok("... and wait says it ended before the wait", rc == proto.WAIT_EXIT["gone"] and "before this wait" in out.getvalue(),
+   out.getvalue())
+
+k = "c/interval"
+start = enqueue(k)
+for i in (0, 10, 40):
+    observe(k, start + i, "running", i / 100)
+with patch.object(events.time, "time", return_value=start + 70):
+    rm(k)
+spans = [[(r["start"] - start, r["end"] - start) for r in events.runs(db, start + w)[0] if r["key"] == k] for w in (0, 50)]
+ok("a removed run ends at its last running observation; a window after it holds no run", spans == [[(0, 40)], []], spans)
+
 import workload  # noqa: E402
 series, _ = workload.cumulative(db, datetime.now())
 ok("cancellations add no completed task and no GPU hours", series["day"][-1][1:] == [0, 0], series["day"][-1])

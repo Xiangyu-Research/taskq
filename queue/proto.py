@@ -649,8 +649,12 @@ TASK_CAUSES = dict(results="the executor finished; results come back", partial="
                    publication="done; results not yet published", stale="no fresh executor list",
                    unmatched="the executor list holds another claim for this task", claim="the executor list does not hold this claim",
                    unconfirmed="the executor could not confirm its state", unknown="the hub state cannot be read")
-# a successful taskq rm on the Hub: the removed unfinished submission's last progress sample (queue/events.py cancel)
-CANCELLED, CANCEL_WHY = "cancelled", "removed with taskq rm"
+# removal from the Hub queue closes the submission with one last progress sample (queue/events.py close; data: word, why,
+# closed=True; state NULL, so it is no completion and no observed time): done for a finished one whose last sample was not done,
+# cancelled for an unfinished one a user removed with taskq rm
+CANCELLED = "cancelled"
+CLOSE_WHY = dict(done="finished; removed from the queue before its completion was sampled", cancelled="removed with taskq rm")
+ENDED = ("done", CANCELLED)  # the words that end a submission's history
 HISTORY_CANCELLED = 50  # the Hub history document lists this many latest cancellations
 TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have no total; overview total, progress, eta)
 
@@ -1102,6 +1106,8 @@ PASS = "pass"  # in the passes' state dir (<state>/health): pass.lock is held (f
 HUB_RUN = "hub-run"  # in the state dir: hub-run.json (taskq hub run's heartbeat and loop state), hub-run.lock (one per account)
 WAKE = "wake"  # in the state dir: one empty file per reason to run a pass (hubstate.poke), consumed by taskq hub run
 EVENT_FIELDS = ("id", "time", "t", "source", "kind", "level", "key", "site", "msg", "data")  # taskq events --json, one per line
+EV_SUBMITTED = "submitted"  # event kind (source taskq): a user queued a submission (key; t: its added)
+EV_ADVANCED = "advanced"  # event kind (source taskq): advance queued a workspace's next step (key; t: its added); once per predecessor submission
 EV_FAILED = "failed"  # event kind: a task failed on an executor (the relay copied its failure record; data: why, cls)
 EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted resident worker; site: the executor)
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here

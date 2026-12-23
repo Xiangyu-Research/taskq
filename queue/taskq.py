@@ -1360,7 +1360,8 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
                 path, step = ws.parse_key(key)
                 prev = have.get(ws.step_key(path, step - 1))
                 if (key in have or not prev or previous[key] is None or prev.get("added") != previous[key]
-                        or (prev.get("spec") or {}).get("plan_id") != s.get("plan_id")):
+                        or (prev.get("spec") or {}).get("plan_id") != s.get("plan_id")
+                        or _DB and _queued_after({key: previous[key]})):
                     errors[key] = None
                     continue
                 plan = ws.saved(path)
@@ -1389,13 +1390,18 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
                 actor = "advance" if partial else proto.log_line(switches.by())[:160]
                 events.record(_DB.conn(), [
                     events._row("taskq", f"{row['key']} queued by {actor}", key=row["key"],
-                                t=row["added"], kind="advanced" if partial else "submitted",
+                                t=row["added"], kind=proto.EV_ADVANCED if partial else proto.EV_SUBMITTED,
                                 data={"by": actor}) for row in inserted])
             else:
                 write_tasks(tasks)
             if receipts is not None:
                 receipts.update({t["key"]: dict(status="ok", added=t["added"]) for t in inserted})
     return (X["spec_refused"] if errors else 0), messages, errors
+
+
+def _queued_after(wanted):
+    import events
+    return events.queued_after(_DB.conn(), wanted)
 
 
 def _err(msg, rc):
@@ -1572,8 +1578,9 @@ class _NotRecorded(Exception):
 
 
 def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None, added=None, held_stop=None, cancel=False):
-    """Check files outside the lock and revalidate the whole selection and ownership before deleting. cancel (a user's taskq rm
-    on the Hub): each removed submission without results gets its cancellation in the same transaction, or nothing is removed."""
+    """Check files outside the lock and revalidate the whole selection and ownership before deleting. On the Hub each removed
+    submission gets its end in the same transaction, or nothing is removed: done when its results are there, cancelled when
+    cancel (a user's taskq rm) removes an unfinished one."""
     by = ({k: selected[k] for k in requested} if selected is not None
           else {t["key"]: t for t in read_tasks(keys=requested)})
     if idle is not None or added is not None:
@@ -1596,7 +1603,7 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
         return _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease if idle is not None and by else None,
                               cancel)
     except _NotRecorded as e:
-        return _err(f"not removed: cannot record the cancellation ({e})", REFUSED)
+        return _err(f"not removed: cannot record its end ({e})", REFUSED)
 
 
 def _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease, cancel):
@@ -1636,10 +1643,11 @@ def _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, 
             return REFUSED
         if not by:
             return GONE
-        if cancel and _DB:
+        if _DB:
             import events
             try:
-                events.cancel(_DB.conn(), [t for k, t in by.items() if not (F.get(k) or {}).get("done")])
+                events.close(_DB.conn(), [(t, "done" if (F.get(k) or {}).get("done") else proto.CANCELLED if cancel else None)
+                                          for k, t in by.items()])
             except sqlite3.Error as e:
                 raise _NotRecorded(e) from None
         if _DB:

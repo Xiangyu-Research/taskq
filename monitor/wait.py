@@ -38,7 +38,8 @@ TIMER_CHUNK = 24 * 3600
 
 def snapshot(keys=None, tracked=None):
     """Read queue, stop ownership and move generation in the same SQLite snapshot. tracked: {key: added} of the submissions
-    followed so far; one no longer queued is cancelled only when its own cancellation is recorded."""
+    followed so far; one no longer queued takes only its own recorded end (done or cancelled). A key neither queued nor followed
+    is [None, None, how its last submission ended before the wait] (gone)."""
     import events
     import intents as I
     import taskq
@@ -56,9 +57,12 @@ def snapshot(keys=None, tracked=None):
         moves = I.only(store.conn(), resuming=True, hub={row["key"]: row for row in q}) if has_db else {}
         out = {k: [t["word"], t["added"]] for k, t in rows.items()}
         lost = [(k, a) for k, a in (tracked or {}).items() if not P.same_stamp((out.get(k) or [None, None])[1], a)]
-        ended = events.cancelled(store.conn(), lost) if has_db and lost else set()
+        ended = events.ended(store.conn(), lost) if has_db and lost else {}
         for k, a in lost:
-            out[k] = [P.CANCELLED if (k, a) in ended else None, a]
+            out[k] = [ended.get((k, a)), a]
+        for k in (keys or ()) if has_db else ():
+            if k not in out and k not in (tracked or {}) and (last := events.last_submission(store.conn(), k)):
+                out[k] = [None, None, last["word"]]
         return out, list(moves)
 
 
@@ -134,11 +138,12 @@ def main(argv):
         for k in a.keys:
             if k in out:
                 continue
-            w, added = cur.get(k) or (None, None)
+            w, added, *before = cur.get(k) or (None, None)
             if added is not None:
                 tracked.setdefault(k, added)
             if w != last.get(k, ""):
-                print(f"{datetime.now():%H:%M} {k}: {P.TASK_WORDS.get(w, w) if w else 'not known'}", flush=True)
+                was = f"not in the queue; its last submission ended {P.TASK_WORDS[before[0]]} before this wait" if before and before[0] else "not known"
+                print(f"{datetime.now():%H:%M} {k}: {P.TASK_WORDS.get(w, w) if w else was}", flush=True)
                 last[k] = w
             v = verdict(a.until, w, k in mv)
             if v:

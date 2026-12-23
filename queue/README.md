@@ -432,14 +432,18 @@ File queues support local removal, stop and resume. Moves and intent changes req
 - `taskq rm` of a task in use: stopped at once in the hub queue (the next pass stops it on its executor), removed once released;
   resuming it or replacing it with a new task of the same name cancels the removal. The intent checks the original task and its
   own stop record together. Older intents without those identifiers are dropped and leave the stop for manual review.
-  Unclaimed tasks are removed at once. Use `-n` for a preview. Only this removal records a cancellation: in the same
-  transaction that deletes the task (and closes its intent), each removed submission without results gets one last progress
-  sample with the word `cancelled`, its key and entry time, and no state, progress or site; if that write fails nothing is removed.
-  A task whose results are in the Store is cleanup and stays done. Stops, moves, retries, executor cleanup, dry runs and refused
-  or revoked removals record nothing. A repeat writes nothing, and a later submission of the same key does not inherit it.
-  `taskq progress`, `taskq show <key>`, the Hub's `task` document (not queued, word `cancelled` or `done`, with `added` and
-  `ended`; a key never recorded is not found) and its `history` document (`cancelled`) read it back. A cancellation is neither a
-  completion nor a failure, and an interval running at the time ends at its last observation, so it adds no GPU hours.
+  Unclaimed tasks are removed at once. Use `-n` for a preview. Every removal from the Hub queue ends the removed submission's
+  history in the transaction that deletes it, by its key and exact entry time, or nothing is removed: one last progress sample
+  with no state, progress or site and `closed: true`, worded `done` when its results are in the Store and its history has not
+  ended done yet, `cancelled` when this user removal takes an unfinished one. Stops, moves, retries, executor cleanup, dry runs
+  and refused or revoked removals record nothing. A history that already ended is not written again, and a later submission of
+  the same key does not inherit it. `taskq progress --key <key>`, `taskq show <key>`, the Hub's `task` document and
+  `taskq wait` read back only that submission's own end: a key no longer queued shows its latest submission (by its queueing
+  record or its samples) as `cancelled`, `done` or `unknown` (removed with no end recorded), never an older submission's end;
+  `wait` reports the end of the submission it follows, and a key already gone when it starts as gone, saying how its last
+  submission ended. The closing sample is no completion and no observed time: an interval running then ends at its last
+  running observation (none when that lies before the window), so a cancellation adds no GPU hours and a completion first
+  seen at its removal is not counted at the removal time.
 - `taskq move <key> --to <executor> [--restart]`: stops it where it is, resumes it once released, and `refill.choose` sends it only to
   that executor (`intents.only`) until it is assigned there. A task half-done elsewhere needs `--restart`. The target must pass
   the same configuration checks as a new assignment (`refill.eligible`). Moving clears its skip record for that target.
@@ -707,7 +711,9 @@ Submit prerequisites first or in the same batch. Each dependency binds the submi
 A changed or missing prerequisite blocks dispatch. Both manual continuation after a completed
 step and automatic advancement use the frozen steps, even if the source file changed.
 The hub waits for confirmed publication and removal of the previous executor copy. It verifies the predecessor's
-queue entry and plan version again when adding the next step. Staging rechecks `after` before sending files.
+queue entry and plan version again when adding the next step. A step advances once per submission of its predecessor: once
+the next step was queued after that submission (by advance or by `taskq submit`), removing it, finished or not, does not
+bring it back; submitting the workspace again or a new submission of the predecessor does. Staging rechecks `after` before sending files.
 Relative paths start at the pipeline directory. Submit a directory with no pipeline at the top
 to discover mounted pipelines beneath it. Discovery skips hidden and linked directories and stops
 at each pipeline. The hub checks the batch before inserting all first steps in one transaction.

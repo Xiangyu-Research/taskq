@@ -16,6 +16,8 @@ sys.path.insert(0, os.path.join(CORE, "monitor"))
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import common as C  # noqa: E402
+import db as D  # noqa: E402
+import events  # noqa: E402
 import relay_store as ST  # noqa: E402
 from relay_flow import FETCH  # noqa: E402
 import taskstate as TS  # noqa: E402
@@ -44,6 +46,10 @@ def plan(s):
             key = ws.key_of(path, i+1)
             if key not in keys:
                 candidates.append((w["ws"], key, t))
+    if candidates:
+        with D.reader() as db:
+            again = events.queued_after(db, {key: prev.get("added") for _, key, prev in candidates}) if db else set()
+        candidates = [c for c in candidates if c[1] not in again]
     if not candidates:
         return [], {}
     try:

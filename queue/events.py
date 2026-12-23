@@ -521,36 +521,52 @@ def snapshot(db, tasks, t=None):
     return len(rows)
 
 
-def cancel(db, tasks, t=None):
-    """Record each removed submission's cancellation as its last sample, inside the caller's removal transaction. A submission
-    already cancelled is skipped; the time is moved past any sample of the same key so no row is replaced."""
+def close(db, removed, t=None):
+    """[(task, word)] removed in the caller's transaction -> rows written. Each submission ends once: one last sample with that
+    word (done or cancelled), skipped when its history already ended; the time is moved past any sample of the same key."""
     t = time.time() if t is None else t
     rows = []
-    for x in tasks:
+    for x, word in removed:
         key, added = x["key"], x["added"]
-        if db.execute(f"SELECT 1 FROM progress WHERE key=? AND added=? AND {WORD}=?", (key, added, proto.CANCELLED)).fetchone():
+        if word not in proto.ENDED or ended(db, [(key, added)]):
             continue
         last, = db.execute("SELECT MAX(t) FROM progress WHERE key=?", (key,)).fetchone()
         at = t if last is None or last < t else math.nextafter(last, math.inf)
-        rows.append((at, key, added, json.dumps(dict(word=proto.CANCELLED, why=proto.CANCEL_WHY))))
+        rows.append((at, key, added, json.dumps(dict(word=word, why=proto.CLOSE_WHY[word], closed=True))))
     db.executemany("INSERT INTO progress(t,key,added,state,progress,site,data) VALUES(?,?,?,NULL,NULL,NULL,?)", rows)
     return len(rows)
 
 
-def cancelled(db, identities):
-    """[(key, added)] -> the set of those submissions recorded as cancelled."""
-    out = set()
+def queued_after(db, wanted):
+    """{key: time} -> the keys queued again (submitted or advanced) after that time: a pipeline step advances once per
+    predecessor submission, so a removed or finished successor is not queued back by the same predecessor."""
+    return {k for k, t in wanted.items() if db.execute(
+        "SELECT 1 FROM log WHERE key=? AND t>? AND source='taskq' AND kind IN (?,?) LIMIT 1",
+        (k, t, proto.EV_SUBMITTED, proto.EV_ADVANCED)).fetchone()}
+
+
+def ended(db, identities):
+    """[(key, added)] -> {(key, added): the word (done or cancelled) its history ended with}, for those that ended."""
+    out = {}
     for key, added in identities:
-        if db.execute(f"SELECT 1 FROM progress WHERE key=? AND added=? AND {WORD}=?", (key, added, proto.CANCELLED)).fetchone():
-            out.add((key, added))
+        row = db.execute(f"SELECT {WORD} FROM progress WHERE key=? AND added=? AND {WORD} IN (?,?) ORDER BY t DESC LIMIT 1",
+                         (key, added, *proto.ENDED)).fetchone()
+        if row:
+            out[key, added] = row[0]
     return out
 
 
 def last_submission(db, key):
-    """A key no longer queued -> its latest recorded submission's last sample as dict(added, t, word), or None."""
-    row = db.execute(f"SELECT added, t, {WORD} FROM progress WHERE key=? AND {SAMPLE} ORDER BY added DESC, t DESC LIMIT 1",
-                     (key,)).fetchone()
-    return dict(added=row[0], t=row[1], word=row[2]) if row else None
+    """A key no longer queued -> its latest submission (by its queueing record or its samples) as dict(added, t, word): word and
+    t are that submission's own end (done or cancelled), or None when none was recorded; None when no submission is known."""
+    added, = db.execute(f"""SELECT MAX(a) FROM (SELECT MAX(t) a FROM log WHERE key=? AND source='taskq' AND kind IN (?,?)
+                            UNION ALL SELECT MAX(added) FROM progress WHERE key=? AND {SAMPLE})""",
+                        (key, proto.EV_SUBMITTED, proto.EV_ADVANCED, key)).fetchone()
+    if added is None:
+        return None
+    row = db.execute(f"SELECT t, {WORD} FROM progress WHERE key=? AND added=? AND {WORD} IN (?,?) ORDER BY t DESC LIMIT 1",
+                     (key, added, *proto.ENDED)).fetchone()
+    return dict(added=added, t=row[0] if row else None, word=row[1] if row else None)
 
 
 def cancellations(db, limit):
@@ -587,9 +603,9 @@ def outcomes(db, since):
 def runs(db, since):
     """Return run intervals and transfer durations from the same chronological scan.
 
-    Use the progress_t index. Keep just the last transition per submission, even
-    when reports for a reused key interleave. The first interval may be cut by
-    the start of the window and must not be used as a complete training time.
+    Use the progress_t index. Keep each submission's phase start (transfer durations) and its last observation (where a closing
+    sample ends a run, since removal is no observed time), even when reports for a reused key interleave. The first interval may
+    be cut by the start of the window and must not be used as a complete training time.
     """
     intervals, moves = [], []
     if db is None:
@@ -600,7 +616,7 @@ def runs(db, since):
     for identity, last in zip(identities, latest_rows(db, identities, before=since)):
         if last is not None:
             t, _, _, site, word = last
-            previous[identity] = word, site, t
+            previous[identity] = word, site, t, t
             if word in proto.ACTIVE_WORDS:
                 active[identity] = dict(key=identity[0], added=identity[1], start=since, end=None, done=False, cut=True, site=site)
                 intervals.append(active[identity])
@@ -611,9 +627,11 @@ def runs(db, since):
             continue
         identity = k, added
         last = previous.get(identity)
-        if last and last[:2] == (word, site):
+        closed = obs.get("closed") is True
+        if last and last[:2] == (word, site) and not closed:
+            previous[identity] = (*last[:3], t)
             continue
-        if last and last[0] in ("sending", "back") and word in (*proto.ACTIVE_WORDS, "ready", "done"):
+        if last and last[0] in ("sending", "back") and word in (*proto.ACTIVE_WORDS, "ready", "done") and not closed:
             moves.append((k, last[1] or site, last[0], t - last[2], added))
         if word in proto.ACTIVE_WORDS:
             if identity in active and active[identity]["site"] != site:
@@ -627,9 +645,10 @@ def runs(db, since):
                 active[identity] = run
                 intervals.append(run)
         elif run := active.pop(identity, None):
-            run.update(end=last[2] if word == proto.CANCELLED else t, done=word in ("done", "back"),
-                       failed=word in ("failed", "bad", "missing"))
-        previous[identity] = word, site, t
+            run.update(end=last[3] if closed else t, done=word in ("done", "back"), failed=word in ("failed", "bad", "missing"))
+            if run["end"] < run["start"]:
+                intervals.remove(run)
+        previous[identity] = word, site, t, t
     return intervals, moves
 
 
