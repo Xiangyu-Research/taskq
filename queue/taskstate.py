@@ -232,7 +232,8 @@ def compute(queue, sites, now, *, pending=(), placement=None, hub_jobs=(), contr
                     and (decision.get("why") is None or isinstance(decision["why"], dict))):
                 row["placement"] = outcome(decision, placement.get("t"))
                 reason = decision.get("why") or {}
-                if state == P.S_FREE and decision.get("op") == "wait" and reason.get("code") == "dependencies":
+                if (state == P.S_FREE and decision.get("op") == "wait" and reason.get("code") == "dependencies"
+                        and P.plan_fresh(row["placement"], now.timestamp())):
                     row["word"] = DEPENDENCIES
         elif word in (STOPPED, FAILED) and state == P.S_CLAIMED and assigned:
             decision = decisions.get(k)

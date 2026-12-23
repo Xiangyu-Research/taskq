@@ -360,7 +360,7 @@ table). This file and `../README.md` refer to them by name.
 | `JOB_CANCELS` | 3 | this many worker jobs of an executor in a row cancelled by someone else before they started raise site:<machine>:jobs, until one of its worker jobs starts |
 | `JOB_CUTS` | 3 | a task whose run was ended this many times by its worker job's end (cancelled by someone else, preemption) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit counts only with confirmed timing on the longest allocation; one full run (JOB_LIMIT_FULL) can stop the task at once |
 | `JOB_END_WAIT` | 24 h | a worker job gone from the scheduler's list whose end state cannot be read yet is asked again each pass for this long |
-| `PLAN_FRESH` | 15 min | an assignment decision older than this explains nothing; taskq show and the console give only its time |
+| `PLAN_FRESH` | 35 min | a pass decision older than this explains nothing and drives no advice or forecast; taskq show and the console give only its time |
 <!-- /timings -->
 
 ### Task queues
@@ -711,7 +711,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    A decision about a claim the task no longer holds is not attached; a chosen executor the task is still unassigned on reads
    `not_taken`, never as planned or done. `why.brief` is the one actionable sentence the default views show (`full_all`: every
    executor at its limit; `wait_site`: the hub continues a copy by itself; `stale_plan`: the decision is older than
-   `PLAN_FRESH`, so only its time is shown). `taskq show` suggests `taskq nice` only when a less urgent copy holds a slot it
+   `PLAN_FRESH`, so only its time is shown and it drives no advice or `dependencies` word). `taskq show` suggests `taskq nice` only when a less urgent copy holds a slot it
    could take, or another task of the same device waits ahead of it for the same executors.
    The scheduler, worker and Slurm simulation compare RAM in MB. GPU memory limits use GB.
    - `refill.eligible` checks the frozen spec against each machine's workers of its device, per-slot memory and GPU memory, and
@@ -1327,12 +1327,14 @@ physical inventory and mark each device's eligibility. Slurm aggregates cover ru
 
 The finish forecast (`summary.forecast`) uses historical stage runtimes, observed transfer durations, and for each pending task
 the executors the last pass allowed it (`placement.targets`), so skips, maintenance and pinned owners come from the
-scheduler's own answer. Capacity is credible only from observations: a resident executor's open workers now, a Slurm
-executor's running workers now and pending worker jobs from their predicted start (`sites/slurm_eta.py`); a paused or stale
-executor, or one drained without an end, contributes none. A step starts after its upstream steps' estimated finish. Tasks
-that need someone (skipped, error, no room), have no allowed executor, an upstream without evidence (failed, held, not
-queued) or no credible capacity are uncovered: the forecast then gives the finish of the estimable part and counts the rest
-as unknown. It reads only local state and never changes assignment.
+scheduler's own answer; a decision older than `PLAN_FRESH` gives neither. Capacity is credible only over the workers that
+are neither paused nor drained (`telemetry.enabled_workers`; working hours are applied by the schedule itself): a resident
+worker now, a Slurm template its observed workers of that device now and, for gpu, taskq's pending worker jobs from their
+predicted start (`sites/slurm_eta.py`); a stale executor contributes none. A step starts after its upstream steps' estimated
+finish, results returned included; once they are done it is free to start. Tasks that need someone (skipped, error, no
+room), have no allowed executor, an upstream without evidence (failed, held, not queued) or no credible capacity are
+uncovered: the forecast then gives the finish of the estimable part and counts the rest as unknown. It reads only local
+state and never changes assignment.
 Task input aliases with identical source identity and version cross the network once and become independent
 local copies. Directories stay whole and existing workspace links keep their own targets.
 

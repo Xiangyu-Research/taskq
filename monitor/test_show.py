@@ -87,6 +87,14 @@ HS.put_placement(dict(t=1000.0, tasks={k0: decision}))
 rc, out = why(k0)
 ok("an old decision gives only its time, never a reason or advice", "no current assignment decision" in out
    and "2/2" not in out and "taskq nice" not in out, out)
+rc, out = why(k0, "--details")
+ok("--details with an old decision: only its time, no per-executor reasons", "last assignment: no current assignment decision" in out
+   and "site-res: full" not in out, out)
+HS.put_placement(dict(t=1000.0, tasks={k0: dict(decision, kind="skipped")}))
+d = W.gather(k0)
+ok("an old decision drives no advice (no skip check from it)", d["brief"]["code"] == "stale_plan" and not d["action"] and not d["next"], d)
+ok("a decision without a time prints no time", proto.PLAN_FRESH == proto.PASS_MAX + proto.PASS_EVERY
+   and __import__("reasons").text(dict(code="stale_plan", at=None)) == "no current assignment decision")
 HS.put_placement(dict(t=1.8e9, tasks={k0: dict(decision, claim=dict(site="site-res", since=1.0))}))
 ok("a decision about a claim the task no longer has is not attached", "placement" not in W.gather(k0))
 HS.put_placement(dict(t=1.8e9, tasks={k0: decision}))
@@ -164,6 +172,9 @@ for word in ("stopped", "failed"):
     shown = W.show(dict(o, text=word, next=text, stopped=None, fail_tail=None, brief=W.brief(o, None, (), {}, 1.8e9)), detail=False)
     ok("a resume or retry the hub planned and the executor refused (drained) waits for that executor instead of a manual resume",
        op == "wait_site" and "resume" not in text and "by itself" in text and "site-res" in text and "maintenance" in shown, (op, text, shown))
+    old = dict(o, placement=dict(refused, time=1000.0))
+    old["brief"] = W.brief(old, None, (), {}, 1.8e9)
+    ok("a refused plan from an old decision gives no wait_site advice", old["brief"]["code"] == "stale_plan" and W.suggest(old) == (None, None))
     for other in (dict(refused, op="admit"), dict(refused, kind="place"), None):
         ok("only a refused plan for this claim replaces the manual action",
            W.suggest(dict(o, placement=other))[0] == ("resume" if word == "stopped" else "retry"))

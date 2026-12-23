@@ -78,6 +78,8 @@ def text(reason):
         return _MESSAGES[code].format_map(dict(reason, missing=_EVIDENCE.get(reason["evidence"], reason["evidence"])))
     if code == "stale_plan":
         import time
+        if type(reason.get("at")) not in (int, float):
+            return "no current assignment decision"
         return _MESSAGES[code].format(at=time.strftime("%m-%d %H:%M", time.localtime(reason["at"])))
     if code == "wait_site":
         return _MESSAGES[code].format(site=reason["site"], detail=text(reason.get("reason")) or "not accepting work")

@@ -158,7 +158,7 @@ def brief(o, x, q, rows, now):
     """The one actionable explanation, as a structured reason (queue/reasons.py renders it; the console translates it), or None
     when the placement's own reason already says it."""
     p = o.get("placement")
-    if p and (not isinstance(p.get("time"), (int, float)) or now - p["time"] >= P.PLAN_FRESH):
+    if p and not P.plan_fresh(p, now):
         return dict(code="stale_plan", at=p.get("time"))
     if site := site_wait(o):
         return dict(code="wait_site", site=site, reason=next((r for n, r in p.get("by_site") or () if n == site), None))
@@ -168,7 +168,7 @@ def brief(o, x, q, rows, now):
     if not full or len(full) != len(p.get("by_site") or ()):
         return None
     return dict(code="full_all", device=full[0][1]["device"], sites=[[n, r["occupied"], r["limit"]] for n, r in full],
-                ahead=ahead(x, q, rows), yields=min((r["yields"] for _, r in full if r.get("yields") is not None), default=None))
+                ahead=ahead(x, q, rows), yields=max((r["yields"] for _, r in full if r.get("yields") is not None), default=None))
 
 
 def action(o):
@@ -177,6 +177,8 @@ def action(o):
     if o.get("control_error"):
         return None
     if w == "stopped" and any(it["owns_stop"] for it in o.get("intents", ())):
+        return None
+    if stale(o) and (w in ("pending", "dependencies") and not any(s["name"] == "queue" for s in o["switches"]) or site_wait(o)):
         return None
     if w in ("stopped", "failed") and site_wait(o):
         return "wait_site"
@@ -201,6 +203,10 @@ def action(o):
             return "nice" if b["ahead"] or b["yields"] is not None else None
         return {"skipped": "check_skips", "noroom": "space"}.get((o.get("placement") or {}).get("kind"))
     return None
+
+
+def stale(o):
+    return (o.get("brief") or {}).get("code") == "stale_plan"
 
 
 def site_wait(o):
@@ -286,10 +292,12 @@ def show(o, *, detail=False):
     for n, t in sorted((o.get("retry_at") or {}).items()):
         lines.append(f"  runs again on {n} from {hm(t)} (automatic retry; taskq retry {o['key']} for now)")
     p = o.get("placement")
-    if p and site_wait(o):
+    if p and stale(o):
+        lines.append(f"  last assignment: {reasons.text(o['brief'])}")
+    elif p and site_wait(o):
         lines.append(f"  last assignment ({hm(p['time'])}): {p['claim']['site']} cannot take it back yet")
         lines += [f"    {n}: {reasons.text(r)}" for n, r in p.get("by_site", ())]
-    if o["word"] in ("pending", "dependencies"):
+    if o["word"] in ("pending", "dependencies") and not (p and stale(o)):
         if p:
             lines.append(f"  last assignment ({hm(p['time'])}): {reasons.text(p.get('why'))}".rstrip())
             lines += [f"    {n}: {reasons.text(r)}" for n, r in p.get("by_site", ())]

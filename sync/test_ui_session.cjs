@@ -63,7 +63,7 @@ function init(handler, clipboard = {writeText:async () => {}}) {
     setTimeout(fn,ms) { const id = ++nextTimer; pending.set(id,[clock+ms,fn]); return id; },
     clearTimeout(id) { pending.delete(id); },
   });
-  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, taskProgress, taskRemaining, compareOrder, cleanTaskWords, machineTable, Tasks, learn, transferRow, transferDetail, Transfers, openTransfer, popup, taskText1, historyResult, copyButton, clearCopyFeedback, placementReason, guidance};\n})();"), ctx);
+  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, taskProgress, taskRemaining, compareOrder, cleanTaskWords, machineTable, Tasks, learn, transferRow, transferDetail, Transfers, openTransfer, popup, taskText1, historyResult, copyButton, clearCopyFeedback, placementReason, guidance, pendingReason};\n})();"), ctx);
   return { ...ctx.fixture, document, history, el:id => document.getElementById(id), advance(ms) {
     clock += ms;
     for (const [id,[when,fn]] of [...pending]) if (when <= clock) { pending.delete(id); fn(); }
@@ -465,6 +465,9 @@ function seed(f) {
   assert.match(f.placementReason({code:"wait_site",site:"site-a",reason:{code:"drained",device:"gpu",detail:"维护"}}),/已有副本等待 .*site-a.* 恢复接单（.*维护.*），系统会自动继续。/);
   assert.doesNotMatch(f.placementReason({code:"not_taken",site:"site-a"}),/计划|已分配|完成/,"an old intent never reads as success");
   assert.match(f.placementReason({code:"stale_plan",at:1.8e9}),/^没有当前的分配决定（上一次在 /);
+  const oldDeps = {brief:{code:"stale_plan",at:null},placement:{why:{code:"dependencies",items:[]}}};
+  assert.equal(f.pendingReason(oldDeps,true),"没有当前的分配决定","an old decision never reads as waiting for upstream");
+  assert.equal(f.pendingReason({placement:{why:{code:"dependencies",items:[]}}},true),"等待上游任务完成。");
   assert.match(f.guidance("nice",{code:"full_all",ahead:0,yields:60}),/60 以下/);
   assert.match(f.guidance("nice",{code:"full_all",ahead:2,yields:null}),/前面 2 个/);
   assert.equal(f.taskText1({word:"sending",main:"waiting"}),"等待中 · 已分配待接收","speed or job fields are never read to guess a transfer");

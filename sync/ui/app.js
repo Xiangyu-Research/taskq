@@ -1029,6 +1029,13 @@
       default: return r.code;
     }
   }
+  function pendingReason(why, links) {
+    const p=why.placement, sites=!why.brief && !p?.why && p?.by_site?.length>1 ? p.by_site : [];
+    if (why.brief?.code === "stale_plan") return placementReason(why.brief);
+    return p?.why?.code==="dependencies" && links ? "等待上游任务完成。" :
+      why.brief ? placementReason(why.brief) : p?.why ? placementReason(p.why) : sites.length ? "暂无可用机器。" :
+      placementReason(p?.by_site?.[0]?.[1] || why.places_reason) || "本次提交尚无分配记录";
+  }
   function chineseCount(n) { return "零一二三四五六七八九十"[n] || String(n); }
   function guidance(action, brief) {
     if (action === "nice") return brief?.yields != null ? `把优先级数值调到 ${brief.yields} 以下，可占用较不紧急副本的预备位。` :
@@ -1101,9 +1108,7 @@
     const machine=t?.where || t?.last_site || planned?.last_site;
     const failure=why.fail_tail, pending=unassigned.includes(word), p=why.placement, shown=t || {word};
     const sites=!why.brief && !p?.why && p?.by_site?.length>1 ? p.by_site : [];
-    const reason=p?.why?.code==="dependencies" && d.pipeline?.has_links ? "等待上游任务完成。" :
-      why.brief ? placementReason(why.brief) : p?.why ? placementReason(p.why) : sites.length ? "暂无可用机器。" :
-      placementReason(p?.by_site?.[0]?.[1] || why.places_reason) || "本次提交尚无分配记录";
+    const reason=pendingReason(why, d.pipeline?.has_links);
     const explanation=pending ? reason : word==="ready" ? "已就绪，等待工作进程领取。" :
       causes[t?.cause] ? causes[t.cause] + (t.observed ? "最近一次观测于 " + full(t.observed) + "。" : "") :
       word==="unobserved" ? "暂时无法确认执行状态。" :

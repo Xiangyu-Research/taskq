@@ -356,7 +356,7 @@ DEBOUNCE = 3                 # merge background wakes for this long (commands an
 PASS_GAP = 20                # minimum gap after a busy lock or before a background pass
 CRASH_BACKOFF = (60, 30 * 60)  # a pass that failed is tried again after the first wait, doubled each time up to the second
 PASS_EVERY = 5 * 60          # hub run starts a pass this long after the last one started, whether or not anything woke it
-PLAN_FRESH = 3 * PASS_EVERY  # an assignment decision older than this explains nothing; taskq show and the console give only its time
+PLAN_FRESH = PASS_MAX + PASS_EVERY  # a pass decision older than this explains nothing and drives no advice or forecast; taskq show and the console give only its time
 PROGRESS_EVERY = 25          # seconds between lightweight reads of active executors
 PROGRESS_GAP = 3             # coalesce Agent changes and leave room for scheduling
 SITE_PROGRESS_TIMEOUT = 10   # budget for one read of an executor's active assignments
@@ -457,6 +457,12 @@ def rank(nice, progress, order):
     """The one priority order, the executor's taskq next and the hub's scheduling alike: lower nice first, then progress
     first, then queue order. Displacement reads it backwards."""
     return nice, not progress, order
+
+
+def plan_fresh(placement, now):
+    """A pass decision (with its time) still explains the task at now (PLAN_FRESH)."""
+    t = (placement or {}).get("time")
+    return type(t) in (int, float) and now - t < PLAN_FRESH
 
 
 def same_submission(row, added):
