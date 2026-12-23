@@ -80,14 +80,21 @@ resident, slurm; see "Executor types"):
   task then gets its share of the job's cores and memory.
 
 A `~` in local paths such as `root`, `data`, `repo` is expanded on this machine; a leading `~` in a remote command is left for the other
-side to expand. An executor's `ready` (default 1) limits unclaimed tasks per worker kind.
-Each pass reserves slots for transfers in progress. Existing ready tasks keep their slots until claimed.
-New tasks, retries and resumptions compete for vacancies by `nice` (lower first). When the limit shrinks,
-the lowest priorities yield first, preferring to keep progress and then older entries within a priority.
-Unstarted excess tasks return to the Hub. For excess copies with progress the executor first records a
-capacity stop. The Hub returns writable outputs and part logs to the Store. Only after the Store verifies
-and acknowledges that stop can the executor remove the matching copy and the Hub release the assignment.
-Running tasks keep their claims.
+side to expand. An executor's `ready` (default 1) limits unclaimed tasks per worker kind. Each pass counts the slots of
+one kind in classes that do not overlap: copies waiting there to be claimed, copies whose input transfer is running, assignments
+whose copy is not confirmed yet, and the tasks chosen this pass. A stopped or failed copy holds no slot: its resume or retry
+competes with new tasks. All of them compete in one order: lower `nice` first, then a task with progress, then arrival.
+A full queue has `full: <occupied>/<limit> <kind> ready slots taken` as its reason.
+A task that finds every allowed executor full displaces one strictly less urgent copy that is not running on one of
+them (equal `nice` never displaces): the least urgent first, then the newest. A copy without progress is withdrawn and goes back
+to the Hub queue; one with progress first returns its results (below); an input transfer is stopped, and its claim goes back to the Hub
+queue when no copy was recorded (a recorded one is checked in the next pass like any other). Its reason names the task that
+takes its slot; the waiting task's says `displacing <key> on <executor>`, and it takes the slot only in a pass after the
+withdrawal is confirmed. A running copy keeps its claim and its slot.
+When the limit shrinks, the same order picks the waiting copies that yield. Unstarted excess tasks return to the Hub. For
+excess or displaced copies with progress the executor first records a capacity stop. The Hub returns writable outputs and part
+logs to the Store. Only after the Store verifies and acknowledges that stop can the executor remove the matching copy and the Hub
+release the assignment.
 
 ### Project file
 
@@ -639,9 +646,12 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      `META_MAX`; running out fails the stage, which is retried as above. Only the push of the data may take days (its tunnel stops
      after an hour without progress). The holder of that lock writes its task, pid and start into the lock file; held longer than
      `STAGE_HOLD`, it is the problem `site:<machine>:stagelock` naming the task (or the cleanup), until it lets go.
-3. **Assign** (`assign`, `refill.choose`). The hub considers free tasks by lower nice, then existing progress, then arrival
-   order. It checks previous copies, store results and workspace ownership first. Each task gets one decision for this pass
-   (`take`, `envbuild`, `wait` or `error`). A bad spec affects only its own task.
+3. **Assign** (`assign`, `refill.choose`). The participants are the free tasks and the copies competing to run again where
+   they are (a resume, a retry, a first staging of a claimed task: `relay_flow.Candidate`), sorted once by lower nice, then
+   existing progress, then arrival order. Previous copies, store results and workspace ownership are checked first; the
+   workspace checks run only for steps that share a workspace or mount source with a step that could get a slot. Each
+   participant gets one decision for this pass (`take`, `admit` for a competing copy, `envbuild`, `wait` or `error`), and only
+   a chosen one is charged a slot and disk space. A bad spec affects only its own task.
    `taskq show KEY --json` returns the same `why` object as the detailed Hub task page.
    Its `placement` belongs to that submission. The optional `placement.why` gives an overall reason,
    and `placement.by_site` pairs machine keys with reasons. Each reason has a `code` and its parameters.
@@ -658,10 +668,16 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      `claim`: the executor and claim time) stays with that submission and claim while the copy is stopped or failed, and
      `taskq show` says the hub continues it there by itself (action `wait_site`) instead of suggesting a resume. A missing workspace environment can
      trigger a build. A worker that claims an excess task before the conditional stop or removal keeps it.
-   - `queue/budget.py` reserves inputs and remaining output on each physical disk, keeping at least the second `budget`
-     value free. Executors sharing the disk count shared inputs once per executor. Pending staging delays new placements
-     on that disk. Pending returns still reserve disk. Before sending data,
-     staging checks free space again against the actual missing files.
+   - `queue/budget.py` reserves inputs and remaining output on each filesystem, keeping at least the second `budget`
+     value free. Executors share one budget when their machine table entries name the same `volume`, or else when they have
+     the same ssh name and report the same device; shared inputs count once per executor. A new task is charged its inputs and
+     output; a first staging of a claimed task its inputs (its output is already reserved); a restaging only the missing
+     shared inputs; a resume or retry nothing. A copy on that filesystem whose writes cannot be ruled out keeps new transfers
+     there waiting, and the reason names it and the evidence still missing: a running input transfer, a record without its
+     executor row or the reverse, a copy the executor has not accepted, an entry time that does not match the record, a
+     removal not confirmed, or (for a claim never sent) an unreadable hub job list. A claim proven never sent blocks nothing.
+     Pending returns still reserve disk. Before sending data, staging checks free space again against the actual missing
+     files.
 4. **Do** (`finish`). Recheck the task instance and requested change before assigning it or editing the executor queue.
    A resume or retry also rechecks, right before it is sent, the live controls a new take checks (`switches.assignment_block`:
    queue off, pause, drains of the machine or of every matching worker).

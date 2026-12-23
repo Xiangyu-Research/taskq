@@ -167,7 +167,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | command | what it does |
 |---|---|
 | `taskq submit` | queue a pipeline file, a directory of pipelines, or one command with explicit mounts. Preview with `-n` |
-| `taskq nice` | change priority with `taskq nice N KEY`. Lower numbers run first. Preview with `-n` |
+| `taskq nice` | change priority with `taskq nice N KEY`. Lower numbers run first; a waiting task with a strictly lower number takes the ready slot of a less urgent task that is not running yet. Preview with `-n` |
 | `taskq show` | current state, progress, blocking reason and next step for one task. Use `--details` for scheduling decisions, `--spec` for its definition or `--log` for history, recent output and jobs |
 | `taskq status` | Hub summary or matching tasks. `--all` groups tasks by state. Add search terms to narrow the list. `--inventory` probes machines for result copies and part logs |
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
