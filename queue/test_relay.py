@@ -3261,6 +3261,145 @@ def test_displace_transfer():
        " was recorded, and a transfer that is no longer the planned one is left alone")
 
 
+def test_directed_move():
+    """A ready copy that cannot start where it is moves to an executor that can start it sooner (relay.movers, refill.choose)."""
+    A, B, C, L = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0", "D4_w/tr/0"
+    Y = "site-slurm"
+    job = lambda jid: [jid, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
+    busy_x = lambda *ts, **kw: RS(rtask(B, "busy", "201"), *ts, squeue=[job("201")], **kw)  # noqa: E731
+    idle_y = lambda *ts, **kw: RS(*ts, squeue=[job("101")], **kw)  # noqa: E731
+    hub = [mtask(A, nice=2), mtask(B, "busy")]
+
+    def run(mt, ctxs, placed=None, s=None):
+        s = s or S0(mt)
+        out, why = assign(s, {n: dict(dict(rs=rs, st=st), **kw) for n, (rs, st, *more) in ctxs.items() for kw in [more[0] if more else {}]},
+                          placed=placed)
+        return {n: [(a["op"], a["key"]) + ((a["direct"],) if a.get("direct") else ()) for a in v] for n, v in out.items()}, s
+
+    with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
+        shown = {}
+        out, _ = run(hub, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (idle_y(), {})}, shown)
+        assert out[NAME] == [("withdraw", A, Y)] and out[Y] == [], out
+        d = shown["tasks"][A]
+        assert d["op"] == "direct" and d["why"]["code"] == "direct_idle" and d["frm"] == NAME, d
+        assert relay.reason_text(d["why"]) == f"moves from {NAME} to {Y}: {Y} can start it sooner (a free gpu worker there)"
+        ok("directed move: a claimed copy waiting on a busy executor is withdrawn and sent only to one with an idle worker")
+        out, _ = run([mtask(A, "busy", nice=2)], {NAME: (RS(rtask(A, "busy", "201"), squeue=[job("201")]), keymap(A)), Y: (idle_y(), {})})
+        assert out == {NAME: [], Y: []}, out
+        out, _ = run(hub, {NAME: (RS(rtask(B, "busy", "201"), rtask(A, "free"), squeue=[job("201"), job("202")]), keymap(A, B)),
+                           Y: (idle_y(), {})})
+        assert out == {NAME: [], Y: []}, out
+        urgent = [mtask(C, assigned=Y, nice=1)]
+        out, _ = run(hub + urgent, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (RS(rtask(C, "free")), keymap(C, name=Y))})
+        assert out == {NAME: [], Y: []}, out
+        out, _ = run(hub, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (idle_y(), {})}, s=dict(S0(hub), arrived={A}))
+        assert out == {NAME: [], Y: []}, out
+        ok("no directed move for a running copy, when its executor can start it now, when the other executor has neither an idle"
+           " worker nor only less urgent work, or when it came by a directed move and has not run there")
+        lower, U = [mtask(L, assigned=Y, nice=9)], "D5_u/tr/0"
+        behind = hub + [mtask(U, nice=1)]
+        x_behind = (busy_x(rtask(U, "free"), dict(rtask(A, "free"), order=2)), keymap(A, B, U))
+        out, _ = run(behind + lower, {NAME: x_behind, Y: (RS(rtask(L, "free")), keymap(L, name=Y))}, shown)
+        assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["why"]["code"] == "direct_first", (out, shown["tasks"].get(A))
+        out, _ = run(hub + lower, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (RS(rtask(L, "free")), keymap(L, name=Y))})
+        assert out == {NAME: [], Y: []}, out
+        lower2 = lower + [mtask(C, assigned=Y, nice=9, order=2)]
+        out, _ = run(behind + lower2, {NAME: x_behind, Y: (RS(rtask(L, "free"), dict(rtask(C, "free"), order=2)), keymap(L, C, name=Y))}, shown)
+        assert out == {NAME: [], Y: [("withdraw", C)]} and shown["tasks"][A]["kind"] == "displacing", (out, shown["tasks"].get(A))
+        ok("directed move to an executor whose queue holds only less urgent work; a full one first gives up a ready slot")
+        out, _ = run(hub, {NAME: (busy_x(rtask(A, "free"), tasks={A: dict(resumable=True)}), keymap(A, B)), Y: (idle_y(), {})})
+        assert out == {NAME: [("rhold", A, Y)], Y: []}, out
+        ok("directed move of a copy with progress on its executor: held there first, so the progress comes back to the Store")
+        stage = [relay.Candidate(NAME, "all", op=relay.STAGE.op, key=A, nice=2)]
+        out, _ = run(hub, {NAME: (busy_x(), keymap(B), dict(acts=stage)), Y: (idle_y(), {})}, shown)
+        assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["op"] == "direct", (out, shown["tasks"].get(A))
+        out, _ = run(hub, {NAME: (busy_x(), keymap(B)), Y: (idle_y(), {})}, shown, s=S0(hub, [hjob("relay_stage", A, "running")]))
+        assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["op"] == "direct", (out, shown["tasks"].get(A))
+        ok("a never-sent claim and one whose input transfer runs move the same way (the transfer is stopped first)")
+        pin = {A: dict(to=Y, restart=False, direct=True)}
+        free_a = [mtask(A, "free", None, nice=2), mtask(B, "busy")]
+        s = relay.index_queue(dict(S0(free_a), moves=pin))
+        s["st"] = ST.load_state("keys")
+        acts, _ = relay.assign(s, {NAME: context(NAME, dict(rs=busy_x(), st=keymap(B))), Y: context(Y, dict(rs=idle_y(), st={}))}, dry=True)
+        assert acts[NAME] == [] and [(a["op"], a["key"], a.get("first")) for a in acts[Y]] == [("take", A, True)], acts
+        assert not s.get("undirect"), s
+        full_y = [mtask(C, assigned=Y, nice=1), mtask(L, assigned=Y, nice=1)]
+        s = relay.index_queue(dict(S0(free_a + full_y), moves=pin))
+        s["st"] = ST.load_state("keys")
+        acts, _ = relay.assign(s, {NAME: context(NAME, dict(rs=busy_x(), st=keymap(B))),
+                                   Y: context(Y, dict(rs=RS(rtask(C, "free"), rtask(L, "free")), st=keymap(C, L, name=Y)))}, dry=True)
+        assert acts == {NAME: [], Y: []} and "directed move to site-slurm given up" in s["undirect"][A], (acts, s.get("undirect"))
+        ok("a directed task is taken only by its target, first in that executor's order; when the target cannot take it the move is"
+           " given up and it competes for every executor again")
+    import intents
+    recorded, released = [], []
+    common = dict(push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kw: ([], {}), remote_status=lambda *a: None,
+                  plan_worker_start=lambda *a, **kw: ([], "", {}), submit=lambda *a: ([], {}), log=lambda *a: None)
+    for ok_release in (True, False):
+        recorded.clear()
+        c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={})
+        action = dict(op="withdraw", key=A, why="moves", unstaged=True, direct=Y)
+        with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: {}})), \
+                patched(relay.RT, check_claim=lambda *a: None), patched(intents, direct=lambda *a: recorded.append(a[1:3]) or True), \
+                patched(relay.taskq, assignment_release_block=lambda k: None if ok_release else "a transfer runs",
+                        claim_info=lambda k: dict(assigned=NAME, token="tok"), release_assignment=lambda n, k, t: released.append(k)):
+            msgs = [str(m) for m in relay.finish(S0([mtask(A)]), NAME, c, [action], "", False)[0]]
+        assert recorded == ([(NAME, Y)] if ok_release else []), (ok_release, recorded, msgs)
+    ok("the directed move is recorded only once its copy was withdrawn; a kept copy records nothing")
+    with sites_as({}), patched(relay.events, retry_log=rlog([]), failures=lambda site, since: {}):
+        for came, flag in ((set(), None), ({A}, True)):
+            acts, _ = relay.plan(dict(S0([mtask(A)]), arrived=came), NAME, RS(), {})
+            stage = [a for a in acts if a["op"] == "stage"]
+            assert len(stage) == 1 and stage[0].get("first") is flag, acts
+            assert ("--first" in shlex.split(relay.STAGE.command(NAME, A, stage[0]))) is bool(flag)
+        assert "--first" not in relay.STAGE.command(NAME, A, dict(op="stage", key=A, verify=True, first=True))
+    ok("a claim that came by a directed move is staged first in its executor's order, also when its transfer starts a later pass")
+
+def test_directed_progress():
+    """A directed move of a copy with progress: held on its executor, the progress fetched to the Store, the copy dropped and the
+    claim released only then, and the target takes it first in its order and resumes from the Store's copy."""
+    A, B = "D1_x/tr/0", "D2_y/tr/0"
+    Y = "site-slurm"
+    job = lambda jid: [jid, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
+    quiet = dict(retry_log=rlog([]), failures=lambda site, since: {})
+    stopped = "2026-12-21 16:00:00 " + proto.READY_HOLD
+    held = dict(rtask(A, "stopped"), stopped=stopped)
+    st = keymap(A, B)
+    rec = st["keys"][NAME][A]
+    pin = {A: dict(to=Y, restart=False, direct=True)}
+    hub = [mtask(A, nice=2), mtask(B, "busy")]
+    x = RS(rtask(B, "busy", "201"), held, squeue=[job("201")], tasks={A: dict(resumable=True)})
+    y = RS(squeue=[job("101")])
+    with sites_as({}), patch("mounted.export", return_value=(10e9, {})), patched(relay.events, **quiet):
+        acts, _ = relay.plan(S0(hub), NAME, x, st)
+        fetch = [a for a in acts if a["op"] == "fetch"]
+        assert [a["key"] for a in fetch] == [A] and fetch[0]["partial"] == "return-" + stopped, acts
+        failed = hjob("relay_fetch", A, "failed", id=8)
+        acts, _ = relay.plan(S0(hub, [dict(failed, placement=fetch[0]["partial"])]), NAME, x, st)
+        assert not [a for a in acts if a["op"] == "drop"], acts
+        s = relay.index_queue(dict(S0(hub), moves=pin))
+        s["st"] = ST.load_state("keys")
+        out, _ = relay.assign(s, {NAME: context(NAME, dict(rs=x, st=st)), Y: context(Y, dict(rs=y, st={}))}, dry=True)
+        assert out == {NAME: [], Y: []}, out
+        ok("directed move with progress: while the progress is not yet on the Store (fetch running or failed) the copy stays held"
+           " and the claim stays; the target starts nothing")
+        rec["synced_failure"] = fetch[0]["partial"]
+        acts, _ = relay.plan(S0(hub), NAME, x, st)
+        drop = [a for a in acts if a["op"] == "drop"]
+        assert [a["key"] for a in drop] == [A] and drop[0]["held_stop"] == stopped and drop[0]["release"], acts
+        ok("... once the Store confirms the progress, the held copy is dropped and its claim released")
+        free_a = [mtask(A, "free", None, nice=2), mtask(B, "busy")]
+        s = relay.index_queue(dict(S0(free_a), moves=pin))
+        s["src"]["store"] = dict(tasks={A: dict(resumable=True, runs=[])})
+        s["st"] = ST.load_state("keys")
+        shown = {}
+        out, _ = relay.assign(s, {NAME: context(NAME, dict(rs=RS(rtask(B, "busy", "201"), squeue=[job("201")]), st=keymap(B))),
+                                  Y: context(Y, dict(rs=y, st={}))}, placed=shown, dry=True)
+        assert out[NAME] == [] and [(a["op"], a["key"], a.get("first")) for a in out[Y]] == [("take", A, True)], out
+        assert relay.refill.store_progress(s, A) is True
+        ok("... then only the target takes it, first in its order, with the Store's progress as its writable baseline")
+
+
 if __name__ == "__main__":
     test_drop_refused()
     test_drop_after_lost_receipt()
@@ -3316,6 +3455,8 @@ if __name__ == "__main__":
     test_site_status_format()
     test_unmatched_rows()
     test_displace_transfer()
+    test_directed_move()
+    test_directed_progress()
     test_publication_agrees()
     shutil.rmtree(T)
     shutil.rmtree(STATE_DIR)

@@ -331,29 +331,27 @@ def targets(task, workers, rejected, *, origin=None, move=None, held=()):
     return allowed, None
 
 
-def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, base_of=None):
+def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, base_of=None, movers=None, starts=None):
     """One decision per participant, in the order given (the caller sorts once by priority): new tasks take, existing copies
     (candidates: {key: relay_flow.Candidate}) are admitted at their origin with their own action. The caller excludes
-    restarted copies from held. routes, base_of: the pass's static_options memo and env base lookup."""
+    restarted copies from held. routes, base_of: the pass's static_options memo and env base lookup.
+    movers: {key: dict(frm, ahead, free, progress, entry)}, copies that cannot start soon where they are (frm; ahead: the
+    keys of copies there claimed before it; free: worker slots there that fit it; entry: its retractable Ready entry, None for a
+    claim never sent): each takes a slot on another executor that can start it sooner (directed move, op "direct"), and a copy
+    that has none gets no decision (a never-sent one is then placed like any candidate). starts(name, task, progress) -> (free worker slots there that fit it, copies there
+    claimed before it if it arrived first in that queue)."""
     import budget
     import mounted
     import ws
-    held, only, candidates = held or {}, only or {}, candidates or {}
+    held, only, candidates, movers = held or {}, only or {}, candidates or {}, movers or {}
+    moved = set()
     disks = budget.disks(sites.values())
     # Only immutable input scans and configuration are shared across tasks.
     inputs = lru_cache(maxsize=32)(mounted.readonly)
     base_of = base_of or cache(EV.base_of)
     routes = {} if routes is None else routes
 
-    def one(task):
-        key, sp = task["key"], task["spec"]
-        candidate = candidates.get(key)
-        workers, rejected = static_options(sp, routes, base_of=base_of)
-        allowed, decision = targets(task, workers, rejected, origin=candidate.site if candidate is not None else None,
-                                    move=only.get(key), held=held.get(key, ()))
-        if decision is not None:
-            return decision
-
+    def inventory_of(sp):
         @cache
         def inventory():
             if not sp.get("plan_id"):
@@ -362,6 +360,56 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
                 return mounted.export(sp, ws.store_data(), inputs=inputs, measure=True)
             except (OSError, ValueError) as e:
                 return Why("input", dict(code="inventory", detail=str(e)))
+        return inventory
+
+    def direct(task, mover):
+        sp, frm, entry = task["spec"], mover["frm"], mover.get("entry")
+        kind, envs = kind_of(sp), set(S.envs_of(sp))
+        here = sites[frm].slots.get(kind)
+        if entry is not None and (here is None or entry not in here.pool):
+            return None
+        behind = len(mover["ahead"] - moved)
+        if mover["free"] > behind:
+            return None
+        workers, rejected = static_options(sp, routes, base_of=base_of)
+        allowed, _ = targets(task, {n: w for n, w in workers.items() if n != frm}, rejected)
+        better = []
+        for n in allowed:
+            if n in sites and kind in sites[n].slots and not envs - sites[n].envs:
+                free, ahead = starts(n, task, mover["progress"])
+                if free > ahead or ahead == 0 and behind > 0:
+                    better.append((free <= ahead, n))
+        inventory = inventory_of(sp)
+        for later, n in sorted(better, key=lambda x: x[0]):
+            site = sites[n]
+            result = site.fit(task, workers[n], set(), disks[site.root[0]], inventory, base_of, displace=not site.slots[kind].free)
+            if isinstance(result, Why):
+                if result.kind == "displacing":
+                    return wait("displacing", result.reason, [(n, result)], frm=frm)
+                continue
+            if entry is not None:
+                here.pool.remove(entry)
+            moved.add(task["key"])
+            return dict(op="direct", site=n, frm=frm,
+                        why=dict(code="direct_first" if later else "direct_idle", frm=frm, site=n, device=kind))
+        return None
+
+    def one(task):
+        key = task["key"]
+        mover = movers.get(key)
+        if mover is None:
+            return place(task)
+        return direct(task, mover) or (place(task) if key in candidates else None)
+
+    def place(task):
+        key, sp = task["key"], task["spec"]
+        candidate = candidates.get(key)
+        workers, rejected = static_options(sp, routes, base_of=base_of)
+        allowed, decision = targets(task, workers, rejected, origin=candidate.site if candidate is not None else None,
+                                    move=only.get(key), held=held.get(key, ()))
+        if decision is not None:
+            return decision
+        inventory = inventory_of(sp)
 
         # Stable ties use machine order.
         kind, envs = kind_of(sp), set(S.envs_of(sp))
@@ -397,7 +445,8 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     decisions = {}
     for task in tasks:
         try:
-            decisions[task["key"]] = one(task)
+            if (decision := one(task)) is not None:
+                decisions[task["key"]] = decision
         except Exception as e:  # noqa: BLE001  a bad spec must not stop the rest of the queue
             decisions[task["key"]] = dict(op="error", why=dict(code="error", detail=f"{type(e).__name__}: {e}"[:300]))
     return decisions

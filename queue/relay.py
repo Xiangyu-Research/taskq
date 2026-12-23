@@ -459,7 +459,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
                         return steps
                 why = reason_text(ws_wait(t))
                 if not why and not ST.in_use_by(st, name, key):
-                    return steps + [act(STAGE.op, key, nice=t["nice"])]
+                    return steps + [act(STAGE.op, key, nice=t["nice"], **({"first": True} if key in arrivals(s) else {}))]
             if why:
                 return [act("drop", key, gone=True, release=why) if k else act("release", key, why=why)]
             return steps
@@ -785,9 +785,74 @@ def slot_components(tasks, possible):
     return {t["key"] for t in tasks if find(("task", t["key"])) in live}
 
 
-def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, base_of):
-    """New tasks and competing copies in one priority order; workspace and mount ownership is acquired in that order, for the
-    workspace steps that could get a ready slot."""
+def arrivals(s):
+    """Keys whose current claim came by a directed move (intents.arrivals), read once per pass."""
+    if "arrived" not in s:
+        import intents
+        s["arrived"] = intents.arrivals(s["by_key"])
+    return s["arrived"]
+
+
+def movers(s, ctxs, sites, entering, moves):
+    """Ready copies that cannot start soon where they are, for directed moves (refill.choose movers), and starts(name, task,
+    progress) for the executors they could go to. A copy is ready when it waits unclaimed on its executor, its input transfer
+    runs, or it was never sent; a running copy never moves, nor one on an executor whose workers cannot be read. One that came
+    by a directed move stays until it has run there."""
+    arrived = arrivals(s)
+    idle = {}
+    for n in sites:
+        c = ctxs[n]
+        idle[n] = {} if any(a["op"] == "drain" for a in c.get("acts", ())) else EX.of(n).idle(n, c["rs"], drains=c["drains"])
+
+    def free(n, sp):
+        kind = refill.kind_of(sp)
+        return sum(idle[n].get(w["name"], 0) for w in M.workers(n) if w["kind"] == kind and refill.worker_fit(w, sp)[0])
+
+    def local(n, key):
+        """A copy's place in its executor's own claim order (taskq next)."""
+        c, t = ctxs[n], s["by_key"].get(key) or {}
+        a = c["rt"].get(key) or {}
+        return (a.get("nice", t.get("nice", 0)), not refill.site_progress(c["view"].get(key)), a.get("order", float("inf")))
+
+    def starts(n, task, progress):
+        r = sites[n].slots[refill.kind_of(task["spec"])]
+        mine = (task["nice"], not progress)
+        before = sum(local(n, k)[:2] < mine for k in r.waiting + r.inbound + r.protected if k != task["key"])
+        return free(n, task["spec"]), before + len(r.chosen)
+
+    out = {}
+    for n, site in sites.items():
+        c = ctxs[n]
+        if not idle[n]:
+            continue
+        for kind, r in site.slots.items():
+            for entry in r.pool:
+                key = entry["key"]
+                t = s["by_key"].get(key)
+                if not t or not t.get("spec") or key in moves or key in arrived and not refill.site_progress(c["view"].get(key)):
+                    continue
+                mine = local(n, key) if entry.get("transfer") is None else (t["nice"], not entry["hold"], float("inf"))
+                ahead = {k for k in r.waiting if k != key and local(n, k) < mine}
+                if free(n, t["spec"]) <= len(ahead):
+                    out[key] = dict(frm=n, ahead=ahead, free=free(n, t["spec"]), progress=entry["hold"], entry=entry)
+    for key, a in entering.items():
+        n, t = a.site, s["by_key"][key]
+        c = ctxs[n]
+        if (not idle[n] or a["op"] != STAGE.op or a.inputs != "all" or key in moves or key in arrived or key in ST.keys_of(c["st"], n)
+                or key in c["rt"] or not t.get("claim_token") or t.get("control_error")
+                or c["rs"]["taskq"].get("unreadable_rows") or not t.get("spec")):
+            continue
+        r = sites[n].slots.get(refill.kind_of(t["spec"]))
+        progress = bool(refill.store_progress(s, key))
+        ahead = {k for k in (r.waiting if r else ()) if local(n, k)[:2] <= (t["nice"], not progress)}
+        if free(n, t["spec"]) <= len(ahead):
+            out[key] = dict(frm=n, ahead=ahead, free=free(n, t["spec"]), progress=progress, entry=None)
+    return out, starts
+
+
+def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, base_of, moving=()):
+    """New tasks, competing copies and copies that may move (moving) in one priority order; workspace and mount ownership is
+    acquired in that order, for the workspace steps that could get a ready slot."""
     st, hub_jobs = s["st"], (s.get("jobs") or {}).get(M.hub()) or ()
     waiting = {k for n, recs in (st.get("keys") or {}).items() for k, rec in recs.items()
                if rec.get("dropped") or rec.get("drop_pending") or n in s.get("unread", ())}
@@ -815,9 +880,9 @@ def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, bas
                     stored.add(key)
         except Exception as e:  # noqa: BLE001  isolate a bad task
             decisions[key] = dict(op="error", why=dict(code="error", detail=f"{type(e).__name__}: {e}"[:300]))
-    tasks.extend(s["by_key"][key] for key in entering)
+    tasks.extend(s["by_key"][key] for key in entering.keys() | set(moving))
     tasks.sort(key=lambda t: refill.priority(t, held.keys() | stored))
-    work = [t for t in tasks if t.get("recipe") == proto.WS_RECIPE and t["key"] not in entering]
+    work = [t for t in tasks if t.get("recipe") == proto.WS_RECIPE and t["key"] not in entering and t["key"] not in moving]
     if work:
         def possible(t):
             workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of)
@@ -865,8 +930,10 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
             continue
         sites[n] = site_for(n, c, s, now, {k for k, a in competing.items() if a.site == n})
     entering = {k: a for k, a in competing.items() if a.site in sites and k in s["by_key"]}
-    tasks = candidates(s, ctxs, held, now, decisions, sites, entering, moves, routes, base_of)
-    decisions.update(refill.choose(tasks, sites, held, only=moves, candidates=entering, routes=routes, base_of=base_of))
+    mobile, starts = movers(s, ctxs, sites, entering, moves)
+    tasks = candidates(s, ctxs, held, now, decisions, sites, entering, moves, routes, base_of, mobile)
+    decisions.update(refill.choose(tasks, sites, held, only=moves, candidates=entering, routes=routes, base_of=base_of,
+                                   movers=mobile, starts=starts))
     if placed is not None:
         placed["tasks"] = decisions
     out, builds, reasons = {n: [] for n in sites}, {}, {}
@@ -879,13 +946,30 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
         if dry:
             for n, reason in d.get("by_site", ()):
                 reasons.setdefault(n, set()).add(reason_text(reason))
+        pin = moves.get(k) or {}
+        if pin.get("direct") and t["state"] == proto.S_FREE and d["op"] not in ("take", "envbuild") and d.get("kind") != "displacing":
+            lost = dict(d.get("by_site") or ()).get(pin["to"])
+            if lost is not None:
+                s.setdefault("undirect", {})[k] = reason_text(dict(code="direct_lost", site=pin["to"], detail=reason_text(lost)))
         if d["op"] in ("take", "admit"):
             n = d["site"]
             d["why"] = dict(code="planned", site=n)
             if d["op"] == "take":
-                out[n].append(dict(op="take", key=k, nice=t["nice"], expected=taskq.take_plan(t, moves.get(k))))
+                out[n].append(dict(op="take", key=k, nice=t["nice"], expected=taskq.take_plan(t, moves.get(k)),
+                                   **({"first": True} if pin.get("direct") else {})))
             else:
                 out[n].append(d.pop("action"))
+        elif d["op"] == "direct":
+            frm, entry = d["frm"], mobile[k]["entry"]
+            ctxs[frm]["editing"].add(k)
+            why_ = f"{k} {reason_text(d['why'])}"
+            if entry is None:
+                act = dict(op="withdraw", key=k, why=why_, unstaged=True)
+            elif entry.get("transfer") is not None:
+                act = dict(op="withdraw", key=k, why=why_, transfer=entry["transfer"], unstaged=True)
+            else:
+                act = dict(op="rhold" if entry["hold"] else "withdraw", key=k, why=why_)
+            out[frm].append(dict(act, direct=d["site"]))
         elif d["op"] == "envbuild" and d["envs"]:
             builds.setdefault(d["site"], set()).update(d["envs"])
         elif d["op"] == "error":
@@ -1189,7 +1273,10 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         k, op = a["key"], a["op"]
         try:
             if relay_op(op).yields:
-                yield_slot(a, k, a["why"] if op in ("withdraw", "rhold") else a.get("release"))
+                if yield_slot(a, k, a["why"] if op in ("withdraw", "rhold") else a.get("release")) and a.get("direct"):
+                    import intents
+                    if intents.direct(rows[k], name, a["direct"], a["why"]):
+                        msgs.append(events.KeyedLine(f"{k} goes only to {M.label(a['direct'])} next", k))
                 continue
             token = tokens.get(k)
             RT.check_claim(name, k, token)
@@ -1485,9 +1572,19 @@ def run_all(s, dry=False, times=None):
         more, why = {}, {n: "assignment failed" for n in ctxs}
         placed = {"tasks": {}}
         stuck[alert_id("relay", "assign")] = f"queue/relay.py assignment failed: {type(e).__name__}: {e}"[:300]
+    undirect = s.pop("undirect", {})
     if dry:
-        events += [f"{key}: {placement_summary(d)}; not sent" for key, d in sorted(placed["tasks"].items()) if d["op"] not in ("take", "admit")]
+        events += [f"{key}: {placement_summary(d)}; not sent" for key, d in sorted(placed["tasks"].items())
+                   if d["op"] not in ("take", "admit", "direct") and not d.get("frm")]
+        events += [f"{key}: {note} (would be recorded)" for key, note in sorted(undirect.items())]
     else:
+        if undirect:
+            import intents
+            try:
+                intents.undirect(undirect)
+                events += [f"{key}: {note}" for key, note in sorted(undirect.items())]
+            except Exception as e:  # noqa: BLE001
+                events.append(f"directed moves not given up: {type(e).__name__}: {e}")
         try:
             HS.put_placement(dict(t=time.time(), **placed))
         except Exception as e:  # noqa: BLE001
@@ -2006,7 +2103,7 @@ def main(argv):
         elif op is FETCH:
             RT.fetch(a.name, a.key, token=a.token, placement=a.placement, partial=a.partial)
         else:
-            RT.stage(a.name, a.key, a.nice, token=a.token, env_pins=a.env_pins, verify=a.verify_only, idle=a.repair)
+            RT.stage(a.name, a.key, a.nice, token=a.token, env_pins=a.env_pins, verify=a.verify_only, idle=a.repair, first=a.first)
     except (RuntimeError, RelayError, S.SpecError, OSError, subprocess.SubprocessError) as e:
         if op is STAGE:
             print(f"relay.py {a.cmd} {a.name} {a.key}: {type(e).__name__}: {e}", file=sys.stderr)

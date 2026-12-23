@@ -183,6 +183,7 @@ class Transfer(NamedTuple):
             mode.add_argument("--verify-only", action="store_true")
             mode.add_argument("--repair", nargs=2, type=float, metavar=("ADDED", "INPUT_SINCE"))
             parser.add_argument("--env-pins", type=json.loads)
+            parser.add_argument("--first", action="store_true")
         parser.add_argument("--token")
         if self.verb == "fetch":
             parser.add_argument("--placement")
@@ -198,6 +199,8 @@ class Transfer(NamedTuple):
             suffix = " --verify-only" if action.get("verify") else f" --nice {int(action['nice'])}"
             if action.get("env_pins"):
                 suffix += " --env-pins " + shlex.quote(json.dumps(action["env_pins"], separators=(",", ":")))
+            if action.get("first") and not action.get("verify"):
+                suffix += " --first"
         return f"{self.verb} {site} {arg}{suffix}"
 
 

@@ -119,8 +119,9 @@ def check_stopped(name, request, ex):
 
 
 @transfer_job.retry_timeouts
-def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=False, idle=None):
-    """Only initial admission may create a copy. Verification, repair and resumption retain existing work."""
+def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=False, idle=None, first=False):
+    """Only initial admission may create a copy. Verification, repair and resumption retain existing work. first: the copy goes
+    ahead of the executor's queue order (a directed move)."""
     if not token:
         raise RelayError(f"{key}: missing assignment token")
     if verify:
@@ -250,7 +251,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
         if cancelled():
             return outcome("cancelled")
         if idle is None:
-            reply = RM.edit(name, "add", key, spec=submitted, nice=int(nice))
+            reply = RM.edit(name, "add", key, spec=submitted, nice=int(nice), **({"first": True} if first else {}))
             if reply.status == "spec_refused":
                 task = taskq.find_task(key)
                 check_claim(name, key, token)
