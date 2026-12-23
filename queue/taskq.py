@@ -556,11 +556,12 @@ def marks(key):
     """A task's control records, each read once per observation; error: one of them could not be read (a stop record still counts)."""
     try:
         stop = stopped_info(key, strict=True)
-        if stop is not None:
-            return Marks(stop, input_info(key), fail_tail(key))
-        return Marks(None, input_info(key, strict=True), fail_tail(key, strict=True))
     except (OSError, ValueError):
         return Marks(error=True)
+    try:
+        return Marks(stop, input_info(key, strict=True), fail_tail(key, strict=True))
+    except (OSError, ValueError):
+        return Marks(stop, error=True)
 
 
 def _mark_released(key, worker, why):
@@ -674,7 +675,7 @@ def _claim(a, pick):
         return PAUSED, None
     with Lock():
         tasks = [t for t in read_tasks() if t["key"] in F]  # a task added meanwhile has no facts yet: claimed next time
-        M = {t["key"]: marks(t["key"]) for t in tasks}
+        M = {k: marks(k) if F[k] and not F[k]["done"] else Marks() for k in (t["key"] for t in tasks)}
         for t in sorted(tasks, key=lambda t: (t["nice"], not has_progress(t, F[t["key"]], M[t["key"]]), t["order"], t["key"])):
             if t["key"] in a.exclude or checked[t["key"]] != t:
                 continue  # a removed key may have been queued again after we checked the files

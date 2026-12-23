@@ -80,7 +80,7 @@ def usage(name, site, enabled):
     tasks = site.get("tasks")
     if isinstance(tasks, dict):
         busy = {str(t["worker"]) for t in tasks.values() if isinstance(t, dict) and t.get("worker")
-                and t.get("state") in (P.S_CLAIMED, P.S_BUSY)}
+                and (t.get("state") in (P.S_CLAIMED, P.S_BUSY) or t.get("worker_held"))}
     else:
         busy = {key for key, report in reports.items() if report.get("tasks")}
     if M.resident(name):

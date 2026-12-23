@@ -279,7 +279,7 @@ def blocking_keys(tasks, jobs, placements):
     import relay_store as ST
     placed = relay_keys(placements)
     missing = (t for t in tasks if t["key"] not in placed)
-    return placed | ST.pending_publications(missing, jobs, placements=placements)
+    return placed | ST.pending_publications(missing, jobs, placements=placements, sites={})
 
 
 def staged_dirs(keys):

@@ -1266,6 +1266,13 @@ with patch.object(taskq, "TQ", TQX):
     check("status_rows reads each control record once: a retry clearing the failure meanwhile cannot mix two observations",
           reads["failtail", "x/t1"] == 1 and reads["inputs", "x/t1"] == 1
           and row["state"] == "failed" and row["failures"] == 1 and row["fail_tail"]["lines"] == ft["lines"] and not row["progress"])
+def bad_tail(key, strict=False):
+    raise ValueError("torn record")
+with patch.object(taskq, "stopped_info", lambda key, strict=False: "user"), patch.object(taskq, "fail_tail", bad_tail):
+    m = taskq.marks("x/t1")
+check("a stopped task with an unreadable failure record stays stopped and counts no progress",
+      m.stop == "user" and m.error and taskq.state(t1[0], {"done": False}, ci=None, m=m)[0] == "stopped"
+      and not taskq.has_progress(t1[0], {"done": False, "resumable": False, "ran": True}, m))
 rc, _ = tqx("remove", "x/t1", "x/t2")
 check("remove deletes failtail too", rc == 0 and not os.path.exists(xp("failtail", "x/t1")) and not os.path.exists(xp("failtail", "x/t2")))
 

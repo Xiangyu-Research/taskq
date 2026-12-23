@@ -779,6 +779,14 @@ for at, word in ((30, "running"), (40, "failed")):
     events.snapshot(c, [dict(key="executor-fail", added=1, state="claimed", site="site-res", data=dict(word=word))], t=at)
 ok("a failure on the executor while the Hub still holds the claim gets the time its word changed",
    HA.task_times(c, {"executor-fail": dict(added=1, word="failed")}) == {"executor-fail": (40, "site-res")})
+with D.tx(c):
+    c.executemany("INSERT INTO progress(key,added,t,state,site,data) VALUES(?,?,?,?,?,?)",
+                  [("legacy-input", 1, 30, "claimed", "site-res", None), ("legacy-input", 1, 35, "input", "site-res", None)])
+for at, word in ((30, "running"), (40, "failed"), (45, "unobserved"), (50, "failed")):
+    events.snapshot(c, [dict(key="flicker", added=1, state="claimed", site="site-res", data=dict(word=word))], t=at)
+ok("a row from before words were recorded is read as its word, and a brief unobserved read keeps the end time",
+   HA.task_times(c, {"legacy-input": dict(added=1, word="missing"), "flicker": dict(added=1, word="failed")})
+   == {"legacy-input": (35, "site-res"), "flicker": (40, "site-res")})
 
 
 def snapshot(at, added, word):
