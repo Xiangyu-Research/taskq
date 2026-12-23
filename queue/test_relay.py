@@ -2509,6 +2509,54 @@ def test_ws_links():
     ok("two input versions coexist, scratch stays private and only the marker returns")
 
 
+def test_forecast_from_pass():
+    """Probe cases D, E and K end to end: one assignment pass, its decisions saved and read back as the task rows carry them, then
+    the finish forecast on them: a task every executor skipped is not finishable (D); a step waiting for a running one starts
+    after it (E); a Slurm executor proves capacity only by a predicted worker start (K)."""
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
+    from datetime import datetime
+    import summary as SU
+    import taskstate as TSt
+    import ws as WS
+    a, b = os.path.join(T, "fc_ws", "a"), os.path.join(T, "fc_ws", "b")
+    write_bytes(os.path.join(b, proto.WS_FILE), b'[[step]]\ncommand = "x"\nenv = "base"\n[step.resources]\ngpu = true\n')
+    write_bytes(os.path.join(a, proto.WS_FILE), b'after = ["../b"]\n[[step]]\ncommand = "x"\nenv = "base"\n[step.resources]\ngpu = true\n')
+    import pipeline
+    for path, plan in pipeline.freeze_batch({p: pipeline.load(p, STORE) for p in (a, b)}, WS.saved).items():
+        HDB.set_meta(HDB.connect(create=True), WS.plan_key(path), plan)
+    ka, kb = WS.key_of(os.path.realpath(a), 1), WS.key_of(os.path.realpath(b), 1)
+    kd, kk = "D7_fcskip/tr/0", "D7_fcslurm/tr/0"
+    added = 950.0
+    queue = [dict(mtask(ka, "free", None, recipe=proto.WS_RECIPE, spec=WS.saved(a)["steps"][0]), added=added),
+             dict(mtask(kb, recipe=proto.WS_RECIPE, spec=WS.saved(b)["steps"][0]), added=added),
+             dict(mtask(kd, "free", None, skipped_by=list(M.executors())), added=added),
+             dict(mtask(kk, "free", None), added=added)]
+    placed = {}
+    with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
+        assign(S0([dict(x) for x in queue]), {NAME: dict(rs=RS(), st={})}, {}, placed)
+    now = time.time()
+    HS.put_placement(dict(placed, t=now))
+    rows = TSt.compute(queue, {}, datetime.fromtimestamp(now), placement=HS.placement())
+    rows[kb] = dict(rows[kb], word=TSt.RUNNING, where=NAME)
+    assert rows[kd]["placement"]["targets"] == [] and NAME in rows[ka]["placement"]["targets"] and NAME in rows[kk]["placement"]["targets"], rows
+    gpu = [w["name"] for w in M.workers(NAME) if w["kind"] == "gpu"]
+    machine = dict(name=NAME, stale=False, scheduler="slurm", running=[], squeue=[["12", "x", "PENDING", "0:00", "q", "Priority"]])
+    with patch("slurm.worker_job", return_value=True), patch("slurm_eta.latest", return_value={"12": now + 3000}):
+        predicted = SU.credible_capacity([machine], {NAME: dict(time=now, worker_usage=[])}, [], now)
+    zero = SU.credible_capacity([dict(machine, squeue=[])], {NAME: dict(time=now, worker_usage=[])}, [], now)
+    assert predicted == {NAME: {g: [3000] for g in gpu}} and zero == {NAME: {g: [] for g in gpu}}, (predicted, zero)
+
+    def fc(keys, capacity):
+        return SU.forecast({k: rows[k] for k in keys}, [x for x in queue if x["key"] in keys], {}, [], {k: 600 for k in keys},
+                           now=now, capacity=capacity)
+    assert fc([kd], {n: {w["name"]: [0] for w in M.workers(n)} for n in M.executors()}) == (0, 0, 0)
+    ok("forecast D end to end: a task every executor skipped records no targets and is not finishable")
+    assert fc([kb, ka], zero) == (1200, 2, 1200), fc([kb, ka], zero)
+    ok("forecast E end to end: the waiting step starts after the running one it depends on")
+    assert fc([kk], zero) == (0, 0, 0) and fc([kk], predicted) == (3600, 1, 600), (fc([kk], zero), fc([kk], predicted))
+    ok("forecast K end to end: known zero Slurm workers give no finish; a predicted worker start does")
+
+
 def test_ws_waits():
     """A workspace step waiting for another workspace (pipeline after) is not assigned (the reason goes to the placement record), and one
     already claimed but not yet over there is handed back with the reason."""
@@ -3486,6 +3534,7 @@ if __name__ == "__main__":
         test_mounted()
         test_ws_links()
     test_ws_waits()
+    test_forecast_from_pass()
     test_outputs_used()
     test_env_remote()
     test_env_problem()

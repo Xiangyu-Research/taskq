@@ -160,11 +160,14 @@ HUMAN = ("skipped", "progress", "place", "error", "envfail", "noroom")
 UNPROVEN = ("failed_step", "held", "unqueued", "error")
 
 
-def upstream(t, keys, words):
-    """The keys a pending task waits for, from its last pass decision: [] when free to start, None when that pass gives no
-    finish to wait for (needs someone, or no queued upstream)."""
+def upstream(t, keys, words, now):
+    """The keys a pending task waits for, from its last pass decision: [] when free to start (also once every upstream step it
+    named has finished), the upstream steps still queued (running or returning results) otherwise; None when that decision is
+    not current (proto.plan_fresh) or gives no finish to wait for (needs someone, or an upstream without evidence)."""
     import ws as WS
     decision = t.get("placement") or {}
+    if not P.plan_fresh(decision, now):
+        return None
     why = decision.get("why") or {}
     if decision.get("kind") in HUMAN or why.get("code") in UNPROVEN:
         return None
@@ -176,11 +179,8 @@ def upstream(t, keys, words):
     for item in why.get("items") or ():
         if item.get("code") in UNPROVEN:
             return None
-        if item.get("code") == "waiting":
-            ups = [k for k in keys if (WS.parse_key(k) or (None,))[0] == item.get("path") and words[k] != TS.DONE]
-            if not ups:
-                return None
-            out += ups
+        if item.get("code") in ("waiting", "publishing"):
+            out += [k for k in keys if (WS.parse_key(k) or (None,))[0] == item.get("path") and words[k] != TS.DONE]
     return out
 
 
@@ -260,7 +260,7 @@ def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, capa
         pool[pool.index(min(pool))] = end
         return links[n].reserve(links[n].gap(end, typical.get((step, n, TS.BACK), 0)))
 
-    waiting = {row["key"]: upstream(tasks[row["key"]], keys, words) if tasks[row["key"]]["word"] in (TS.PENDING, TS.DEPENDENCIES)
+    waiting = {row["key"]: upstream(tasks[row["key"]], keys, words, now) if tasks[row["key"]]["word"] in (TS.PENDING, TS.DEPENDENCIES)
                else [] for row in pending}
     left = list(pending)
     while left:
@@ -384,35 +384,34 @@ def capacity(name, enabled, running, known):
 
 def credible_capacity(machines, relay, controls, now):
     """{executor: {worker: [offsets from now when a worker job can take work]}} from this pass's records only (no remote
-    calls): resident templates now; a Slurm executor's observed workers now and its pending worker jobs from their predicted
-    start (taskq site eta). A stale or paused executor, or unreadable switches, prove nothing (absent). A drain without an end
-    removes its workers; one with an end makes them available from then."""
+    calls), over the workers telemetry.enabled_workers leaves open (working hours aside: slot_end applies them): a resident
+    template now; a Slurm template its observed workers of that device now and, for gpu (the only template taskq submits
+    worker jobs for), its pending worker jobs from their predicted start (taskq site eta). A stale executor or unreadable
+    switches prove nothing (absent)."""
     if controls is None:
         return {}
     import slurm
     import slurm_eta
-    ends = {}
-    for r in controls:
-        if r["name"] in ("pause", "drain") and r.get("by") != P.WINDOW_BY:
-            target, until = r["target"], r["until"] - now if r["until"] else None
-            ends[target] = None if until is None or ends.get(target, 0) is None else max(ends.get(target, 0), until)
     out = {}
     for m in machines:
         n = m["name"]
-        if m["stale"] or m["paused"] or M.paused(n) or n in ends and ends[n] is None:
+        if m["stale"]:
             continue
+        templates = telemetry.enabled_workers(n, controls, now, windows=False)
         if m["scheduler"] == "slurm":
             # squeue includes other jobs of this account. Only observed workers and taskq's own pending worker jobs count.
-            workers = {str(t["worker"]) for t in m["running"] if t.get("worker")}
-            workers.update(telemetry.worker_reports(relay[n]))
+            reports = telemetry.worker_reports(relay[n])
+            kinds = {w["kind"] for w in M.workers(n)}
+            seen = Counter("gpu" if r.get("gpus") else "cpu" for r in reports.values())
+            unreported = {str(t["worker"]) for t in m["running"] if t.get("worker")} - reports.keys()
+            if len(kinds) == 1:
+                seen[next(iter(kinds))] += len(unreported)
             pending = [str(j[0]) for j in m["squeue"] or () if j[2] == "PENDING" and slurm.worker_job(str(j[1]))]
             starts = slurm_eta.latest(n, now) if pending else {}
-            jobs = [0] * len(workers) + sorted(starts[j] - now for j in pending if type(starts.get(j)) in (int, float))
+            queued = sorted(starts[j] - now for j in pending if type(starts.get(j)) in (int, float))
+            out[n] = {w["name"]: [0] * seen[w["kind"]] + (queued if w["kind"] == "gpu" else []) for w in templates}
         else:
-            jobs = [0]
-        site = ends.get(n) or 0
-        out[n] = {w["name"]: [max(o, site, ends.get(f"{n}/{w['name']}") or 0) for o in jobs]
-                  for w in M.workers(n) if ends.get(f"{n}/{w['name']}", 0) is not None}
+            out[n] = {w["name"]: [0] for w in templates}
     return out
 
 

@@ -25,11 +25,12 @@ def mean(pairs):
     return round(total / weight, 2) if weight else None
 
 
-def enabled_workers(name, controls, at):
-    """Resident workers accepting new work, including between window changes and the next pass."""
-    blocked = {r["target"] for r in controls if r["name"] in ("pause", "drain")}
+def enabled_workers(name, controls, at, *, windows=True):
+    """Workers accepting new work, including between window changes and the next pass; windows=False: apart from their working
+    hours (a window's own drain included), which the caller accounts for itself."""
+    blocked = {r["target"] for r in controls if r["name"] in ("pause", "drain") and (windows or r.get("by") != P.WINDOW_BY)}
     return [w for w in M.workers(name) if name not in blocked and f"{name}/{w['name']}" not in blocked
-            and switches.in_window(w.get("window"), at)]
+            and (not windows or switches.in_window(w.get("window"), at))]
 
 
 def worker_reports(site):

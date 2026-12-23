@@ -4,6 +4,7 @@ fixed config, a fake hub queue, what relay read and database; no machines."""
 import os
 import sys
 import time
+from unittest.mock import patch
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 
@@ -236,7 +237,7 @@ TARGETS = ["site-res", "site-slurm"]
 
 def task(step, word, eta=None, frac=None):
     row = dict(step=step, word=word, eta=eta, frac=frac)
-    return dict(row, placement=dict(op="wait", kind="full", targets=TARGETS)) if word == TS.PENDING else row
+    return dict(row, placement=dict(op="wait", kind="full", targets=TARGETS, time=t0)) if word == TS.PENDING else row
 
 
 def run(key, start, end, done=True, cut=False):
@@ -329,13 +330,13 @@ import refill as RF  # noqa: E402
 import ws as WSK  # noqa: E402
 skip_row = dict(key="skip", spec=dict(device="gpu", env="base"), skipped_by=list(RF.static_options(dict(device="gpu", env="base"))[0]))
 allowed, skipped = RF.targets(skip_row, *RF.static_options(skip_row["spec"]))
-fine = dict(op="wait", kind="full", targets=["site-res"])
-d_case = {"skip": dict(task("s", TS.PENDING), placement=dict(skipped, targets=allowed)), "fine": dict(task("s", TS.PENDING), placement=fine)}
+fine = dict(op="wait", kind="full", targets=["site-res"], time=0)
+d_case = {"skip": dict(task("s", TS.PENDING), placement=dict(skipped, targets=allowed, time=0)), "fine": dict(task("s", TS.PENDING), placement=fine)}
 ok("forecast D: a task every target skipped needs someone and is not counted as finishable; one with targets is",
    skipped["kind"] == "skipped" and not allowed
    and SU.forecast(d_case, [skip_row, dict(skip_row, key="fine")], {}, [], {"skip": 600, "fine": 600}) == (600, 1, 600))
 parent, child = WSK.step_key("/w/parent", 1), WSK.step_key("/w/child", 1)
-after = dict(op="wait", kind="workspace", targets=["site-res"],
+after = dict(op="wait", kind="workspace", targets=["site-res"], time=0,
              why=dict(code="dependencies", items=[dict(code="waiting", path="/w/parent", done=0, total=1)]))
 e_case = {parent: dict(task("p", TS.RUNNING), where="site-res"), child: dict(task("c", TS.DEPENDENCIES), placement=after)}
 e_rows = [dict(key=k, spec=dict(device="gpu", env="base")) for k in (parent, child)]
@@ -347,8 +348,20 @@ failed_up = dict(after, why=dict(code="dependencies", items=[dict(code="failed_s
 ok("forecast E: an upstream with no queued step or a failed one gives no finish; the rest is still covered",
    all(SU.forecast({**e_case, child: dict(e_case[child], placement=p)}, e_rows, {}, [], {parent: 600, child: 600}) == (600, 1, 600)
        for p in (unqueued, failed_up)))
+publishing = dict(after, why=dict(code="dependencies", items=[dict(code="publishing", path="/w/parent", done=1, total=1)]))
+p_case = {parent: dict(task("p", TS.BACK), where="site-res", added=1.0), child: dict(task("c", TS.DEPENDENCIES), placement=publishing)}
+p_got = SU.forecast(p_case, e_rows, {}, [(parent, "site-res", TS.BACK, 1800, 1.0)], {child: 600})
+ok("forecast E: a step waiting for its upstream's results starts once they are back (30 min), not before",
+   p_got == (2400, 2, 600), p_got)
+done_case = {parent: dict(task("p", TS.DONE)), child: e_case[child]}
+ok("forecast E: once every upstream step is done a step still marked waiting is free to start",
+   SU.forecast(done_case, e_rows, {}, [], {child: 600}) == (600, 1, 600))
+old_plan = {**e_case, child: dict(e_case[child], placement=dict(after, time=-TS.P.PLAN_FRESH))}
+ok("forecast: a decision older than PLAN_FRESH gives no targets or dependencies (only the running upstream is covered)",
+   SU.forecast(old_plan, e_rows, {}, [], {parent: 600, child: 600}) == (600, 1, 600)
+   and SU.forecast({child: dict(e_case[child], placement=dict(after, time=None))}, e_rows[1:], {}, [], {child: 600}) == (0, 0, 0))
 k_row = dict(key="slurm", spec=dict(device="gpu", env="base"))
-k_case = {"slurm": dict(task("k", TS.PENDING), placement=dict(op="wait", kind="full", targets=["site-slurm"]))}
+k_case = {"slurm": dict(task("k", TS.PENDING), placement=dict(op="wait", kind="full", targets=["site-slurm"], time=0))}
 templates = [w["name"] for w in SU.M.workers("site-slurm")]
 ok("forecast K: a Slurm executor with no report, or known zero workers, gives no finish; a predicted worker start does",
    SU.forecast(k_case, [k_row], {}, [], {"slurm": 600}) == (0, 0, 0)
@@ -356,12 +369,21 @@ ok("forecast K: a Slurm executor with no report, or known zero workers, gives no
    and SU.forecast(k_case, [k_row], {}, [], {"slurm": 600}, capacity={"site-slurm": {w: [3000] for w in templates}}) == (3600, 1, 600))
 _m = [dict(name="site-res", stale=False, paused=None, scheduler="resident", running=[], squeue=None),
       dict(name="site-slurm", stale=True, paused=None, scheduler="slurm", running=[], squeue=None)]
-_ctl = [dict(name="drain", target="site-res/" + SU.M.workers("site-res")[0]["name"], until=t0 + 100, by="x"),
-        dict(name="drain", target="site-res/" + SU.M.workers("site-res")[1]["name"], until=None, by="x")]
-_cap = SU.credible_capacity(_m, {}, _ctl, t0)
 _w = [w["name"] for w in SU.M.workers("site-res")]
-ok("credible capacity: a drain with an end opens its worker then, one without removes it, a stale executor proves nothing",
-   _cap == {"site-res": {_w[0]: [100], _w[2]: [0]}} and SU.credible_capacity(_m, {}, None, t0) == {}, _cap)
+_ctl = [dict(name="drain", target="site-res/" + _w[0], until=t0 + 100, by="x"),
+        dict(name="drain", target="site-res/" + _w[1], until=None, by="x"),
+        dict(name="drain", target="site-res/" + _w[2], until=t0 + 100, by=TS.P.WINDOW_BY)]
+_cap = SU.credible_capacity(_m, {}, _ctl, t0)
+ok("credible capacity: the workers telemetry.enabled_workers leaves open, working hours aside; a stale executor proves nothing",
+   _cap == {"site-res": {w: [0] for w in _w[2:]}} and SU.credible_capacity(_m, {}, None, t0) == {}, _cap)
+_slurm = [dict(name="site-slurm", stale=False, paused=None, scheduler="slurm", running=[],
+               squeue=[["11", "x", "RUNNING", "1:00", "q", "n1"], ["12", "x", "PENDING", "0:00", "q", "Priority"]])]
+_kinds = {w["kind"]: w["name"] for w in SU.M.workers("site-slurm")}
+_reports = {"site-slurm": dict(time=t0, worker_usage=[dict(worker="11", gpus=["0"], sampled=t0)])}
+with patch("slurm.worker_job", return_value=True), patch("slurm_eta.latest", return_value={"12": t0 + 900}):
+    _scap = SU.credible_capacity(_slurm, _reports, [], t0)
+ok("credible capacity: a Slurm executor's observed GPU worker and pending worker job go to its gpu template only",
+   _scap["site-slurm"][_kinds["gpu"]] == [0, 900] and all(v == [] for k, v in _scap["site-slurm"].items() if k != _kinds["gpu"]), _scap)
 busy_runs = [dict(run(str(i),-i*DAY,-i*DAY+18*H),site="site-slurm") for i in range(1,5)]
 ok("forecast: a sustained backlog includes measured allocation gaps, unlike an isolated short run",
    SU.allocated_slots(busy_runs, {}, t0, {"site-slurm":1}) == {"site-slurm":.75}
