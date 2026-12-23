@@ -389,6 +389,13 @@ with patch("slurm.worker_job", return_value=True), patch("slurm_eta.latest", ret
     _scap = SU.credible_capacity(_slurm, _reports, [], t0)
 ok("credible capacity: a Slurm executor's observed GPU worker and pending worker job go to its gpu template only",
    _scap["site-slurm"][_kinds["gpu"]] == [0, 900] and all(v == [] for k, v in _scap["site-slurm"].items() if k != _kinds["gpu"]), _scap)
+_one = [dict(w, kind="gpu") for w in SU.M.workers("site-slurm") if w["kind"] == "gpu"]
+_blank = {"site-slurm": dict(time=t0, worker_usage=[dict(worker="11", gpus=[], sampled=t0)])}
+with patch.object(SU.M, "workers", return_value=_one), patch("slurm.worker_job", return_value=True), \
+        patch("slurm_eta.latest", return_value={"12": t0 + 900}):
+    _ocap = SU.credible_capacity(_slurm, _blank, [], t0)
+ok("credible capacity: on a Slurm executor with one device kind a reported worker counts for it even without visible GPUs",
+   _ocap["site-slurm"][_one[0]["name"]] == [0, 900], _ocap)
 busy_runs = [dict(run(str(i),-i*DAY,-i*DAY+18*H),site="site-slurm") for i in range(1,5)]
 ok("forecast: a sustained backlog includes measured allocation gaps, unlike an isolated short run",
    SU.allocated_slots(busy_runs, {}, t0, {"site-slurm":1}) == {"site-slurm":.75}

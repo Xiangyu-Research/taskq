@@ -404,10 +404,11 @@ def credible_capacity(machines, relay, controls, now):
             # squeue includes other jobs of this account. Only observed workers and taskq's own pending worker jobs count.
             reports = telemetry.worker_reports(relay[n])
             kinds = {w["kind"] for w in M.workers(n)}
-            seen = Counter("gpu" if r.get("gpus") else "cpu" for r in reports.values())
             unreported = {str(t["worker"]) for t in m["running"] if t.get("worker")} - reports.keys()
             if len(kinds) == 1:
-                seen[next(iter(kinds))] += len(unreported)
+                seen = Counter({next(iter(kinds)): len(reports) + len(unreported)})
+            else:
+                seen = Counter("gpu" if r.get("gpus") else "cpu" for r in reports.values())
             pending = [str(j[0]) for j in m["squeue"] or () if j[2] == "PENDING" and slurm.worker_job(str(j[1]))]
             starts = slurm_eta.latest(n, now) if pending else {}
             queued = sorted(starts[j] - now for j in pending if type(starts.get(j)) in (int, float))
