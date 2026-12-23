@@ -1194,7 +1194,7 @@ with (patch.multiple(taskq, TQ=TQN, here=lambda: "hub", queue_host=lambda: "hub"
     check("set-nice on the hub: hub nice changed, no executor contacted; the line about the next pass only for the key assigned to an executor",
           rc == 0 and nices() == {"D1_a/V_s/0": -3, "D1_a/V_s/1": -3, "D1_a/V_s/2": 5}
           and "D1_a/V_s/0: assigned to site-slurm2; the hub sets it there at its next pass" in out and out.count("assigned to") == 1)
-    taskq.write_fail_tail("D1_a/V_s/0", dict(time=time.strftime("%F %T"), job="w1", lines=["x"], machine="site-slurm2"))
+    taskq.write_fail_tail("D1_a/V_s/0", dict(time=time.strftime("%F %T"), occurred=time.time(), job="w1", lines=["x"], machine="site-slurm2"))
     rc, out = hub_main("retry", "D1_a/V_s/0", "D1_a/V_s/1")
     check("retry on the hub: the hub's failure record removed, no executor contacted; the next pass clears it on the assigned executor",
           rc == 0 and taskq.fail_tail("D1_a/V_s/0") is None and "D1_a/V_s/0: removed the failure record" in out
@@ -1202,16 +1202,17 @@ with (patch.multiple(taskq, TQ=TQN, here=lambda: "hub", queue_host=lambda: "hub"
           and "D1_a/V_s/0: automatic retries count from now" in out and "D1_a/V_s/1: automatic retries count from now" in out
           and out.count("site-slurm2") == 1)
     rc, out = hub_main("retry", "D1_a/V_s/0")
-    check("retry without a Hub copy of the executor failure promises nothing there and says what to do next",
+    check("retry without a Hub copy of the executor failure promises nothing there",
           rc == 0 and "D1_a/V_s/0: nothing recorded here" in out and "clears the failure" not in out
-          and "no failure from there on the hub; nothing is cleared there" in out and "taskq retry D1_a/V_s/0 again" in out)
+          and "no failure from there on the hub; nothing is cleared there" in out and "retry D1_a/V_s/0 again" not in out)
     taskq.here = lambda: "site-slurm2"
     rc, out = hub_main("nice", "4", "D1_a/V_s/0")
     check("set-nice in an executor queue (not the hub): only the local queue", rc == 0 and nices()["D1_a/V_s/0"] == 4 and "assigned to" not in out)
 
 now = time.time()
-check("failure epoch wins over the receiving machine's local timestamp interpretation",
-      taskq.fail_time(dict(time="1980-01-01 00:00:00", occurred=now)) == now)
+check("a failure's time is its exact executor time, never the receiving machine's reading of its local timestamp",
+      taskq.failure_epoch(dict(time="1980-01-01 00:00:00", occurred=now)) == now
+      and taskq.failure_epoch(dict(time="1980-01-01 00:00:00")) is None)
 # a failure keeps the end of its part log (failtail/<key>): release --failed reads the claim's part log (its log tag), the hub copies it
 proto, X_NOQ = taskq.proto, taskq.X["no_queue"]
 tqx("add", "--nice", "0", "--frozen-stdin", stdin=json.dumps([cspec("x/t1"), cspec("x/t2")]))

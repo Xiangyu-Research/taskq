@@ -366,9 +366,10 @@ def old_core_tests(OLDC):
     res = drive(OLDC, OLDC, q, d, "ob", [["token", "ob/a", res[0][2]], ["tq", "release", "ob/a"], ["claim", "ob-2"], ["fail", "ob/a", "exit 1"],
                                          ["claim", "ob-3"], ["tq", "missing", "ob/b", "--why", "inputs"]])
     top, st = status(CORE, q, d)
-    ok("old taskq.py release / --failed / missing: the current status --json reads its records",
+    ok("old taskq.py release / --failed / missing: the current status --json reads its records; a failure without the executor"
+       " time is shown but not counted as recent",
        res[1] == 0 and res[2][:2] == [0, "ob/a"] and res[4][:2] == [0, "ob/b"] and res[5] == 0 and st["ob/a"]["worker"] is None
-       and st["ob/a"]["failures"] == 1 and top["recent_failures"] == 1 and st["ob/b"]["input_since"] is not None)
+       and st["ob/a"]["failures"] == 1 and top["recent_failures"] == 0 and st["ob/b"]["input_since"] is not None)
     res = drive(OLDC, OLDC, q, d, "ob", [["claim", "ob-4"]])
     old_top, _ = status(OLDC, q, d)
     top, _ = status(CORE, q, d)
@@ -467,10 +468,11 @@ if mode == "publish":
         os.replace(os.path.join(stage, out, name), os.path.join(data, out, name))
 else:
     import relay
-    remote = {"taskq": {"tasks": [{"key": key, "state": "done", "spec": t["spec"]}]},
+    remote = {"taskq": {"tasks": [{"key": key, "state": "done", "spec": t["spec"], "added": t["since"]}]},
               "tasks": {}, "free": 500e9, "envs_ok": {}, "bundle": None}
     t["claim_token"] = token
-    placement = {"keys": {machine: {key: {"claim_token": token, "staged": t["since"], "outs": [out]}}}}
+    placement = {"keys": {machine: {key: {"claim_token": token, "staged": t["since"], "outs": [out], "accepted": True,
+                                          "remote_added": t["since"], "frozen": {"version": 1, "store": {}}}}}}
     steps, stuck = relay.plan({"taskq": {relay.taskq.queue_host(): queued}}, machine, remote, placement)
     print("@@JSON " + json.dumps({"steps": [step["op"] for step in steps], "stuck": stuck}))
 """

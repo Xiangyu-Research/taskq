@@ -355,10 +355,11 @@ Local workers keep their distinct `worker`, `host` and heartbeat fields. A worke
 the task can be writing results. Missing, stale or mismatched observations show as `unobserved`.
 Only a fresh executor report with no entry for the task can confirm that it is still being sent: a row there of another
 submission, or one the Hub has no placement for, is `unobserved` with cause `unmatched`.
-An executor row is this placement's copy only when the placement records the row's executor entry time (`remote_added`).
-A placement without it is confirmed once, by the definition frozen at dispatch (the Hub's own for a placement older than
-frozen definitions) under the same claim; until then the copy shows no progress or logs, gets no worker, and no stop,
-resume, fetch or drop, and the relay reports it. A dry run confirms in memory only.
+A placement is current when it holds the definition frozen at dispatch (`version` and `store`) and a boolean `accepted`:
+accepted with the executor's entry time (`remote_added`), or not yet accepted without one (a drop may record the row it
+removes). An executor row is this placement's copy only when it is accepted and the row has that entry time; a not yet accepted
+placement is confirmed only by the resend check above. Any other placement is reported (`site:<name>:invalid:<key>`) and
+gets no progress, logs, worker, stop, resume, fetch or drop until it is handled by hand.
 A report proves something only when it is readable, lists its tasks, is fresher than `SITE_FRESH` and, for a missing row, is
 newer than the placement; anything else is unknown, never empty. A done assignment stays `unobserved`
 (cause `publication`) until the Store confirms its results, judged exactly as the relay judges whether to fetch them: while the
@@ -378,14 +379,14 @@ it into the hub queue (with the machine), so it stays after the executor drops t
 the task's line, and the hub's event and alert for the failure name it too.
 
 `taskq retry <key>...` clears the skips and the failure record in the hub queue, and logs an `EV_RETRY_CLEAR` event from which
-automatic retries count again; the event records the task's submission and the failure it cleared (`proto.RETRY_FAILURE`, with a
-digest of the attempt's own fields `proto.FAILURE_DIGEST`, so no log text goes into the event).
-The next pass clears that same failure of that same submission in the queue of the executor holding the task, without waiting for
-`RETRY_WAITS` and whatever its class, however long ago the retry was asked; a later failure, or one of a new submission of the name,
-needs its own `taskq retry`. The failure must match exactly: the executor time when both records have it, otherwise the digest.
-A request that cannot be matched that way (an older one, or another record in the same second) only resets the budget; the failure
-stays and the relay asks for a new `taskq retry`. The command says separately that the budget was reset, what it removed here, and
-whether the executor's failure will be cleared: only when the Hub holds a copy of it. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
+automatic retries count again; the event records the task's submission and the failure it cleared (`proto.RETRY_FAILURE`, no
+log text). The next pass clears that same failure of that same submission in the queue of the executor holding the task, without
+waiting for `RETRY_WAITS` and whatever its class, however long ago the retry was asked; a later failure, or one of a new submission
+of the name, needs its own `taskq retry`. A failure has one identity everywhere (`taskq.same_failure`: copying it to the hub once,
+ordering old and new copies, a retry clearing it): the executor, the job and the exact executor time (`occurred`). A failure without
+that time is not copied and is never cleared on anyone's behalf; the command says so and that record needs handling by hand. The
+command says separately that the budget was reset, what it removed here, and whether the executor's failure will be cleared: only
+when the Hub holds an exact copy of it. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
 used up: a worker whose job failed is started again by a pass after each wait in `WORKER_WAITS`, then reported. `taskq retry <key>`
 also removes that key's failed hub jobs, so the next pass queues its staging or fetch again.
 
@@ -1172,10 +1173,11 @@ sample gives the remaining time. Otherwise the rate uses observations from the s
 A new phase or total starts another series. Progress history separates submissions by `added`.
 The `data.word` field in `taskq progress --json` uses the same status codes as the Web API and `wait`.
 A history row whose data is not a JSON object (or null) is corrupt: every reader skips it (`taskq progress` shows its data as null),
-so it neither hides the history nor adds a transition; an older row without a word has no word.
+so it neither hides the history nor adds a transition. A sample counts only with a known status word and its submission's
+`added`; rows without them are skipped.
 Progress refreshes reuse the validated executor observations from the merge transaction for both history and Web documents.
 Historical copies may supply progress for unassigned work. They never replace an active or uncertain claim's readings.
-Older samples with no provable submission retain a null `added`. For a dispatched step, the executor's
+For a dispatched step, the executor's
 completion marker starts result collection. The Hub waits for verified publication before reporting success
 or advancing dependent steps.
 

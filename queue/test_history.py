@@ -1,8 +1,11 @@
 """Progress history: corrupt and old rows, the batched latest-row lookup, and readers that must survive both."""
+import json
 import os
 import sys
 import time
+from contextlib import redirect_stdout
 from datetime import datetime
+from io import StringIO
 
 from testdata import fixture
 
@@ -13,6 +16,7 @@ import hubapi  # noqa: E402
 import summary  # noqa: E402
 import task_detail  # noqa: E402
 import taskq as Q  # noqa: E402
+import workload  # noqa: E402
 
 ok = fixture.ok
 db = Q.ST().conn()
@@ -83,4 +87,44 @@ try:
 finally:
     db.set_trace_callback(None)
 ok("700 unchanged tasks: three statements, no writes", unchanged == 0 and len(selects) == 3, len(selects))
+fresh = summary.with_history(summary.observations(dict(tasks=[dict(key="h/empty", added=at, state="free")])), datetime.now())
+ok("starting with no history reads as none", events.runs(db, 0) != None and fresh is not None  # noqa: E711
+   and hubapi.task_times(db, {"h/empty": dict(added=at, word="done")}).get("h/empty", (None,))[0] is None)
+for i, (state, word) in enumerate((("claimed", "running"), ("claimed", None), ("claimed", "running"), ("claimed", "bogus"),
+                                   ("claimed", "running"), ("done", "done"))):
+    put("h/gap", at + i, state, json.dumps({"word": word} if word else {"epochs": 1}))
+gap = [r for r in events.runs(db, 0)[0] if r["key"] == "h/gap"]
+ok("a sample without a valid word makes no transition: one run, not two", len(gap) == 1 and gap[0]["start"] == at
+   and gap[0]["end"] == at + 5 and gap[0]["done"], gap)
+ok("the detail timeline uses the same rule", [c["word"] for c in task_detail.progress(db, "h/gap", added)] == ["done", "running"],
+   task_detail.progress(db, "h/gap", added))
+put("h/gap", at + 6, "done", '{"word": []}')
+put("h/gap", at + 7, "done", '{"word": "done", "family": ["bad"], "gpu_share": "x"}')
+try:
+    with redirect_stdout(StringIO()):
+        rc = events.cmd_progress(["--key", "h/gap"])
+except TypeError as e:
+    rc = e
+ok("taskq progress shows a non-text word as none", rc == 0, rc)
+put("h/old2", at, "done", '{"epochs": 1}', add=at)
+ok("an ended time comes from the word, never guessed from the state",
+   hubapi.task_times(db, {"h/old2": dict(added=at, word="done")}).get("h/old2", (None,))[0] is None)
+for i, word in enumerate(("ready", "running", "done")):
+    put("h/fam", at + i, "claimed" if i < 2 else "done", json.dumps(dict(word=word, family=["bad"], gpu_share="x")), add=at)
+for i, word in enumerate(("ready", "running", "done")):
+    put("h/fam2", at + i, "claimed" if i < 2 else "done",
+        json.dumps(dict(word=word, family=["gpu", "1", "a", ["e"], ""], gpu_share=0.5)), add=at)
+runs, moves = events.runs(db, 0)
+fam = {r["key"]: r for r in runs if r["key"] in ("h/fam", "h/fam2")}
+ok("an invalid family or gpu share only drops those statistics",
+   "family" not in fam["h/fam"] and "gpu_share" not in fam["h/fam"] and fam["h/fam2"]["gpu_share"] == 0.5, fam)
+try:
+    workload.timings({}, [], runs)
+    summary.finish({}, runs, datetime.now(), [], moves)
+    workload.cumulative(db, datetime.now())
+    survived = True
+except (ValueError, TypeError) as e:
+    survived = e
+ok("timings, the summary and cumulative use survive them", survived is True, survived)
+ok("no path guessing of old groups is left", not hasattr(workload, "legacy_group"))
 fixture.finish()

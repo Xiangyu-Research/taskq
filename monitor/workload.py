@@ -49,16 +49,6 @@ def variant(label):
     return parts[-2] if len(parts) >= 3 and parts[-1].isdecimal() else ""
 
 
-def legacy_group(label):
-    """Old queues used a path as the key. Migrated workspaces can retain it as their label."""
-    parts = (label or "").split("/")
-    if len(parts) < 2 or not parts[0] or "@" in label:
-        return None
-    # Repeated numbered jobs can differ in both the project number and the last component.
-    stem = re.split(r"\d", parts[0], 1)[0] if parts[-1].isdecimal() else parts[0]
-    return (stem, len(parts), parts[-1].isdecimal()) if stem else None
-
-
 def completed_runs(runs):
     """Combine active intervals across interruptions, excluding waiting time and failed attempts."""
     elapsed = defaultdict(float)
@@ -85,13 +75,7 @@ def timings(tasks, queue, runs):
     """Return stable scheduling groups and typical seconds by group and by executor."""
     specs = {r["key"]: r.get("spec") or {} for r in queue}
     groups = {k: family(specs.get(k, {}), t["step"]) for k, t in tasks.items()}
-    samples, broad, old = defaultdict(list), defaultdict(list), defaultdict(list)
-    aliases = defaultdict(set)
-    for k, group in groups.items():
-        p = specs.get(k, {}).get("params") or {}
-        if p.get("n") in (1, "1") and (alias := legacy_group(p.get("label"))):
-            aliases[group].add(alias)
-    kinds = {n: M.kinds(n) for n in M.executors()}
+    samples, broad = defaultdict(list), defaultdict(list)
     for r, duration in completed_runs(runs):
         k, site = r["key"], r.get("site")
         sample = (site, duration)
@@ -103,10 +87,6 @@ def timings(tasks, queue, runs):
             device, token, stage, env, model = r["family"]
             group = device, token, stage, tuple(env), model
         else:
-            if len(kinds.get(site, ())) == 1 and (alias := legacy_group(k)):
-                old[kinds[site][0], alias, ""].append(sample)
-                if variant(k):
-                    old[kinds[site][0], alias, variant(k)].append(sample)
             continue
         samples[group].append(sample)
         broad[group[:3]].append(sample)
@@ -114,11 +94,8 @@ def timings(tasks, queue, runs):
     typical, speeds = {}, {}
     for group in set(groups.values()):
         pool = samples[group]
-        alias = next(iter(aliases[group])) if len(aliases[group]) == 1 else None
-        if len(pool) < 3 and alias:
-            pool = pool + old[group[0], alias, group[-1]]
         if len(pool) < 3:
-            pool = broad[group[:3]] + old[group[0], alias, ""]
+            pool = broad[group[:3]]
         if not pool:
             continue
         typical[group] = statistics.median(v for _, v in pool)

@@ -78,7 +78,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/advance.py` | `test_example.py`, `test_advance.py`, `test_workspace_schedule.py` |
 | `queue/ws.py` | `test_ws.py`, `test_health.py` |
 | `queue/refill.py`, `queue/budget.py` | `test_refill.py`, `test_budget.py`, `test_eligibility.py`, `test_relay.py`, `test_envs.py` |
-| `queue/relay.py`, `queue/relay_remote.py`, `queue/relay_transfer.py` | `test_relay.py`, `test_relay_pass.py`, `test_relay_retire.py`, `test_copy_trust.py`, `test_stage_recovery.py`, `test_take.py`, `test_idle_remove.py`, `test_races.py`, `test_bundle_paths.py` |
+| `queue/relay.py`, `queue/relay_remote.py`, `queue/relay_transfer.py` | `test_relay.py`, `test_relay_pass.py`, `test_pass_order.py`, `test_relay_retire.py`, `test_copy_trust.py`, `test_stage_recovery.py`, `test_take.py`, `test_idle_remove.py`, `test_races.py`, `test_bundle_paths.py` |
 | `queue/relay_store.py`, `queue/site_ops.py`, `queue/mounted.py` | `test_relay_store.py`, `test_workspace_copy.py`, `test_executor_edits.py`, `test_publication.py`, `test_relay.py`, `test_worker_usage.py`, `test_copy_trust.py` |
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
 | `queue/ws_files.py` | `test_ws_files.py`, `test_relay.py` |

@@ -16,6 +16,7 @@ import advance as A  # noqa: E402
 import pipeline  # noqa: E402
 import proto as P  # noqa: E402
 import relay as R  # noqa: E402
+import relay_flow as RF  # noqa: E402
 import relay_store as G  # noqa: E402
 import relay_transfer as RT  # noqa: E402
 import taskq as Q  # noqa: E402
@@ -23,7 +24,6 @@ import taskstate as TS  # noqa: E402
 import tasklog  # noqa: E402
 import wait  # noqa: E402
 import ws  # noqa: E402
-from taskq_api import RelayError  # noqa: E402
 from testdata import sample  # noqa: E402
 
 ok = fixture.ok
@@ -113,14 +113,18 @@ assert not Q.run(["take", "--worker", site, "--token", token, legacy])[0]
 lt = next(x for x in Q.local_status()["tasks"] if x["key"] == legacy)
 snap = dict(taskq={Q.queue_host(): dict(tasks=[lt], enabled=True)}, jobs={R.M.hub(): []})
 worker = R.S.sendable(lt["spec"])
-rec = dict(accepted=True, claim_token=token, staged=time.time(), frozen=RT.frozen_placement(lt["spec"], worker))
-G.update_state(lambda st: st.setdefault("keys", {}).setdefault(site, {}).update({legacy: dict(rec)}), "keys")
+frozen = RT.frozen_placement(lt["spec"], worker)
 logname = Path(P.task_log(legacy, "other-worker")).name
 
 
-def legacy_report(state, mismatch, dry=False):
+def record(**rec):
+    G.update_state(lambda st: st.setdefault("keys", {}).setdefault(site, {}).update(
+        {legacy: dict(claim_token=token, staged=time.time(), **rec)}), "keys")
+
+
+def legacy_report(state, dry=False):
     st = G.load_state("keys")
-    row = dict(key=legacy, added=123.0, state=state, nice=lt["nice"], spec=dict(worker, cmd="other") if mismatch else worker)
+    row = dict(key=legacy, added=123.0, state=state, nice=lt["nice"], spec=worker)
     if state == "claimed":
         row.update(worker="other-worker", beat=time.time())
     if state == "stopped":
@@ -132,30 +136,44 @@ def legacy_report(state, mismatch, dry=False):
     obs = TS.observe([lt], datetime.now(), views, [])[legacy]
     unsafe = R.unsafe_worker_targets(snap, site, rs, st, live=True)
     acts, stuck = R.plan(snap, site, rs, G.load_state("keys"), view=R.site_view(site, rs, st))
-    return dict(added=G.load_state("keys")["keys"][site][legacy].get("remote_added"), word=obs["word"],
+    return dict(rec=G.load_state("keys")["keys"][site][legacy], word=obs["word"],
                 logs=len(list(tasklog.active_tails(legacy, views))), unsafe=unsafe,
-                ops=[a["op"] for a in acts if a["key"] == legacy], stuck=any(legacy in k for k in stuck))
+                ops=[a for a in acts if a["key"] == legacy], stuck=[v for k, v in stuck.items() if legacy in k])
 
 
-for state_ in ("claimed", "free", "stopped", "done"):
-    got = legacy_report(state_, True)
-    ok(f"an unverifiable {state_} copy shows no progress or logs, takes no action and is reported",
-       got["added"] is None and got["word"] != "running" and got["logs"] == 0 and got["ops"] == [] and got["stuck"]
-       and (got["unsafe"] == [legacy]) == (state_ == "free"), got)
-with patch.object(RT, "accept", side_effect=RelayError("placement changed before acceptance")):
-    got = legacy_report("free", False)
-ok("a failed or raced acceptance leaves the copy unverified", got["added"] is None and got["unsafe"] == [legacy], got)
-db_before = G.load_state("keys")["keys"][site][legacy]
-got = legacy_report("free", False, dry=True)
-ok("a dry run verifies in memory and writes nothing", G.load_state("keys")["keys"][site][legacy] == db_before
-   and got["added"] is None, got)
-G.update_state(lambda st: st["keys"][site][legacy].update(frozen=RT.frozen_placement(lt["spec"], dict(worker, cmd="edited"))),
-               "keys")
-got = legacy_report("free", False)
-ok("verification uses the definition frozen at dispatch, not the Hub's current one", got["added"] is None, got)
-G.update_state(lambda st: st["keys"][site][legacy].update(frozen=rec["frozen"]), "keys")
-got = legacy_report("free", False)
-ok("a legacy copy that matches its frozen definition is confirmed and recovers", got["added"] == 123.0 and got["unsafe"] == [], got)
+for what, rec in (("accepted without an executor entry time", dict(accepted=True, frozen=frozen)),
+                  ("accepted without a frozen definition", dict(accepted=True, remote_added=123.0)),
+                  ("with no acceptance field", dict(frozen=frozen))):
+    record(**rec)
+    before = G.load_state("keys")["keys"][site][legacy]
+    for state_ in ("claimed", "free", "stopped", "done"):
+        got = legacy_report(state_)
+        ok(f"a copy {what} ({state_}) is isolated: no progress, logs or action, reported, its record untouched",
+           got["rec"] == before and got["word"] != "running" and got["logs"] == 0 and got["ops"] == [] and len(got["stuck"]) == 1
+           and (got["unsafe"] == [legacy]) == (state_ == "free"), got)
+    got = legacy_report("free", dry=True)
+    ok(f"a dry run of a copy {what} changes nothing either", got["rec"] == before and got["ops"] == [], got)
+record(accepted=True, remote_added=123.0)
+G.update_state(lambda st: st.setdefault("keys", {}).setdefault(site, {})[legacy].update(remote_added=123.0), "keys")
+ok("a record without a frozen definition gets no targeted refresh", legacy not in R.HS.progress_ids().get(site, {}))
+record(accepted=True, remote_added=123.0, frozen=frozen)
+ok("a current accepted record does", legacy in R.HS.progress_ids().get(site, {}))
+record(accepted=False, frozen=frozen)
+got = legacy_report("free")
+ok("a lost add reply in the current protocol is verified again against the frozen definition, without an alert",
+   [(a["op"], a.get("verify")) for a in got["ops"]] == [("stage", True)] and got["stuck"] == [] and got["unsafe"] == [legacy], got)
+ok("until then nothing is filled in", got["rec"].get("remote_added") is None and got["rec"]["accepted"] is False, got)
+record(accepted=False)
+got = legacy_report("free")
+ok("a pending acceptance without a frozen definition is reported and not verified", got["ops"] == [] and len(got["stuck"]) == 1, got)
+F = RF.Placement(token, 5.0)
+ok("a first acceptance may record the executor time",
+   RF.ExecutorSubmission(F, 7.0).matches(dict(claim_token=token, staged=5.0, accepted=False)))
+ok("an exact recheck of an accepted copy does not borrow the reply's time",
+   not RF.ExecutorSubmission(F, 7.0).matches(dict(claim_token=token, staged=5.0, accepted=True)))
+ok("and compares the recorded one", RF.ExecutorSubmission(F, 7.0).matches(dict(claim_token=token, staged=5.0, accepted=True, remote_added=7.0))
+   and not RF.ExecutorSubmission(F, 7.0).matches(dict(claim_token=token, staged=5.0, accepted=True, remote_added=8.0)))
+record(accepted=True, remote_added=123.0, frozen=frozen)
 
 st = G.load_state("keys")
 R.write_status(site, dict(taskq=dict(tasks=[dict(key=legacy, added=999.0, state="claimed", worker="other")]), tasks={}), st)

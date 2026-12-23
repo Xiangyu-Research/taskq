@@ -183,13 +183,9 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             raise RelayError(f"private copy for {key} overlaps another placement")
         previous = ST.inputs_of(old or {})
         if idle is not None:
-            if (not proto.same_claim(old, token) or old.get("accepted") is False or len(idle) != 2
-                    or not proto.same_stamp(old.get("remote_added", idle[0]), idle[0])):
+            if (not proto.same_claim(old, token) or old.get("accepted") is not True or len(idle) != 2
+                    or not proto.same_stamp(old.get("remote_added"), idle[0])):
                 raise RelayError(f"{key}: repair requires the original accepted placement")
-            if "remote_added" not in old:
-                reply = RM.edit(name, "verify", key, spec=submitted)
-                if reply.status != "ok" or not proto.same_stamp(reply.added, idle[0]):
-                    raise RelayError(f"{key}: cannot verify the original executor submission")
             confirm_sent(name, real, token, ex, verify=True)
             if set(shared) - previous:
                 # A link switch may succeed even when its reply never arrives.
@@ -207,7 +203,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                     accept(name, {key: ExecutorSubmission(Placement.of(old), reply.added)})
                     outcome("delivered")
                     return key
-                if (old.get("accepted") is False or not proto.same_stamp(old.get("remote_added", reply.added), reply.added)
+                if (old.get("accepted") is not True or not proto.same_stamp(old.get("remote_added"), reply.added)
                         or not previous.issuperset(shared)):
                     raise RelayError(f"{key}: cannot identify the stopped copy")
                 request["stopped"] = reply.added

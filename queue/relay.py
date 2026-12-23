@@ -53,7 +53,7 @@ import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
-from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, Placement, ProgressID, failed, partial_return  # noqa: E402
+from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, Placement, failed, partial_return  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
 import ws  # noqa: E402
@@ -290,8 +290,9 @@ def remote_rows(rs):
     return {t["key"]: t for t in (rs.get("taskq") or {}).get("tasks") or ()}
 
 
-def plan(s, name, rs, st, now=None, *, view=None, rt=None):
-    """→ (actions, stuck {problem id: text}). rs: remote state (None = unreachable); st: load_state().
+def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
+    """→ (actions, stuck {problem id: text}). rs: remote state (None = unreachable); st: load_state(); blocking: the pass's
+    pass_blocking (default: judged from the stored reports and this report's failures).
     An action is dict(op=release|stage|restage|fetch|drop|rstop|rresume|rnice|forget|failtail|drain, key, ...);
     failtail copies a failure record over there into the hub queue (taskq show) and logs it; drain (key: the machine) drains it
     automatically (auto_drain)."""
@@ -317,22 +318,21 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
     if rt is None:
         rt = remote_rows(rs)
     if view is None:
-        confirm_submissions(name, mine, keys, rt, write=False)
         view = site_view(name, rs, st, rt=rt)
     refused = RT.refused(st, name, tasks=mt, bundle=rs.get("bundle"))
     switch = st.get("site_code", {}).get(name, {})
     history = History(s["jobs_by_site"].get(name, ()), mt, name, switch.get("since", 0))
     failing = {k: name for k, a in rt.items() if a.get("state") == proto.S_FAILED}
     retry = events.retry_log(failing, now, added={k: (mt.get(k) or {}).get("added") for k in failing})
-    blocking = []
 
     def ws_wait(t):
+        nonlocal blocking
         if t.get("recipe") != proto.WS_RECIPE:
             return None
-        if not blocking:
-            blocking.append(ws.blocking_keys(mtq.get("tasks") or [], (s.get("jobs") or {}).get(M.hub()) or (), st))
-        failed = [k for k, x in rt.items() if x["state"] in (proto.S_FAILED, proto.S_BAD)]
-        return ws.wait_reasons([t["key"]], mtq.get("tasks") or [], blocking[0], failed).get(t["key"])
+        if blocking is None:
+            blocking = dict(keys=ws.blocking_keys(mtq.get("tasks") or [], (s.get("jobs") or {}).get(M.hub()) or (), st),
+                            failed=failed_keys({name: rt}))
+        return ws.wait_reasons([t["key"]], mtq.get("tasks") or [], blocking["keys"], blocking["failed"]).get(t["key"])
 
     def complaint(op, job, key, kept="claim kept"):
         stuck[alert_id(op.alert, key)] = transfer_failure(op, job, name, L, key, kept)
@@ -388,13 +388,9 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
                 stuck[alert_id("site", name, "orphan", key)] = alert(
                     f"{key} on {L} is not confirmed for this assignment; keeping its results there", state=ast)
                 return steps
-            at = taskq.fail_time(a.get("fail_tail")) if ast == proto.S_FAILED else None
+            at = taskq.failure_epoch(a.get("fail_tail")) if ast == proto.S_FAILED else None
             asks = retry[key]["asked"] if at is not None else []
-            asked = any(taskq.retry_named(name, a["fail_tail"], ask) for ask in asks)
-            if asks and not asked and any(same_failure(name, a["fail_tail"], ask) for ask in asks):
-                stuck[alert_id("site", name, "retry", key)] = alert(
-                    f"{key} on {L}: a taskq retry cannot be matched exactly to the failure there; keeping it, run taskq retry {key} again",
-                    state=ast)
+            asked = any(taskq.same_failure(name, a["fail_tail"], ask) for ask in asks)
             if not asked and newer_tail(name, a.get("fail_tail"), t.get("fail_tail")):
                 steps.append(act("failtail", key, tail=dict(a["fail_tail"], machine=name), group=fail_group(t)))
         else:
@@ -529,22 +525,24 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
         try:
             if (t or {}).get("control_error") or (a or {}).get("control_error"):
                 continue
+            if k and not ST.conforms(k):
+                stuck[alert_id("site", name, "invalid", key)] = alert(
+                    f"{key} on {L} has a placement record not in the current format; nothing is done with it or its executor copy"
+                    " until it is handled", state=(a or {}).get("state"))
+                continue
             rel = ST.copy_of(k, a) if a and k else ST.SAME
-            unproven = rel != ST.SAME and not (rel == ST.UNCONFIRMED and k.get("accepted") is False and key in mine)
-            if not unproven and a and a["state"] in proto.TERMINAL + (proto.S_FAILED,) and proto.worker_holds(a, now):
+            if rel == ST.OTHER or rel == ST.UNCONFIRMED and key not in mine:
+                stuck[alert_id("site", name, "orphan", key)] = alert(
+                    f"{key} on {L} is a different submission; keeping both the placement and the executor copy" if rel == ST.OTHER else
+                    f"{key} on {L} was never confirmed as the submission placed there and is no longer assigned to it;"
+                    " keeping both the placement and the executor copy", state=a["state"])
+                continue
+            if a and a["state"] in proto.TERMINAL + (proto.S_FAILED,) and proto.worker_holds(a, now):
                 continue  # terminal marker while the worker still owns the copy
-            if unproven and key in mine:
-                steps = [None]
-            elif key in mine and (not a or k):
+            if key in mine and (not a or k):
                 steps = assigned(t, key, k, a)
             else:
                 steps = orphan(a, key, k, t)
-            if unproven and steps:
-                stuck[alert_id("site", name, "orphan", key)] = alert(
-                    f"{key} on {L} is a different submission; keeping both the placement and the executor copy" if rel == ST.OTHER else
-                    f"{key} on {L} cannot be confirmed as the submission placed there (its definition does not match the one sent);"
-                    " keeping both the placement and the executor copy", state=a["state"])
-                continue
             acts.extend(steps)
         except Exception as e:  # noqa: BLE001
             error = f"{type(e).__name__}: {e}"[:300]
@@ -552,6 +550,10 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
             stuck[alert_id("site", name, "error", key)] = alert(msg + "); the other tasks go on", key=key, error=error)
     for real, k in keys.items():  # remote task dropped but paths left (drop_remote recorded dropped): remove them again
         if real in mine or real in rt or mt.get(real, {}).get("control_error"):
+            continue
+        if not ST.conforms(k):
+            stuck[alert_id("site", name, "invalid", real)] = alert(
+                f"{real} on {L} has a placement record not in the current format; nothing is done with it until it is handled")
             continue
         if k.get("dropped"):
             acts.append(dict(op="drop", key=real, gone=True))
@@ -572,26 +574,31 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
     return acts, stuck
 
 
-def ws_waits(tasks, mtq, st, failed=(), jobs=None, sites=None):
+def ws_waits(tasks, mtq, st, failed=(), jobs=None, blocked=None):
     """Workspace steps among tasks that wait for another workspace (frozen pipeline after: ws.wait_reasons) → {key: why}.
-    sites: the executor reports to judge publication by (default: the last ones written)."""
+    blocked: the pass's blocking keys (default: judged from the stored reports)."""
     keys = [t["key"] for t in tasks if t.get("recipe") == proto.WS_RECIPE]
     if not keys:
         return {}
     queue = (mtq or {}).get("tasks") or []
-    return ws.wait_reasons(keys, queue, ws.blocking_keys(queue, jobs, st, sites), failed)
+    return ws.wait_reasons(keys, queue, ws.blocking_keys(queue, jobs, st) if blocked is None else blocked, failed)
 
 
-def pass_sites(ctxs):
-    """The executor reports as this pass read them: the stored views, replaced by every report read now (a dry run writes none)."""
+def failed_keys(remotes):
+    """{site: remote rows} -> keys failed or unreadable on an executor."""
+    return {k for rt in remotes.values() for k, a in rt.items() if a["state"] in (proto.S_FAILED, proto.S_BAD)}
+
+
+def pass_blocking(s, ctxs, now):
+    """One judgment for every site's plan and for dispatch: the stored reports, overlaid by each report read now with its
+    observation time. A failed read keeps the stored report and its time."""
     sites, _ = HS.view_sites()
     for name, c in ctxs.items():
-        if c.get("rs") is None:
-            sites.pop(name, None)
-        else:
-            sites[name] = dict(time=c.get("observed") or time.time(), tasks=c["view"],
-                               unmatched=frozenset(c["rt"].keys() - c["view"].keys()))
-    return sites
+        if c.get("rs") is not None:
+            sites[name] = dict(time=c["observed"], tasks=c["view"], unmatched=frozenset(c["rt"].keys() - c["view"].keys()))
+    tasks = (s["taskq"].get(taskq.queue_host()) or {}).get("tasks") or []
+    jobs_ = (s.get("jobs") or {}).get(M.hub()) or ()
+    return dict(keys=ws.blocking_keys(tasks, jobs_, s["st"], sites, now), failed=failed_keys({n: c["rt"] for n, c in ctxs.items()}))
 
 
 def auto_drain(name, now, new=None):
@@ -696,7 +703,7 @@ def site_for(name, c, s, now):
     envs = M.ready_envs(name, c["envs"]) | {k for k, d in c["ws"].items() if d == proto.ENV_STATE["ok"]}
     ready, missing = set(), set()
     for key, rec in keys.items():
-        if rec.get("accepted") is not False:
+        if ST.conforms(rec) and rec["accepted"] is True:
             (missing if rt.get(key, {}).get("state") == proto.S_INPUT else ready).update(ST.inputs_of(rec))
     ready -= missing
     disk = (conf["ssh"], rs.get("dev"))
@@ -714,7 +721,6 @@ def candidates(s, ctxs, held, now, decisions):
     st, hub_jobs = s["st"], (s.get("jobs") or {}).get(M.hub()) or ()
     waiting = {k for n, recs in (st.get("keys") or {}).items() for k, rec in recs.items()
                if rec.get("dropped") or rec.get("drop_pending") or n in s.get("unread", ())}
-    failed_keys = set()
     for name, c in ctxs.items():
         keys = ST.keys_of(st, name)
         waiting.update(a["key"] for a in c.get("acts", ()) if a["op"] in ("drop", "fetch", "rstop", "abandon"))
@@ -723,8 +729,6 @@ def candidates(s, ctxs, held, now, decisions):
                     or a["state"] == proto.S_DONE and a["key"] in keys
                     or a["state"] in (*proto.UNCLAIMED, proto.S_CLAIMED, proto.S_BUSY) or proto.worker_holds(a, now)):
                 waiting.add(a["key"])
-            if a["state"] in (proto.S_FAILED, proto.S_BAD):
-                failed_keys.add(a["key"])
     waiting.update(j["key"] for j in hub_jobs if j.get("step") == "relay_fetch" and running(j))
     tasks = []
     for key, t in s["by_key"].items():
@@ -740,7 +744,9 @@ def candidates(s, ctxs, held, now, decisions):
         except Exception as e:  # noqa: BLE001  isolate a bad task
             decisions[key] = dict(op="error", why=dict(code="error", detail=f"{type(e).__name__}: {e}"[:300]))
     tasks.sort(key=lambda t: refill.priority(t, held))
-    waits = ws_waits(tasks, s["taskq"][taskq.queue_host()], st, failed_keys, jobs=hub_jobs, sites=pass_sites(ctxs))
+    blocking = s.get("blocking") or {}
+    failed = blocking.get("failed", failed_keys({n: c.get("rt") or {} for n, c in ctxs.items()}))
+    waits = ws_waits(tasks, s["taskq"][taskq.queue_host()], st, failed, jobs=hub_jobs, blocked=blocking.get("keys"))
     for key, why in waits.items():
         decisions[key] = dict(op="wait", kind="workspace", why=why)
     return [t for t in tasks if t["key"] not in waits]
@@ -889,21 +895,15 @@ def topup(name, rs, run=None, *, drains=None):
     return EX.of(name).plan(name, rs, probe, drains=drains)
 
 
-def same_failure(name, remote, hub):
-    """Match an attempt independently of extra diagnostics kept on the Hub."""
-    rt, ht = taskq.failure_epoch(remote), taskq.failure_epoch(hub)
-    same_time = rt == ht if rt and ht else remote.get("time") == hub.get("time")
-    return same_time and hub.get("machine") == name and remote.get("job") == hub.get("job")
-
-
 def newer_tail(name, remote, hub):
-    """Copy each failed attempt once. A stale observation must not replace a newer failure."""
-    if not isinstance(remote, dict) or not isinstance(remote.get("lines"), list):
+    """Copy each failed attempt once, and only one with its exact executor time. A stale observation must not replace a newer
+    failure."""
+    if not isinstance(remote, dict) or not isinstance(remote.get("lines"), list) or taskq.failure_epoch(remote) is None:
         return False
     if not isinstance(hub, dict) or hub.get("machine") != name:
         return True
-    rt, ht = taskq.fail_time(remote), taskq.fail_time(hub)
-    return not same_failure(name, remote, hub) and (rt is None or ht is None or rt >= ht)
+    ht = taskq.failure_epoch(hub)
+    return not taskq.same_failure(name, remote, hub) and (ht is None or taskq.failure_epoch(remote) >= ht)
 
 
 def remote_edit_current(name, action, planned):
@@ -926,7 +926,7 @@ def remote_edit_current(name, action, planned):
         return taskq.fail_tail(key, strict=True) == planned.get("fail_tail")
     if op == "forget" and (tail := taskq.fail_tail(key, strict=True)) is not None:
         # The current pass may have just copied the observed failure. Reject any other change.
-        if not same_failure(name, action["failure"], tail):
+        if not taskq.same_failure(name, action["failure"], tail):
             return False
         expected = dict(action["failure"], machine=name)
         if tail != planned.get("fail_tail") and tail != {f: expected.get(f) for f in proto.FAIL_TAIL_FIELDS}:
@@ -1277,10 +1277,18 @@ def prepare_pass(s, dry, drains, stuck, lap):
         lap(f"prepare:{name}")
     # Deployment and cleanup can change the Hub's records. Snapshot only after both.
     s["st"] = pass_state()
+    projected = {}
     for name, c in observed.items():
         try:
             c["drains"] = drains
-            ctxs[name] = reconcile(s, name, c, s["st"], dry)
+            project_report(s, name, c, s["st"], dry)
+            projected[name] = c
+        except Exception as e:  # noqa: BLE001
+            stuck[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
+    s["blocking"] = pass_blocking(s, projected, time.time())
+    for name, c in projected.items():
+        try:
+            ctxs[name] = reconcile(s, name, c, s["st"])
         except Exception as e:  # noqa: BLE001
             stuck[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
     lap("reconcile")
@@ -1491,36 +1499,6 @@ def pass_state():
     return ST.load_state("keys", "site_code", "last_ok", "refused", "in_use", "jobfate")
 
 
-def confirm_submissions(name, assigned, placements, remote, *, write=True):
-    """Confirm a placement with no recorded executor entry time only by the worker definition frozen at dispatch (later Hub
-    edits do not change an active assignment; a placement from before frozen definitions has only the Hub's), then record
-    that time. write=False (dry runs, direct plans) keeps it in memory;
-    a failed write leaves the copy unconfirmed for this pass."""
-    matched = {}
-    for key, task in assigned.items():
-        rec, row = placements.get(key) or {}, remote.get(key)
-        if not rec or not row or ST.copy_of(rec, row) != ST.UNCONFIRMED or rec.get("accepted") is False:
-            continue
-        identity = ProgressID(placement=Placement.of(rec), remote_added=row.get("added"), added=task.get("added"))
-        if (task.get("assigned") != name or rec.get("dropped") or rec.get("drop_pending")
-                or not identity.valid() or not proto.same_claim(task, identity.placement.claim_token)):
-            continue
-        try:
-            want = (RT.saved_definition(key, rec, worker=True) if "frozen" in rec
-                    else S.from_sent(S.sendable(task["spec"])))
-        except (RelayError, KeyError, TypeError, S.SpecError):
-            continue
-        if RT.identical(row.get("spec"), want):
-            matched[key] = identity
-    if matched and write:
-        try:
-            RT.accept(name, matched)
-        except RelayError:
-            return  # concurrent assignment change: retry on the next full observation
-    for key, identity in matched.items():
-        placements[key].update(accepted=True, remote_added=identity.remote_added)
-
-
 def project_report(s, name, c, st, dry):
     """Join only a report that can still describe the observed placements."""
     rs = c["rs"]
@@ -1530,8 +1508,6 @@ def project_report(s, name, c, st, dry):
         rs = c["rs"] = None
         s.setdefault("status_errors", {})[name] = "placement changed during observation"
     rt = remote_rows(rs) if rs is not None else {}
-    if rs is not None:
-        confirm_submissions(name, index_queue(s)["assigned"].get(name, {}), ST.keys_of(st, name), rt, write=not dry)
     view = site_view(name, rs, st, rt=rt) if rs is not None else {}
     states, ws_, verified = observe_envs(name, rs, c["wse"], s) if rs is not None else ({}, {}, {})
     if rs is not None and not dry:
@@ -1539,9 +1515,8 @@ def project_report(s, name, c, st, dry):
     c.update(st=st, rt=rt, view=view, ws=ws_, envs=states, verified=verified)
 
 
-def reconcile(s, name, c, st, dry):
-    project_report(s, name, c, st, dry)
-    acts, stuck = plan(s, name, c["rs"], st, view=c["view"], rt=c["rt"])
+def reconcile(s, name, c, st):
+    acts, stuck = plan(s, name, c["rs"], st, view=c["view"], rt=c["rt"], blocking=s.get("blocking"))
     stuck.update(env_problem(name, c["envs"], c["ws"]))
     stuck.update(RT.lock_problem(name))
     c.update(acts=acts, stuck=stuck)

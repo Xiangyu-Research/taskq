@@ -59,17 +59,29 @@ def orphan_receipt(name, key, placement, proof=None):
     update_state(update, "keys", site=name, key=key)
 
 
-SAME, UNCONFIRMED, OTHER = "same", "unconfirmed", "other"
+SAME, UNCONFIRMED, OTHER, INVALID = "same", "unconfirmed", "other", "invalid"
+
+
+def conforms(rec):
+    """A placement in the current format: a frozen definition, and either an acceptance still to verify (no entry time, unless
+    a removal recorded the row it removes) or an accepted one with its exact executor entry time."""
+    f = rec.get("frozen") if isinstance(rec, dict) else None
+    if not (isinstance(f, dict) and f.get("version") == 1 and isinstance(f.get("store"), dict)):
+        return False
+    if rec.get("accepted") is False:
+        return rec.get("remote_added") is None or bool(rec.get("drop_pending") or rec.get("dropped"))
+    return rec.get("accepted") is True and proto.valid_stamp(rec.get("remote_added"))
 
 
 def copy_of(rec, row):
-    """How the executor row under a key relates to its placement: SAME only when the executor entry time recorded at acceptance
-    matches it exactly, OTHER when it does not, UNCONFIRMED while no accepted entry time is recorded (a lost add reply or a
-    legacy placement still to be checked against its frozen definition). Two missing values never prove a match."""
-    added = rec.get("remote_added") if rec.get("accepted") is not False else None
-    if added is None:
+    """How the executor row under a key relates to its placement: SAME only when the entry time recorded at acceptance
+    matches it exactly, OTHER when it does not, UNCONFIRMED while the acceptance is still to verify against the frozen
+    definition, INVALID for a placement not in the current format (reported, never acted on)."""
+    if not conforms(rec):
+        return INVALID
+    if rec["accepted"] is False:
         return UNCONFIRMED
-    return SAME if proto.same_submission(row, added) else OTHER
+    return SAME if proto.same_submission(row, rec["remote_added"]) else OTHER
 
 
 SEEN, ABSENT, CONFLICT, UNKNOWN = "seen", "absent", "conflict", "unknown"
@@ -77,18 +89,19 @@ SEEN, ABSENT, CONFLICT, UNKNOWN = "seen", "absent", "conflict", "unknown"
 
 def observed(site, key, since, now):
     """What the last report of one executor proves about one key -> (SEEN, row) a fresh row of the placed submission,
-    (ABSENT, None) a fresh, complete report made after since that has no copy, (CONFLICT, None) a copy no placement accounts
-    for, or (UNKNOWN, None) nothing trustworthy: no or unreadable report, no task list, too old, or older than since.
-    since: the Hub time of the current assignment or placement; stale positive evidence proves nothing either."""
+    (ABSENT, None) a fresh, complete report made after since that has no copy, (CONFLICT, None) such a report with a copy no
+    placement accounts for, or (UNKNOWN, None) nothing trustworthy: no or unreadable report, no task list, too old, or older
+    than since. since: the Hub time of the current assignment or placement. The time is judged first: an expired or earlier
+    report is neither a current conflict nor proof of absence."""
     if not isinstance(site, dict) or site.get("unavailable") or not isinstance(site.get("tasks"), dict):
         return UNKNOWN, None
-    if key in (site.get("unmatched") or ()):
-        return CONFLICT, None
     row = site["tasks"].get(key)
     at = row.get("observed", site.get("time")) if isinstance(row, dict) else site.get("time")
-    if not proto.valid_stamp(at) or abs(now - at) >= proto.SITE_FRESH or row is None and at < (since or 0):
+    if not proto.valid_stamp(at) or abs(now - at) >= proto.SITE_FRESH or at < (since or 0):
         return UNKNOWN, None
-    return (SEEN, row) if isinstance(row, dict) else (ABSENT, None)
+    if isinstance(row, dict):
+        return SEEN, row
+    return (CONFLICT if key in (site.get("unmatched") or ()) else ABSENT), None
 
 
 PUBLISHED, FETCH_DUE, HOLD = "published", "fetch", "hold"
@@ -119,7 +132,7 @@ def publication(task, placement, seen, fetch, now):
     return PUBLISHED
 
 
-def pending_publications(queue, hub_jobs=None, *, placements=None, sites=None):
+def pending_publications(queue, hub_jobs=None, *, placements=None, sites=None, now=None):
     """Hub-done assignments whose results are not yet published(), sharing one snapshot of Hub jobs, placement receipts and
     executor reports. An assignment to a machine that is not an executor has nothing to observe."""
     tasks = {t["key"]: t for t in queue if t.get("state") == proto.S_DONE and t.get("assigned")}
@@ -136,7 +149,7 @@ def pending_publications(queue, hub_jobs=None, *, placements=None, sites=None):
         placements = load_state("keys")
     if sites is None:
         sites, _ = HS.view_sites()
-    now = time.time()
+    now = time.time() if now is None else now
     mtab = cfg.mtab()
     pending = set()
     for key, t in tasks.items():

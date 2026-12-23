@@ -232,7 +232,7 @@ def failures(site, since):
             if r.get("key"):
                 d = json.loads(r.get("data") or "{}")
                 d = d if isinstance(d, dict) else {}
-                occurred = d.get("occurred", r["t"])  # legacy persisted observations had receive time only
+                occurred = d.get("occurred")
                 if type(occurred) in (int, float) and since <= occurred <= r["t"] + 60 and occurred >= by_time.get(r["key"], since):
                     by_time[r["key"]] = occurred
                     out[r["key"]] = d
@@ -418,7 +418,10 @@ def cmd_note(argv):
 
 # ---------------- progress snapshots ----------------
 USABLE = "CASE WHEN data IS NULL THEN 1 WHEN json_valid(data) THEN json_type(data) IN ('object','null') ELSE 0 END"
-WORD = "CASE WHEN json_valid(data) THEN CASE WHEN json_type(data,'$.word')='text' THEN json_extract(data,'$.word') END END"
+_WORDS = ",".join(f"'{w}'" for w in proto.TASK_WORDS)
+WORD = (f"CASE WHEN json_valid(data) AND json_type(data)='object' AND json_type(data,'$.word')='text' "
+        f"AND json_extract(data,'$.word') IN ({_WORDS}) THEN json_extract(data,'$.word') END")
+SAMPLE = f"typeof(key)='text' AND typeof(added) IN ('integer','real') AND added>0 AND {WORD} IS NOT NULL"
 
 
 def observation(data):
@@ -433,7 +436,18 @@ def observation(data):
 
 
 def word_of(obs):
-    return obs.get("word") if isinstance(obs.get("word"), str) else None
+    """A sample's word, only one of proto.TASK_WORDS (the rule WORD and SAMPLE apply in SQL); else None."""
+    w = obs.get("word") if isinstance(obs, dict) else None
+    return w if isinstance(w, str) and w in proto.TASK_WORDS else None
+
+
+def _family(v):
+    return (isinstance(v, list) and len(v) == 5 and all(isinstance(x, str) for x in (v[0], v[1], v[2], v[4]))
+            and isinstance(v[3], list) and all(isinstance(x, str) for x in v[3]))
+
+
+def _share(v):
+    return type(v) in (int, float) and v == v and abs(v) != float("inf")
 
 
 def latest_rows(db, identities, batch=300):
@@ -511,10 +525,12 @@ def runs(db, since):
     if db is None:
         return intervals, moves
     previous, active = {}, {}
-    rows = db.execute(f"SELECT key,added,t,site,data FROM progress WHERE t>=? AND {USABLE} ORDER BY t", (since,))
+    rows = db.execute(f"SELECT key,added,t,site,data FROM progress WHERE t>=? AND {SAMPLE} ORDER BY t", (since,))
     for k, added, t, site, data in rows:
         obs = observation(data)
         word = word_of(obs)
+        if word is None:
+            continue
         identity = k, added
         last = previous.get(identity)
         if last and last[:2] == (word, site):
@@ -526,7 +542,10 @@ def runs(db, since):
                 active.pop(identity)["end"] = t
             if identity not in active:
                 run = dict(key=k, added=added, start=t, end=None, done=False, cut=last is None, site=site)
-                run.update({name: obs[name] for name in ("family", "gpu_share") if name in obs})
+                if _family(obs.get("family")):
+                    run["family"] = obs["family"]
+                if _share(obs.get("gpu_share")):
+                    run["gpu_share"] = obs["gpu_share"]
                 active[identity] = run
                 intervals.append(run)
         elif run := active.pop(identity, None):
@@ -560,8 +579,7 @@ def cmd_progress(argv):
         return 0
     for r in rows:
         p = f"{100 * r['progress']:.0f}%" if r["progress"] is not None else "-"
-        w = (r["data"] or {}).get("word") if isinstance(r["data"], dict) else None
-        w = proto.TASK_WORDS.get(w, w)
+        w = proto.TASK_WORDS.get(word_of(r["data"]))
         print(f"{r['time']}  {r['key']}  {r['state'] or '-'}{f' ({w})' if w else ''}  {p}  {r['site'] or ''}")
     return 0
 

@@ -8,7 +8,6 @@ import argparse
 import fcntl
 from contextlib import contextmanager, ExitStack, nullcontext
 from functools import lru_cache
-import hashlib
 import json
 import math
 import os
@@ -440,20 +439,22 @@ def stamp_time(s):
 
 
 def failure_epoch(tail):
-    """An absolute executor timestamp; old local-only tails leave this unknown."""
+    """A failure's exact executor time (its occurred field) -> epoch seconds; None when it has none."""
     t = (tail or {}).get("occurred")
-    return float(t) if type(t) in (int, float) and 0 < t < float("inf") else None
+    return float(t) if proto.valid_stamp(t) else None
 
 
-def fail_time(tail):
-    """When a failure record was written -> epoch seconds; None when it has no readable time."""
-    return failure_epoch(tail) or stamp_time((tail or {}).get("time") or "")
+def same_failure(name, remote, named):
+    """The one identity of an executor failure: named (the Hub's copy, or the failure a taskq retry named) comes from executor
+    name, the same job and the same exact executor time. Without that time nothing matches."""
+    return (isinstance(remote, dict) and isinstance(named, dict) and named.get("machine") == name
+            and remote.get("job") == named.get("job") and proto.same_stamp(failure_epoch(remote), failure_epoch(named)))
 
 
 def retry_due(tail, done):
     """When the hub runs a failed task again on its executor (proto.RETRY_CLASSES, RETRY_WAITS) -> epoch seconds; None: it needs
     you (a class that is not retried, or the waits are used up). tail: its failure record; done: times of its automatic retries."""
-    at = fail_time(tail)
+    at = failure_epoch(tail)
     if proto.fail_class(tail) not in proto.RETRY_CLASSES or len(done) >= len(proto.RETRY_WAITS) or at is None:
         return None
     return max([at] + list(done[-1:])) + proto.RETRY_WAITS[len(done)]
@@ -584,7 +585,7 @@ def recent_failures(window=proto.DRAIN_WINDOW, seen=None):
     cut = time.time() - window
     seen = Seen() if seen is None else seen
     key = {proto.safe(k): k for k in seen}
-    return sum(t is not None and t >= cut for t in (fail_time(seen[key.get(n, n)].fail) for n in ST().names("failtail")))
+    return sum(t is not None and t >= cut for t in (failure_epoch(seen[key.get(n, n)].fail) for n in ST().names("failtail")))
 
 
 _OBSERVE_CLAIM = object()
@@ -1090,25 +1091,10 @@ def cmd_clear_mark(a):
     return 0
 
 
-def failure_digest(tail):
-    return hashlib.sha256(json.dumps([tail.get(f) for f in proto.FAILURE_DIGEST], sort_keys=True,
-                                     ensure_ascii=False).encode()).hexdigest()[:32]
-
-
 def _retry_names(key):
     """The failure a taskq retry asks to clear: the Hub's copy of an executor's failure, which names its attempt."""
     tail = fail_tail(key)
-    return dict({f: tail.get(f) for f in proto.RETRY_FAILURE}, digest=failure_digest(tail)) if tail and tail.get("machine") else None
-
-
-def retry_named(name, remote, ask):
-    """Whether a taskq retry named exactly this executor failure: both exact executor times, else the attempt's digest. A request
-    from before digests, or a different record in the same second, authorizes nothing."""
-    if not isinstance(remote, dict) or not isinstance(ask, dict) or ask.get("machine") != name or remote.get("job") != ask.get("job"):
-        return False
-    if failure_epoch(remote) and failure_epoch(ask):
-        return proto.same_stamp(remote["occurred"], ask["occurred"])
-    return isinstance(ask.get("digest"), str) and ask["digest"] == failure_digest(remote)
+    return {f: tail.get(f) for f in proto.RETRY_FAILURE} if tail and tail.get("machine") else None
 
 
 def cmd_retry(a):
@@ -1167,11 +1153,14 @@ def cmd_retry(a):
     for s, ks in sorted(sites.items()):
         if cfg.mtab().is_exec(s):
             for k in ks:
-                if (named.get(k) or {}).get("machine") == s:
-                    print(f"{k}: the hub clears the failure recorded on {s} at its next pass")
+                failure = named.get(k) or {}
+                if failure.get("machine") != s:
+                    print(f"{k}: assigned to {s}, with no failure from there on the hub; nothing is cleared there")
+                elif failure_epoch(failure) is None:
+                    print(f"{k}: the failure from {s} on the hub has no exact executor time, so nothing is cleared there;"
+                          " that record needs handling by hand")
                 else:
-                    print(f"{k}: assigned to {s}, with no failure from there on the hub; nothing is cleared there. If it failed there, "
-                          f"run taskq retry {k} again once taskq show {k} shows that failure")
+                    print(f"{k}: the hub clears the failure recorded on {s} at its next pass")
     return 0
 
 

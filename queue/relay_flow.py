@@ -33,7 +33,12 @@ class ExecutorSubmission:
     remote_added: float
 
     def matches(self, row):
-        return self.placement.matches(row) and proto.same_stamp(row.get("remote_added", self.remote_added), self.remote_added)
+        """The placement it names, either still to accept (first acceptance) or accepted with exactly this entry time."""
+        if not self.placement.matches(row):
+            return False
+        if row.get("accepted") is True:
+            return proto.same_stamp(row.get("remote_added"), self.remote_added)
+        return row.get("accepted") is False and row.get("remote_added") is None
 
 
 @dataclass(frozen=True)

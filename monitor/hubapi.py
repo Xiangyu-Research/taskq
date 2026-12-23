@@ -73,8 +73,7 @@ def task_times(db, tasks):
     if not db or not picked:
         return {}
     results = {}
-    legacy = " ".join(f"WHEN '{s}' THEN '{w}'" for s, w in TS.HUB_WORDS.items() if s != w)
-    word = f"COALESCE({events.WORD}, CASE state {legacy} ELSE state END)"
+    word = events.WORD
     # Bind REAL values directly. A decimal JSON conversion can round an instance timestamp.
     for i in range(0, len(picked), 300):
         batch = picked[i:i+300]
@@ -82,8 +81,8 @@ def task_times(db, tasks):
         rows = db.execute(f"""
             WITH selected(key,added,word) AS (VALUES {marks})
             SELECT s.key,
-                (SELECT MIN(t) FROM progress WHERE key=s.key AND added=s.added AND {events.USABLE} AND {word}=s.word AND t>(
-                     SELECT MAX(t) FROM progress WHERE key=s.key AND added=s.added AND {events.USABLE}
+                (SELECT MIN(t) FROM progress WHERE key=s.key AND added=s.added AND {events.SAMPLE} AND {word}=s.word AND t>(
+                     SELECT MAX(t) FROM progress WHERE key=s.key AND added=s.added AND {events.SAMPLE}
                         AND {word} IS NOT s.word AND {word} IS NOT '{TS.UNOBSERVED}')),
                 (SELECT site FROM progress WHERE key=s.key AND added=s.added AND site!=? AND state=?
                      ORDER BY t DESC LIMIT 1)

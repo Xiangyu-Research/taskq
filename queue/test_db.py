@@ -303,7 +303,7 @@ t2 = t1 + 1000
 
 
 def snap(t, **words):
-    EV.snapshot(db, [dict(key=k, state="claimed", site="s", data=dict(word=w)) for k, w in words.items()], t=t2 + t)
+    EV.snapshot(db, [dict(key=k, added=1.0, state="claimed", site="s", data=dict(word=w)) for k, w in words.items()], t=t2 + t)
 
 
 snap(0, r1="running", r2="running", r3="ready")

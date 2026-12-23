@@ -13,7 +13,8 @@ sites = ["site-res", "site-slurm"]
 tasks = [dict(key=n, state="claimed", assigned=n, claim_token=n, added=1, nice=0) for n in sites]
 snapshot = dict(ok={"hub": True}, taskq={"hub": dict(enabled=True, tasks=tasks)})
 reports = {n: dict(bundle="new", taskq=dict(tasks=[dict(key=n, state="free", added=5.0)])) for n in sites}
-R.ST.update_state(lambda st: st.update(keys={n: {n: dict(claim_token=n, staged=1, accepted=True, remote_added=5.0)} for n in sites},
+R.ST.update_state(lambda st: st.update(keys={n: {n: dict(claim_token=n, staged=1, accepted=True, remote_added=5.0,
+                                                                 frozen=dict(version=1, store=dict(key=n)))} for n in sites},
                                        refused={n: {n: dict(bundle="old")} for n in sites}), "keys", "refused")
 decisions = {"queued": dict(op="wait", kind="full", why=None, added=2, by_site=[(sites[0], dict(code="full"))]),
              "ready": dict(op="take", site=sites[1], added=3)}
@@ -75,7 +76,8 @@ with (patch.object(R.M, "executors", return_value=sites),
     c = dict(rs=reports[n], observed=1, wse=[])
     changed = dict(keys={n: {n: dict(staged=2, claim_token="replacement")}})
     with patch.object(R.HS, "put_site") as put:
-        R.reconcile(snapshot, n, c, changed, False)
+        R.project_report(snapshot, n, c, changed, False)
+        R.reconcile(snapshot, n, c, changed)
         assert c["rs"] is None and not c["acts"] and not c["view"] and not put.called
     fixture.passed("a replacement staged during observation cannot inherit the old report")
 

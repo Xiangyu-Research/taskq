@@ -23,7 +23,8 @@ now = time.time()
 fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
 key = sample.enqueue("audit/retry")
 assert Q.run(["take", "--worker", site, "--token", "retry-token", key])[0] == 0
-place = dict(keys={site: {key: dict(accepted=True, claim_token="retry-token", staged=time.time(), remote_added=900.0)}})
+place = dict(keys={site: {key: dict(accepted=True, claim_token="retry-token", staged=time.time(), remote_added=900.0,
+                                    frozen=dict(version=1, store=dict(key=key)))}})
 legacy = dict(time=time.strftime("%F %T", time.localtime(now - 1)), job="worker", lines=["old error"], why="old error", log="old.txt")
 
 
@@ -44,23 +45,16 @@ def retry(tail):
 out = Q.run(["retry", key])[1]
 ok("a retry with no Hub copy of the failure promises no clear there", "no failure from there on the hub" in out
    and "automatic retries count from now" in out, out)
-ok("so the failure there is copied, not cleared", ops(legacy) == ([("failtail", None)], False), ops(legacy))
-out = retry(legacy)
-ok("a retry naming the Hub copy says the hub clears it", "clears the failure recorded on" in out, out)
-ok("a legacy failure that matches exactly is cleared", ops(legacy) == ([("forget", True)], False), ops(legacy))
-other = dict(legacy, lines=["new error"], why="new error", log="new.txt")
-ok("another legacy record in the same second is kept and needs a new retry", ops(other) == ([("failtail", None)], True), ops(other))
-ok("a later legacy failure is not authorized", ops(dict(legacy, time=time.strftime("%F %T", time.localtime(now + 1)), why="x"))[0]
-   == [("failtail", None)])
-ok("a manual retry outlives the automatic budget window", ops(legacy, time.time() + P.RETRY_KEEP + 10) == ([("forget", True)], False))
 modern = dict(legacy, time=time.strftime("%F %T"), occurred=time.time(), why="modern")
-retry(modern)
-ok("a modern failure matches by its exact executor time", ops(modern)[0] == [("forget", True)])
-ok("a modern failure 0.01 s apart is another attempt", ops(dict(modern, occurred=modern["occurred"] + 0.01))[0] == [("failtail", None)])
-ok("a modern manual retry delayed past the budget window still applies",
+ok("so the failure there is copied, not cleared", ops(modern) == ([("failtail", None)], False), ops(modern))
+out = retry(modern)
+ok("a retry naming the Hub copy says the hub clears it", "clears the failure recorded on" in out, out)
+ok("a failure matches by its exact executor time", ops(modern)[0] == [("forget", True)])
+ok("a failure 0.01 s apart is another attempt", ops(dict(modern, occurred=modern["occurred"] + 0.01)) == ([("failtail", None)], False))
+ok("another job at the same time is another attempt", ops(dict(modern, job="other")) == ([("failtail", None)], False))
+ok("a manual retry delayed past the budget window still applies",
    ops(modern, time.time() + P.RETRY_KEEP + 10)[0] == [("forget", True)])
-mixed = {k: v for k, v in modern.items() if k != "occurred"}
-ok("a record without the executor time does not match a request that had one", ops(mixed)[0] == [("failtail", None)])
+ok("a record without the executor time is neither matched nor copied", ops(legacy) == ([], False), ops(legacy))
 retry(modern)
 ok("two requests for the same failure clear it once per plan", ops(modern)[0] == [("forget", True)])
 ok("a resubmitted task is not covered by the old request", ops(modern, added=901.0)[0] != [("forget", True)])
@@ -70,6 +64,11 @@ acts, _ = R.plan(snapshot, "site-other", dict(taskq=dict(tasks=[dict(key=key, ad
                                              tasks={}), place)
 ok("a request names its machine: the same failure elsewhere is not cleared", ("forget", key) not in [(a["op"], a["key"]) for a in acts])
 place["keys"][site] = place["keys"].pop("site-other")
+out = retry(legacy)
+ok("a Hub copy without the executor time authorizes nothing and says the record needs handling",
+   "no exact executor time" in out and "clears the failure" not in out and "again" not in out, out)
+ok("and the executor's matching record is not cleared", ops(legacy)[0] == [], ops(legacy))
+ok("the retry digest is gone", not hasattr(Q, "failure_digest") and not hasattr(P, "FAILURE_DIGEST"))
 
 events.add("taskq", f"taskq retry {key}", kind=P.EV_RETRY_CLEAR, key=key, t=time.time())
 log = events.retry_log({key: site}, added={key: Q.find_task(key)["added"]})[key]

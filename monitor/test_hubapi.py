@@ -757,12 +757,14 @@ ok("activity events filter on task and source", any(e["key"] == K[0] and e["kind
                                                   for e in HA.activity(NOW, source="taskq", key=K[0])["events"]))
 c = D.connect(create=True)
 with D.tx(c):
-    c.executemany("INSERT INTO progress(key,added,t,state,site) VALUES(?,?,?,?,?)", [
-        ("recent", 1, 10, "claimed", "site-res"), ("recent", 1, 15, "done", "hub"), ("recent", 1, 20, "done", "hub"),
-        ("recent", 2, 40, "done", "hub"), ("repeat", 1, 1, "claimed", "site-res"), ("repeat", 1, 3, "done", "hub"),
-        ("repeat", 1, 10, "free", "hub"), ("repeat", 1, 21, "done", "hub"),
-        ("broke", 1, 5, "claimed", "site-res"), ("broke", 1, 8, "failed", "hub"), ("broke", 1, 9, "failed", "hub"),
-        ("halted", 1, 5, "claimed", "site-res"), ("halted", 1, 6, "stopped", "hub")])
+    said = dict(claimed="running", done="done", free="ready", failed="failed", stopped="stopped")
+    c.executemany("INSERT INTO progress(key,added,t,state,site,data) VALUES(?,?,?,?,?,?)", [
+        (*row, json.dumps(dict(word=said[row[3]]))) for row in (
+            ("recent", 1, 10, "claimed", "site-res"), ("recent", 1, 15, "done", "hub"), ("recent", 1, 20, "done", "hub"),
+            ("recent", 2, 40, "done", "hub"), ("repeat", 1, 1, "claimed", "site-res"), ("repeat", 1, 3, "done", "hub"),
+            ("repeat", 1, 10, "free", "hub"), ("repeat", 1, 21, "done", "hub"),
+            ("broke", 1, 5, "claimed", "site-res"), ("broke", 1, 8, "failed", "hub"), ("broke", 1, 9, "failed", "hub"),
+            ("halted", 1, 5, "claimed", "site-res"), ("halted", 1, 6, "stopped", "hub"))])
     D.set_meta(c, "ws:/work/parent", dict(steps=[dict(key=f"work/parent@{i}", params={}, plan_id="abc") for i in range(1, 4)], needs={}))
     D.set_meta(c, "ws:/work/demo", dict(steps=[dict(key="work/demo@1", params={"name":"Run"}),
                                                dict(key="work/demo@2", params={"name":"Report"})],
@@ -779,14 +781,10 @@ for at, word in ((30, "running"), (40, "failed")):
     events.snapshot(c, [dict(key="executor-fail", added=1, state="claimed", site="site-res", data=dict(word=word))], t=at)
 ok("a failure on the executor while the Hub still holds the claim gets the time its word changed",
    HA.task_times(c, {"executor-fail": dict(added=1, word="failed")}) == {"executor-fail": (40, "site-res")})
-with D.tx(c):
-    c.executemany("INSERT INTO progress(key,added,t,state,site,data) VALUES(?,?,?,?,?,?)",
-                  [("legacy-input", 1, 30, "claimed", "site-res", None), ("legacy-input", 1, 35, "input", "site-res", None)])
 for at, word in ((30, "running"), (40, "failed"), (45, "unobserved"), (50, "failed")):
     events.snapshot(c, [dict(key="flicker", added=1, state="claimed", site="site-res", data=dict(word=word))], t=at)
-ok("a row from before words were recorded is read as its word, and a brief unobserved read keeps the end time",
-   HA.task_times(c, {"legacy-input": dict(added=1, word="missing"), "flicker": dict(added=1, word="failed")})
-   == {"legacy-input": (35, "site-res"), "flicker": (40, "site-res")})
+ok("a brief unobserved read keeps the end time",
+   HA.task_times(c, {"flicker": dict(added=1, word="failed")}) == {"flicker": (40, "site-res")})
 
 
 def snapshot(at, added, word):

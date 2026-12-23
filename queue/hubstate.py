@@ -144,7 +144,8 @@ def put_site(name, rec):
 
 
 def _progress_ids(db):
-    """Only acknowledged placements that still own the Hub claim. Leave inventories in SQLite."""
+    """Only accepted placements in the current format (relay_store.conforms) that still own the Hub claim. Leave inventories
+    in SQLite."""
     from relay_flow import Placement, ProgressID
     if db is None:
         return {}
@@ -153,7 +154,9 @@ def _progress_ids(db):
             SELECT p.site, p.key, t.added, json_extract(p.body,'$.claim_token'),
                    json_extract(p.body,'$.staged'), json_extract(p.body,'$.remote_added')
               FROM placed p JOIN task t USING(key) JOIN claim c USING(key)
-             WHERE json_extract(p.body,'$.accepted') = 1
+             WHERE json_type(p.body,'$.accepted') = 'true'
+               AND json_type(p.body,'$.frozen.version') = 'integer' AND json_extract(p.body,'$.frozen.version') = 1
+               AND json_type(p.body,'$.frozen.store') = 'object'
                AND json_type(p.body,'$.staged') IN ('integer','real')
                AND json_type(p.body,'$.remote_added') IN ('integer','real')
                AND NOT coalesce(json_extract(p.body,'$.dropped'),0)
