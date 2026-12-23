@@ -747,7 +747,7 @@ def run_args(t):
     return ["--spec", json.dumps(t["spec"], ensure_ascii=False, separators=(",", ":"))]
 
 
-def _allocation_fits(deadline, required, min_left=0):
+def allocation_fits(deadline, required, min_left=0):
     """No limit on resident workers. Unknown Slurm limits allow only untimed or resumable work."""
     if deadline is None:
         return True
@@ -790,7 +790,7 @@ def cmd_next(a):
         names = S.envs_of(s)
         if not {e for e in names if not proto.is_ws_env(e)} <= envs:
             return None
-        if not _allocation_fits(deadline, S.uninterrupted_seconds(s), min_left):
+        if not allocation_fits(deadline, S.uninterrupted_seconds(s), min_left):
             return None
         if not S.fits(s.get("res"), a.cpus, a.mem_mb, a.gpu_mem)[0]:
             return None
@@ -917,7 +917,7 @@ def cmd_launch_check(a):
                 return _err("the task or executor was stopped or drained during preparation", REFUSED)
             if not proto.known_local_claim(lease) or not proto.claim_alive(lease, None, time.time(), stale=STALE_BEAT, fresh=FRESH_LOG):
                 return _err("the worker lease could not be confirmed for launch", REFUSED)
-            if not _allocation_fits(deadline, required):
+            if not allocation_fits(deadline, required):
                 return _err("insufficient allocation time after preparing the task", REFUSED)
     except (OSError, ValueError, sqlite3.Error) as e:
         return _err(f"cannot check the queue before launching: {e}", REFUSED)

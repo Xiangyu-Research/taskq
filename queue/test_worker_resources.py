@@ -65,7 +65,7 @@ with patch.dict(os.environ, dict(SLURM_JOB_ID="1", SLURM_CPUS_PER_TASK="8", SLUR
         ok("malformed limits reject setup", False)
 
 with patch.object(taskq.time, "time", return_value=100):
-    fits = taskq._allocation_fits
+    fits = taskq.allocation_fits
     ok("resident has no deadline, unknown Slurm time accepts only resumable or untimed work",
        fits(None, 5000) and fits(0, 0) and not fits(0, 1))
     ok("claim needs strictly more than MIN_LEFT, and no extra startup allowance",

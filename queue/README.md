@@ -104,8 +104,11 @@ A directed move sends a ready copy to an executor that can start it sooner (`rel
 one that waits unclaimed in its executor's queue, whose input transfer runs, or whose claim was never sent; a running copy never
 moves. It is a candidate when its executor has fewer free worker slots that fit it than copies there claimed before it in that
 executor's own order (lower `nice`, then progress, then arrival), so it cannot start now. Free worker slots come from the
-executor type's `idle` (a worker that runs or would be started this pass and holds no task; a drained, failed or queued one has
-none). Another executor that the task may use takes it when it has more such free slots than copies it would have to wait
+executor type's `idle`: a worker that runs, or that its `plan` would start this pass (a resident worker: not drained, and not
+a failed one still waiting for its restart or out of restarts), and holds no task; a queued job has none. Each slot carries the
+allocation end its worker passes to `taskq next` (a Slurm job: its start plus its QOS limit), and counts for a task only when
+that worker would take it (`taskq.allocation_fits`, the worker's own rule). A GPU taken by another account is seen only by the
+worker when it claims, so the hub counts such a slot as free. Another executor that the task may use takes it when it has more such free slots than copies it would have to wait
 behind there, or when nothing there would go before it while the copy has something before it where it is; idle executors
 first, then machine order; copies of the same `nice` on the target never yield to it. When that executor is full, the move is
 decided only if one of its copies would yield by the displacement rule above; that copy is withdrawn only once the moving task is

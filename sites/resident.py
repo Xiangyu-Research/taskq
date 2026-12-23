@@ -95,36 +95,19 @@ def plan(name, rs, run, *, drains):
     not drained and a staged unclaimed task of its kind is there."""
     if rs.get("jobs") is None:
         return [], "cannot read its workers' jobs", {}
-    import events
     import refill
     drained = refill.worker_drains(name, drains)
     workers = M.workers(name)
     if drained and len(drained) == len(workers):
         return [], f"drained ({', '.join(dict.fromkeys(drained.values()))})", {}
-    L, subs, why, failed, now = M.machine(name)["label"], [], [], {}, time.time()
-    last = {j["name"]: j for j in rs["jobs"]}
+    subs, why, failed = [], [], {}
     for w in workers:
-        j, retry = last.get(w["id"]), None
-        if j and j["state"] == "running":
-            why.append(f"{w['id']} is running")
+        start, retry, note, problem = startable(name, rs, w, drained)
+        failed.update(problem)
+        if start is not True:
+            if note:
+                why.append(note)
             continue
-        if drain := drained.get(w["name"]):
-            why.append(f"{w['id']} is drained ({drain})")
-            continue
-        if j and j["state"] == "failed":
-            last_run = f"its job {j['id']} exited {j['rc']}"
-            done, tries = events.retries(proto.RETRY_WORKER + w["id"], name, now), len(proto.WORKER_WAITS)
-            if len(done) >= tries:
-                failed[alert_id("site", name, "worker", w["id"])] = alert(
-                    f"{L} {w['id']} failed: {last_run} after {len(done)} automatic restarts; read taskq jobs log {j['id']} {name},"
-                    f" then taskq retry worker {name}/{w['name']}", worker=w["id"], start=False, retries=len(done))
-                why.append(f"{w['id']} failed ({last_run}), restarts used up")
-                continue
-            at = (done[-1] if done else now) + proto.WORKER_WAITS[len(done)]
-            if now < at:
-                why.append(f"{w['id']} failed ({last_run}); started again from {time.strftime('%H:%M', time.localtime(at))}")
-                continue
-            retry = f"{last_run}; restart {len(done) + 1} of {tries}"
         if next(refill.worker_tasks(name, rs, w), None) is None:
             why.append(f"no staged unclaimed {R.kname(w['kind'])}task over there for {w['id']}")
             continue
@@ -132,15 +115,40 @@ def plan(name, rs, run, *, drains):
     return subs, "; ".join(why), failed
 
 
+def startable(name, rs, w, drained):
+    """plan's decision for one worker apart from the task check -> (runs or may start this pass, retry: why, why not,
+    {problem id: alert}); start is "running" when its job runs."""
+    import events
+    L, now = M.machine(name)["label"], time.time()
+    j = next((j for j in reversed(rs["jobs"]) if j["name"] == w["id"]), None)
+    if j and j["state"] == "running":
+        return "running", None, f"{w['id']} is running", {}
+    if drain := drained.get(w["name"]):
+        return None, None, f"{w['id']} is drained ({drain})", {}
+    if not (j and j["state"] == "failed"):
+        return True, None, "", {}
+    last_run = f"its job {j['id']} exited {j['rc']}"
+    done, tries = events.retries(proto.RETRY_WORKER + w["id"], name, now), len(proto.WORKER_WAITS)
+    if len(done) >= tries:
+        return None, None, f"{w['id']} failed ({last_run}), restarts used up", {alert_id("site", name, "worker", w["id"]): alert(
+            f"{L} {w['id']} failed: {last_run} after {len(done)} automatic restarts; read taskq jobs log {j['id']} {name},"
+            f" then taskq retry worker {name}/{w['name']}", worker=w["id"], start=False, retries=len(done))}
+    at = (done[-1] if done else now) + proto.WORKER_WAITS[len(done)]
+    if now < at:
+        return None, None, f"{w['id']} failed ({last_run}); started again from {time.strftime('%H:%M', time.localtime(at))}", {}
+    return True, f"{last_run}; restart {len(done) + 1} of {tries}", "", {}
+
+
 def idle(name, rs, *, drains):
+    """{worker name: [None] per free task slot} (no allocation end): its worker runs, or plan would start it (startable)."""
     import refill
     if rs.get("jobs") is None or refill.claim_refusal(rs):
         return {}
-    drained, last = refill.worker_drains(name, drains), {j["name"]: j for j in rs["jobs"]}
+    drained = refill.worker_drains(name, drains)
     held = collections.Counter(str(t["worker"]) for t in (rs.get("taskq") or {}).get("tasks", ())
                                if t.get("worker") and t["state"] in (proto.S_CLAIMED, proto.S_BUSY))
-    return {w["name"]: 0 if w["name"] in drained or (last.get(w["id"]) or {}).get("state") == "failed"
-            else max(0, w["slots"] - held[w["id"]]) for w in M.workers(name)}
+    return {w["name"]: [None] * (max(0, w["slots"] - held[w["id"]]) if startable(name, rs, w, drained)[0] else 0)
+            for w in M.workers(name)}
 
 
 def describe(w):

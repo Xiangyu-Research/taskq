@@ -29,6 +29,8 @@ import mtab as M  # noqa: E402
 import cfg  # noqa: E402
 import proto  # noqa: E402
 import jobs as J  # noqa: E402
+import events  # noqa: E402
+import taskq  # noqa: E402
 QR = cfg.bundle_rel("queue")  # queue/ of the scheduler code in the bundle (always scripts/taskq/queue)
 CORE = os.path.dirname(HERE)
 
@@ -602,22 +604,39 @@ def slurm_topup():
 
 def idle_slots():
     t = lambda key, state, worker=None: dict(key=key, state=state, worker=worker)  # noqa: E731
-    rs = dict(jobs=[dict(name="site-res-gpu1", state="running"), dict(name="site-res-cpu", state="failed")],
+    rs = dict(jobs=[dict(name="site-res-gpu1", state="running"), dict(name="site-res-cpu", state="failed", id="8", rc=1)],
               taskq=dict(tasks=[t("a", proto.S_BUSY, "site-res-gpu1"), t("b", proto.S_FREE)]))
-    assert RS.idle("site-res", rs, drains={}) == dict(gpu1=0, gpu0=1, cpu=0)
-    assert RS.idle("site-res", rs, drains={"site-res/gpu0": dict(why="w", until=None)}) == dict(gpu1=0, gpu0=0, cpu=0)
+    assert RS.idle("site-res", rs, drains={}) == dict(gpu1=[], gpu0=[None], cpu=[None])
+    assert RS.idle("site-res", rs, drains={"site-res/gpu0": dict(why="w", until=None)}) == dict(gpu1=[], gpu0=[], cpu=[None])
     assert RS.idle("site-res", dict(rs, jobs=None), drains={}) == {}
     assert RS.idle("site-res", dict(rs, taskq=dict(rs["taskq"], paused=True)), drains={}) == {}
-    ok("resident.idle: a worker that runs or would start and holds no task has its slot free; a busy, failed or drained one has"
-       " none; unreadable jobs or a queue refusing claims: nothing known")
-    job = lambda jid, state="RUNNING", name="late-plover": [jid, name, state, "1:00", "long", "node"]  # noqa: E731
+    failed = dict(rs, jobs=rs["jobs"] + [dict(name="site-res-gpu0", state="failed", id="9", rc=1)])
+    with patch.object(events, "retries", lambda *a: [time.time()]):
+        assert RS.idle("site-res", failed, drains={})["gpu0"] == []
+    with patch.object(events, "retries", lambda *a: [0] * len(proto.WORKER_WAITS)):
+        assert RS.idle("site-res", failed, drains={})["gpu0"] == []
+    with patch.object(events, "retries", lambda *a: [time.time() - 1e6]):
+        assert RS.idle("site-res", failed, drains={})["gpu0"] == [None]
+    ok("resident.idle: a worker that runs or that plan would start, holding no task, has its slots free (no allocation end); a"
+       " busy or drained one, or a failed one waiting for its restart or out of restarts, has none; unreadable jobs or a queue refusing claims:"
+       " nothing known")
+    job = lambda jid, state="RUNNING", name="late-plover", el="1:00", q="long": [jid, name, state, el, q, "node"]  # noqa: E731
     rs = dict(squeue=[job("1"), job("2"), job("3", "PENDING"), job("4", name="other")],
               taskq=dict(tasks=[t("a", proto.S_BUSY, "1"), t("b", proto.S_FREE)]))
-    assert SL.idle("site-slurm", rs, drains={}) == dict(gpu=1)
-    assert SL.idle("site-slurm", dict(rs, squeue=[job("1")]), drains={}) == dict(gpu=0)
-    assert SL.idle("site-slurm", rs, drains={"site-slurm": dict(why="w", until=None)}) == dict(gpu=0)
-    assert SL.idle("site-slurm", dict(rs, squeue=None), drains={}) == {}
-    ok("slurm.idle: free slots of our running worker jobs; a queued job, another's job or a drained executor gives none")
+    with patch.dict(M.MACHINES["site-slurm"]["jobs"]["gpu"], qos={"long": "10:00:00", "open": "UNLIMITED"}):
+        [end] = SL.idle("site-slurm", rs, drains={})["gpu"]
+        assert abs(end - (time.time() - 60 + 36000)) < 5, end
+        assert SL.idle("site-slurm", dict(rs, squeue=[job("1")]), drains={}) == dict(gpu=[])
+        assert SL.idle("site-slurm", rs, drains={"site-slurm": dict(why="w", until=None)}) == dict(gpu=[])
+        assert SL.idle("site-slurm", dict(rs, squeue=None), drains={}) == {}
+        assert SL.idle("site-slurm", dict(rs, squeue=[job("2", q="open")]), drains={}) == dict(gpu=[None])
+        assert SL.idle("site-slurm", dict(rs, squeue=[job("2", q="gone")]), drains={}) == dict(gpu=[0])
+        near = SL.idle("site-slurm", dict(rs, squeue=[job("2", el="9:30:00")]), drains={})["gpu"][0]
+        assert taskq.allocation_fits(end, 4 * 3600, proto.MIN_LEFT) and not taskq.allocation_fits(near, 4 * 3600, proto.MIN_LEFT)
+        assert not taskq.allocation_fits(near, 0, proto.MIN_LEFT)
+    ok("slurm.idle: free slots of our running worker jobs, each with its allocation end from the QOS limit (unlimited: none,"
+       " unknown: 0); one near its time limit is no free slot for a task its worker would refuse (taskq.allocation_fits); a"
+       " queued job, another's job or a drained executor gives none")
 
 
 def main():

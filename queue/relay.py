@@ -801,8 +801,9 @@ def movers(s, ctxs, sites, entering, moves, stuck):
             stuck[alert_id("relay", "idle", n)] = f"{M.label(n)}: free workers unreadable: {type(e).__name__}: {e}"[:300]
 
     def free(n, sp):
-        kind = refill.kind_of(sp)
-        return sum(idle[n].get(w["name"], 0) for w in M.workers(n) if w["kind"] == kind and refill.worker_fit(w, sp)[0])
+        kind, need = refill.kind_of(sp), S.uninterrupted_seconds(sp)
+        return sum(taskq.allocation_fits(end, need, proto.MIN_LEFT) for w in M.workers(n)
+                   if w["kind"] == kind and refill.worker_fit(w, sp)[0] for end in idle[n].get(w["name"], ()))
 
     def local(n, key):
         """A copy's place in its executor's own claim order (taskq next)."""

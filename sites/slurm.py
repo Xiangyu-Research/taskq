@@ -311,16 +311,26 @@ def plan(name, rs, run, *, drains):
 
 
 def idle(name, rs, *, drains):
+    """{worker name: [allocation end per free task slot]} for our running worker jobs: the job's start (now - elapsed) plus its
+    QOS time limit from the table, None when unlimited, 0 when unknown (the worker's TASKQ_ALLOC_END)."""
     import refill
     rows, workers = rs.get("squeue"), M.workers(name, "gpu")
     if rows is None or not workers or not rs.get("taskq") or refill.claim_refusal(rs):
         return {}
     w = workers[0]
     if w["name"] in refill.worker_drains(name, drains):
-        return {w["name"]: 0}
+        return {w["name"]: []}
     held = collections.Counter(str(t["worker"]) for t in rs["taskq"].get("tasks", ())
                                if t.get("worker") and t["state"] in (proto.S_CLAIMED, proto.S_BUSY))
-    return {w["name"]: sum(max(0, w["slots"] - held[r[0]]) for r in rows if len(r) > 2 and worker_job(r[1]) and r[2] == "RUNNING")}
+    qos, now, out = qos_of(name), time.time(), []
+    for r in rows:
+        if len(r) > 4 and worker_job(r[1]) and r[2] == "RUNNING":
+            v = qos.get(r[4])
+            t = v if isinstance(v, str) or v is None else v[0]
+            limit, elapsed = dur(t), dur(r[3])
+            end = None if t == "UNLIMITED" or limit == 0 else (now - elapsed + limit if limit and elapsed is not None else 0)
+            out += [end] * max(0, w["slots"] - held[r[0]])
+    return {w["name"]: out}
 
 
 END_FIELDS = "JobID,State,ExitCode,Submit,End,Elapsed,Reason"
