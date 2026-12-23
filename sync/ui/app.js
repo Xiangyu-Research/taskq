@@ -202,15 +202,15 @@
   const fmt = n => n.toLocaleString("zh-CN");
   const count = n => h("span", {class:"muted"}, "(" + fmt(n) + ")");
   const jump = (href, text) => h("a", {class:"jump", href}, text);
-  const active = ["running", "overdue"], endedWords = ["done", "failed", "stopped"], blockedWords = ["missing", "bad"];
-  const unassigned = ["pending", "dependencies"];
-  const waitingWords = ["pending", "dependencies", "sending", "ready"];
   // A task's main state and its reason, for every place that shows, counts, sorts or filters tasks.
   const mains = {pending:["waiting","等待","待分配"], dependencies:["waiting","等待","等待依赖"],
     sending:["waiting","等待","已分配待接收"], ready:["waiting","等待","已就绪待领取"],
     running:["running","运行"], overdue:["running","运行","超出预计"], back:["back","回收"],
     stopping:["stopping","正在停止"], missing:["blocked","受阻","缺少输入"], bad:["blocked","受阻","配置无法读取"],
     unobserved:["unobserved","待确认"], failed:["failed","失败"], stopped:["stopped","已停止"], done:["done","已完成"]};
+  const wordsOf = (...groups) => Object.keys(mains).filter(w => groups.includes(mains[w][0]));
+  const active = wordsOf("running"), endedWords = wordsOf("done", "failed", "stopped"), blockedWords = wordsOf("blocked");
+  const waitingWords = wordsOf("waiting"), unassigned = ["pending", "dependencies"];
   const mainOrder = ["running","back","stopping","waiting","blocked","unobserved","failed","stopped","done"];
   const mainRank = t => (i => i < 0 ? mainOrder.length : i)(mainOrder.indexOf(mains[t.word]?.[0]));
   function taskWhy(t, moving) {
