@@ -2527,6 +2527,7 @@ def test_ws_waits():
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
         out, _ = assign(S0([mtask(ka, "free", None, recipe=proto.WS_RECIPE, spec=frozen)]), {NAME: dict(rs=RS(), st={})}, {}, placed)
     assert out == {NAME: []} and placed["tasks"][ka]["kind"] == "workspace" and relay.placement_summary(placed["tasks"][ka]) == why, (out, placed)
+    assert NAME in placed["tasks"][ka]["targets"], placed["tasks"][ka]
     low = "D9_low/tr/0"
     placed = {}
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(NAME, ready=1):

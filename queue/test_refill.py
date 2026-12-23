@@ -82,7 +82,8 @@ ok("one task's bad spec (out_gb='big') or a raising plugin: only that task is no
 got, res = pick(four, [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1)), site("site-slurm2", dict(gpu=0))])
 ok("all full: report each site's reason", len(got) == 2 and all(res[k]["kind"] == "full" for k in ("c/2", "c/3"))
    and [(n, r["code"]) for n, r in res["c/2"]["by_site"]] == [(n, "full") for n in ("site-res", "site-slurm", "site-slurm2")]
-   and dict(res["c/2"]["by_site"])["site-res"] == dict(code="full", device="gpu", occupied=1, limit=1)
+   and dict(res["c/2"]["by_site"])["site-res"] == dict(code="full", device="gpu", occupied=1, limit=1, yields=None)
+   and res["c/2"]["targets"] == ["site-res", "site-slurm", "site-slurm2"]
    and "site-res: full: 1/1 gpu ready slots taken" in summary(res["c/2"]))
 with patch.object(R, "eligible", wraps=R.eligible) as check:
     pending = [ctq(f"x/{i}", res=dict(mem="1G"), inputs=[f"x/{i}"]) for i in range(12)]
@@ -158,7 +159,7 @@ ok("an offline alternative prevents an all-sites disk alarm",
 idle = {"gpu": [dict(key="old/1", nice=100, out=10.0), dict(key="old/2", nice=100, out=10.0)]}
 got, res = pick([ctq("free")], [site("site-res", dict(gpu=0), idle=idle), site("site-slurm", dict(gpu=1))])
 ok("a free slot wins over a full site",
-   res["free"] == dict(op="take", site="site-slurm"))
+   res["free"] == dict(op="take", site="site-slurm", targets=res["free"]["targets"]) and "site-res" in res["free"]["targets"], res)
 sp_ = site("site-res", dict(gpu=0), idle=idle)
 got, res = pick([ctq("w/3", nice=80), ctq("w/1", nice=50), ctq("w/2", nice=50, order=2)], [sp_])
 ok("more urgent tasks displace less urgent waiting copies, one each, newest first, and wait for the freed slot",
@@ -369,7 +370,7 @@ ok("a candidate that fails consumes nothing: the next task gets the slot and the
 both = [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))]
 got, res = pick([rw], both, candidates={"a": cand("site-res", "a")})
 ok("one decision per participant: a competing copy is admitted where it is and takes no slot elsewhere",
-   res["a"] == dict(op="admit", site="site-res", action=cand("site-res", "a")) and both[1].slots["gpu"].chosen == []
+   res["a"] == dict(op="admit", site="site-res", action=cand("site-res", "a"), targets=["site-res"]) and both[1].slots["gpu"].chosen == []
    and both[0].slots["gpu"].chosen == ["a"], res)
 mix = [ctq("m/1", nice=40), ctq("m/2", nice=40, order=2), ctq("m/3", nice=30, order=3), ctq("m/4", nice=60, order=4)]
 

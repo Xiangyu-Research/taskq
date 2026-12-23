@@ -212,7 +212,8 @@ class Ready:
         self.excess.append(dict(victim, by=by))
 
     def full(self):
-        return Why("full", dict(code="full", device=self.device, occupied=self.used, limit=self.limit))
+        return Why("full", dict(code="full", device=self.device, occupied=self.used, limit=self.limit,
+                                yields=self.pool[0]["nice"] if self.pool else None))
 
 
 class Site:
@@ -420,7 +421,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
             if entry is not None:
                 here.pool.remove(entry)
             moved.add(task["key"])
-            return dict(op="direct", site=n, frm=frm,
+            return dict(op="direct", site=n, frm=frm, targets=[n],
                         why=dict(code="direct_first" if later else "direct_idle", frm=frm, site=n, device=kind))
         return None
 
@@ -441,7 +442,11 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
         allowed, decision = targets(task, workers, rejected, origin=candidate.site if candidate is not None else None,
                                     move=only.get(key), held=held.get(key, ()))
         if decision is not None:
-            return decision
+            return dict(decision, targets=[])
+        return dict(fit(task, allowed, workers, candidate), targets=allowed)
+
+    def fit(task, allowed, workers, candidate):
+        sp = task["spec"]
         inventory = inventory_of(sp)
 
         # Stable ties use machine order.

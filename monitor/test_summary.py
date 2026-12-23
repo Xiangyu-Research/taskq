@@ -231,8 +231,12 @@ DAY = 86400
 t0 = NOW.timestamp()
 
 
+TARGETS = ["site-res", "site-slurm"]
+
+
 def task(step, word, eta=None, frac=None):
-    return dict(step=step, word=word, eta=eta, frac=frac)
+    row = dict(step=step, word=word, eta=eta, frac=frac)
+    return dict(row, placement=dict(op="wait", kind="full", targets=TARGETS)) if word == TS.PENDING else row
 
 
 def run(key, start, end, done=True, cut=False):
@@ -240,14 +244,15 @@ def run(key, start, end, done=True, cut=False):
 
 
 _tk = dict(a1=task("a", TS.DONE), a2=task("a", TS.DONE), a3=task("a", TS.DONE), b1=task("b", TS.DONE),
-           r=task("a", TS.RUNNING, eta=t0 + 5 * H, frac=0.5), o=task("a", TS.OVERDUE, frac=0.75),
-           p=task("a", TS.PENDING), s=task("b", TS.SENDING), y=task("a", TS.READY), q=task("a", TS.STOPPING),
+           r=dict(task("a", TS.RUNNING, eta=t0 + 5 * H, frac=0.5), where="site-res"), o=dict(task("a", TS.OVERDUE, frac=0.75), where="site-res"),
+           p=task("a", TS.PENDING), s=dict(task("b", TS.SENDING), where="site-res"), y=dict(task("a", TS.READY), where="site-res"), q=task("a", TS.STOPPING),
            n=task("c", TS.PENDING), f=task("a", TS.FAILED), m=task("b", TS.MISSING), x=task("a", TS.STOPPED), k=task("b", TS.BACK))
 _rn = [run("a1", -10 * DAY, -10 * DAY + 10 * H), run("a2", -9 * DAY, -9 * DAY + 20 * H), run("a3", -3 * DAY, -3 * DAY + 12 * H),
        run("b1", -2 * DAY, -2 * DAY + 4 * H), run("f", -2 * DAY, -2 * DAY + 50 * H, done=False), run("a1", -40 * DAY, -DAY, cut=True),
        run("r", -6 * H, None), run("gone", -DAY, None), run("o", -8 * DAY, None, cut=True)]
 _queue = [dict(key=k, spec=dict(device="gpu")) for k in _tk]
-F = SU.finish(_tk, _rn, NOW, _queue, [])
+ONE_JOB = {**SU.default_capacity(), "site-slurm": {w["name"]: [0] for w in SU.M.workers("site-slurm")}}
+F = SU.finish(_tk, _rn, NOW, _queue, [], capacity=ONE_JOB)
 from random import Random  # noqa: E402
 rng = Random(101)
 calendar, intervals = SU.TransferCalendar(), []
@@ -267,7 +272,7 @@ sim = {"a": task("a", TS.PENDING), "b": task("a", TS.PENDING)}
 rows = [dict(key=k, spec=dict(device="gpu")) for k in sim]
 delay, known, work = SU.forecast(sim, rows, {}, [("a","site-res",TS.BACK,60,None)], {"a":100,"b":100})
 ok("forecast: concurrent slots, serialized returns", (delay, known, work) == (220, 2, 200), (delay, known, work))
-child = {"end": task("b", TS.PENDING)}
+child = {"end": dict(task("b", TS.PENDING), placement=dict(op="wait", kind="env", targets=[]))}
 active = {"end": dict(child["end"], word=TS.RUNNING, where="site-res")}
 removed = [dict(key="end", spec=dict(device="gpu", env="removed"))]
 ok("forecast: a running job still occupies its slot after its environment was removed",
@@ -319,7 +324,44 @@ ok("a completed phase does not restart an estimated duration",
    SU.finish(live, [historical], NOW, pending, [])["unknown"] == 1)
 slurm_rows = [dict(key=k,spec=dict(device="gpu")) for k in sim]
 ok("forecast: parallel worker jobs expand the pool, queued jobs do not",
-   SU.forecast(sim, slurm_rows, {}, [], {"a":100,"b":100},replicas={"site-slurm":2}) == (100,2,200))
+   SU.forecast(sim, slurm_rows, {}, [], {"a":100,"b":100},capacity={"site-slurm":{w["name"]: [0, 0, 500] for w in SU.M.workers("site-slurm")}}) == (100,2,200))
+import refill as RF  # noqa: E402
+import ws as WSK  # noqa: E402
+skip_row = dict(key="skip", spec=dict(device="gpu", env="base"), skipped_by=list(RF.static_options(dict(device="gpu", env="base"))[0]))
+allowed, skipped = RF.targets(skip_row, *RF.static_options(skip_row["spec"]))
+fine = dict(op="wait", kind="full", targets=["site-res"])
+d_case = {"skip": dict(task("s", TS.PENDING), placement=dict(skipped, targets=allowed)), "fine": dict(task("s", TS.PENDING), placement=fine)}
+ok("forecast D: a task every target skipped needs someone and is not counted as finishable; one with targets is",
+   skipped["kind"] == "skipped" and not allowed
+   and SU.forecast(d_case, [skip_row, dict(skip_row, key="fine")], {}, [], {"skip": 600, "fine": 600}) == (600, 1, 600))
+parent, child = WSK.step_key("/w/parent", 1), WSK.step_key("/w/child", 1)
+after = dict(op="wait", kind="workspace", targets=["site-res"],
+             why=dict(code="dependencies", items=[dict(code="waiting", path="/w/parent", done=0, total=1)]))
+e_case = {parent: dict(task("p", TS.RUNNING), where="site-res"), child: dict(task("c", TS.DEPENDENCIES), placement=after)}
+e_rows = [dict(key=k, spec=dict(device="gpu", env="base")) for k in (parent, child)]
+e_got = SU.forecast(e_case, e_rows, {}, [], {parent: 600, child: 600})
+ok("forecast E: a step waiting for another starts after its upstream finishes, two free slots notwithstanding",
+   e_got == (1200, 2, 1200), e_got)
+unqueued = dict(after, why=dict(code="dependencies", items=[dict(code="unqueued", path="/w/gone", done=0, total=1)]))
+failed_up = dict(after, why=dict(code="dependencies", items=[dict(code="failed_step", path="/w/parent", step=1, key=parent, done=0, total=1)]))
+ok("forecast E: an upstream with no queued step or a failed one gives no finish; the rest is still covered",
+   all(SU.forecast({**e_case, child: dict(e_case[child], placement=p)}, e_rows, {}, [], {parent: 600, child: 600}) == (600, 1, 600)
+       for p in (unqueued, failed_up)))
+k_row = dict(key="slurm", spec=dict(device="gpu", env="base"))
+k_case = {"slurm": dict(task("k", TS.PENDING), placement=dict(op="wait", kind="full", targets=["site-slurm"]))}
+templates = [w["name"] for w in SU.M.workers("site-slurm")]
+ok("forecast K: a Slurm executor with no report, or known zero workers, gives no finish; a predicted worker start does",
+   SU.forecast(k_case, [k_row], {}, [], {"slurm": 600}) == (0, 0, 0)
+   and SU.forecast(k_case, [k_row], {}, [], {"slurm": 600}, capacity={"site-slurm": {w: [] for w in templates}}) == (0, 0, 0)
+   and SU.forecast(k_case, [k_row], {}, [], {"slurm": 600}, capacity={"site-slurm": {w: [3000] for w in templates}}) == (3600, 1, 600))
+_m = [dict(name="site-res", stale=False, paused=None, scheduler="resident", running=[], squeue=None),
+      dict(name="site-slurm", stale=True, paused=None, scheduler="slurm", running=[], squeue=None)]
+_ctl = [dict(name="drain", target="site-res/" + SU.M.workers("site-res")[0]["name"], until=t0 + 100, by="x"),
+        dict(name="drain", target="site-res/" + SU.M.workers("site-res")[1]["name"], until=None, by="x")]
+_cap = SU.credible_capacity(_m, {}, _ctl, t0)
+_w = [w["name"] for w in SU.M.workers("site-res")]
+ok("credible capacity: a drain with an end opens its worker then, one without removes it, a stale executor proves nothing",
+   _cap == {"site-res": {_w[0]: [100], _w[2]: [0]}} and SU.credible_capacity(_m, {}, None, t0) == {}, _cap)
 busy_runs = [dict(run(str(i),-i*DAY,-i*DAY+18*H),site="site-slurm") for i in range(1,5)]
 ok("forecast: a sustained backlog includes measured allocation gaps, unlike an isolated short run",
    SU.allocated_slots(busy_runs, {}, t0, {"site-slurm":1}) == {"site-slurm":.75}

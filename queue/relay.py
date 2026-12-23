@@ -901,8 +901,7 @@ def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, bas
     work = [t for t in tasks if t.get("recipe") == proto.WS_RECIPE and t["key"] not in entering and t["key"] not in moving]
     if work:
         def possible(t):
-            workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=pass_capacity(s, ctxs))
-            allowed, _ = refill.targets(t, workers, rejected, move=only.get(t["key"]), held=held.get(t["key"], ()))
+            allowed = route(s, ctxs, t, held, only, routes, base_of)
             slots = (sites[n].slots.get(refill.kind_of(t["spec"])) for n in allowed if n in sites)
             return any(r is not None and r.room(t["nice"]) for r in slots)
 
@@ -915,6 +914,12 @@ def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, bas
             decisions[key] = dict(op="wait", kind="workspace", why=why)
         tasks = [t for t in tasks if t["key"] not in waits]
     return tasks
+
+
+def route(s, ctxs, t, held, only, routes, base_of):
+    """The executors a free task may go to this pass (refill.targets on the pass's eligibility answer), [] when none."""
+    workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=pass_capacity(s, ctxs))
+    return refill.targets(t, workers, rejected, move=only.get(t["key"]), held=held.get(t["key"], ()))[0]
 
 
 def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
@@ -956,6 +961,11 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     for k, d in decisions.items():
         t = s["by_key"][k]
         d["added"] = t.get("added")
+        if "targets" not in d:
+            try:
+                d["targets"] = route(s, ctxs, t, held, moves, routes, base_of) if t.get("spec") else []
+            except Exception:  # noqa: BLE001  a bad spec has no targets
+                d["targets"] = []
         if k in entering:
             d["claim"] = dict(site=entering[k].site, since=t.get("since"))
         kind = d.setdefault("kind", d["op"])

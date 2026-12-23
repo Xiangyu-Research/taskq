@@ -27,6 +27,7 @@ import db as D  # noqa: E402
 import proto as P  # noqa: E402
 import problems as PR  # noqa: E402
 import hubstate as HS  # noqa: E402
+import spec as S  # noqa: E402
 
 M = cfg.mtab()
 
@@ -155,65 +156,101 @@ def allocated_slots(runs, tasks, now, replicas):
     return result
 
 
-def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, replicas=None, occupied=None):
-    """Schedule queued work only. Give active runs and returning results the first available slots."""
-    import refill
+HUMAN = ("skipped", "progress", "place", "error", "envfail", "noroom")
+UNPROVEN = ("failed_step", "held", "unqueued", "error")
+
+
+def upstream(t, keys, words):
+    """The keys a pending task waits for, from its last pass decision: [] when free to start, None when that pass gives no
+    finish to wait for (needs someone, or no queued upstream)."""
+    import ws as WS
+    decision = t.get("placement") or {}
+    why = decision.get("why") or {}
+    if decision.get("kind") in HUMAN or why.get("code") in UNPROVEN:
+        return None
+    if why.get("code") in ("workspace", "mount"):
+        return [why["owner"]] if why.get("owner") in keys else None
+    if why.get("code") != "dependencies":
+        return []
+    out = []
+    for item in why.get("items") or ():
+        if item.get("code") in UNPROVEN:
+            return None
+        if item.get("code") == "waiting":
+            ups = [k for k in keys if (WS.parse_key(k) or (None,))[0] == item.get("path") and words[k] != TS.DONE]
+            if not ups:
+                return None
+            out += ups
+    return out
+
+
+def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, capacity=None, occupied=None):
+    """Schedule queued work on the targets the last pass allowed and on credible worker slots only. capacity: {executor:
+    {worker: [offsets from now at which a worker job of that template can take work]}}; an executor missing from it has no
+    credible capacity (unknown), an empty list is known zero. A task waiting for others starts after their finish."""
     pending = [t for t in queue if t["key"] in durations or tasks[t["key"]]["word"] == TS.BACK]
     if not pending:
         return 0, 0, 0
     groups = groups or {k: t["step"] for k, t in tasks.items()}
-    options = {}
     timing = defaultdict(list)
     for k, site, action, seconds, added in moves:
         if k in tasks and tasks[k].get("added") == added:
             timing[groups[k], site, action].append(seconds)
     typical = {key: statistics.median(v) for key, v in timing.items()}
+    capacity = default_capacity() if capacity is None else capacity
     workers = {n: M.workers(n) for n in M.executors() if not M.paused(n)}
-    slots = {(n, w["name"]): [0] * (w["slots"] * max(1, (replicas or {}).get(n, 1))) for n, ws in workers.items() for w in ws}
+    slots = {(n, w): sorted(max(0, o) for o in offsets for _ in range(next(x["slots"] for x in workers[n] if x["name"] == w)))
+             for n, by in capacity.items() if n in workers for w, offsets in by.items() if any(x["name"] == w for x in workers[n])}
     windows = {(n, w["name"]): w.get("window") for n, ws in workers.items() for w in ws}
     links = defaultdict(TransferCalendar)
+    keys = {t["key"] for t in queue}
+    words = {k: tasks[k]["word"] for k in keys}
 
     # local_status already orders the queue by (nice, order, key).
     priority = {**dict.fromkeys((*P.ACTIVE_WORDS, TS.BACK), 0), TS.READY: 1, TS.SENDING: 2}
     pending.sort(key=lambda row: priority.get(tasks[row["key"]]["word"], 3))
-    ends, work, queued = [], 0, Counter()
-    for row in pending:
+    finished, excluded, work, queued = {}, set(), 0, Counter()
+
+    def place(row, after):
+        nonlocal work
         k, sp = row["key"], row.get("spec") or {}
         t = tasks[k]
         w, step = t["word"], groups[k]
         where = t.get("where")
         if w == TS.BACK:
             duration = typical.get((step, where, TS.BACK))
-            if duration:
-                ends.append(links[where].reserve(links[where].gap(0, duration)))
-            continue
+            return links[where].reserve(links[where].gap(0, duration)) if duration else None
         choices = []
         live = w in P.ACTIVE_WORDS
-        if live and where in workers:
+        if live:
+            if where not in workers:
+                return None
             # A running job still occupies its slot even if new assignments are now ineligible.
             assigned = [worker["name"] for worker in workers[where] if worker["id"] == t.get("worker")]
-            candidates = {where: assigned or [worker["name"] for worker in workers[where]
-                                              if worker["kind"] == refill.kind_of(sp) and refill.worker_fit(worker, sp)[0]]}
+            candidates = {where: assigned or [worker["name"] for worker in workers[where] if worker["kind"] == S.kind_of(sp)]}
+        elif where:
+            candidates = {where: [worker["name"] for worker in workers.get(where, ()) if worker["kind"] == S.kind_of(sp)]}
         else:
-            candidates = refill.static_options(sp, options)[0]
+            candidates = {n: [worker["name"] for worker in workers.get(n, ()) if worker["kind"] == S.kind_of(sp)]
+                          for n in (t.get("placement") or {}).get("targets") or ()}
         for n, fits in candidates.items():
-            if n not in workers or (where and where != n):
-                continue
             seconds = durations[k]
             if not live:
                 seconds = speeds.get((step, n), seconds)
             if not seconds:
                 continue
             sending = 0 if live or w == TS.READY else typical.get((step, n, TS.SENDING), 0)
-            window = links[n].gap(0, sending)
-            if live and fits and all(min(slots[n, wid]) > 0 for wid in fits):
-                slots[n, fits[0]].append(0)  # more live jobs than the configured worker templates
+            window = links[n].gap(after, sending)
+            if live and fits and all(not slots.get((n, wid)) or min(slots[n, wid]) > 0 for wid in fits):
+                slots.setdefault((n, fits[0]), []).append(0)  # more live jobs than the credible worker slots
             for wid in fits:
+                if not slots.get((n, wid)):
+                    continue
                 start = max(window[1], min(slots[n, wid]))
-                end = slot_end(windows[n, wid], now, start, seconds)
+                end = slot_end(windows.get((n, wid)), now, start, seconds)
                 choices.append((end, n, wid, window, seconds))
         if not choices:
-            continue
+            return None
         end, n, wid, window, seconds = min(choices)
         work += seconds
         if not live:
@@ -221,10 +258,37 @@ def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, repl
         links[n].reserve(window)
         pool = slots[n, wid]
         pool[pool.index(min(pool))] = end
-        ends.append(links[n].reserve(links[n].gap(end, typical.get((step, n, TS.BACK), 0))))
+        return links[n].reserve(links[n].gap(end, typical.get((step, n, TS.BACK), 0)))
+
+    waiting = {row["key"]: upstream(tasks[row["key"]], keys, words) if tasks[row["key"]]["word"] in (TS.PENDING, TS.DEPENDENCIES)
+               else [] for row in pending}
+    left = list(pending)
+    while left:
+        later = []
+        for row in left:
+            k, ups = row["key"], waiting[row["key"]]
+            if ups is None or any(u in excluded or u not in finished and u not in waiting for u in ups):
+                excluded.add(k)
+            elif all(u in finished for u in ups):
+                end = place(row, max((finished[u] for u in ups), default=0))
+                if end is None:
+                    excluded.add(k)
+                else:
+                    finished[k] = end
+            else:
+                later.append(row)
+        if len(later) == len(left):
+            excluded.update(row["key"] for row in later)
+            break
+        left = later
     # For a sustained backlog the busiest site cannot finish earlier than its observed throughput.
     pace = max((queued[n] / slots for n, slots in (occupied or {}).items()), default=0)
-    return max(pace, max(ends, default=0)), len(ends), work
+    return max(pace, max(finished.values(), default=0)), len(finished), work
+
+
+def default_capacity():
+    """Configured worker slots of resident executors, available now; other executor types prove none without a report."""
+    return {n: {w["name"]: [0] for w in M.workers(n)} for n in M.executors() if M.resident(n)}
 
 
 def estimates(tasks, queue, now, runs):
@@ -277,7 +341,7 @@ def display_rows(d, now):
     return estimates(rows, d["queue"]["tasks"], now, runs)[0]
 
 
-def finish(tasks, runs, now, queue, moves, *, replicas=None, timing=None):
+def finish(tasks, runs, now, queue, moves, *, capacity=None, timing=None):
     """Use the same remaining work as the task rows, plus slot and transfer scheduling."""
     t0 = now.timestamp()
     groups, speeds, durations = timing or estimates(tasks, queue, now, runs=runs)[1]
@@ -292,8 +356,11 @@ def finish(tasks, runs, now, queue, moves, *, replicas=None, timing=None):
         busy += max(0.0, min(end, t0) - max(r["start"], t0 - P.SUMMARY_PACE))
     stuck = sum(t["word"] in BLOCKED for t in tasks.values())
     left = sum(t["word"] != TS.DONE for t in tasks.values()) - stuck
+    capacity = default_capacity() if capacity is None else capacity
+    replicas = {n: min(sum(o <= 0 for o in offsets) for offsets in by.values()) for n, by in capacity.items()
+                if by and M.MACHINES[n].get("scheduler") == "slurm"}
     occupied = allocated_slots(runs, tasks, t0, replicas)
-    delay, n, work = forecast(tasks, queue, speeds, moves, durations, groups=groups, now=t0, replicas=replicas, occupied=occupied)
+    delay, n, work = forecast(tasks, queue, speeds, moves, durations, groups=groups, now=t0, capacity=capacity, occupied=occupied)
     return dict(eta=t0 + delay if delay else None, work=round(work),
                 pace=round(busy * 86400 / P.SUMMARY_PACE), over=P.SUMMARY_PACE, tasks=n, unknown=left - n, stuck=stuck)
 
@@ -313,6 +380,40 @@ def capacity(name, enabled, running, known):
     if len(enabled) == len(workers) and len(running) <= opened:
         return opened, opened - len(running)
     return opened, None
+
+
+def credible_capacity(machines, relay, controls, now):
+    """{executor: {worker: [offsets from now when a worker job can take work]}} from this pass's records only (no remote
+    calls): resident templates now; a Slurm executor's observed workers now and its pending worker jobs from their predicted
+    start (taskq site eta). A stale or paused executor, or unreadable switches, prove nothing (absent). A drain without an end
+    removes its workers; one with an end makes them available from then."""
+    if controls is None:
+        return {}
+    import slurm
+    import slurm_eta
+    ends = {}
+    for r in controls:
+        if r["name"] in ("pause", "drain") and r.get("by") != P.WINDOW_BY:
+            target, until = r["target"], r["until"] - now if r["until"] else None
+            ends[target] = None if until is None or ends.get(target, 0) is None else max(ends.get(target, 0), until)
+    out = {}
+    for m in machines:
+        n = m["name"]
+        if m["stale"] or m["paused"] or M.paused(n) or n in ends and ends[n] is None:
+            continue
+        if m["scheduler"] == "slurm":
+            # squeue includes other jobs of this account. Only observed workers and taskq's own pending worker jobs count.
+            workers = {str(t["worker"]) for t in m["running"] if t.get("worker")}
+            workers.update(telemetry.worker_reports(relay[n]))
+            pending = [str(j[0]) for j in m["squeue"] or () if j[2] == "PENDING" and slurm.worker_job(str(j[1]))]
+            starts = slurm_eta.latest(n, now) if pending else {}
+            jobs = [0] * len(workers) + sorted(starts[j] - now for j in pending if type(starts.get(j)) in (int, float))
+        else:
+            jobs = [0]
+        site = ends.get(n) or 0
+        out[n] = {w["name"]: [max(o, site, ends.get(f"{n}/{w['name']}") or 0) for o in jobs]
+                  for w in M.workers(n) if ends.get(f"{n}/{w['name']}", 0) is not None}
+    return out
 
 
 def build(d, now, *, tasks=None):
@@ -416,17 +517,11 @@ def build(d, now, *, tasks=None):
                 and now.timestamp() - P.SUMMARY_WINDOW < c["t"] <= now.timestamp()):
             completed[c["key"]] = c["t"]
     failed = {c["key"] for c in d.get("failed") or []}
-    replicas = {}
-    for m in machines:
-        if m["scheduler"] == "slurm" and not m["stale"]:
-            # squeue includes other jobs of this account. Only observed workers supply capacity.
-            workers = {str(t["worker"]) for t in m["running"] if t.get("worker")}
-            workers.update(telemetry.worker_reports(relay[m["name"]]))
-            replicas[m["name"]] = len(workers)
+    pools = credible_capacity(machines, relay, controls, now.timestamp())
     return dict(now=now, checked=d["checked"], queue_ok=queue_ok, attention=attention, machines=machines,
                 controls_until=min((r["until"] for r in controls or () if r["until"]), default=None),
                 tasks=tasks, steps=steps, soon=soon, completed=completed, done=len(completed), failed=len(failed),
-                finish=finish(tasks, d.get("runs") or [], now, (q or {}).get("tasks") or [], d.get("moves") or [], replicas=replicas, timing=timing))
+                finish=finish(tasks, d.get("runs") or [], now, (q or {}).get("tasks") or [], d.get("moves") or [], capacity=pools, timing=timing))
 
 
 def main(argv):
