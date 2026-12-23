@@ -67,7 +67,6 @@ def gather(key, q=None, rows=None, *, detail=True):
         x = next((t for t in q if t["key"] == key), None)
         if x is None:
             return None
-        stopped = taskq.stopped_info(key)
         intents = [dict(id=r["id"], kind=r["kind"], key=key, note=r["note"], owns_stop=bool(r["args"].get("stop")))
                    for r in I.rows(store.conn() if has_db else None, key=key) if I.current(r, {key: x})]
     if rows is None:
@@ -99,7 +98,7 @@ def gather(key, q=None, rows=None, *, detail=True):
         out["ws"] = dict(mounts=mounted.summary(sp or x), path=w["ws"], title=ws.title(x), cmds=[sp["cmd"]] if sp and sp.get("cmd") else [])
     note = x.get("note") if row["state"] == x["state"] or x.get("control_error") else None
     out.update(nice=x.get("nice"), exp=x.get("exp"), state=row["state"], note=note, claim=ci if ci["worker"] or ci["assigned"] else None,
-               stopped=stopped or None, intents=intents, input_since=x.get("input_since"), failures=x.get("failures") or 0,
+               stopped=x.get("stopped") or None, control_error=bool(x.get("control_error")), intents=intents, input_since=x.get("input_since"), failures=x.get("failures") or 0,
                skipped_by=x.get("skipped_by") or [], retry_at=x.get("retry_at") or {},
                fail_tail=x.get("fail_tail"), places=places)
     if "placement" in row:
@@ -127,11 +126,17 @@ def gather(key, q=None, rows=None, *, detail=True):
 def action(o):
     """State determines the operation. Both clients can label it without parsing prose."""
     w = o["word"]
+    if o.get("control_error"):
+        return None
     if w == "stopped":
         return None if any(it["owns_stop"] for it in o.get("intents", ())) else "resume"
+    if w == "bad":
+        return "wait_resend" if (o.get("claim") or {}).get("assigned") else "resubmit"
+    if w == "failed" and (o.get("places_reason") or {}).get("code") == "no_spec":
+        return "resubmit"
     if w == "failed" and o.get("retry_at"):
         return "wait_retry"
-    if w in ("failed", "bad"):
+    if w == "failed":
         return "retry"
     if w == "missing":
         return "check_inputs"
@@ -150,6 +155,8 @@ def suggest(o):
     return op, {
         "resume": f"taskq resume {k}",
         "wait_retry": f"nothing: it runs again by itself (taskq retry {k} runs it now)",
+        "wait_resend": "nothing: the executor could not read it, so the hub takes it back and sends it again at its next pass",
+        "resubmit": "its definition on the hub is missing or invalid, so retry cannot run it; fix it and submit its workspace or file again",
         "retry": f"fix the cause shown above, then taskq retry {k}" + (f" (or taskq move {k} --to <executor>)" if o.get("claim") else ""),
         "check_inputs": f"its inputs are not there yet (taskq show {k} --spec lists them); it starts once they appear",
         "log": f"taskq show {k} --log",

@@ -99,6 +99,12 @@ def site_views(records, errors=None):
         if tasks is not None and (not isinstance(tasks, dict) or any(not isinstance(f, dict) for f in tasks.values())):
             opened[name] = "site task snapshot is unavailable"
             continue
+        if (stray := r.get("unmatched")) is not None:
+            if isinstance(stray, list) and all(isinstance(k, str) for k in stray):
+                r["unmatched"] = frozenset(stray)
+            else:
+                opened[name] = "site unmatched-copy index is unavailable"
+                continue
         if (hold := r.get("held")) is not None and (not isinstance(hold, dict) or any(not isinstance(h, dict) for h in hold.values())):
             r["held"] = {}
             opened[name] = "site held-task details are unavailable"
@@ -201,9 +207,13 @@ def merge_progress(reports):
                     if field in old:
                         row.setdefault(field, old[field])
                 tasks[key] = dict(row, observed=observed)
+                if key in (site.get("unmatched") or ()):
+                    site["unmatched"] = [k for k in site["unmatched"] if k != key]
                 updated[name] = updated.get(name, 0) + 1
             if name in updated:
                 db.execute("UPDATE site SET body=? WHERE name=?", (_dump(site), name))
+        if updated:
+            views, errors = site_views(records, errors)
     return updated, (views, errors)
 
 

@@ -64,12 +64,9 @@ def claim_site(task):
 
 
 def stale_observation(site, now, key=None):
-    """An absent task list proves nothing. A fresh, explicitly empty one does."""
-    if not isinstance(site, dict) or site.get("unavailable") or not isinstance(site.get("tasks"), dict):
-        return True
-    task = site["tasks"].get(key) if key is not None else None
-    seen = task.get("observed", site.get("time")) if isinstance(task, dict) else site.get("time")
-    return type(seen) not in (int, float) or not 0 < seen < 100_000_000_000 or abs(now.timestamp() - seen) >= P.SITE_FRESH
+    """An absent task list proves nothing. A fresh, explicitly empty one does (relay_store.observed)."""
+    import relay_store as ST
+    return ST.observed(site, key, 0, now.timestamp())[0] == ST.UNKNOWN
 
 
 def claim_snapshot(task, sites, now=None):
@@ -131,11 +128,15 @@ def compute(queue, sites, now, *, pending=(), placement=None):
         if state == P.S_DONE and k in pending:
             state, word, cause = P.S_CLAIMED, UNOBSERVED, "publication"
         elif state == P.S_CLAIMED and assigned:
+            import relay_store as ST
             site = sites.get(claim_site(x))
-            if not x.get("claim_token") or stale_observation(site, now, k):
+            seen = ST.observed(site, k, x.get("since") or 0, now.timestamp())[0] if x.get("claim_token") else ST.UNKNOWN
+            if seen == ST.UNKNOWN:
                 word, cause = UNOBSERVED, "stale"
-            elif k not in site["tasks"]:
-                word, cause = (UNOBSERVED, "unmatched") if k in (site.get("unmatched") or ()) else (SENDING, None)
+            elif seen == ST.CONFLICT:
+                word, cause = UNOBSERVED, "unmatched"
+            elif seen == ST.ABSENT:
+                word = SENDING
             else:
                 f = claim_snapshot(x, sites)
                 word = SITE_WORDS.get(effective_state(f, now), UNOBSERVED) if f else UNOBSERVED

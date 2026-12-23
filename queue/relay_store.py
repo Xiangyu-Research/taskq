@@ -59,34 +59,69 @@ def orphan_receipt(name, key, placement, proof=None):
     update_state(update, "keys", site=name, key=key)
 
 
+SAME, UNCONFIRMED, OTHER = "same", "unconfirmed", "other"
+
+
+def copy_of(rec, row):
+    """How the executor row under a key relates to its placement: SAME only when the executor entry time recorded at acceptance
+    matches it exactly, OTHER when it does not, UNCONFIRMED while no accepted entry time is recorded (a lost add reply or a
+    legacy placement still to be checked against its frozen definition). Two missing values never prove a match."""
+    added = rec.get("remote_added") if rec.get("accepted") is not False else None
+    if added is None:
+        return UNCONFIRMED
+    return SAME if proto.same_submission(row, added) else OTHER
+
+
+SEEN, ABSENT, CONFLICT, UNKNOWN = "seen", "absent", "conflict", "unknown"
+
+
+def observed(site, key, since, now):
+    """What the last report of one executor proves about one key -> (SEEN, row) a fresh row of the placed submission,
+    (ABSENT, None) a fresh, complete report made after since that has no copy, (CONFLICT, None) a copy no placement accounts
+    for, or (UNKNOWN, None) nothing trustworthy: no or unreadable report, no task list, too old, or older than since.
+    since: the Hub time of the current assignment or placement; stale positive evidence proves nothing either."""
+    if not isinstance(site, dict) or site.get("unavailable") or not isinstance(site.get("tasks"), dict):
+        return UNKNOWN, None
+    if key in (site.get("unmatched") or ()):
+        return CONFLICT, None
+    row = site["tasks"].get(key)
+    at = row.get("observed", site.get("time")) if isinstance(row, dict) else site.get("time")
+    if not proto.valid_stamp(at) or abs(now - at) >= proto.SITE_FRESH or row is None and at < (since or 0):
+        return UNKNOWN, None
+    return (SEEN, row) if isinstance(row, dict) else (ABSENT, None)
+
+
 PUBLISHED, FETCH_DUE, HOLD = "published", "fetch", "hold"
 
 
-def publication(task, placement, seen, fetch, now, *, unmatched=False):
-    """Where a Hub-done assignment's results stand, judged the same way by relay.plan and every view -> PUBLISHED (the Store has
-    them and the executor copy may go), FETCH_DUE (the executor finished exactly this placement, or a fetch is unconfirmed: the
-    results still have to reach the Store) or HOLD (still being written there, not confirmed as this placement, or unreadable).
-    seen: the executor's lease projection of the key (relay.lease_view), None when it has no copy; unmatched: it has a copy no
-    placement accounts for."""
+def publication(task, placement, seen, fetch, now):
+    """Where a Hub-done assignment's results stand, judged the same way by relay.plan, wait, the views and the workspace guard
+    -> PUBLISHED (the Store has them and the executor copy may go), FETCH_DUE (the executor finished exactly this placement,
+    or a fetch is unconfirmed: the results still have to reach the Store) or HOLD (still being written there, not confirmed
+    as this placement, or a live placement has no trustworthy report). With no placement left (retired) only a fresh report can hold it.
+    seen: observed() for the key."""
     token = task.get("claim_token")
-    if not token or unmatched or fetch and fetch["state"] == "running":
+    state, row = seen
+    if not token or state == CONFLICT or fetch and fetch["state"] == "running":
         return HOLD
-    if placement is None and seen is not None or placement is not None and not proto.same_claim(placement, token):
+    if placement is not None and not proto.same_claim(placement, token):
         return HOLD
-    if seen is not None and (not proto.same_claim(seen, token) or seen.get("control_error")
-                             or seen.get("state") in (proto.S_CLAIMED, proto.S_BUSY) or proto.worker_holds(seen, now)):
+    if state == SEEN and (placement is None or not proto.same_claim(row, token) or row.get("control_error")
+                          or row.get("state") in (proto.S_CLAIMED, proto.S_BUSY) or proto.worker_holds(row, now)):
         return HOLD
     receipt = (placement or {}).get("fetch_status")
     if receipt == "confirmed":
         return PUBLISHED
-    if (seen or {}).get("state") == proto.S_DONE or receipt == "pending" or failed(fetch):
+    if state == SEEN and row.get("state") == proto.S_DONE or receipt == "pending" or failed(fetch):
         return FETCH_DUE
+    if state == UNKNOWN and placement is not None and not placement.get("dropped"):
+        return HOLD
     return PUBLISHED
 
 
 def pending_publications(queue, hub_jobs=None, *, placements=None, sites=None):
     """Hub-done assignments whose results are not yet published(), sharing one snapshot of Hub jobs, placement receipts and
-    executor reports per view."""
+    executor reports. An assignment to a machine that is not an executor has nothing to observe."""
     tasks = {t["key"]: t for t in queue if t.get("state") == proto.S_DONE and t.get("assigned")}
     if not tasks:
         return set()
@@ -102,13 +137,16 @@ def pending_publications(queue, hub_jobs=None, *, placements=None, sites=None):
     if sites is None:
         sites, _ = HS.view_sites()
     now = time.time()
+    mtab = cfg.mtab()
     pending = set()
     for key, t in tasks.items():
         try:
+            name = t["assigned"]
+            rec = keys_of(placements, name).get(key)
+            since = max(t.get("since") or 0, (rec or {}).get("staged") or 0)
             fetch = history.last(FETCH, key, t.get("since") or t.get("added") or 0)
-            site = sites.get(t["assigned"]) or {}
-            held = publication(t, keys_of(placements, t["assigned"]).get(key), (site.get("tasks") or {}).get(key), fetch, now,
-                               unmatched=key in (site.get("unmatched") or ())) != PUBLISHED
+            seen = observed(sites.get(name), key, since, now) if mtab.is_exec(name) else (ABSENT, None)
+            held = publication(t, rec, seen, fetch, now) != PUBLISHED
         except (KeyError, TypeError, AttributeError):
             # Relay diagnoses malformed transfer records. Only this key is uncertain.
             held = True

@@ -1198,8 +1198,13 @@ with (patch.multiple(taskq, TQ=TQN, here=lambda: "hub", queue_host=lambda: "hub"
     rc, out = hub_main("retry", "D1_a/V_s/0", "D1_a/V_s/1")
     check("retry on the hub: the hub's failure record removed, no executor contacted; the next pass clears it on the assigned executor",
           rc == 0 and taskq.fail_tail("D1_a/V_s/0") is None and "D1_a/V_s/0: removed the failure record" in out
-          and "D1_a/V_s/0: assigned to site-slurm2; if it failed there, the hub clears that failure at its next pass" in out
-          and out.count("assigned to") == 1)
+          and "D1_a/V_s/0: the hub clears the failure recorded on site-slurm2 at its next pass" in out
+          and "D1_a/V_s/0: automatic retries count from now" in out and "D1_a/V_s/1: automatic retries count from now" in out
+          and out.count("site-slurm2") == 1)
+    rc, out = hub_main("retry", "D1_a/V_s/0")
+    check("retry without a Hub copy of the executor failure promises nothing there and says what to do next",
+          rc == 0 and "D1_a/V_s/0: nothing recorded here" in out and "clears the failure" not in out
+          and "no failure from there on the hub; nothing is cleared there" in out and "taskq retry D1_a/V_s/0 again" in out)
     taskq.here = lambda: "site-slurm2"
     rc, out = hub_main("nice", "4", "D1_a/V_s/0")
     check("set-nice in an executor queue (not the hub): only the local queue", rc == 0 and nices()["D1_a/V_s/0"] == 4 and "assigned to" not in out)

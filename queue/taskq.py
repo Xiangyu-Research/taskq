@@ -8,6 +8,7 @@ import argparse
 import fcntl
 from contextlib import contextmanager, ExitStack, nullcontext
 from functools import lru_cache
+import hashlib
 import json
 import math
 import os
@@ -1089,10 +1090,25 @@ def cmd_clear_mark(a):
     return 0
 
 
+def failure_digest(tail):
+    return hashlib.sha256(json.dumps([tail.get(f) for f in proto.FAILURE_DIGEST], sort_keys=True,
+                                     ensure_ascii=False).encode()).hexdigest()[:32]
+
+
 def _retry_names(key):
     """The failure a taskq retry asks to clear: the Hub's copy of an executor's failure, which names its attempt."""
     tail = fail_tail(key)
-    return {f: tail.get(f) for f in proto.RETRY_FAILURE} if tail and tail.get("machine") else None
+    return dict({f: tail.get(f) for f in proto.RETRY_FAILURE}, digest=failure_digest(tail)) if tail and tail.get("machine") else None
+
+
+def retry_named(name, remote, ask):
+    """Whether a taskq retry named exactly this executor failure: both exact executor times, else the attempt's digest. A request
+    from before digests, or a different record in the same second, authorizes nothing."""
+    if not isinstance(remote, dict) or not isinstance(ask, dict) or ask.get("machine") != name or remote.get("job") != ask.get("job"):
+        return False
+    if failure_epoch(remote) and failure_epoch(ask):
+        return proto.same_stamp(remote["occurred"], ask["occurred"])
+    return isinstance(ask.get("digest"), str) and ask["digest"] == failure_digest(remote)
 
 
 def cmd_retry(a):
@@ -1113,9 +1129,10 @@ def cmd_retry(a):
             if why := ST().check_keys(keys):
                 return _err(why, REFUSED)
             have = {t["key"]: t.get("added") for t in read_tasks(keys=keys)}
+            named = {k: _retry_names(k) for k in keys if k in have}
             if central:
                 rows = [events._row("taskq", f"taskq retry {k}: automatic retries count from here", kind=proto.EV_RETRY_CLEAR, key=k,
-                                    data=dict(added=have.get(k), failure=_retry_names(k)) if k in have else None) for k in keys]
+                                    data=dict(added=have.get(k), failure=named[k]) if k in have else None) for k in keys]
                 if _DB is not None:
                     events.record(_DB.conn(), rows)
             for k in keys:
@@ -1144,10 +1161,17 @@ def cmd_retry(a):
         key = j.get("key")
         if key in keys and task_transfer_job(j, key) and j["state"] in ("failed", "stopped") and jobs.remove(d, j["id"], expected=j):
             print(f"{j['key']}: removed failed hub job {j['id']} ({j['name']}); the next pass starts it again")
+    for k in keys:
+        if k in have:
+            print(f"{k}: automatic retries count from now")
     for s, ks in sorted(sites.items()):
         if cfg.mtab().is_exec(s):
             for k in ks:
-                print(f"{k}: assigned to {s}; if it failed there, the hub clears that failure at its next pass")
+                if (named.get(k) or {}).get("machine") == s:
+                    print(f"{k}: the hub clears the failure recorded on {s} at its next pass")
+                else:
+                    print(f"{k}: assigned to {s}, with no failure from there on the hub; nothing is cleared there. If it failed there, "
+                          f"run taskq retry {k} again once taskq show {k} shows that failure")
     return 0
 
 

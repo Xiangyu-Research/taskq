@@ -66,6 +66,7 @@ def task_times(db, tasks):
     """Batch when each current ended submission (done, failed, missing, stopped, bad) got its word, and its last executor.
     The word decides, not the Hub state: an executor's failure shows while the Hub still holds the claim."""
     import cfg
+    import events
     import taskstate as TS
     ended = (TS.DONE, TS.FAILED, TS.MISSING, TS.STOPPED, TS.BAD)
     picked = [(k, t["added"], t["word"]) for k, t in tasks.items() if t["word"] in ended and t["added"] is not None]
@@ -73,7 +74,7 @@ def task_times(db, tasks):
         return {}
     results = {}
     legacy = " ".join(f"WHEN '{s}' THEN '{w}'" for s, w in TS.HUB_WORDS.items() if s != w)
-    word = f"COALESCE(CASE WHEN json_valid(data) THEN json_extract(data,'$.word') END, CASE state {legacy} ELSE state END)"
+    word = f"COALESCE({events.WORD}, CASE state {legacy} ELSE state END)"
     # Bind REAL values directly. A decimal JSON conversion can round an instance timestamp.
     for i in range(0, len(picked), 300):
         batch = picked[i:i+300]
@@ -81,8 +82,9 @@ def task_times(db, tasks):
         rows = db.execute(f"""
             WITH selected(key,added,word) AS (VALUES {marks})
             SELECT s.key,
-                (SELECT MIN(t) FROM progress WHERE key=s.key AND added=s.added AND {word}=s.word AND t>(
-                     SELECT MAX(t) FROM progress WHERE key=s.key AND added=s.added AND {word} IS NOT s.word AND {word} IS NOT '{TS.UNOBSERVED}')),
+                (SELECT MIN(t) FROM progress WHERE key=s.key AND added=s.added AND {events.USABLE} AND {word}=s.word AND t>(
+                     SELECT MAX(t) FROM progress WHERE key=s.key AND added=s.added AND {events.USABLE}
+                        AND {word} IS NOT s.word AND {word} IS NOT '{TS.UNOBSERVED}')),
                 (SELECT site FROM progress WHERE key=s.key AND added=s.added AND site!=? AND state=?
                      ORDER BY t DESC LIMIT 1)
             FROM selected s""",

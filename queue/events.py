@@ -173,8 +173,9 @@ def retry_times(sites, now=None, *, added=None):
 
 def retry_log(sites, now=None, *, added=None):
     """{task key: executor} → {key: dict(done=automatic retry times since the last taskq retry, asked=[the failure each taskq
-    retry of this submission named])}; one connection, exact indexed keys only. A retry resets the budget by time, but only the
-    failure it named, on the submission it named, may be cleared on its behalf."""
+    retry of this submission named])}; one connection, exact indexed keys only. Only the budget is limited to RETRY_KEEP: a retry
+    resets it, but only the failure it named, on the submission it named (read back to that submission's entry), may be cleared
+    on its behalf."""
     out = {k: dict(done=[], asked=[]) for k in sites}
     added = added or {}
     if not sites:
@@ -186,9 +187,11 @@ def retry_log(sites, now=None, *, added=None):
         keys = list(sites)
         for offset in range(0, len(keys), 500):
             batch = keys[offset:offset + 500]
+            starts = [added.get(k) for k in batch]
+            asks = min([since, *(a for a in starts if proto.valid_stamp(a))])
             sql = (f"SELECT key, site, kind, t, data FROM log WHERE key IN ({','.join('?' * len(batch))}) "
-                   "AND t>=? AND ((kind=? AND source='relay') OR (kind=? AND source='taskq')) ORDER BY key, t, id")
-            for key, site, kind, at, data in db.execute(sql, [*batch, since, proto.EV_RETRY, proto.EV_RETRY_CLEAR]):
+                   "AND ((kind=? AND source='relay' AND t>=?) OR (kind=? AND source='taskq' AND t>=?)) ORDER BY key, t, id")
+            for key, site, kind, at, data in db.execute(sql, [*batch, proto.EV_RETRY, since, proto.EV_RETRY_CLEAR, asks]):
                 start = added.get(key)
                 if type(start) in (int, float) and at < start:
                     continue
@@ -200,7 +203,7 @@ def retry_log(sites, now=None, *, added=None):
                         ask = None
                     if isinstance(ask, dict) and isinstance(ask.get("failure"), dict) and proto.same_submission(ask, start):
                         out[key]["asked"].append(ask["failure"])
-                elif kind == proto.EV_RETRY and site == sites[key]:
+                elif kind == proto.EV_RETRY and site == sites[key] and at >= since:
                     out[key]["done"].append(at)
         return out
 
@@ -414,17 +417,50 @@ def cmd_note(argv):
 
 
 # ---------------- progress snapshots ----------------
+USABLE = "CASE WHEN data IS NULL THEN 1 WHEN json_valid(data) THEN json_type(data) IN ('object','null') ELSE 0 END"
+WORD = "CASE WHEN json_valid(data) THEN CASE WHEN json_type(data,'$.word')='text' THEN json_extract(data,'$.word') END END"
+
+
+def observation(data):
+    """A progress row's data -> dict ({} for none), or None when it is corrupt (USABLE)."""
+    try:
+        value = json.loads(data) if data is not None else None
+    except (TypeError, ValueError):
+        return None
+    if value is None:
+        return {}
+    return value if isinstance(value, dict) else None
+
+
+def word_of(obs):
+    return obs.get("word") if isinstance(obs.get("word"), str) else None
+
+
+def latest_rows(db, identities, batch=300):
+    """[(key, added)] -> each submission's latest (state, progress, site, word) or None; one statement per batch, exact REAL
+    and NULL entry times."""
+    out = [None] * len(identities)
+    word = WORD.replace("data", "p.data")
+    for o in range(0, len(identities), batch):
+        part = identities[o:o + batch]
+        sql = (f"WITH s(i,key,added) AS (VALUES {','.join(['(?,?,?)'] * len(part))}), "
+               "r AS (SELECT i, (SELECT rowid FROM progress WHERE key=s.key AND added IS s.added ORDER BY t DESC LIMIT 1) AS id FROM s) "
+               f"SELECT r.i, p.state, p.progress, p.site, {word} FROM r JOIN progress p ON p.rowid=r.id")
+        for i, *row in db.execute(sql, [v for j, (k, added) in enumerate(part) for v in (o + j, k, added)]):
+            out[i] = tuple(row)
+    return out
+
+
 def snapshot(db, tasks, t=None):
     """Record each task instance's first observation and changes in state, progress, site or word."""
     t = time.time() if t is None else t
-
-    latest = """SELECT state,progress,site,CASE WHEN json_valid(data) THEN json_extract(data,'$.word') END
-                FROM progress WHERE key=? AND added IS ? ORDER BY t DESC LIMIT 1"""
+    tasks = list(tasks)
+    latest = latest_rows(db, [(x["key"], x.get("added")) for x in tasks])
     rows = []
-    for x in tasks:
+    for i, x in enumerate(tasks):
         identity = x["key"], x.get("added")
-        previous = db.execute(latest, identity).fetchone()
-        current = (x.get("state"), x.get("progress"), x.get("site"), (x.get("data") or {}).get("word"))
+        previous = latest[i]
+        current = (x.get("state"), x.get("progress"), x.get("site"), word_of(x.get("data") or {}))
         if previous == current:
             continue
         if (previous is not None and previous[1] is not None and previous[2] in x.get("unknown_sources", ())
@@ -446,11 +482,11 @@ def outcomes(db, since):
         return done, failed
     # Look up the previous observation of the same submission, even outside the window.
     # A missing row yields SQL NULL. A recorded NULL state still counts as a prior observation.
-    sql = """
+    sql = f"""
         SELECT p.t, p.key, p.added, p.state, NULL FROM progress p
-        WHERE p.t >= ? AND p.state IN (?, ?) AND (
+        WHERE p.t >= ? AND p.state IN (?, ?) AND {USABLE} AND (
             SELECT prev.state IS NOT p.state FROM progress prev
-            WHERE prev.key=p.key AND prev.added IS p.added AND prev.t<p.t
+            WHERE prev.key=p.key AND prev.added IS p.added AND prev.t<p.t AND {USABLE}
             ORDER BY prev.t DESC LIMIT 1)
         UNION ALL
         SELECT t, key, NULL, ?, site FROM log
@@ -475,8 +511,10 @@ def runs(db, since):
     if db is None:
         return intervals, moves
     previous, active = {}, {}
-    rows = db.execute("SELECT key,added,t,site,json_extract(data,'$.word'),data FROM progress WHERE t>=? ORDER BY t", (since,))
-    for k, added, t, site, word, data in rows:
+    rows = db.execute(f"SELECT key,added,t,site,data FROM progress WHERE t>=? AND {USABLE} ORDER BY t", (since,))
+    for k, added, t, site, data in rows:
+        obs = observation(data)
+        word = word_of(obs)
         identity = k, added
         last = previous.get(identity)
         if last and last[:2] == (word, site):
@@ -488,8 +526,7 @@ def runs(db, since):
                 active.pop(identity)["end"] = t
             if identity not in active:
                 run = dict(key=k, added=added, start=t, end=None, done=False, cut=last is None, site=site)
-                observation = json.loads(data)
-                run.update({name: observation[name] for name in ("family", "gpu_share") if name in observation})
+                run.update({name: obs[name] for name in ("family", "gpu_share") if name in obs})
                 active[identity] = run
                 intervals.append(run)
         elif run := active.pop(identity, None):
@@ -502,7 +539,7 @@ def progress_rows(db, key=None, since=None):
     terms = (("key=?", (key,) if key else ()), ("t>=?", (since,) if since is not None else ()))
     rows = _select(db, "SELECT t, key, state, progress, site, data, added FROM progress", terms, "t, key")
     return [dict(time=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)), t=t, key=k, state=state, progress=p, site=site,
-                 data=json.loads(data) if data else None, added=added) for t, k, state, p, site, data, added in rows]
+                 data=observation(data) if data else None, added=added) for t, k, state, p, site, data, added in rows]
 
 
 def cmd_progress(argv):

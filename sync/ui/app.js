@@ -992,6 +992,8 @@
     return ({
       resume:"任务已停止，可恢复。",
       wait_retry:"任务会自动重试。",
+      wait_resend:"执行端无法读取任务定义，调度中心会收回并重新发送。",
+      resubmit:"调度中心的任务定义缺失或无效，重试无法运行，请修正后重新提交。",
       retry:"修复问题后可重试。",
       check_inputs:"输入文件就绪后将自动启动。",
       switches:"调度中心已暂停分发任务。运行 taskq switches 查看维护开关。",
@@ -1426,7 +1428,7 @@
   const jobType = j => jobTypes[j.step] || j.step?.replaceAll("_"," ") || j.name;
   const problemWords = ["failed","bad","missing","stopped"];
   const causes = {results:"任务已结束，结果正在回传，进度按实际回传前的记录显示。",partial:"任务已在执行端停止，正在回收已产生的部分结果。",
-    publication:"结果已回传，等待发布确认。",stale:"执行端的观测已过期，暂时无法确认状态。",claim:"已领取，执行端尚未确认收到任务。",
+    publication:"任务已结束，正在确认结果是否已交付。",stale:"执行端的观测已过期，暂时无法确认状态。",claim:"已领取，执行端尚未确认收到任务。",
     unconfirmed:"执行端有此任务的记录，但状态无法确认。",unmatched:"执行端有同名任务，但不是这次分配的提交，暂时无法确认状态。",unknown:"暂时无法确认执行状态。"};
   // Keep protocol values intact for URLs, filtering and sorting.
   const glossary = {

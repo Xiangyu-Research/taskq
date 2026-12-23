@@ -65,11 +65,12 @@ def progress(db, key, added):
     """One line per transition. Never show a previous task's runs after key reuse."""
     if not db or added is None:
         return []
-    rows = db.execute("""
+    import events
+    rows = db.execute(f"""
         SELECT t, site, word FROM (
           SELECT t, site, word, lag(word) OVER (ORDER BY t) AS prev, lag(site) OVER (ORDER BY t) AS old_site
-          FROM (SELECT t,site,json_extract(data,'$.word') AS word FROM progress
-                WHERE key=? AND added=? AND json_valid(data)))
+          FROM (SELECT t,site,{events.WORD} AS word FROM progress
+                WHERE key=? AND added=? AND {events.USABLE}))
         WHERE word IS NOT prev OR site IS NOT old_site ORDER BY t DESC LIMIT 32""", (key, added))
     return [dict(at=int(t), site=site, word=word) for t, site, word in rows if word]
 

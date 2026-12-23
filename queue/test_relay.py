@@ -253,7 +253,7 @@ def S0(mt, hub_jobs=()):
 
 
 def keymap(*keys, name=NAME):
-    return dict(keys={name: {k: record(k) for k in keys}})
+    return dict(keys={name: {k: record(k, accepted=True, remote_added=900.0) for k in keys}})
 
 
 def ops(acts):
@@ -350,7 +350,8 @@ def test_publication_agrees():
     unconfirmed["keys"][NAME][K].update(claim_token="tok", accepted=False)
     rs = RS(rtask(K, "done"))
     assert [a.get("verify") for a in relay.plan(S0([t]), NAME, rs, unconfirmed)[0]] == [True]
-    assert ST.pending_publications([t], [], placements=unconfirmed, sites={NAME: dict(time=time.time(), tasks=relay.site_view(NAME, rs, unconfirmed))}) == {K}
+    view = relay.site_view(NAME, rs, unconfirmed)
+    assert not view and ST.pending_publications([t], [], placements=unconfirmed, sites={NAME: dict(time=time.time(), tasks=view, unmatched=[K])}) == {K}
     ok("the plan and every view judge a Hub-done assignment alike: a done copy still to fetch, one still written or held there,"
        " one not confirmed as this placement and one of another submission all keep the task waiting; a confirmed receipt is reached")
 
@@ -446,7 +447,7 @@ def test_plan():
         assert ops(acts) == ([("fetch", K)] if fetch else []), (worker, fields, acts)
     ok("done marker exists and the worker still claims it (the command is still writing results) → wait without a fetch")
     ok("done marker with an expired claim (worker died without releasing) → fetch as usual; old heartbeat but the log is still being written → still claimed")
-    state = dict(keys={NAME: {K: dict(claim_token="current", staged=1000)}})
+    state = dict(keys={NAME: {K: dict(claim_token="current", staged=1000, accepted=True, remote_added=900.0)}})
     for fetch, moves, error in [
         (None, "fetch", False),
         ("done", "fetch", False),
@@ -477,7 +478,7 @@ def test_plan():
     ok("a done workspace's failed fetch can replay its receipt only after the normal retry delay")
     from contextlib import nullcontext
     local = dict(key=K, out="fixture-data", done=["done"])
-    receipt = dict(keys={NAME: {K: dict(claim_token="current", staged=10)}})
+    receipt = dict(keys={NAME: {K: dict(claim_token="current", staged=10, accepted=True, remote_added=900.0)}})
     consume = iter(({}, {"files": 1, "links": 0, "deleted": []}, {"files": 1, "links": 0, "deleted": [],
                     "receipt": proto.result_receipt("current", NAME, local, [], [], [])}))
     with (patched(RT.ST, load_state=lambda *fields, **kw: receipt, update_state=lambda fn, *fields, **kw: fn(receipt)),
@@ -496,7 +497,7 @@ def test_plan():
     ok("fetch leaves a pending receipt after a malformed acknowledgement and confirms only a validated reply")
 
     orphan_spec = dict(local, archive=True)
-    orphan = dict(keys={NAME: {K: dict(claim_token="old", staged=10)}})
+    orphan = dict(keys={NAME: {K: dict(claim_token="old", staged=10, accepted=True, remote_added=900.0)}})
     identifier = ST.placement_id(NAME, K, orphan["keys"][NAME][K])
     assert identifier == hashlib.sha256(json.dumps([NAME, K, "old", 10], separators=(",", ":")).encode()).hexdigest()
     assert ST.placement_id(NAME, K, dict(staged=10)) is None
@@ -617,7 +618,7 @@ def test_plan():
 
     def named(ago, lines, job="w1"):
         tail = failed_at(ago, lines, A9, job=job)["fail_tail"]
-        return {f: dict(tail, machine=NAME).get(f) for f in proto.RETRY_FAILURE}
+        return dict({f: dict(tail, machine=NAME).get(f) for f in proto.RETRY_FAILURE}, digest=relay.taskq.failure_digest(tail))
 
     def clear(site, failure, added=added9, t=None):
         events.add("taskq", f"taskq retry {K9}", kind=proto.EV_RETRY_CLEAR, key=K9, site=site, t=t,
@@ -1192,14 +1193,14 @@ def test_drop_after_lost_receipt():
 
 def test_pending_placement_not_resumed():
     key = "fixture/stopped-awaiting-placement"
-    old = record(key, claim_token="old", staged=1000)
+    old = record(key, claim_token="old", staged=1000, accepted=True, remote_added=900.0)
     state = dict(keys={NAME: {key: old}})
     snap = S0([mtask(key, claim_token="new")])
     rs = RS(rtask(key, "stopped"))
     acts, _ = relay.plan(snap, NAME, rs, state)
     assert ops(acts) == [("stage", key)], acts
     old.update(claim_token="new", accepted=False)
-    assert "claim_token" not in relay.site_view(NAME, rs, state)[key]
+    assert key not in relay.site_view(NAME, rs, state)
     acts, _ = relay.plan(snap, NAME, rs, state)
     assert ops(acts) == [("stage", key)], acts
     old.update(accepted=True)
@@ -2832,8 +2833,8 @@ def test_worker_start_authorization():
     status = RS(rtask(key, "free"))
     mixed = RS(rtask(key, "free"), rtask(orphan, "free"))
     stopped = RS(rtask(key, "stopped"))
-    current = {"keys": {NAME: {key: record(key, claim_token="good", accepted=True)}}}
-    old = {"keys": {NAME: {key: record(key, claim_token="old", accepted=True)}}}
+    current = {"keys": {NAME: {key: record(key, claim_token="good", accepted=True, remote_added=900.0)}}}
+    old = {"keys": {NAME: {key: record(key, claim_token="old", accepted=True, remote_added=900.0)}}}
     calls, starts = [], []
 
     def run(rs, actions=(), refreshed=None, state=current, master=None):

@@ -274,12 +274,13 @@ def relay_keys(placements=None):
     return {key for site in (placements.get("keys") or {}).values() for key in site}
 
 
-def blocking_keys(tasks, jobs, placements):
-    """A workspace is not reusable until its copy is gone and publication is confirmed."""
+def blocking_keys(tasks, jobs, placements, sites=None):
+    """A workspace is not reusable until its copy is gone and publication is confirmed: every placed key, and every Hub-done
+    assignment without a placement that the executor reports (sites: hubstate.view_sites, read only when needed) do not clear."""
     import relay_store as ST
     placed = relay_keys(placements)
-    missing = (t for t in tasks if t["key"] not in placed)
-    return placed | ST.pending_publications(missing, jobs, placements=placements, sites={})
+    missing = [t for t in tasks if t["key"] not in placed]
+    return placed | ST.pending_publications(missing, jobs, placements=placements, sites=sites)
 
 
 def staged_dirs(keys):
