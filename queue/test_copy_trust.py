@@ -137,7 +137,7 @@ def legacy_report(state, dry=False):
     views, _ = R.HS.view_sites()
     obs = TS.observe([lt], datetime.now(), views, [])[legacy]
     unsafe = R.unsafe_worker_targets(snap, site, rs, st, live=True)
-    acts, stuck = R.plan(snap, site, rs, G.load_state("keys"), view=R.site_view(site, rs, st))
+    acts, stuck = fixture.relay_plan(snap, site, rs, G.load_state("keys"), view=R.site_view(site, rs, st))
     return dict(rec=G.load_state("keys")["keys"][site][legacy], word=obs["word"],
                 logs=len(list(tasklog.active_tails(legacy, views))), unsafe=unsafe,
                 ops=[a for a in acts if a["key"] == legacy], stuck=[v for k, v in stuck.items() if legacy in k])

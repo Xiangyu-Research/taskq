@@ -77,7 +77,7 @@ with (patch.object(R.M, "executors", return_value=sites),
     changed = dict(keys={n: {n: dict(staged=2, claim_token="replacement")}})
     with patch.object(R.HS, "put_site") as put:
         R.project_report(snapshot, n, c, changed, False)
-        R.reconcile(snapshot, n, c, changed)
+        R.reconcile(dict(snapshot, blocking=dict(keys=set(), failed=set())), n, c, changed)
         assert c["rs"] is None and not c["acts"] and not c["view"] and not put.called
     fixture.passed("a replacement staged during observation cannot inherit the old report")
 

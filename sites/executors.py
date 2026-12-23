@@ -10,10 +10,10 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
   read_status(A)               -> raw scheduler state (JSON-able) or None; runs on the executor inside site_ops status (A: its args)
   parse_status(name, raw)      -> {field: value} merged into the remote status (relay.parse_sched; raw is never None); a
                                resident type gives jobs: its workers' runs as queue/jobs.py dicts, named by worker id
-  plan(name, rs, run, *, drains=None)
+  plan(name, rs, run, *, drains)
                                -> (subs, why none, {problem id: alert}): workers to start this pass (relay.topup).
                                drains maps site and worker targets to active controls, including planned drains for a dry run.
-  idle(name, rs, *, drains=None)
+  idle(name, rs, *, drains)
                                -> {worker name: task slots free now}: a slot is free when its worker runs or would be started this
                                pass and holds no task in it; a drained, failed or queued worker has none; {} when its state
                                cannot be read (relay's directed moves)

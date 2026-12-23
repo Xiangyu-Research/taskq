@@ -184,6 +184,7 @@ def undo(it):
 
 def _target(t, to, restart):
     """Can t be sent to executor to? -> None, or why not (printed, exit REFUSED)."""
+    import hubstate as HS
     import refill
     M = cfg.mtab()
     if not M.is_exec(to):
@@ -193,7 +194,7 @@ def _target(t, to, restart):
         return f"{t['key']}: its spec cannot be read ({t.get('bad')})"
     try:
         workers, rejected = refill.static_options(sp)
-        held = () if restart else refill.holders().get(t["key"], ())
+        held = () if restart else refill.holders({}, HS.site_records(), M.paused).get(t["key"], ())
         allowed, _ = refill.targets(dict(t, spec=sp, skipped_by=sorted(taskq.skipped(t["key"]))), workers, rejected,
                                     move=dict(to=to), held=held)
     except Exception as e:  # noqa: BLE001

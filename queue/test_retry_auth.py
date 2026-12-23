@@ -31,7 +31,7 @@ legacy = dict(time=time.strftime("%F %T", time.localtime(now - 1)), job="worker"
 def ops(tail, at=None, *, added=900.0):
     snapshot = dict(taskq={Q.queue_host(): Q.local_status()}, jobs={R.M.hub(): []})
     row = dict(key=key, added=added, state="failed", fail_tail=tail)
-    acts, stuck = R.plan(snapshot, site, dict(taskq=dict(tasks=[row]), tasks={}), place, now=at)
+    acts, stuck = fixture.relay_plan(snapshot, site, dict(taskq=dict(tasks=[row]), tasks={}), place, now=at)
     return [(a["op"], a.get("asked")) for a in acts if a["key"] == key], any(":retry:" in k for k in stuck)
 
 
@@ -60,7 +60,7 @@ ok("two requests for the same failure clear it once per plan", ops(modern)[0] ==
 ok("a resubmitted task is not covered by the old request", ops(modern, added=901.0)[0] != [("forget", True)])
 place["keys"]["site-other"] = place["keys"].pop(site)
 snapshot = dict(taskq={Q.queue_host(): Q.local_status()}, jobs={R.M.hub(): []})
-acts, _ = R.plan(snapshot, "site-other", dict(taskq=dict(tasks=[dict(key=key, added=900.0, state="failed", fail_tail=modern)]),
+acts, _ = fixture.relay_plan(snapshot, "site-other", dict(taskq=dict(tasks=[dict(key=key, added=900.0, state="failed", fail_tail=modern)]),
                                              tasks={}), place)
 ok("a request names its machine: the same failure elsewhere is not cleared", ("forget", key) not in [(a["op"], a["key"]) for a in acts])
 place["keys"][site] = place["keys"].pop("site-other")

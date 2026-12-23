@@ -289,13 +289,8 @@ def index_queue(s):
 
 
 def pass_controls(s):
-    """The pass's one reading of the Hub switches, with the drains this pass plans."""
-    controls = s.get("controls")
-    if controls is None:
-        controls = s["controls"] = switches.Controls.read()
-    for (_, target), row in (s.get("drain_controls") or {}).items():
-        controls.drain(target, row)
-    return controls
+    """The pass's one reading of the Hub switches, with the drains this pass plans (windows, automatic)."""
+    return s["controls"]
 
 
 def stored_sites(s):
@@ -309,9 +304,9 @@ def remote_rows(rs):
     return {t["key"]: t for t in (rs.get("taskq") or {}).get("tasks") or ()}
 
 
-def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
+def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
     """→ (actions, stuck {problem id: text}). rs: remote state (None = unreachable); st: load_state(); blocking: the pass's
-    pass_blocking (default: judged from the stored reports and this report's failures).
+    pass_blocking.
     An action is dict(op=release|stage|restage|fetch|drop|rstop|rresume|rnice|forget|failtail|drain, key, ...);
     failtail copies a failure record over there into the hub queue (taskq show) and logs it; drain (key: the machine) drains it
     automatically (auto_drain)."""
@@ -345,12 +340,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
     retry = events.retry_log(failing, now, added={k: (mt.get(k) or {}).get("added") for k in failing})
 
     def ws_wait(t):
-        nonlocal blocking
         if t.get("recipe") != proto.WS_RECIPE:
             return None
-        if blocking is None:
-            blocking = dict(keys=ws.blocking_keys(mtq.get("tasks") or [], (s.get("jobs") or {}).get(M.hub()) or (), st),
-                            failed=failed_keys({name: rt}))
         return ws.wait_reasons([t["key"]], mtq.get("tasks") or [], blocking["keys"], blocking["failed"]).get(t["key"])
 
     def complaint(op, job, key, kept="claim kept"):
@@ -615,14 +606,14 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
     return acts, stuck
 
 
-def ws_waits(tasks, mtq, st, failed=(), jobs=None, blocked=None):
+def ws_waits(tasks, mtq, failed, blocked):
     """Workspace steps among tasks that wait for another workspace (frozen pipeline after: ws.wait_reasons) → {key: why}.
-    blocked: the pass's blocking keys (default: judged from the stored reports)."""
+    failed, blocked: the pass's pass_blocking."""
     keys = [t["key"] for t in tasks if t.get("recipe") == proto.WS_RECIPE]
     if not keys:
         return {}
     queue = (mtq or {}).get("tasks") or []
-    return ws.wait_reasons(keys, queue, ws.blocking_keys(queue, jobs, st) if blocked is None else blocked, failed)
+    return ws.wait_reasons(keys, queue, blocked, failed)
 
 
 def failed_keys(remotes):
@@ -863,7 +854,7 @@ def movers(s, ctxs, sites, entering, moves, stuck):
 def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, base_of, moving=()):
     """New tasks, competing copies and copies that may move (moving) in one priority order; workspace and mount ownership is
     acquired in that order, for the workspace steps that could get a ready slot."""
-    st, hub_jobs = s["st"], (s.get("jobs") or {}).get(M.hub()) or ()
+    st = s["st"]
     waiting = {k for n, recs in (st.get("keys") or {}).items() for k, rec in recs.items()
                if rec.get("dropped") or rec.get("drop_pending") or n in s.get("unread", ())}
     for name, c in ctxs.items():
@@ -904,8 +895,7 @@ def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, bas
             scanned = slot_components(work, possible)
         except Exception:  # noqa: BLE001  a bad spec is judged by choose
             scanned = {t["key"] for t in work}
-        blocking = s.get("blocking") or dict(failed=failed_keys({n: c.get("rt") or {} for n, c in ctxs.items()}))
-        waits = ws_waits([t for t in work if t["key"] in scanned], s["taskq"][taskq.queue_host()], st, blocking["failed"], jobs=hub_jobs, blocked=blocking.get("keys"))
+        waits = ws_waits([t for t in work if t["key"] in scanned], s["taskq"][taskq.queue_host()], s["blocking"]["failed"], s["blocking"]["keys"])
         for key, why in waits.items():
             decisions[key] = dict(op="wait", kind="workspace", why=why)
         tasks = [t for t in tasks if t["key"] not in waits]
@@ -1075,7 +1065,7 @@ def stranded(s, ctxs, now=None):
     return back, stuck
 
 
-def topup(name, rs, run=None, *, drains=None):
+def topup(name, rs, run=None, *, drains):
     """Ask this executor's adapter which workers to start."""
     def probe(cmd):
         rc, out, err = run(name, cmd) if run else C.run_on(name, cmd, timeout=300)
@@ -1486,13 +1476,11 @@ def nobody(ctq):
                                                  worker=w, n=len(ks), keys=ks) for w, ks in by.items()}
 
 
-def prepare_pass(s, dry, drains, stuck, lap):
+def prepare_pass(s, dry, stuck, lap):
     """Read all executor reports before joining them to one snapshot of the Hub's records."""
     s = index_queue(s)
     s["wse"] = EV.ws_of(s["by_key"].values())
-    controls = pass_controls(s)
-    for target, r in drains.items():
-        controls.drain(target, r)
+    drains = pass_controls(s).drains()
     wanted = s.get("wanted") or cache(wanted_bundle)
     observed, ctxs = {}, {}
     for name in s["unread"]:
@@ -1557,15 +1545,14 @@ def run_all(s, dry=False, times=None):
     controls = s["controls"] = switches.Controls.read()
     s["unread"] = [n for n in M.executors() if not controls.paused(n)]
     s.setdefault("status_errors", {})
-    drains = {}
     try:
-        events += switches.window_drains(dry, controls.now, planned=drains, controls=controls)
+        events += switches.window_drains(dry, controls.now, controls)
     except Exception as e:  # noqa: BLE001
         stuck[alert_id("relay", "window")] = f"worker windows not applied: {type(e).__name__}: {e}"[:300]
     ready = s["ok"].get(M.hub()) and hub_queue and not hub_queue.get("unreadable_rows")
     if ready:
         try:
-            s, ctxs = prepare_pass(s, dry, drains, stuck, lap)
+            s, ctxs = prepare_pass(s, dry, stuck, lap)
         except Exception as e:  # noqa: BLE001
             ready = False
             stuck[alert_id("relay", "snapshot")] = f"cannot read Hub scheduling state: {type(e).__name__}: {e}"[:300]
@@ -1762,7 +1749,7 @@ def project_report(s, name, c, st, dry):
 
 
 def reconcile(s, name, c, st):
-    acts, stuck = plan(s, name, c["rs"], st, view=c["view"], rt=c["rt"], blocking=s.get("blocking"))
+    acts, stuck = plan(s, name, c["rs"], st, view=c["view"], rt=c["rt"], blocking=s["blocking"])
     stuck.update(env_problem(name, c["envs"], c["ws"]))
     stuck.update(RT.lock_problem(name))
     c.update(acts=acts, stuck=stuck)
@@ -1980,7 +1967,7 @@ def unsafe_worker_targets(s, name, rs, st, *, live=False):
     return out
 
 
-def plan_worker_start(s, name, rs, state, *, live=False, drains=None):
+def plan_worker_start(s, name, rs, state, *, drains, live=False):
     if rs is None:
         return [], s.get("status_errors", {}).get(name, "status unavailable"), {}
     if (rs.get("taskq") or {}).get("unreadable_rows"):
@@ -2034,11 +2021,11 @@ def finish(s, name, c, more, why, dry):
         if a["op"] in ("withdraw", "rhold") and not a.get("unstaged"):
             a = guard_idle(a)
         wanted.append(a)
+    drains = c["drains"]
+    if any(a["op"] == "drain" for a in wanted):
+        drains = drains | {name: dict(why="automatic drain", until=None)}
     if dry:
         desc = ", ".join(f"{a['op']} {a['key']}" for a in wanted)
-        drains = c.get("drains")
-        if any(a["op"] == "drain" for a in wanted):
-            drains = dict(drains or {}) | {name: dict(why="automatic drain", until=None)}
         subs, swhy, failed = plan_worker_start(s, name, rs, state, drains=drains)
         stuck.update(failed)
         sdesc = ", ".join(EX.of(name).describe(x) for x in subs)
@@ -2059,7 +2046,7 @@ def finish(s, name, c, more, why, dry):
             stuck[alert_id("site", name, "worker-authorization")] = alert(
                 f"{L}: no new workers; could not confirm the executor queue after edits", after=60)
     if name not in unavailable and rs is not None:
-        subs, _, failures = plan_worker_start(s, name, rs, state, live=True)
+        subs, _, failures = plan_worker_start(s, name, rs, state, drains=drains, live=True)
         stuck.update(failures)
         m2, st2 = submit(name, subs) if not failures or subs else ([], {})
     else:

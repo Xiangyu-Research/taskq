@@ -268,7 +268,7 @@ def squeue(text):
     return [ln.split("|") for ln in text.splitlines() if ln.strip()]
 
 
-def plan(name, rs, run, *, drains=None):
+def plan(name, rs, run, *, drains):
     """Fill each usable GPU QOS for claimable work or ongoing training, retaining queue time for successors."""
     import refill
     from spec import scheduled_seconds
@@ -310,7 +310,7 @@ def plan(name, rs, run, *, drains=None):
     return subs, "" if subs else "all QOS full", {}
 
 
-def idle(name, rs, *, drains=None):
+def idle(name, rs, *, drains):
     import refill
     rows, workers = rs.get("squeue"), M.workers(name, "gpu")
     if rows is None or not workers or not rs.get("taskq") or refill.claim_refusal(rs):

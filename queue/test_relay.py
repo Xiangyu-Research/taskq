@@ -154,26 +154,26 @@ def test_resident_worker():
     ready = dict(tasks=[dict(key="a/x/0", state="free"), dict(key="a/x/1", state="claimed")])
     none = dict(tasks=[dict(key="a/x/1", state="claimed")])
     nocpu = f"no staged unclaimed CPU task over there for {cw['id']}"
-    assert relay.topup("site-res", dict(jobs=None, taskq=ready)) == ([], "cannot read its workers' jobs", {})
-    subs, why, _ = relay.topup("site-res", dict(jobs=[], taskq=ready))
+    assert topup("site-res", dict(jobs=None, taskq=ready)) == ([], "cannot read its workers' jobs", {})
+    subs, why, _ = topup("site-res", dict(jobs=[], taskq=ready))
     assert ids(subs) == [g1["id"], g0["id"]] and why == nocpu, (subs, why)
-    subs, why, _ = relay.topup("site-res", dict(jobs=[wj(g1, "running")], taskq=ready))
+    subs, why, _ = topup("site-res", dict(jobs=[wj(g1, "running")], taskq=ready))
     assert ids(subs) == [g0["id"]] and why == f"{g1['id']} is running; {nocpu}", (subs, why)
     for state in ("stopped", "lost", "done"):
-        subs, why, failed = relay.topup("site-res", dict(jobs=[wj(g1, state, rc=0), dict(wj(g0, "running"), name="other")], taskq=ready))
+        subs, why, failed = topup("site-res", dict(jobs=[wj(g1, state, rc=0), dict(wj(g0, "running"), name="other")], taskq=ready))
         assert ids(subs) == [g1["id"], g0["id"]] and not subs[0].get("retry") and not failed, (state, subs, why)
-    subs, _, _ = relay.topup("site-res", dict(jobs=[wj(g1, "failed", id=2, rc=1), wj(g1, "running", id=4)], taskq=ready))
+    subs, _, _ = topup("site-res", dict(jobs=[wj(g1, "failed", id=2, rc=1), wj(g1, "running", id=4)], taskq=ready))
     assert ids(subs) == [g0["id"]], subs
     import events
     gone = [wj(g1, "failed", rc=1)]
     with patched(events, retries=lambda k, site, now=None, **kwargs: []):
-        subs, why, failed = relay.topup("site-res", dict(jobs=gone, taskq=ready))
+        subs, why, failed = topup("site-res", dict(jobs=gone, taskq=ready))
     assert ids(subs) == [g1["id"], g0["id"]] and subs[0]["retry"] == "its job 3 exited 1; restart 1 of 3" and not failed, (subs, why, failed)
     with patched(events, retries=lambda k, site, now=None, **kwargs: [time.time() - 60] if k == proto.RETRY_WORKER + g1["id"] else []):
-        subs, why, failed = relay.topup("site-res", dict(jobs=gone, taskq=ready))
+        subs, why, failed = topup("site-res", dict(jobs=gone, taskq=ready))
     assert ids(subs) == [g0["id"]] and why.startswith(f"{g1['id']} failed (its job 3 exited 1); started again from") and not failed, (subs, why)
     with patched(events, retries=lambda k, site, now=None, **kwargs: [time.time() - 3 * 86400 + 60] * 3):
-        subs, why, failed = relay.topup("site-res", dict(jobs=gone, taskq=ready))
+        subs, why, failed = topup("site-res", dict(jobs=gone, taskq=ready))
     fid = f"site:site-res:worker:{g1['id']}"
     assert ids(subs) == [g0["id"]] and list(failed) == [fid] and failed[fid]["data"] == dict(worker=g1["id"], start=False, retries=3) \
         and "after 3 automatic restarts" in failed[fid]["msg"] and "taskq jobs log 3 site-res" in failed[fid]["msg"] \
@@ -183,13 +183,13 @@ def test_resident_worker():
        " an alert pointing at taskq jobs log and taskq retry worker")
     gpu_none = "; ".join(f"no staged unclaimed task over there for {w['id']}" for w in (g1, g0))
     for jobs in ([], [wj(g1, "done", rc=0)]):
-        assert relay.topup("site-res", dict(jobs=jobs, taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
+        assert topup("site-res", dict(jobs=jobs, taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
     ok("resident executor: no worker is started without such a staged task (an idle exit is not a failure), and one starts when work appears")
     cpu = dict(tasks=[dict(key="e/x/0", state="free", spec=dict(device="cpu")), dict(key="a/x/1", state="claimed")])
-    subs, why, _ = relay.topup("site-res", dict(jobs=[], taskq=cpu))
+    subs, why, _ = topup("site-res", dict(jobs=[], taskq=cpu))
     assert ids(subs) == [cw["id"]] and why == gpu_none, (subs, why)
     with patched(events, retries=lambda k, site, now=None, **kwargs: [time.time()] * 3):
-        subs, why, _ = relay.topup("site-res", dict(jobs=[wj(cw, "failed", id=5, rc=1)], taskq=dict(tasks=cpu["tasks"] + ready["tasks"][:1])))
+        subs, why, _ = topup("site-res", dict(jobs=[wj(cw, "failed", id=5, rc=1)], taskq=dict(tasks=cpu["tasks"] + ready["tasks"][:1])))
     assert ids(subs) == [g1["id"], g0["id"]] and why == f"{cw['id']} failed (its job 5 exited 1), restarts used up", (subs, why)
     ok("resident executor: a CPU worker only looks at pure CPU tasks")
 
@@ -199,31 +199,31 @@ def test_slurm_topup_ready():
     probe = lambda out: (lambda name, cmd: (0, out, ""))  # noqa: E731
     q = next(iter(M.machine(NAME)["jobs"]["gpu"]["qos"]))
     keep = M.machine(NAME)["jobs"]["gpu"]["qos"][q][1]
-    subs, _, _ = relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0\n"))
+    subs, _, _ = topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0\n"))
     assert [n for _, _, n, _ in subs] == [10 - keep] and subs[0][3] == "gpu", subs
-    subs, why, _ = relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|{10 - keep}\n"))
+    subs, why, _ = topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|{10 - keep}\n"))
     assert subs == [] and "full" in why
-    subs, why, _ = relay.topup(NAME, dict(taskq=dict(enabled=True, tasks=[])), run=probe(f"QOS|{q}|10|0\n"))
+    subs, why, _ = topup(NAME, dict(taskq=dict(enabled=True, tasks=[])), run=probe(f"QOS|{q}|10|0\n"))
     assert subs == [] and "no GPU tasks in the queue" in why
-    subs, why, alerts = relay.topup(NAME, dict(taskq=two), run=lambda n, c: (1, "", "ssh down"))
+    subs, why, alerts = topup(NAME, dict(taskq=two), run=lambda n, c: (1, "", "ssh down"))
     assert not subs and why == "cannot read job counts" and f"topup:{NAME}:count-probe" in alerts
-    subs, why, alerts = relay.topup(NAME, dict(taskq=two), run=probe("QOS|other|10|0\n"))
+    subs, why, alerts = topup(NAME, dict(taskq=two), run=probe("QOS|other|10|0\n"))
     assert not subs and "cannot read the job count" in why and f"topup:{NAME}:count-probe" in alerts
-    assert relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0\n"))[2] == {}
-    assert relay.topup(NAME, dict(taskq=dict(tasks=[])), run=probe(""))[2] == {}
+    assert topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0\n"))[2] == {}
+    assert topup(NAME, dict(taskq=dict(tasks=[])), run=probe(""))[2] == {}
     ok("Slurm executor (site-slurm2): with tasks, fill the quota (to build queue time); submit nothing when full, without tasks, or when job counts cannot be read")
     limits = jobs_qos(NAME, gpu={q: ("3-00:00:00", 1)})
     with mpatch(NAME, jobs=limits):
         for spec, submits in [(dict(hours=72), False), (dict(hours=71), True), (dict(hours=72, resumable=True), True)]:
             tq = dict(tasks=[dict(key="e/x/0", state="free", spec=spec)])
-            subs, why, _ = relay.topup(NAME, dict(taskq=tq), run=probe(f"QOS|{q}|10|0\n"))
+            subs, why, _ = topup(NAME, dict(taskq=tq), run=probe(f"QOS|{q}|10|0\n"))
             assert bool(subs) == submits, (spec, subs, why)
     ok("Slurm top-up includes startup time in the finite job limit but preserves resumable jobs")
     cpu = dict(enabled=True, tasks=[dict(key="e/x/0", state="free", spec=dict(device="cpu"))])
-    subs, why, _ = relay.topup(NAME, dict(taskq=cpu), run=probe(f"QOS|{q}|10|0\n"))
+    subs, why, _ = topup(NAME, dict(taskq=cpu), run=probe(f"QOS|{q}|10|0\n"))
     assert subs == [] and "CPU" not in why, (subs, why)
     with mpatch(NAME, jobs=jobs_qos(NAME, gpu=None)):
-        assert relay.topup(NAME, dict(taskq=two), run=probe("")) == ([], "no jobs kind has a qos in the machine table", {})
+        assert topup(NAME, dict(taskq=two), run=probe("")) == ([], "no jobs kind has a qos in the machine table", {})
     ok("Slurm executor: pure CPU tasks submit no jobs; a machine whose jobs gpu entry has no qos submits nothing")
 
 
@@ -262,9 +262,20 @@ def holding(token="tok", name=NAME):
     return patched(relay.taskq, claim_info=lambda _: dict(token=token, assigned=name))
 
 
+def topup(name, rs, **kw):
+    return relay.topup(name, rs, drains=relay.switches.Controls.read().drains(), **kw)
+
+
+class LiveControls:
+    """The Hub switches as each step of a test finds them: a test sets switches between the steps of one snapshot."""
+
+    def __getattr__(self, name):
+        return getattr(relay.switches.Controls.read(), name)
+
+
 def S0(mt, hub_jobs=()):
     return dict(taskq={Q: dict(enabled=True, tasks=mt)}, jobs={M.hub(): list(hub_jobs)}, ok={M.hub(): True},
-                src={n: dict(tasks={}) for n in M.executors()})
+                src={n: dict(tasks={}) for n in M.executors()}, controls=LiveControls())
 
 
 def keymap(*keys, name=NAME, **kw):
@@ -282,8 +293,11 @@ def RS(*ts, **kw):
 
 
 def observed(s, name, dry):
+    s.setdefault("controls", LiveControls())
     c, st = relay.prepare(s, name, dry), relay.pass_state()
+    c["drains"] = s["controls"].drains()
     relay.project_report(s, name, c, st, dry)
+    s["blocking"] = relay.pass_blocking(dict(s, st=st), {name: c}, time.time())
     return relay.reconcile(s, name, c, st)
 
 
@@ -306,7 +320,9 @@ def fixture_site(name, rs, st, mtq, states=None, drains=None):
 def assign(s, ctxs, *args, **kwargs):
     s = relay.index_queue(s)
     s["st"] = ST.load_state("keys")
-    return relay.assign(s, {n: context(n, c) for n, c in ctxs.items()}, *args, dry=True, **kwargs)
+    ctxs = {n: context(n, c) for n, c in ctxs.items()}
+    s.setdefault("blocking", relay.pass_blocking(s, {n: dict(c, observed=time.time(), rt=c.get("rt") or {}) for n, c in ctxs.items()}, time.time()))
+    return relay.assign(s, ctxs, *args, dry=True, **kwargs)
 
 
 def test_unmatched_rows():
@@ -338,7 +354,7 @@ def test_publication_agrees():
     st["keys"][NAME][K]["claim_token"] = "tok"
     t = mtask(K, "done", claim_token="tok")
     rs = RS(rtask(K, "done"))
-    assert ops(relay.plan(S0([t]), NAME, rs, st)[0]) == [("fetch", K)]
+    assert ops(fixture.relay_plan(S0([t]), NAME, rs, st)[0]) == [("fetch", K)]
     sites = {NAME: dict(time=time.time(), tasks=relay.site_view(NAME, rs, st))}
     pending = ST.pending_publications([t], [], placements=st, sites=sites)
     row = taskstate.compute([t], sites, datetime.now(), pending=pending)[K]
@@ -359,7 +375,7 @@ def test_publication_agrees():
         if state == "stopped":
             remote["worker_held"] = True
         rs = RS(remote)
-        acts = relay.plan(S0([t]), NAME, rs, place)[0]
+        acts = fixture.relay_plan(S0([t]), NAME, rs, place)[0]
         seen = {NAME: dict(time=time.time(), tasks=relay.site_view(NAME, rs, place),
                            unmatched=sorted(k for k in relay.remote_rows(rs) if k not in relay.site_view(NAME, rs, place)))}
         assert (ops(acts), bool(ST.pending_publications([t], [], placements=place, sites=seen))) == (plan_ops, waits), (state, acts)
@@ -367,7 +383,7 @@ def test_publication_agrees():
     unconfirmed["keys"][NAME][K].update(claim_token="tok", accepted=False)
     del unconfirmed["keys"][NAME][K]["remote_added"]
     rs = RS(rtask(K, "done"))
-    assert [a.get("verify") for a in relay.plan(S0([t]), NAME, rs, unconfirmed)[0]] == [True]
+    assert [a.get("verify") for a in fixture.relay_plan(S0([t]), NAME, rs, unconfirmed)[0]] == [True]
     view = relay.site_view(NAME, rs, unconfirmed)
     assert not view and ST.pending_publications([t], [], placements=unconfirmed, sites={NAME: dict(time=time.time(), tasks=view, unmatched=[K])}) == {K}
     ok("the plan and every view judge a Hub-done assignment alike: a done copy still to fetch, one still written or held there,"
@@ -383,7 +399,7 @@ def test_plan():
     st = keymap(K)
 
     def probe(remote, worker=None, *, jobs=(), **fields):
-        return relay.plan(S0([mtask(K)], jobs), NAME, RS(dict(rtask(A, remote, worker), **fields)), st)
+        return fixture.relay_plan(S0([mtask(K)], jobs), NAME, RS(dict(rtask(A, remote, worker), **fields)), st)
 
     for state, worker in (("claimed", "123"), ("free", None)):
         acts, stuck = probe(state, worker)
@@ -392,7 +408,7 @@ def test_plan():
     for status in ("bad", "stopped", "done"):
         held = dict(rtask(K, status), worker_held=True)
         for hub in ([], [mtask(K)], [mtask(K, "done")], [mtask(K, "stopped")]):
-            assert not relay.plan(S0(hub), NAME, RS(held), st)[0]
+            assert not fixture.relay_plan(S0(hub), NAME, RS(held), st)[0]
         observed = relay.site_view(NAME, RS(held), st)[K]
         assert observed["worker_held"] and observed["state"] == status
         from datetime import datetime
@@ -400,18 +416,18 @@ def test_plan():
         assert taskstate.effective_state(observed, datetime.now()) == (proto.S_STOPPING if status == "stopped" else proto.S_UNOBSERVED)
     unreadable = dict(rtask(K, "bad"), control_error=True)
     for hub in ([], [mtask(K)], [mtask(K, "done")], [mtask(K, "stopped")]):
-        assert not relay.plan(S0(hub), NAME, RS(unreadable), st)[0]
+        assert not fixture.relay_plan(S0(hub), NAME, RS(unreadable), st)[0]
     assert relay.site_view(NAME, RS(unreadable), st)[K]["control_error"]
     for remote in (RS(), RS(rtask(K, "done")), RS(rtask(K, "free"))):
-        assert not relay.plan(S0([mtask(K, "bad", control_error=True)]), NAME, remote, st)[0]
+        assert not fixture.relay_plan(S0([mtask(K, "bad", control_error=True)]), NAME, remote, st)[0]
     acts, _ = probe("bad", worker_held=False)
     assert ops(acts) == [("drop", K)] and acts[0]["release"]
-    acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(K, "free")), {})
+    acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(rtask(K, "free")), {})
     assert not acts and f"site:{NAME}:orphan:{K}" in stuck, (acts, stuck)
     ok("unreadable controls and held terminal copies stay untouched; missing placement cannot trigger a second stage")
-    acts, _ = relay.plan(S0([mtask(K, nice=-101)]), NAME, RS(rtask(A, "free")), st)
+    acts, _ = fixture.relay_plan(S0([mtask(K, nice=-101)]), NAME, RS(rtask(A, "free")), st)
     assert ops(acts) == [("rnice", K)] and [a for a in acts if a["op"] == "rnice"][0]["nice"] == -101, acts
-    acts, _ = relay.plan(S0([mtask(K, nice=-101)]), NAME, RS(rtask(A, "done")), st)
+    acts, _ = fixture.relay_plan(S0([mtask(K, nice=-101)]), NAME, RS(rtask(A, "done")), st)
     assert "rnice" not in [a["op"] for a in acts], acts
     with (patched(relay, remote_edit_current=lambda *a: True), patched(relay.taskq, claim_info=lambda _: dict(token="tok", assigned=NAME)),
           patch.object(RM, "edit", return_value=RM.Edit("ok")) as request):
@@ -437,7 +453,7 @@ def test_plan():
             ([job("failed", id=i) for i in (5, 6, 7)], False, True),
             ([job("stopped")], False, True),
         ]:
-            acts, stuck = relay.plan(S0([mtask(K)], history), NAME, remote, st if op != "stage" else {})
+            acts, stuck = fixture.relay_plan(S0([mtask(K)], history), NAME, remote, st if op != "stage" else {})
             assert ops(acts) == ([(op, K)] if retry else []), (op, history, acts)
             assert set(stuck) == ({err} if alert else set()), (history, stuck)
             if alert:
@@ -449,7 +465,7 @@ def test_plan():
         ok(f"{op}: wait, retry after loss or failure, alert after three failures or manual stop")
     for jobs, state in (([sj("failed", started=1300) for _ in range(3)], st),
                         ([sj("failed") for _ in range(3)], dict(st, site_code={NAME: dict(bundle="b2", since=2001)}))):
-        acts, stuck = relay.plan(S0([mtask(K)], jobs), NAME, RS(dict(rtask(K, "input"), input_since=1500)), state)
+        acts, stuck = fixture.relay_plan(S0([mtask(K)], jobs), NAME, RS(dict(rtask(K, "input"), input_since=1500)), state)
         assert ops(acts) == [("restage", K)] and not stuck, (acts, stuck)
     ok("ignore errors before the missing-input marker or the latest bundle switch")
 
@@ -477,22 +493,22 @@ def test_plan():
         if fetch == "failed":
             jobs *= len(proto.XFER_WAITS) + 1
         done = mtask(K, "done", claim_token="current")
-        acts, stuck = relay.plan(S0([done], jobs), NAME, RS(rtask(A, "done")), state)
+        acts, stuck = fixture.relay_plan(S0([done], jobs), NAME, RS(rtask(A, "done")), state)
         assert ops(acts) == [(op, K) for op in moves.split()], (fetch, acts)
         assert set(stuck) == ({f"relayfetch:{K}"} if error else set()), stuck
-    assert not relay.plan(S0([mtask(K, "done", claim_token=None)]), NAME, RS(rtask(A, "done")), st)[0]
-    assert not relay.plan(S0([done]), NAME, RS(rtask(A, "claimed")), state)[0]
-    assert not relay.plan(S0([dict(done, assigned="other")]), NAME, RS(rtask(A, "done")), state)[0]
+    assert not fixture.relay_plan(S0([mtask(K, "done", claim_token=None)]), NAME, RS(rtask(A, "done")), st)[0]
+    assert not fixture.relay_plan(S0([done]), NAME, RS(rtask(A, "claimed")), state)[0]
+    assert not fixture.relay_plan(S0([dict(done, assigned="other")]), NAME, RS(rtask(A, "done")), state)[0]
     ok("active, failed, or unverifiable fetches protect local and remote results")
 
     t = mtask(K, "done", claim_token="current", spec=dict(ws="/fixture/workspace"))
     failed_fetch = hjob("relay_fetch", K, "failed", ended=time.time() - proto.XFER_WAITS[0] - 5)
     failed_fetch["claim_token"] = "current"
-    acts, _ = relay.plan(S0([t], [failed_fetch]), NAME, RS(), state)
+    acts, _ = fixture.relay_plan(S0([t], [failed_fetch]), NAME, RS(), state)
     assert ops(acts) == [("fetch", K)], acts
     failed_fetch["ended"] = time.time()
     with patched(proto, XFER_WAITS=(60, 60)):
-        acts, _ = relay.plan(S0([t], [failed_fetch]), NAME, RS(), state)
+        acts, _ = fixture.relay_plan(S0([t], [failed_fetch]), NAME, RS(), state)
     assert ops(acts) == [], acts
     ok("a done workspace's failed fetch can replay its receipt only after the normal retry delay")
     from contextlib import nullcontext
@@ -545,18 +561,18 @@ def test_plan():
     quiet = dict(retry_log=rlog([]), failures=lambda site, since: {})
     with patched(relay.events, **quiet):
         full = dict(time="2026-11-27 08:00:00", occurred=1795766400.0, job="w1", lines=["ValueError: x"])
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(dict(rtask(A, "failed"), fail_tail=full)), st)
+        acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(dict(rtask(A, "failed"), fail_tail=full)), st)
         al = stuck.get(f"site:{NAME}:fail:{K}") or {}
         assert ops(acts) == [("failtail", K)] and al["data"]["cls"] == "error" and f"taskq retry {K}" in al["msg"] \
             and f"taskq move {K} --to" in al["msg"], (acts, stuck)
         for broken in ({}, dict(full, job=None), dict(full, job=" "), dict(full, job=7), dict(full, occurred=None),
                        dict(full, occurred="1795766400"), dict(full, occurred=True)):
-            acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(dict(rtask(A, "failed"), fail_tail=broken)), st)
+            acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(dict(rtask(A, "failed"), fail_tail=broken)), st)
             al = stuck.get(f"site:{NAME}:fail:{K}") or {}
             assert ops(acts) == [] and f"taskq retry {K}" not in al["msg"] and "by hand" in al["msg"], (broken, acts, stuck)
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "bad")), st)
+        acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(rtask(A, "bad")), st)
         assert ops(acts) == [("drop", K)] and acts[0]["release"] and not stuck, (acts, stuck)
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "claimed", "123"), paused=True), st)
+        acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(rtask(A, "claimed", "123"), paused=True), st)
         assert not [i for i in stuck if i.startswith(f"site:{NAME}:fail")], stuck
     ok("a failure record without a job or an exact time is only reported: not copied, not retried, no taskq retry suggested")
     ok("remote FAIL of a class not in RETRY_CLASSES (error here): keep the claim and alert site:<name>:fail:<key> at once (taskq retry, taskq move);"
@@ -578,31 +594,31 @@ def test_plan():
     hub = mtask(K, claim_token="leased")
     remote = failed_at(first + 60)
     with patched(relay.events, **quiet):
-        acts, _ = relay.plan(S0([hub]), NAME, RS(remote), mounted)
+        acts, _ = fixture.relay_plan(S0([hub]), NAME, RS(remote), mounted)
         assert nf(acts) == [("fetch", K)], acts
         sync = acts[-1]["partial"]
         job = dict(fj("running"), placement=sync, claim_token="leased")
-        acts, _ = relay.plan(S0([hub], [job]), NAME, RS(remote), mounted)
+        acts, _ = fixture.relay_plan(S0([hub], [job]), NAME, RS(remote), mounted)
         assert nf(acts) == [], acts
         rec["synced_failure"] = sync
-        acts, _ = relay.plan(S0([hub]), NAME, RS(remote), mounted)
+        acts, _ = fixture.relay_plan(S0([hub]), NAME, RS(remote), mounted)
         assert nf(acts) == [("forget", K)], acts
-        acts, _ = relay.plan(S0([hub], [dict(job, state="done")]), NAME, RS(rtask(K, "done")), mounted)
+        acts, _ = fixture.relay_plan(S0([hub], [dict(job, state="done")]), NAME, RS(rtask(K, "done")), mounted)
         assert nf(acts) == [("fetch", K)] and not acts[-1].get("partial"), acts
-        acts, _ = relay.plan(S0([dict(hub, state="stopped")]), NAME, RS(rtask(K, "stopped")), mounted)
+        acts, _ = fixture.relay_plan(S0([dict(hub, state="stopped")]), NAME, RS(rtask(K, "stopped")), mounted)
         assert nf(acts) == [("fetch", K)] and acts[-1]["partial"], acts
         stopped = "2026-12-21 16:00:00 " + proto.READY_HOLD
         held = dict(rtask(K, "stopped"), stopped=stopped)
-        acts, _ = relay.plan(S0([hub]), NAME, RS(held), mounted)
+        acts, _ = fixture.relay_plan(S0([hub]), NAME, RS(held), mounted)
         assert nf(acts) == [("fetch", K)] and acts[-1]["partial"] == "return-" + stopped, acts
         rec["synced_failure"] = acts[-1]["partial"]
-        acts, _ = relay.plan(S0([hub]), NAME, RS(held), mounted)
+        acts, _ = fixture.relay_plan(S0([hub]), NAME, RS(held), mounted)
         assert nf(acts) == [("drop", K)] and acts[-1]["held_stop"] == stopped and acts[-1]["release"], acts
     ok("failed or stopped mounted tasks sync before release or retry; a partial receipt never completes a step")
     rec.pop("synced_failure", None)
     with patched(relay.events, **quiet):
         for broken in (dict(job=None), dict(job=" "), dict(occurred=None)):
-            acts, stuck = relay.plan(S0([hub]), NAME, RS(failed_at(first + 60, **broken)), mounted)
+            acts, stuck = fixture.relay_plan(S0([hub]), NAME, RS(failed_at(first + 60, **broken)), mounted)
             assert nf(acts) == [("fetch", K)] and acts[-1]["partial"], (broken, acts)
     ok("progress of a failed mounted task is returned even when its failure record is incomplete")
     with patched(relay.events, **quiet):
@@ -617,11 +633,11 @@ def test_plan():
             assert (stuck[f"site:{NAME}:fail:{K}"]["data"]["cls"] == error if error else not stuck), stuck
             assert all(msg in acts[-1]["why"] for msg in retry), acts
     with patched(relay.events, retry_log=rlog([time.time() - 600]), failures=lambda site, since: {}):
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(10 * 3600)), st)
+        acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(failed_at(10 * 3600)), st)
     assert nf(acts) == [] and not stuck, (acts, stuck)
     t3 = [time.time() - 9 * 3600, time.time() - 6 * 3600, time.time() - 3 * 3600]
     with patched(relay.events, retry_log=rlog(t3), failures=lambda site, since: {}):
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60)), st)
+        acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60)), st)
     al = stuck.get(f"site:{NAME}:fail:{K}") or {}
     assert nf(acts) == [] and "after 3 automatic retries" in al.get("msg", "") and al["data"]["cls"] == "oom" \
         and f"taskq retry {K}" in al["msg"], (acts, stuck)
@@ -650,7 +666,7 @@ def test_plan():
     added9 = time.time() - 7200
 
     def plan9(ago, lines, job="w1", added=added9):
-        return relay.plan(S0([mtask(K9, added=added)]), NAME, RS(failed_at(ago, lines, A9, job=job)), st9)
+        return fixture.relay_plan(S0([mtask(K9, added=added)]), NAME, RS(failed_at(ago, lines, A9, job=job)), st9)
 
     def named(ago, lines, job="w1"):
         tail = failed_at(ago, lines, A9, job=job)["fail_tail"]
@@ -694,13 +710,13 @@ def test_plan():
                 lines=["step 1", why, "2026-11-27 08:00:00 " + proto.LOG_ENDED_FMT % (1, "after 3 s")])
     rf = dict(rtask(A, "failed"), fail_tail=tail)
     with patched(relay.events, **quiet):
-        acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
+        acts, _ = fixture.relay_plan(S0([mtask(K)]), NAME, RS(rf), st)
         ft = [a for a in acts if a["op"] == "failtail"]
         assert ops(acts) == [("failtail", K), ("forget", K)] and ft[0]["tail"]["machine"] == NAME and ft[0]["tail"]["lines"] == tail["lines"], acts
-        acts, _ = relay.plan(S0([dict(mtask(K), fail_tail=dict(tail, machine=NAME))]), NAME, RS(rf), st)
+        acts, _ = fixture.relay_plan(S0([dict(mtask(K), fail_tail=dict(tail, machine=NAME))]), NAME, RS(rf), st)
         assert "failtail" not in [a["op"] for a in acts], acts
     with patched(relay.events, retry_log=rlog([time.time() - 3600 * 9] * 3), failures=lambda site, since: {}):
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
+        acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(rf), st)
     al = stuck[f"site:{NAME}:fail:{K}"]
     assert ops(acts) == [("failtail", K)] and why in al["msg"] and f"taskq show {K}" in al["msg"] and al["data"]["why"] == why, (acts, al)
     import plain
@@ -726,7 +742,7 @@ def test_plan():
     e2 = {"x/1": dict(cls="error", group="x/1"), "x/2": dict(cls="error")}
     many = dict(retry_log=rlog([]), failures=lambda site, since: e2, drain_reset=lambda site, since: since)
     with patched(relay.events, **many), patched(relay.switches, get=lambda *a, **kw: None):
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(err), st)
+        acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(err), st)
     dr = [a for a in acts if a["op"] == "drain"]
     assert dr and dr[0]["key"] == NAME and dr[0]["why"].startswith("3 different tasks failed here") and K in dr[0]["why"] \
         and f"site:{NAME}:drained" in stuck, (acts, stuck)
@@ -735,7 +751,7 @@ def test_plan():
                         ({"x/1": dict(cls="error", group="/ws/a"), "x/2": dict(cls="error", group="/ws/a")}, err, "one workspace"),
                         ({"x/1": dict(cls="error", group="exp:e1"), "x/2": dict(cls="error", group="exp:e1")}, err, "same historical group")):
         with patched(relay.events, retry_log=rlog([]), failures=lambda site, since: fs), patched(relay.switches, get=lambda *a, **kw: None):
-            acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(r), st)
+            acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(r), st)
         assert "drain" not in [a["op"] for a in acts] and f"site:{NAME}:drained" not in stuck, (what, acts, stuck)
     assert relay.fail_group(dict(key="data/w/a@2")) == relay.fail_group(dict(key="data/w/a@1")) == "/data/w/a"
     assert relay.fail_group(dict(key="r/x", exp="e1")) == "r/x"
@@ -762,7 +778,7 @@ def test_plan():
     ok("late-discovered failures cannot drain a site after their actual window or after a reset")
     for by, shown in ((proto.DRAIN_BY, True), ("someone", False)):
         with patched(relay.events, **many), patched(relay.switches.Controls, get=lambda self, name, target="": dict(by=by, why="w") if name == "drain" else None):
-            acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
+            acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, RS(rf), st)
         assert "drain" not in [a["op"] for a in acts] and (f"site:{NAME}:drained" in stuck) == shown, (by, acts, stuck)
     with patched(relay.switches, put=lambda *a, **kw: put.append((a, kw)) or {"value": "soft"}), patched(relay, push_switches=lambda *a, **kw: pushed.append(kw) or (["pushed"], {})):
         msgs = relay.execute(NAME, [dict(op="drain", key=NAME, why="w")], S0([]))
@@ -816,25 +832,25 @@ def test_plan():
         (mtask(K, "done", None), rtask(A, "stopped"), ["drop"]),
         (mtask(K, "free", None), rtask(A, "stopped"), ["drop"]),
     ]:
-        acts, stuck = relay.plan(S0([hub]), NAME, RS(remote), st)
+        acts, stuck = fixture.relay_plan(S0([hub]), NAME, RS(remote), st)
         assert ops(acts) == [(op, K) for op in expected] and not stuck, (hub, remote, acts, stuck)
     ok("stop and resume reconcile claimed, unassigned, running and already stopped tasks")
     for state in (None, "running", "done", "failed", "stopped", "lost"):
-        acts, stuck = relay.plan(S0([mtask(K, "stopped")], [sj(state)] if state else []), NAME, RS(), {})
+        acts, stuck = fixture.relay_plan(S0([mtask(K, "stopped")], [sj(state)] if state else []), NAME, RS(), {})
         assert ops(acts) == ([] if state == "running" else [("release", K)]) and not stuck, (state, acts, stuck)
-    acts, _ = relay.plan(S0([mtask(K, "stopped")], [sj("running")]), NAME, RS(rtask(A, "free")), st)
+    acts, _ = fixture.relay_plan(S0([mtask(K, "stopped")], [sj("running")]), NAME, RS(rtask(A, "free")), st)
     assert ops(acts) == [("rstop", K)], acts
     ok("a stopped staging claim survives until staging ends and any remote copy is stopped")
 
     unconfirmed = dict(keys={NAME: {K: dict(record(K), staged=1002, accepted=False, claim_token="same")}})
     for state in ("free", "claimed", "done", "stopped"):
-        acts, stuck = relay.plan(S0([mtask(K, claim_token="same")]), NAME, RS(rtask(K, state)), unconfirmed)
+        acts, stuck = fixture.relay_plan(S0([mtask(K, claim_token="same")]), NAME, RS(rtask(K, state)), unconfirmed)
         assert ops(acts) == [("stage", K)] and acts[0]["verify"] and not stuck, (state, acts, stuck)
     unconfirmed["keys"][NAME][K].update(accepted=True, remote_added=899.0)
     for state in ("free", "done", "stopped"):
         rs = RS(rtask(K, state))
         snap = S0([mtask(K, claim_token="same")])
-        acts, stuck = relay.plan(snap, NAME, rs, unconfirmed)
+        acts, stuck = fixture.relay_plan(snap, NAME, rs, unconfirmed)
         assert not acts and stuck and not relay.site_view(NAME, rs, unconfirmed)
         if state == "free":
             assert relay.unsafe_worker_targets(snap, NAME, rs, unconfirmed) == [K]
@@ -843,11 +859,11 @@ def test_plan():
     stopped = S0([mtask(K, "stopped", claim_token="cancelled")])
     pending = dict(keys={NAME: {K: record(K, claim_token="cancelled", staged=1002)}})
     rec = pending["keys"][NAME][K]
-    retired, _ = relay.plan(S0([]), NAME, RS(), pending)
+    retired, _ = fixture.relay_plan(S0([]), NAME, RS(), pending)
     assert ops(retired) == [("abandon", K)]
-    active, _ = relay.plan(S0([], [dict(sj("running"), claim_token="cancelled")]), NAME, RS(), pending)
+    active, _ = fixture.relay_plan(S0([], [dict(sj("running"), claim_token="cancelled")]), NAME, RS(), pending)
     assert not active
-    acts, _ = relay.plan(stopped, NAME, RS(), pending)
+    acts, _ = fixture.relay_plan(stopped, NAME, RS(), pending)
     assert ops(acts) == [("abandon", K)] and acts[0]["release"], acts
     with patched(ST, update_state=lambda fn, *args, **kw: fn(pending), load_state=lambda *args, **kw: pending), patched(RM, op=lambda *a: {}):
         # Even a done task must keep exclusive ownership of output paths until its store fetch retires the record.
@@ -863,27 +879,27 @@ def test_plan():
         assert not ST.keys_of(pending, NAME) and rec["shared"][0] in ST.cold_of(pending, NAME)
     ok("only the cancelled unqueued generation is retired; tracked outputs stay protected until then")
 
-    acts, _ = relay.plan(S0([mtask(K, "free", assigned=None)]), NAME, RS(rtask(A, "stopped"), tasks={A: dict(final=False, resumable=True)}), st)
+    acts, _ = fixture.relay_plan(S0([mtask(K, "free", assigned=None)]), NAME, RS(rtask(A, "stopped"), tasks={A: dict(final=False, resumable=True)}), st)
     assert ops(acts) == [], acts
-    acts, stuck = relay.plan(S0([]), NAME, RS(rtask("D999_zz/tr/0", "free")), {})
+    acts, stuck = fixture.relay_plan(S0([]), NAME, RS(rtask("D999_zz/tr/0", "free")), {})
     assert ops(acts) == [] and list(stuck) == [f"site:{NAME}:orphan:D999_zz/tr/0"], (acts, stuck)
     for mt in ([mtask(K, "claimed", "other")], [mtask(K, "free", assigned=None)]):
-        acts, stuck = relay.plan(S0(mt), NAME, RS(rtask(A, "claimed", "123")), st)
+        acts, stuck = fixture.relay_plan(S0(mt), NAME, RS(rtask(A, "claimed", "123")), st)
         assert ops(acts) == [("rstop", K)] and not stuck, (acts, stuck)
-    acts, stuck = relay.plan(S0([]), NAME, RS(rtask(A, "claimed", "123")), st)
+    acts, stuck = fixture.relay_plan(S0([]), NAME, RS(rtask(A, "claimed", "123")), st)
     assert ops(acts) == [] and list(stuck) == [f"site:{NAME}:orphan:{K}"], stuck
     ok("present over there but not assigned to it: do not let it run; drop when the hub queue is done, or resumed unassigned while the"
        " remote side has no progress; a running copy of an earlier claim stops; unmapped ones, or running ones the hub queue no longer"
        " has, alert site:<name>:orphan")
 
     for state in ("free", "stopped"):
-        acts, stuck = relay.plan(S0([mtask(K, "claimed", "other")]), NAME, RS(rtask(A, state)), st)
+        acts, stuck = fixture.relay_plan(S0([mtask(K, "claimed", "other")]), NAME, RS(rtask(A, state)), st)
         assert ops(acts) == [("drop", K)] and not acts[0].get("gone") and not stuck, (state, acts)
-    acts, _ = relay.plan(S0([mtask(K, "claimed", "other")]), NAME, RS(), st)
+    acts, _ = fixture.relay_plan(S0([mtask(K, "claimed", "other")]), NAME, RS(), st)
     assert ops(acts) == [], acts
     dst = dict(keys={NAME: {K: dict(st["keys"][NAME][K], dropped=1.0)}})
     for mt in ([mtask(K, "claimed", "other")], [mtask(K, "done", "other")], []):
-        acts, _ = relay.plan(S0(mt), NAME, RS(), dst)
+        acts, _ = fixture.relay_plan(S0(mt), NAME, RS(), dst)
         assert ops(acts) == [("drop", K)] and acts[0].get("gone"), (mt, acts)
     ok("reassigned to another executor in the hub queue (stopped over there too) → drop the remote task and results; remote task dropped but paths left (dropped) → remove only the paths")
 
@@ -899,31 +915,31 @@ def test_plan():
             ([dict(fj("done", id=9, claim_token=None), placement=placed_id, to=None)], [("fetch", K)]),
             ([dict(fj("done", id=9, claim_token=None), placement=placed_id)], [("fetch", K)]),
         ]:
-            acts, stuck = relay.plan(S0(mt, jobs), NAME, RS(rtask(A, "done")), sst)
+            acts, stuck = fixture.relay_plan(S0(mt, jobs), NAME, RS(rtask(A, "done")), sst)
             assert ops(acts) == expected and not stuck, (mt, jobs, acts, stuck)
-        acts, stuck = relay.plan(S0(mt, [dict(fj("failed", id=i, claim_token=None), placement=placed_id) for i in (7, 8, 9)]), NAME, RS(rtask(A, "done")), sst)
+        acts, stuck = fixture.relay_plan(S0(mt, [dict(fj("failed", id=i, claim_token=None), placement=placed_id) for i in (7, 8, 9)]), NAME, RS(rtask(A, "done")), sst)
         assert ops(acts) == [] and list(stuck) == [f"relayfetch:{K}"] and "its results stay on" in stuck[f"relayfetch:{K}"]["msg"], (mt, acts, stuck)
-        acts, stuck = relay.plan(S0(mt), NAME, RS(dict(rtask(A, "done", "123"), beat=time.time())), sst)
+        acts, stuck = fixture.relay_plan(S0(mt), NAME, RS(dict(rtask(A, "done", "123"), beat=time.time())), sst)
         assert ops(acts) == [] and not stuck, (mt, acts, stuck)
-    acts, stuck = relay.plan(S0([mtask(K, "done", "other", claim_token=None)]), NAME, RS(rtask(A, "done")), sst)
+    acts, stuck = fixture.relay_plan(S0([mtask(K, "done", "other", claim_token=None)]), NAME, RS(rtask(A, "done")), sst)
     assert ops(acts) == [("fetch", K)] and not stuck, (acts, stuck)
-    acts, stuck = relay.plan(S0([], []), NAME, RS(rtask(A, "done")), sst)
+    acts, stuck = fixture.relay_plan(S0([], []), NAME, RS(rtask(A, "done")), sst)
     assert ops(acts) == [("fetch", K)], acts
     sst["keys"][NAME][K]["orphan_receipt"] = dict(placement="older", proof="fixture")
-    acts, stuck = relay.plan(S0([], []), NAME, RS(rtask(A, "done")), sst)
+    acts, stuck = fixture.relay_plan(S0([], []), NAME, RS(rtask(A, "done")), sst)
     assert ops(acts) == [("fetch", K)], acts
     sst["keys"][NAME][K]["orphan_receipt"] = dict(placement=placed_id, proof="fixture")
-    acts, stuck = relay.plan(S0([], []), NAME, RS(rtask(A, "done")), sst)
+    acts, stuck = fixture.relay_plan(S0([], []), NAME, RS(rtask(A, "done")), sst)
     assert ops(acts) == [("drop", K)] and not stuck, acts
-    acts, stuck = relay.plan(S0([mtask(K, "claimed", "other", claim_token=None)], [dict(fj("done", id=9, claim_token=None, ended=time.time() - proto.FETCH_LATE - 60), placement=placed_id)]), NAME, RS(rtask(A, "done")), sst)
+    acts, stuck = fixture.relay_plan(S0([mtask(K, "claimed", "other", claim_token=None)], [dict(fj("done", id=9, claim_token=None, ended=time.time() - proto.FETCH_LATE - 60), placement=placed_id)]), NAME, RS(rtask(A, "done")), sst)
     assert ops(acts) == [] and "still does not see it as done" in stuck[f"relayfetch:{K}"]["msg"], (acts, stuck)
     ok("finished over there but no longer assigned to it in the hub queue (released, reassigned or removed): fetch first, drop only once the "
        "store has the results (hub queue shows done; removed from the queue: its fetch succeeded); a failed fetch keeps them and alerts; "
        "a worker still holding it is left to finish writing")
 
-    acts, stuck = relay.plan(S0([mtask(K)]), NAME, None, dict(st, last_ok={NAME: time.time() - 3 * 3600}))
+    acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, None, dict(st, last_ok={NAME: time.time() - 3 * 3600}))
     assert ops(acts) == [] and f"site:{NAME}:down" in stuck, stuck
-    acts, stuck = relay.plan(S0([mtask(K)]), NAME, None, dict(st, last_ok={NAME: time.time() - 600}))
+    acts, stuck = fixture.relay_plan(S0([mtask(K)]), NAME, None, dict(st, last_ok={NAME: time.time() - 600}))
     assert ops(acts) == [] and not stuck
     ok("unreachable: keep hub assignments; alert after 2 hours")
     for rc, diagnostic, cause in [(1, "ModuleNotFoundError: private detail", "ModuleNotFoundError"),
@@ -933,7 +949,7 @@ def test_plan():
         errors = s["status_errors"] = {}
         with patch.object(RM, "unreachable", return_value=None), patch.object(C, "run", return_value=(rc, "", diagnostic)):
             assert relay.remote_status(NAME, errors=errors) is None
-        _, stuck = relay.plan(s, NAME, None, dict(st, last_ok={NAME: time.time() - 3 * 3600}))
+        _, stuck = fixture.relay_plan(s, NAME, None, dict(st, last_ok={NAME: time.time() - 3 * 3600}))
         problem = stuck[f"site:{NAME}:down"]
         import plain
         assert cause in problem["msg"] and cause in plain.problem(f"site:{NAME}:down", problem)
@@ -1252,7 +1268,7 @@ def test_drop_refused():
         release.assert_called_once_with(NAME, K, "current")
         assert any("will retry next pass" in m for m in msgs), msgs
         assert st["keys"][NAME][K].get("dropped"), st
-        acts2, _ = relay.plan(S0([]), NAME, RS(), st)
+        acts2, _ = fixture.relay_plan(S0([]), NAME, RS(), st)
         assert [(a["op"], a["key"], a.get("gone")) for a in acts2] == [("drop", K, True)], acts2
         cleanup.side_effect = [{}, True]
         relay.execute(NAME, [dict(acts2[0], placement=relay.Placement("current", 123))], S0([]))
@@ -1282,10 +1298,10 @@ def test_drop_after_lost_receipt():
             RT.drop_remote(NAME, key, added=20)
         assert stored["keys"][NAME][key]["drop_pending"] == token
         cleanup.assert_not_called()
-        acts, _ = relay.plan(snapshot, NAME, RS(), stored)
+        acts, _ = fixture.relay_plan(snapshot, NAME, RS(), stored)
         assert ops(acts) == [("drop", key)] and acts[0]["release"], acts
         changed = S0([mtask(key, claim_token="successor")])
-        later, _ = relay.plan(changed, NAME, RS(), stored)
+        later, _ = fixture.relay_plan(changed, NAME, RS(), stored)
         assert not any(a["op"] in ("drop", "release") for a in later), later
         assert RT.drop_remote(NAME, key, added=21)
         assert edit.call_count == 1
@@ -1301,16 +1317,16 @@ def test_pending_placement_not_resumed():
     state = dict(keys={NAME: {key: old}})
     snap = S0([mtask(key, claim_token="new")])
     rs = RS(rtask(key, "stopped"))
-    acts, _ = relay.plan(snap, NAME, rs, state)
+    acts, _ = fixture.relay_plan(snap, NAME, rs, state)
     assert ops(acts) == [("stage", key)], acts
     old.update(claim_token="new", accepted=False)
     del old["remote_added"]
     assert key not in relay.site_view(NAME, rs, state)
-    acts, _ = relay.plan(snap, NAME, rs, state)
+    acts, _ = fixture.relay_plan(snap, NAME, rs, state)
     assert ops(acts) == [("stage", key)], acts
     old.update(accepted=True, remote_added=900.0)
     assert relay.site_view(NAME, rs, state)[key]["claim_token"] == "new"
-    acts, _ = relay.plan(snap, NAME, rs, state)
+    acts, _ = fixture.relay_plan(snap, NAME, rs, state)
     assert ops(acts) == [("rresume", key)], acts
     old.update(staged=1001)
     calls = []
@@ -1325,7 +1341,7 @@ def test_plan_task_error():
     its claim and gets its own alert; the other tasks are planned as usual."""
     K, K2 = "D1_x/tr/0", "D2_y/tr/0"
     damaged = hjob("relay_stage", K, "running", started=None)
-    acts, stuck = relay.plan(S0([mtask(K), mtask(K2)], [damaged]), NAME, RS(), {})
+    acts, stuck = fixture.relay_plan(S0([mtask(K), mtask(K2)], [damaged]), NAME, RS(), {})
     assert ops(acts) == [("stage", K2)], acts
     assert "TypeError" in stuck[proto.alert_id("site", NAME, "error", K)]["msg"], stuck
     ok("plan: a task raising keeps its claim with its own alert site:<machine>:error:<key>; the others are planned as usual")
@@ -1347,11 +1363,11 @@ def test_hub_jobs():
         return J.get(d, jid)
     j1 = ended(relay.jobs.add("relay_fetch", K, "echo pulled; exit 1", NAME, f"fetch of {K}", claim_token="tok"))
     assert j1["state"] == "failed" and j1["rc"] == 1 and (j1["step"], j1["key"], j1["to"]) == ("relay_fetch", K, NAME), j1
-    acts, stuck = relay.plan(s(), NAME, rs, st)
+    acts, stuck = fixture.relay_plan(s(), NAME, rs, st)
     assert ops(acts) == [("fetch", K)] and not stuck, (acts, stuck)
     j2 = relay.jobs.add("relay_fetch", K, "sleep 30", NAME, f"fetch of {K}", claim_token="tok")
     try:
-        acts, stuck = relay.plan(s(), NAME, rs, st)
+        acts, stuck = fixture.relay_plan(s(), NAME, rs, st)
         assert ops(acts) == [] and not stuck, (acts, stuck)
         with holding():
             msgs = relay.execute(NAME, [dict(op="fetch", key=K)], S0([mtask(K)]))
@@ -1367,12 +1383,12 @@ def test_hub_jobs():
     while J.get(d, j2)["state"] != "lost" and time.time() - t0 < 20:
         time.sleep(0.05)
     assert J.get(d, j2)["state"] == "lost", J.get(d, j2)
-    acts, stuck = relay.plan(s(), NAME, rs, st)
+    acts, stuck = fixture.relay_plan(s(), NAME, rs, st)
     assert ops(acts) == [("fetch", K)] and not stuck, (acts, stuck)
     j3 = relay.jobs.add("relay_fetch", K, "sleep 30", NAME, f"fetch of {K}", claim_token="tok")
     assert J.stop(d, j3)
     assert ended(j3)["state"] == "stopped", J.get(d, j3)
-    acts, stuck = relay.plan(s(), NAME, rs, st)
+    acts, stuck = fixture.relay_plan(s(), NAME, rs, st)
     assert ops(acts) == [] and "stopped by hand" in stuck[f"relayfetch:{K}"]["msg"], (acts, stuck)
     ok("real hub jobs: a failed fetch → start again; running → wait, starting it again says it was running already; "
        "lost (killed with its wrapper) → left out, start again; stopped by hand → alert, no retry")
@@ -1465,12 +1481,12 @@ def test_refused():
     task = mtask(K, added=900)
     rf = {NAME: {K: dict(bundle="b1", added=task["added"], plan_id="plan", err="the spec is missing fields res", since=1000.0)}}
     st = dict(keymap(K), refused=rf)
-    acts, stuck = relay.plan(S0([task]), NAME, RS(bundle="b1"), st)
+    acts, stuck = fixture.relay_plan(S0([task]), NAME, RS(bundle="b1"), st)
     assert ops(acts) == [("drop", K)] and acts[0]["gone"] and not stuck, (acts, stuck)
     assert "refused its spec" in acts[0]["release"], acts
-    acts, _ = relay.plan(S0([task]), NAME, RS(bundle="b1"), dict(refused=rf))
+    acts, _ = fixture.relay_plan(S0([task]), NAME, RS(bundle="b1"), dict(refused=rf))
     assert ops(acts) == [("release", K)], acts
-    acts, _ = relay.plan(S0([task]), NAME, RS(bundle="b2"), st)
+    acts, _ = fixture.relay_plan(S0([task]), NAME, RS(bundle="b2"), st)
     assert ops(acts) == [("stage", K)], acts
     ok("plan: refused by the bundle it runs now → drop what was staged and release with no failure; it runs another bundle now → stage again")
 
@@ -1519,18 +1535,18 @@ def test_claim_round():
     st["keys"][NAME][key]["claim_token"] = "new"
     for to, token in [(NAME, "old"), ("other", "new"), (NAME, None)]:
         old = dict(hjob("relay_fetch", key, "done"), to=to, claim_token=token)
-        acts, stuck = relay.plan(S0([row], [old]), NAME, rs, st)
+        acts, stuck = fixture.relay_plan(S0([row], [old]), NAME, rs, st)
         assert ops(acts) == [("fetch", key)] and not stuck, (acts, stuck)
     rs["taskq"]["tasks"][0].update(worker="worker", beat=time.time())
     from datetime import datetime
     import taskstate
     assert taskstate.effective_state(relay.site_view(NAME, rs, st)[key], datetime.now()) == "claimed"
-    assert ops(relay.plan(S0([row]), NAME, rs, st)[0]) == []
+    assert ops(fixture.relay_plan(S0([row]), NAME, rs, st)[0]) == []
     rs["taskq"]["tasks"][0].update(worker_held=False)
     st["keys"][NAME][key]["claim_token"] = "old"
-    acts, stuck = relay.plan(S0([row]), NAME, rs, st)
+    acts, stuck = fixture.relay_plan(S0([row]), NAME, rs, st)
     assert ops(acts) == [] and proto.alert_id("site", NAME, "orphan", key) in stuck
-    acts, stuck = relay.plan(S0([dict(row, state="done")]), NAME, RS(), st)
+    acts, stuck = fixture.relay_plan(S0([dict(row, state="done")]), NAME, RS(), st)
     assert not acts and proto.alert_id("site", NAME, "orphan", key) in stuck
     sent, ci = [], dict(assigned=NAME, token="old")
     with patched(relay.taskq, claim_info=lambda k: ci), patched(RT, drop_remote=lambda *a, **kw: sent.append("drop")):
@@ -1785,7 +1801,7 @@ def test_log_site():
     seen, asked = [], []
     with patched(events, lines=lambda src, msgs, **kw: seen.append((src, msgs, kw))), \
             patched(relay, topup=lambda n, rs, **kwargs: ([], "", {}), execute=lambda *a, **k: [], submit=lambda n, subs: (["submitted"], {})):
-        relay.finish({}, NAME, dict(rs={}, acts=[], stuck={}, notes=["a note"]), [], "", False)
+        relay.finish({}, NAME, dict(rs={}, acts=[], stuck={}, notes=["a note"], drains={}), [], "", False)
     assert seen == [("relay", ["a note", "submitted"], {"site": NAME})], seen
     ok("a machine's relay lines go to the event log with its key in the site field")
     with patched(relay, remote_status=lambda n, ws=(), errors=None: asked.append(n)), contextlib.redirect_stderr(io.StringIO()):
@@ -1943,7 +1959,7 @@ def test_stranded():
         large = dict(cpu, assigned=R2, spec=dict(cpu["spec"], res=dict(cpus=10)))
         back, _ = run([large], name=R2)
         assert "cpus needs 10 CPUs, only 8" in back[R2][0][2], back
-        assert not relay.topup(R2, dict(jobs=[], taskq=dict(tasks=[dict(large, state="free")])))[0]
+        assert not topup(R2, dict(jobs=[], taskq=dict(tasks=[dict(large, state="free")])))[0]
         ok("stranded: a staged task too large for every worker is handed back without restarting idle workers")
         res = mtask(K, assigned=R2, since=now - W - 2 * H, claim_token="tok")
         drain(f"{R2}/gpu1", W + H)
@@ -2074,13 +2090,13 @@ def test_decision_safety():
 
     st = keymap(K, claim_token="tok")
     for hub_row in (mtask(K, "claimed", "site-res", claim_token="new"), mtask(K, "free", assigned=None)):
-        acts, stuck = relay.plan(S0([hub_row]), NAME, RS(rtask(K, "free")), st)
+        acts, stuck = fixture.relay_plan(S0([hub_row]), NAME, RS(rtask(K, "free")), st)
         assert ops(acts) in ([("drop", K)], [("rstop", K)]) and not stuck, (hub_row, acts)
         assert not {a["op"] for a in acts} & {"rresume", "forget", "stage", "take"}
         assert relay.unsafe_worker_targets(relay.index_queue(S0([hub_row])), NAME, RS(rtask(K, "free")), st) == [K]
-        subs, why, problems = relay.plan_worker_start(relay.index_queue(S0([hub_row])), NAME, RS(rtask(K, "free")), st)
+        subs, why, problems = relay.plan_worker_start(relay.index_queue(S0([hub_row])), NAME, RS(rtask(K, "free")), st, drains={})
         assert not subs and "without matching Hub authorization" in why and problems, why
-        acts, _ = relay.plan(S0([hub_row]), NAME, RS(rtask(K, "claimed", "9")), st)
+        acts, _ = fixture.relay_plan(S0([hub_row]), NAME, RS(rtask(K, "claimed", "9")), st)
         assert ops(acts) == [("rstop", K)], acts
     moved = mtask(K, "claimed", "site-res", claim_token="new", added=500.0)
     edits = []
@@ -2110,7 +2126,7 @@ def test_decision_safety():
         back, stuck = relay.stranded(relay.index_queue(S0([half])), {R2: ctx}, now)
         assert back == {} and stuck == {}, (back, stuck)
         with sites_as({R2: dict(tasks={K: dict(resumable=True, ran=True)})}):
-            assert relay.refill.holders() == {K: [R2]}
+            assert relay.refill.holders({}, HS.site_records(), M.paused) == {K: [R2]}
     finally:
         for w in ("gpu0", "gpu1"):
             SW.drop("drain", f"{R2}/{w}")
@@ -2138,11 +2154,11 @@ def test_held_by():
     with sites_as({other: {"tasks": {"h/x": {"resumable": True}, "h/y": {}}}, NAME: {"tasks": {"h/old": {"ran": True}}},
                    "gone-site": {"tasks": {"h/z": {"ran": True}}}}):
         with patched(relay, site_view=lambda n, rs, st: {"h/me": {"ran": True}}):
-            h = relay.held_all({}, {NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})})
+            h = relay.held_all(dict(controls=LiveControls()), {NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})})
             assert h == {"h/x": [other], "h/me": [NAME]}, h
             with paused_as(other):
-                assert relay.held_all({}, {NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})}) == {"h/me": [NAME]}
-            assert relay.held_all({}, {NAME: dict(rs=None, st={})}) == {"h/x": [other], "h/old": [NAME]}
+                assert relay.held_all(dict(controls=LiveControls()), {NAME: dict(rs={}, st={}, view={"h/me": {"ran": True}})}) == {"h/me": [NAME]}
+            assert relay.held_all(dict(controls=LiveControls()), {NAME: dict(rs=None, st={})}) == {"h/x": [other], "h/old": [NAME]}
     ok("half-done tasks return to their original machine: use this pass's read (or the last one when unreadable); open them up when the machine is paused or gone from the table")
 
 
@@ -2520,10 +2536,10 @@ def test_ws_waits():
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
         out, _ = assign(S0([mtask(ka, "free", None, recipe=proto.WS_RECIPE, spec=frozen)]), {NAME: dict(rs=RS(), st={})}, {}, placed)
     assert out == {NAME: []} and placed["tasks"][ka]["kind"] == "workspace" and relay.placement_summary(placed["tasks"][ka]) == why, (out, placed)
-    acts, _ = relay.plan(S0([mtask(ka, recipe=proto.WS_RECIPE, spec=frozen)]), NAME, RS(), {})
+    acts, _ = fixture.relay_plan(S0([mtask(ka, recipe=proto.WS_RECIPE, spec=frozen)]), NAME, RS(), {})
     assert [(x["op"], x["key"], x.get("why")) for x in acts] == [("release", ka, why)], acts
     write_bytes(os.path.join(b, proto.WS_DONE, "1"), b"")
-    acts, _ = relay.plan(S0([mtask(ka, recipe=proto.WS_RECIPE, spec=frozen)]), NAME, RS(), {})
+    acts, _ = fixture.relay_plan(S0([mtask(ka, recipe=proto.WS_RECIPE, spec=frozen)]), NAME, RS(), {})
     assert ops(acts) == [("stage", ka)], acts
     ok("workspace waits: a step whose workspace waits for another is not assigned (reason recorded for taskq show), a claimed one not "
        "yet over there is handed back with it; once the other is done it is staged")
@@ -3099,7 +3115,7 @@ def test_worker_start_authorization():
                 patched(ST, load_state=lambda *a, **kw: state), \
                 patched(relay.taskq, stopped_info=lambda k: None,
                         claim_info=lambda k: dict(assigned=NAME, token="good")):
-            return relay.finish(S0([master or mt]), NAME, dict(rs=rs, acts=list(actions), stuck={}, notes=[], st=state), [], "", False)
+            return relay.finish(S0([master or mt]), NAME, dict(rs=rs, acts=list(actions), stuck={}, notes=[], st=state, drains={}), [], "", False)
 
     for rs, state in ((mixed, current), (status, old), (RS(rtask(orphan, "free")), current)):
         _, problems = run(rs, state=state)
@@ -3241,7 +3257,7 @@ def test_displace_transfer():
 
     def run(records, jid, token="tok"):
         released.clear()
-        c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={})
+        c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={}, drains={})
         action = dict(op="withdraw", key=K, why="X (nice 1) takes its gpu ready slot", transfer=jid, unstaged=True)
         with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: records})), \
                 patched(relay.RT, check_claim=lambda *a: None), \
@@ -3355,7 +3371,7 @@ def test_directed_move():
                   plan_worker_start=lambda *a, **kw: ([], "", {}), submit=lambda *a: ([], {}), log=lambda *a: None)
     for ok_release in (True, False):
         recorded.clear()
-        c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={})
+        c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={}, drains={})
         action = dict(op="withdraw", key=A, why="moves", unstaged=True, direct=Y)
         with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: {}})), \
                 patched(relay.RT, check_claim=lambda *a: None), patched(intents, direct=lambda *a: recorded.append(a[1:3]) or True), \
@@ -3366,7 +3382,7 @@ def test_directed_move():
     ok("the directed move is recorded only once its copy was withdrawn; a kept copy records nothing")
     with sites_as({}), patched(relay.events, retry_log=rlog([]), failures=lambda site, since: {}):
         for came, flag in ((set(), None), ({A}, True)):
-            acts, _ = relay.plan(dict(S0([mtask(A)]), arrived=came), NAME, RS(), {})
+            acts, _ = fixture.relay_plan(dict(S0([mtask(A)]), arrived=came), NAME, RS(), {})
             stage = [a for a in acts if a["op"] == "stage"]
             assert len(stage) == 1 and stage[0].get("first") is flag, acts
             assert ("--first" in shlex.split(relay.STAGE.command(NAME, A, stage[0]))) is bool(flag)
@@ -3389,11 +3405,11 @@ def test_directed_progress():
     x = RS(rtask(B, "busy", "201"), held, squeue=[job("201")], tasks={A: dict(resumable=True)})
     y = RS(squeue=[job("101")])
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})), patched(relay.events, **quiet):
-        acts, _ = relay.plan(S0(hub), NAME, x, st)
+        acts, _ = fixture.relay_plan(S0(hub), NAME, x, st)
         fetch = [a for a in acts if a["op"] == "fetch"]
         assert [a["key"] for a in fetch] == [A] and fetch[0]["partial"] == "return-" + stopped, acts
         failed = hjob("relay_fetch", A, "failed", id=8)
-        acts, _ = relay.plan(S0(hub, [dict(failed, placement=fetch[0]["partial"])]), NAME, x, st)
+        acts, _ = fixture.relay_plan(S0(hub, [dict(failed, placement=fetch[0]["partial"])]), NAME, x, st)
         assert not [a for a in acts if a["op"] == "drop"], acts
         s = relay.index_queue(dict(S0(hub), moves=pin))
         s["st"] = ST.load_state("keys")
@@ -3402,7 +3418,7 @@ def test_directed_progress():
         ok("directed move with progress: while the progress is not yet on the Store (fetch running or failed) the copy stays held"
            " and the claim stays; the target starts nothing")
         rec["synced_failure"] = fetch[0]["partial"]
-        acts, _ = relay.plan(S0(hub), NAME, x, st)
+        acts, _ = fixture.relay_plan(S0(hub), NAME, x, st)
         drop = [a for a in acts if a["op"] == "drop"]
         assert [a["key"] for a in drop] == [A] and drop[0]["held_stop"] == stopped and drop[0]["release"], acts
         ok("... once the Store confirms the progress, the held copy is dropped and its claim released")

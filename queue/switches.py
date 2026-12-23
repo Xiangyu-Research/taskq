@@ -307,16 +307,14 @@ def next_at(hm, now=None):
     raise ValueError(f"no occurrence of {hm} found in the next three local days")
 
 
-def window_drains(dry=False, now=None, planned=None, controls=None):
+def window_drains(dry, now, controls):
     """Each pass, before sending: drain ("on", by proto.WINDOW_BY) every worker outside its window until the window next starts,
-    unless that worker or its machine is drained already → messages. planned receives the same drains even on a dry run;
-    controls: the pass's snapshot (read now when not given), which receives them too."""
+    unless that worker or its machine is drained already → messages. controls, the pass's snapshot, receives the drains, also on
+    a dry run."""
     import cfg
     M = cfg.mtab()
-    now = time.time() if now is None else now
     out = []
-    drains = planned if planned is not None else {}
-    drains.update(controls.drains() if controls is not None else {r["target"]: r for r in rows(now) if r["name"] == "drain"})
+    drains = controls.drains()
     for name in M.executors():
         for w in M.workers(name):
             v, target = w.get("window"), f"{name}/{w['name']}"
@@ -327,13 +325,11 @@ def window_drains(dry=False, now=None, planned=None, controls=None):
             until, why_ = next_at(v[0], now), f"outside its window {v[0]}-{v[1]}"
             if not dry and not put("drain", target, "on", until, why_, who=proto.WINDOW_BY, now=now, automatic=True):
                 if current := get("drain", name, now) or get("drain", target, now):
+                    controls.drain(current["target"], current)
                     drains[current["target"]] = current
-                    if controls is not None:
-                        controls.drain(current["target"], current)
                 continue
-            drains[target] = dict(why=why_, until=until)
-            if controls is not None:
-                controls.drain(target, dict(value="on", why=why_, until=until, by=proto.WINDOW_BY, t=now))
+            controls.drain(target, dict(value="on", why=why_, until=until, by=proto.WINDOW_BY, t=now))
+            drains[target] = controls.active[("drain", target)]
             out.append(f"{'would drain' if dry else 'drained'} {target} ({why_}) until {when(until)}")
     return out
 

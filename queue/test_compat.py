@@ -473,7 +473,13 @@ else:
     t["claim_token"] = token
     placement = {"keys": {machine: {key: {"claim_token": token, "staged": t["since"], "outs": [out], "accepted": True,
                                           "remote_added": t["since"], "frozen": {"version": 1, "store": t["spec"]}}}}}
-    steps, stuck = relay.plan({"taskq": {relay.taskq.queue_host(): queued}}, machine, remote, placement)
+    import inspect
+    snap = {"taskq": {relay.taskq.queue_host(): queued}}
+    kw = {}
+    if "blocking" in inspect.signature(relay.plan).parameters:
+        snap["controls"] = relay.switches.Controls.read()
+        kw["blocking"] = dict(keys=set(), failed=set())
+    steps, stuck = relay.plan(snap, machine, remote, placement, **kw)
     print("@@JSON " + json.dumps({"steps": [step["op"] for step in steps], "stuck": stuck}))
 """
         r = run(["-c", action, os.path.join(CORE, "queue"), "publish", stage, d, keys[0], MACHINE, claim[2],

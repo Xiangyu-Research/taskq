@@ -45,7 +45,7 @@ def report(state=None):
 
 def plan(state, queue=snap):
     st = G.load_state("keys")
-    return R.plan(queue, site, report(state), st), st
+    return fixture.relay_plan(queue, site, report(state), st), st
 
 
 for bad in (dict(deleting, drop_pending="other"), dict(deleting, drop_if_idle=[456., "free"]),

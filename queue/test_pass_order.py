@@ -51,7 +51,7 @@ def hub():
     for t in q["tasks"]:
         if t["key"] == by_dir["peer"]:
             t["spec"] = dict(t["spec"], params=dict(t["spec"]["params"], mounted=chain["spec"]["params"]["mounted"]))
-    return dict(taskq={Q.queue_host(): q}, jobs={R.M.hub(): []}, ok={R.M.hub(): True},
+    return dict(taskq={Q.queue_host(): q}, jobs={R.M.hub(): []}, ok={R.M.hub(): True}, controls=R.switches.Controls.read(),
                 src={R.M.hub(): dict(tasks={})})
 
 
@@ -78,7 +78,7 @@ def run_pass(reports, dry=True):
         return dict(rs=reports[name], notes=[], wse=(), observed=time.time())
     with patch.object(R, "prepare", side_effect=read), patch.object(R, "observe_envs", return_value=({}, {}, {})), \
             patch.object(R.RT, "lock_problem", return_value={}):
-        s, ctxs = R.prepare_pass(s, dry, {}, stuck, lambda part: None)
+        s, ctxs = R.prepare_pass(s, dry, stuck, lambda part: None)
     decisions = {}
     with patch.object(R, "failed_keys", side_effect=AssertionError("dispatch judged failures again")):
         now = time.time()

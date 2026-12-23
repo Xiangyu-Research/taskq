@@ -186,7 +186,7 @@ def read_status():
         with open(os.path.join(d, "1.json"), "w") as broken:
             broken.write("{")
         assert RS.read_status({}) is None
-        assert not RS.plan("site-res", RS.parse_status("site-res", None), None)[0]
+        assert not RS.plan("site-res", RS.parse_status("site-res", None), None, drains={})[0]
     ok("unreadable resident jobs cannot be treated as empty or trigger worker starts")
     fb = os.path.join(d, "bin")
     os.makedirs(fb)

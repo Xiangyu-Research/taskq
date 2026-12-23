@@ -139,20 +139,16 @@ def site_progress(f):
                             or S.epochs_done(f) > 0)
 
 
-def holders(fresh=None, stored=None, paused=None):
+def holders(fresh, stored, paused):
     """Half-done tasks on each executor -> {key: [executors]}: per-executor task views {executor: {key: site_view item}}
-    read this pass (fresh), and what relay read at the last pass for the rest (stored: hubstate.site_records(), read now when
-    not given; a stored record that cannot be decoded stops the judgment unless fresh replaces it). Paused (taskq pause:
-    paused(name), the pass's controls) or non-executor machines do not count (their tasks are opened up to others to start
-    over)."""
-    import hubstate as HS
-    records, errors = HS.site_records() if stored is None else stored
-    fresh = fresh or {}
+    read this pass (fresh), and what relay read at the last pass for the rest (stored: hubstate.site_records(); a stored
+    record that cannot be decoded stops the judgment unless fresh replaces it). Paused (taskq pause: paused(name), the pass's
+    controls) or non-executor machines do not count (their tasks are opened up to others to start over)."""
+    records, errors = stored
     if bad := sorted(set(errors) - fresh.keys()):
         raise ValueError(f"stored executor records cannot be read: {', '.join(bad)}")
     views = {n: (d or {}).get("tasks") or {} for n, d in records.items()}
     views.update(fresh)
-    paused = paused or M.paused
     out = {}
     for name, tasks in views.items():
         if M.is_exec(name) and not paused(name):
@@ -463,11 +459,9 @@ def claim_refusal(rs):
     return None
 
 
-def worker_drains(name, drains=None):
-    """Worker name → reason, from the same site and worker controls as placement."""
+def worker_drains(name, drains):
+    """Worker name → reason, from the pass's drains (switches.Controls.drains)."""
     import switches
-    if drains is None:
-        drains = {r["target"]: r for r in switches.rows() if r["name"] == "drain"}
     return {w["name"]: switches.why(d) for w in M.workers(name)
             if (d := drains.get(f"{name}/{w['name']}") or drains.get(name))}
 

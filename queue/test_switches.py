@@ -150,7 +150,7 @@ SW.drop("drain", "site-res")
 SW.drop("drain", "site-res/gpu1")
 import resident  # noqa: E402
 rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dict(device="gpu"))]))
-subs, why, _ = resident.plan("site-res", rs, None)
+subs, why, _ = resident.plan("site-res", rs, None, drains=SW.Controls.read().drains())
 ok("resident.plan: only the undrained GPU worker is started", [w["id"] for w in subs] == [ws["gpu1"]["id"]] and "drained" in why, (subs, why))
 import relay  # noqa: E402
 RM = relay.RM
@@ -200,7 +200,7 @@ with (patch.object(RM.M, "store", return_value="site-res"), patch.object(RM.M, "
 
 
 SW.put("drain", "site-res", "soft")
-subs, why, _ = relay.topup("site-res", rs)
+subs, why, _ = relay.topup("site-res", rs, drains=SW.Controls.read().drains())
 ok("topup: a drained machine starts nothing", subs == [] and why.startswith("drained"), why)
 SW.drop("drain", "site-res")
 
@@ -448,31 +448,34 @@ ok("next_at: the next start after now, tomorrow once today's has come",
 wl = M.MACHINES["site-res"]["workers"]
 wl[1]["window"] = NIGHT
 n0 = len(evs())
-preview = {}
-out = SW.window_drains(dry=True, now=at(12), planned=preview)
+def window(now, dry=False):
+    controls = SW.Controls.read(now=now)
+    return SW.window_drains(dry, now, controls), controls.drains()
+
+
+out, preview = window(at(12), dry=True)
 ok("window_drains dry: says what it would do, sets nothing", len(out) == 1 and out[0].startswith("would drain site-res/gpu0 (outside its window 23:00-09:00)")
    and SW.drained("site-res", "gpu0", at(12)) is None and len(evs()) == n0, out)
-ok("window_drains inside the window: nothing", SW.window_drains(now=at(23, 30)) == [] and SW.window_drains(now=at(8, 59)) == [] and len(evs()) == n0)
-actual = {}
-out = SW.window_drains(now=at(9), planned=actual)
-ok("window_drains plans the same worker exclusion for real and dry runs", actual == preview and "site-res/gpu0" in actual)
+ok("window_drains inside the window: nothing", window(at(23, 30))[0] == [] and window(at(8, 59))[0] == [] and len(evs()) == n0)
+out, actual = window(at(9))
+ok("window_drains plans the same worker exclusion for real and dry runs", actual.keys() == preview.keys() and "site-res/gpu0" in actual)
 r = SW.drained("site-res", "gpu0", at(9))
 ok("window_drains outside: drains that worker on, by WINDOW_BY, until the window starts, with one event",
    len(out) == 1 and r and r["target"] == "site-res/gpu0" and r["value"] == "on" and r["until"] == at(23) and r["by"] == proto.WINDOW_BY
    and "23:00-09:00" in r["why"] and len(evs()) == n0 + 1 and evs()[-1]["kind"] == "set" and evs()[-1]["site"] == "site-res", (out, r))
 ok("window_drains: the other workers are left alone", SW.drained("site-res", "gpu1", at(9)) is None and SW.drained("site-res", "cpu", at(9)) is None)
-ok("window_drains again: its own drain stands, nothing new", SW.window_drains(now=at(12)) == [] and len(evs()) == n0 + 1
+ok("window_drains again: its own drain stands, nothing new", window(at(12))[0] == [] and len(evs()) == n0 + 1
    and SW.drained("site-res", "gpu0", at(12))["until"] == at(23))
 ok("the drain ends at the window's start on the hub", SW.drained("site-res", "gpu0", at(23)) is None
    and SW.drained("site-res", "gpu0", at(22, 59))["value"] == "on")
 manual = SW.put("drain", "site-res", "on", why_="operator chose to hold it", who="fixture operator", now=at(9))
 events_before = len(evs())
-winning = {}
 ok("automatic failure drain cannot replace a manual whole-site drain committed first",
    SW.put("drain", "site-res", "soft", why_="automatic", who=proto.DRAIN_BY, now=at(12), automatic=True) is None)
-with patch.object(SW, "rows", side_effect=[[], SW.rows(at(12))]):
-    ok("a manual site drain wins over a stale automatic window plan, with no additional switch event",
-       SW.window_drains(now=at(12), planned=winning) == [] and winning.get("site-res") == manual and len(evs()) == events_before)
+stale = SW.Controls([], now=at(12))
+ok("a manual site drain wins over a stale automatic window plan, with no additional switch event",
+   SW.window_drains(False, at(12), stale) == [] and stale.drains().get("site-res", {}).get("why") == manual["why"]
+   and len(evs()) == events_before)
 SW.drop("drain", "site-res")
 doc = SW.site_doc("site-res", {n: w["id"] for n, w in ws.items()}, now=at(12))
 os.environ["TASKQ_ROOT"] = root
@@ -486,13 +489,13 @@ ok("prune at the start: removed with an event", SW.get("drain", "site-res/gpu0",
 for target, value in (("site-res/gpu0", "soft"), ("site-res", "on")):
     SW.put("drain", target, value, why_="by hand", now=at(12))
     n0 = len(evs())
-    ok(f"window_drains: a drain set by hand on {target} is not touched", SW.window_drains(now=at(12, 5)) == []
+    ok(f"window_drains: a drain set by hand on {target} is not touched", window(at(12, 5))[0] == []
        and SW.get("drain", target, at(12, 5))["why"] == "by hand" and SW.get("drain", target, at(12, 5))["until"] is None
        and SW.get("drain", "site-res/gpu0" if target == "site-res" else "site-res", at(12, 5)) is None and len(evs()) == n0)
     SW.drop("drain", target)
 wl[1]["window"] = ("23:00", "23:00")
 try:
-    SW.window_drains(now=at(12))
+    window(at(12))
     ok("window_drains: a bad window raises, naming the worker", False, "accepted")
 except ValueError as e:
     ok("window_drains: a bad window raises, naming the worker", "site-res/gpu0" in str(e), str(e))

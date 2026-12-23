@@ -87,7 +87,7 @@ def resources():
     return result
 
 
-def plan(name, rs, run, *, drains=None):
+def plan(name, rs, run, *, drains):
     """Workers a resident executor should start -> (workers, why none, {problem id: alert}). Each worker's newest job (rs["jobs"],
     queue/jobs.py dicts named by worker id) decides: running, leave it; failed, start it again after each wait of
     proto.WORKER_WAITS (the sub carries retry: why), and once those restarts are used up it is an alert until taskq retry worker;
@@ -132,7 +132,7 @@ def plan(name, rs, run, *, drains=None):
     return subs, "; ".join(why), failed
 
 
-def idle(name, rs, *, drains=None):
+def idle(name, rs, *, drains):
     import refill
     if rs.get("jobs") is None or refill.claim_refusal(rs):
         return {}

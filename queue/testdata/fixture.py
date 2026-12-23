@@ -259,3 +259,15 @@ def dead_pid():
 
 if __name__ == "__main__" and sys.argv[1:2] == ["path"]:  # used by fixture.sh
     print(guard_path(sys.argv[2] if len(sys.argv) > 2 else os.environ.get("PATH", "")))
+
+
+def relay_plan(s, name, rs, st, **kw):
+    """relay.plan with the workspace blocking a pass would judge from this snapshot and report alone."""
+    import relay
+    import ws
+    tasks = ((s.get("taskq") or {}).get(relay.taskq.queue_host()) or {}).get("tasks") or []
+    jobs = (s.get("jobs") or {}).get(relay.M.hub()) or ()
+    s = dict(s, controls=s.get("controls") or relay.switches.Controls.read())
+    kw.setdefault("blocking", dict(keys=ws.blocking_keys(tasks, jobs, st),
+                                   failed=relay.failed_keys({name: relay.remote_rows(rs or {})})))
+    return relay.plan(s, name, rs, st, **kw)

@@ -56,7 +56,7 @@ done = dict(taskq.find_task(successor), assigned=site, claim_token="current", st
 fetch = dict(to=site, step="relay_fetch", state="failed", started=101, key=successor, claim_token="current")
 for token, held in (("current", True), ("other", False)):
     jobs = [dict(fetch, claim_token=token)]
-    assert bool(relay.ws_waits([dep], dict(tasks=[done, dep]), {}, jobs=jobs)) == held
+    assert bool(relay.ws_waits([dep], dict(tasks=[done, dep]), set(), ws.blocking_keys([done, dep], jobs, {}))) == held
     with patch.object(relay.jobs, "jobs", return_value=jobs):
         assert RT.waiting(dep["key"]) == held
 store.claim_drop(successor)
@@ -68,7 +68,7 @@ spec = left["spec"]
 row = dict(left, assigned=site, state="claimed", since=100, claim_token="fresh")
 peer_row = dict(right, assigned=site, state="claimed", since=100, claim_token="fresh")
 with patch.object(relay.switches, "drain_rows", return_value=[dict(t=0)]):
-    assert relay.plan(snapshot(row), site, dict(taskq=dict(tasks=[])), {}) == ([], {})
+    assert fixture.relay_plan(snapshot(row), site, dict(taskq=dict(tasks=[])), {}) == ([], {})
 fixture.passed("an unstaged claim cannot start empty transfer jobs while every eligible worker is drained")
 
 export = mounted.export(spec, str(data))
@@ -127,13 +127,13 @@ with (patch.object(RT.ST, "load_state", return_value=state), patch.object(RT.ST,
     assert other.claim_new(peer, dict(worker="active", beat=1))
     for status in ("claimed", "input"):
         remote[1].update(state=status, worker="active")
-        actions, errors = relay.plan(snapshot(row, peer_row), site, dict(taskq=dict(tasks=remote)), state)
+        actions, errors = fixture.relay_plan(snapshot(row, peer_row), site, dict(taskq=dict(tasks=remote)), state)
         assert not actions and not errors, (actions, errors)
         assert RT.stage(site, key, idle=idle, token="fresh") is None
         assert all(c.args[0] == "baseline" for c in push.call_args_list) and not clear.called
     remote[1].update(worker=None)
     other.claim_drop(peer)
-    actions, errors = relay.plan(snapshot(row, peer_row), site, dict(taskq=dict(tasks=remote)), state)
+    actions, errors = fixture.relay_plan(snapshot(row, peer_row), site, dict(taskq=dict(tasks=remote)), state)
     assert dict(op="restage", key=key, idle=idle) in actions and not errors, (actions, errors)
     assert RT.stage(site, key, idle=(idle[0], 124), token="fresh") is None
     assert not clear.called
