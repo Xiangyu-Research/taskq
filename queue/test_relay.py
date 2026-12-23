@@ -1093,6 +1093,22 @@ def test_assign():
         assert schedule_ready(one, *free, free=45e9) == {NAME: []}
         ok("a strictly more urgent task displaces the least urgent waiting copy (a half-done one returns its results first); equal"
            " nice, a copy a worker holds, a running one, or a task that would not fit on the disk anyway displace nothing")
+        with mpatch(NAME, ready=1):
+            moving = [hjob("relay_stage", K3, "running")]
+            shown = {}
+            out, _ = assign(S0([mtask(K3, nice=6), mtask(K2, "free", None, nice=3)], moving), {NAME: dict(rs=RS(), st={})}, placed=shown)
+            assert out[NAME] == [dict(op="withdraw", key=K3, why=f"{K2} (nice 3) takes its gpu ready slot on {M.label(NAME)}",
+                                      transfer=7, unstaged=True)], (out, shown)
+            assert shown["tasks"][K2]["kind"] == "displacing" and f"displacing {K3} on {NAME}" in relay.placement_summary(shown["tasks"][K2])
+            out, _ = assign(S0([mtask(K3, nice=3), mtask(K2, "free", None, nice=3)], moving), {NAME: dict(rs=RS(), st={})})
+            assert out[NAME] == [], out
+            out, _ = assign(S0([mtask(K3, nice=6, claim_token=None), mtask(K2, "free", None, nice=3)], moving), {NAME: dict(rs=RS(), st={})})
+            assert out[NAME] == [], out
+            for n in range(1, 4):
+                out, _ = assign(S0([mtask(K2, nice=3), mtask(K3, "free", None, nice=6)]), {NAME: dict(rs=RS(rtask(K2, "free")), st=keymap(K2))})
+                assert out[NAME] == [], (n, out)
+        ok("an input transfer to a full executor is stopped and its claim withdrawn for a strictly more urgent task, which waits for"
+           " the freed slot; equal nice displaces nothing, and once the urgent task holds the slot the displaced one cannot take it back")
 
         E1, E2 = "D7_f/ev/0", "D8_g/ev/0"
         ctask = lambda key, nice=3: dict(mtask(key, "free", None, nice=nice), spec=dict(mtask(key)["spec"], device="cpu"))  # noqa: E731
@@ -3188,6 +3204,42 @@ def test_site_status_format():
         assert "switching to b2 (core 0123456)" in relay.code_line("b1"), relay.code_line("b1")
 
 
+def test_displace_transfer():
+    """finish stops the planned input transfer, then withdraws the claim only when no copy was recorded."""
+    K = "D9_t/tr/0"
+    d = cfg.state(proto.JOBS)
+    released = []
+    common = dict(push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kw: ([], {}), remote_status=lambda *a: None,
+                  plan_worker_start=lambda *a, **kw: ([], "", {}), submit=lambda *a: ([], {}), log=lambda *a: None)
+
+    def run(records, jid, token="tok"):
+        released.clear()
+        c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={})
+        action = dict(op="withdraw", key=K, why="X (nice 1) takes its gpu ready slot", transfer=jid, unstaged=True)
+        with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: records})), \
+                patched(relay.RT, check_claim=lambda *a: None), \
+                patched(relay.taskq, assignment_release_block=lambda k: None, claim_info=lambda k: dict(assigned=NAME, token=token),
+                        release_assignment=lambda n, k, t: released.append(k)):
+            return relay.finish(S0([mtask(K)]), NAME, c, [action], "", False)[0]
+
+    def start():
+        return relay.jobs.start(d, f"{relay.STAGE.step}:{K}", "sleep 60", step=relay.STAGE.step, key=K, to=NAME,
+                                label="stage", claim_token="tok")
+    jid = start()
+    msgs = [str(m) for m in run({}, jid)]
+    assert released == [K] and relay.jobs.get(d, jid) is None, (released, msgs)
+    assert any("stopped the input transfer" in m for m in msgs), msgs
+    jid = start()
+    msgs = [str(m) for m in run({K: record(K)}, jid)]
+    assert released == [] and relay.jobs.get(d, jid) is None and any("checked next pass" in m for m in msgs), msgs
+    jid = start()
+    msgs = [str(m) for m in run({}, jid + 1)]
+    assert released == [] and relay.jobs.get(d, jid)["state"] == "running" and any("no longer the one planned" in m for m in msgs), msgs
+    relay.jobs.stop_all(d, jid)
+    ok("a displaced input transfer is stopped and its job record dropped; the claim goes back to the hub queue only when no copy"
+       " was recorded, and a transfer that is no longer the planned one is left alone")
+
+
 if __name__ == "__main__":
     test_drop_refused()
     test_drop_after_lost_receipt()
@@ -3242,6 +3294,7 @@ if __name__ == "__main__":
     test_deploy_safety()
     test_site_status_format()
     test_unmatched_rows()
+    test_displace_transfer()
     test_publication_agrees()
     shutil.rmtree(T)
     shutil.rmtree(STATE_DIR)

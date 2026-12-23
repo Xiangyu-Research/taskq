@@ -385,6 +385,36 @@ ok("the same immutable input is charged once on a site", len(got) == 2, res)
 cached = disk(20)
 cached.cached.add(mounted.readonly(source)[0])
 ok("accepted cached copies cost only the outputs", len(pick(jobs, [cached])[0]) == 2)
+rw = copy_task("a", "rw")
+got, res = pick([rw], [disk(13)], candidates={"a": cand("site-res", "a", op="stage", inputs="all")})
+ok("a never-sent copy is charged its inputs only (its output is already reserved)", res["a"]["op"] == "admit", res)
+got, res = pick([rw], [disk(5)], candidates={"a": cand("site-res", "a", op="restage", inputs="missing")})
+ok("a copy that only resends missing inputs is not charged the private copy it already has", res["a"]["op"] == "admit", res)
+got, res = pick([rw], [site("site-res", dict(gpu=1), root=("disk", 0.0), staging=True)],
+                candidates={"a": cand("site-res", "a")})
+ok("a resume sends nothing: neither the disk nor a running transfer stops it", res["a"]["op"] == "admit", res)
+small = ctq("b", order=2, place=["site-res"], out_gb=5)
+one = site("site-res", dict(gpu=1), root=("disk", 11.0))
+got, res = pick([rw, small], [one], candidates={"a": cand("site-res", "a", op="stage", inputs="all")})
+ok("a candidate that fails consumes nothing: the next task gets the slot and the disk it did not use",
+   res["a"]["op"] == "wait" and got == {"b": "site-res"} and one.slots["gpu"].chosen == ["b"], res)
+both = [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))]
+got, res = pick([rw], both, candidates={"a": cand("site-res", "a")})
+ok("one decision per participant: a competing copy is admitted where it is and takes no slot elsewhere",
+   res["a"] == dict(op="admit", site="site-res", action=cand("site-res", "a")) and both[1].slots["gpu"].chosen == []
+   and both[0].slots["gpu"].chosen == ["a"], res)
+mix = [ctq("m/1", nice=40), ctq("m/2", nice=40, order=2), ctq("m/3", nice=30, order=3), ctq("m/4", nice=60, order=4)]
+
+
+def plan_for(order):
+    built = {"site-res": lambda: site("site-res", dict(gpu=1), idle={"gpu": [dict(key="low/9", nice=90)]}),
+             "site-slurm": lambda: site("site-slurm", dict(gpu=1))}
+    sites = {n: built[n]() for n in order}
+    res = R.choose(sorted(mix, key=lambda t: R.priority(t, {})), sites)
+    return {k: (d["op"], d.get("site"), d.get("kind")) for k, d in res.items()}, sorted(t["key"] for s in sites.values() for t in s.slots["gpu"].excess)
+
+
+ok("decisions do not depend on the order executors reported in", plan_for(("site-res", "site-slurm")) == plan_for(("site-slurm", "site-res")))
 os.remove(source)
 got, res = pick(jobs, [disk(100)])
 ok("a missing input blocks dispatch until a fresh inventory succeeds", not got and res["a"]["kind"] == "input", res)

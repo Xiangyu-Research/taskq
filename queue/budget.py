@@ -43,11 +43,12 @@ class Disk:
         self.busy = any(s.busy for s in sites)
         self.writers = [w for s in sites for w in s.writers]
 
-    def blocked(self, key=None):
+    def blocked(self, *keys):
         """A copy on this disk whose writes cannot be ruled out (a running input transfer, or an assignment whose copy is not
-        proven absent) keeps every other new transfer here waiting; the reason names it and the missing evidence."""
+        proven absent) keeps every other new transfer here waiting; the reason names it and the missing evidence. keys: the
+        task's own copy, and the copy it would displace."""
         for w in self.writers:
-            if w["key"] != key:
+            if w["key"] not in keys:
                 return dict(w)
         return None
 

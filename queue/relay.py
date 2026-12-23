@@ -731,6 +731,9 @@ def site_for(name, c, s, now, entered=()):
         cl = classes[kind]
         if inbound:
             cl["inbound"].append(key)
+            if job.get("id") is not None and t.get("claim_token") and not t.get("control_error") and key not in c["editing"]:
+                hold = rec is not None and bool(refill.site_progress(c["view"].get(key)) or refill.progress(s, key))
+                cl["retractable"].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold, transfer=job["id"]))
         elif not confirmed:
             cl["protected"].append(key)
         elif a["state"] in proto.UNCLAIMED:
@@ -901,7 +904,10 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
                 c["editing"].add(old["key"])
                 why_ = (f"{old['by']} (nice {s['by_key'][old['by']]['nice']}) takes its {kind} ready slot on {M.label(n)}"
                         if old.get("by") else f"{kind} ready limit on {M.label(n)}")
-                out[n].append(dict(op="rhold" if old["hold"] else "withdraw", key=old["key"], why=why_))
+                if old.get("transfer") is not None:
+                    out[n].append(dict(op="withdraw", key=old["key"], why=why_, transfer=old["transfer"], unstaged=True))
+                else:
+                    out[n].append(dict(op="rhold" if old["hold"] else "withdraw", key=old["key"], why=why_))
     back, problems = stranded(s, ctxs, now)
     stuck.update(problems)
     for n in back.keys() - sites.keys():
@@ -1101,6 +1107,26 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         msgs.append(f"{L} released {key}: {why}")
         return True
 
+    def stop_transfer(key, jid, token):
+        """Stop this assignment's running input transfer and drop its job record, so the stop is not taken for a failure."""
+        d = cfg.state(proto.JOBS)
+        j, ref = jobs.record(d, jid)
+        if (not j or j["state"] != "running" or j["name"] != f"{STAGE.step}:{key}" or j.get("to") != name
+                or j.get("claim_token") != token):
+            msgs.append(f"kept {key} on {L}: its input transfer is no longer the one planned")
+            return False
+        if jobs.stop_all(d, jid, expected=ref) is None:
+            msgs.append(f"kept {key} on {L}: could not stop its input transfer")
+            return False
+        deadline = time.monotonic() + jobs.STOP_WAIT
+        while (j := jobs.get(d, jid)) and j["state"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if not j or j["state"] == "running" or not jobs.remove(d, jid, expected=j):
+            msgs.append(f"kept {key} on {L}: its input transfer has not ended yet")
+            return False
+        msgs.append(events.KeyedLine(f"stopped the input transfer of {key} to {L}", key))
+        return True
+
     def yield_slot(a, key, why):
         """Confirm that the old copy can no longer run before using its slot."""
         token = tokens.get(key)
@@ -1126,9 +1152,13 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 return False
             msgs.append(events.KeyedLine(f"held {key} on {L}: {why}", key))
             return True
+        if a.get("transfer") is not None and not stop_transfer(key, a["transfer"], token):
+            return False
         if a.get("unstaged"):
             with RT.target_lock(name, wait=False) as held:
                 if not held or key in ST.keys_of(ST.load_state("keys", site=name, key=key), name):
+                    if a.get("transfer") is not None:
+                        msgs.append(f"stopped the input transfer of {key} to {L}; its partial copy is checked next pass")
                     return False
                 return release(key, why)
         if a["op"] == "abandon":

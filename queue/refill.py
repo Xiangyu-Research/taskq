@@ -160,15 +160,17 @@ class Ready:
     """One executor's ready slots of one device kind this pass: the limit and who holds each slot, in classes that do not
     overlap. waiting: confirmed copies the executor can hand out; inbound: copies whose transfer is running; protected:
     assignments whose copy is not confirmed yet (never sent, still to verify, or in conflict); chosen: selected this pass.
-    retractable waiting copies can be withdrawn, lowest rank first: the excess over a lowered limit, and one for each strictly
-    more urgent task that finds the slots full (displace). A withdrawn copy keeps its slot until the withdrawal is confirmed."""
+    retractable copies (waiting ones, and inbound ones marked transfer) can be withdrawn, lowest rank first: the excess of waiting
+    copies over a lowered limit, and one for each strictly more urgent task that finds the slots full (displace). A withdrawn
+    copy keeps its slot until the withdrawal is confirmed."""
 
     def __init__(self, device, limit, waiting=(), inbound=(), protected=(), retractable=()):
         self.device, self.limit = device, limit
         self.waiting, self.inbound, self.protected, self.chosen = list(waiting), list(inbound), list(protected), []
         over = max(0, self.used - limit)
         ranked = sorted(retractable, key=lambda x: rank(x["nice"], x["hold"], x["order"]), reverse=True)
-        self.excess, self.pool = ranked[:over], ranked[over:]
+        self.excess = [x for x in ranked if not x.get("transfer")][:over]
+        self.pool = [x for x in ranked if x not in self.excess]
 
     @property
     def used(self):
@@ -248,7 +250,7 @@ class Site:
         sends = candidate.inputs if candidate is not None else "new"
         quote = None
         if sends:
-            if why := disk.blocked(task["key"]):
+            if why := disk.blocked(task["key"], *([victim["key"]] if victim else [])):
                 return Why("disk", why)
             files = inventory()
             if isinstance(files, Why):
