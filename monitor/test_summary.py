@@ -73,6 +73,57 @@ AT = [a["text"] for a in o["attention"]]
 ok("words: running / being sent / ready / done, coming back / failed / pending / done",
    [T[k]["word"] for k in (RUN, SEND, WAIT, BACK, FAIL, FREE, DONE)]
    == [TS.RUNNING, TS.SENDING, TS.READY, TS.BACK, TS.FAILED, TS.PENDING, TS.DONE])
+ok("main states come from the backend projection: running, waiting (sent, ready, coming back, pending), failed, done",
+   [T[k]["main"] for k in (RUN, LATE, SEND, WAIT, BACK, FAIL, FREE, DONE)]
+   == ["running", "running", "waiting", "waiting", "waiting", "failed", "waiting", "done"]
+   and all(T[k]["control"] is None and T[k]["transfer"] is None for k in T))
+ok("every word has one main except stopping and unobserved, and the dictionary lists each word at most once",
+   set(TS.P.TASK_WORDS) - set(TS.P.TASK_MAIN) == {TS.STOPPING, TS.UNOBSERVED}
+   and sum(len(w) for _, w in TS.P.TASK_MAINS.values()) == len(TS.P.TASK_MAIN)
+   and set(TS.P.TASK_BLOCKED) <= {w for w, m in TS.P.TASK_MAIN.items() if m == "failed"})
+
+
+def _job(key, step="relay_stage", **kw):
+    return dict(dict(step=step, key=key, claim_token=key, to="site-res", state="running", started=NOW.timestamp() - 60), **kw)
+
+
+def _main(task, jobs, sites=None, **kw):
+    sites = {"site-res": {"time": NOW.timestamp(), "tasks": {}}} if sites is None else sites
+    r = TS.compute([task], sites, NOW, hub_jobs=jobs, **kw)[task["key"]]
+    return r["word"], r["main"], r["control"], r["transfer"]
+
+
+_sent = dict(q(SEND, "claimed", "site-res"), added=NOW.timestamp() - 3600)
+ok("assigned but not yet received: waiting, never transferring without a running send job of that claim",
+   _main(_sent, []) == (TS.SENDING, "waiting", None, None)
+   and _main(_sent, [_job(SEND, claim_token="older")])[1] == "waiting"
+   and _main(_sent, [_job(SEND, to="site-slurm")])[1] == "waiting"
+   and _main(_sent, [_job(SEND, state="done")])[1] == "waiting"
+   and _main(_sent, [_job(SEND, started=NOW.timestamp() - 7200)])[1] == "waiting"
+   and _main(_sent, [dict(_job(SEND), key=RUN)])[1] == "waiting")
+ok("a running send job of the same claim, started after this submission: transferring, direction send",
+   _main(_sent, [_job(SEND)]) == (TS.SENDING, "transferring", None, "send"))
+_back = dict(q(BACK, "claimed", "site-res"), added=NOW.timestamp() - 3600)
+_done_there = {"site-res": {"time": NOW.timestamp(), "tasks": {BACK: dict(state="done", claim_token=BACK, runs=[])}}}
+ok("done on the executor: waiting to come back, transferring only while the fetch job runs",
+   _main(_back, [], _done_there) == (TS.BACK, "waiting", None, None)
+   and _main(_back, [_job(BACK, "relay_fetch")], _done_there) == (TS.BACK, "transferring", None, "fetch"))
+_unpub = dict(q(BACK, "done", "site-res"), added=NOW.timestamp() - 3600)
+ok("Hub done with results not yet published: no main (cause publication), transferring while the fetch runs",
+   _main(_unpub, [], _done_there, pending={BACK}) == (TS.UNOBSERVED, None, None, None)
+   and _main(_unpub, [_job(BACK, "relay_fetch")], _done_there, pending={BACK}) == (TS.UNOBSERVED, "transferring", None, "fetch"))
+_running_there = {"site-res": {"time": NOW.timestamp(), "tasks": {RUN: dict(train(500), claim_token=RUN)}}}
+_stopping = dict(q(RUN, "stopped", "site-res"), added=1)
+ok("a stop not yet in effect is an overlay on the last evidence: running there, stopping",
+   _main(_stopping, [], _running_there) == (TS.STOPPING, "running", "stopping", None))
+ok("a stopping task whose executor list is stale has no main",
+   _main(_stopping, [], {"site-res": dict(_running_there["site-res"], time=NOW.timestamp() - 7200)})[1:3] == (None, "stopping"))
+ok("taskq rm of a task in use shows cancelling, taskq move moving; neither changes the main",
+   _main(_stopping, [], _running_there, control={RUN: "cancelling"}) == (TS.STOPPING, "running", "cancelling", None)
+   and _main(q(FREE, "free"), [], control={FREE: "moving"}) == (TS.PENDING, "waiting", "moving", None))
+ok("a stopped task is stopped, missing inputs and an unreadable spec are failed (blocked), unobserved has no main",
+   [_main(q(FREE, s), [])[1] for s in ("stopped", "input", "bad")] == ["stopped", "failed", "failed"]
+   and _main(dict(q(WAIT, "claimed"), claim_confirmed=False), [])[1] is None)
 for raw, expected in [("busy", TS.RUNNING), ("input", TS.MISSING), ("bad", TS.BAD), ("stopped", TS.STOPPED)]:
     rows = TS.compute([q(WAIT, "claimed", "site-res")], {"site-res": {"time": NOW.timestamp(), "tasks": {WAIT: dict(state=raw, claim_token=WAIT)}}}, NOW)
     ok(f"an executor reporting {raw} is not shown as ready", rows[WAIT]["word"] == expected)

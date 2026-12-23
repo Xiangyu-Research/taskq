@@ -612,7 +612,7 @@ INVENTORY_MACHINE = ("name", "label", "scheduler", "ok", "why", "gpus", "jobs") 
 # ends the wait early; exit codes, first that applies: timeout, gone (a key not known, or removed from the queue without results), other, reached
 ACTIVE_WORDS = ("running", "overdue")
 WAIT_UNTIL = dict(running=(*ACTIVE_WORDS, "back", "done"), done=("done",), failed=("failed", "bad"),
-                  settled=("done", "failed", "bad", "stopped"))
+                  settled=("done", "failed", "bad", "stopped", "cancelled"))
 WAIT_SETTLED = WAIT_UNTIL["settled"]
 WAIT_EXIT = dict(reached=0, other=1, usage=2, gone=4, unreadable=5, timeout=124)
 WAIT_POLL = (60, 600)  # first interval, cap (doubles each time)
@@ -631,7 +631,24 @@ SUMMARY_DIRS = 12  # most rows workspace steps take in taskq status's Progress (
 TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", ready="ready",
                   back="done, coming back", pending="pending", dependencies="waiting for dependencies",
                   failed="failed", missing="missing inputs", stopping="stopping",
-                  stopped="stopped", bad="spec unreadable", done="done", unobserved="current state unavailable")
+                  stopped="stopped", bad="spec unreadable", done="done", cancelled="cancelled", unobserved="current state unavailable")
+# Main states (queue/taskstate.py classify), in display order: code -> (text, the words that have it). A waiting task whose
+# same-claim Hub send or fetch job is running is transferring instead; stopping and unobserved have no main of their own.
+TASK_MAINS = dict(running=("running", ACTIVE_WORDS), transferring=("transferring", ()),
+                  waiting=("waiting", ("pending", "dependencies", "ready", "sending", "back")),
+                  failed=("failed", ("failed", "missing", "bad")), stopped=("stopped", ("stopped",)), done=("done", ("done",)),
+                  cancelled=("cancelled", ("cancelled",)))
+TASK_MAIN = {w: m for m, (_, words) in TASK_MAINS.items() for w in words}
+TASK_BLOCKED = ("missing", "bad")  # failed main, but a fault the user clears (inputs, spec), not an execution failure
+TASK_TRANSFERS = dict(relay_stage="send", relay_fetch="fetch")  # Hub job step -> direction a transferring task shows
+# control operation under way, shown over the main of the last evidence: stopping (a stop not yet in effect), cancelling (taskq rm
+# of a task in use), moving (taskq move)
+TASK_CONTROLS = dict(stopping="stopping", cancelling="being removed", moving="being moved")
+# cause: why a task has no trustworthy current phase (unobserved) or how a waiting one comes back (back)
+TASK_CAUSES = dict(results="the executor finished; results come back", partial="a stopped task's progress comes back",
+                   publication="done; results not yet published", stale="no fresh executor list",
+                   unmatched="the executor list holds another claim for this task", claim="the executor list does not hold this claim",
+                   unconfirmed="the executor could not confirm its state", unknown="the hub state cannot be read")
 TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have no total; overview total, progress, eta)
 
 # ---------------- alerts (problem ids in health.py; plain.py explains them by kind) ----------------
@@ -892,7 +909,7 @@ def switch_live(name, row, now):
     return not until or until > now
 
 
-TASK_TRANSFER_STEPS = frozenset(("relay_stage", "relay_fetch"))
+TASK_TRANSFER_STEPS = frozenset(TASK_TRANSFERS)
 ENV_BUILD = "env_build"    # step of the hub job taskq site env MACHINE --build starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
 BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)
 # One complete store sample on stderr. The Hub job keeps only the latest sample, separately from its human log.
@@ -1161,11 +1178,11 @@ API_DOCS = dict(
 API_INDEX = ("version", "documents")  # documents: [API_DOC]
 API_DOC = ("name", "needs", "takes", "text")
 # now: when it was made; checked: the last pass; hub: the hub's machine; labels: {machine: label}; queue_ok: the hub queue
-# could be read; words: [[word, text]] in display order; window: seconds that soon looks ahead and done / failed look back;
+# could be read; words: [[word, text]] in display order; states: API_STATES; mains: {main code, or unobserved: tasks}; window: seconds that soon looks ahead and done / failed look back;
 # soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it;
 # expires: next time-based change to the current summary. done counts current submissions by their last finish.
 # finish: API_FINISH; running: [API_TASK] including work running on the hub without an executor
-API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "machines", "steps", "soon",
+API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "states", "mains", "attention", "machines", "steps", "soon",
                "window", "done", "failed", "finish", "running", "recent", "completions", "expires")
 # series: hour, day, week, month, year -> [epoch, cumulative completions, cumulative GPU seconds]
 # at each boundary. incomplete counts completions with missing or partial runtime evidence.
@@ -1205,11 +1222,11 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
 # unfinished) and note are the hub queue's, null for a task not in it; note is null too for a claimed task (it would only say where)
 API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
-            "title", "group", "stage_title", "added", "finished", "last_site", "eta_source", "cause", "observed")
-# cause: why a back or unobserved task is so: results (the executor finished, results come back), partial (a stopped task's
-# progress comes back), publication (done, results not yet published), stale (no fresh executor list), claim (the list does not
-# hold this claim), unconfirmed (the executor could not confirm its state), unknown; else null. observed: when the executor
-# list it comes from was read.
+            "title", "group", "stage_title", "added", "finished", "last_site", "eta_source", "cause", "observed",
+            "main", "control", "transfer")
+# cause: a TASK_CAUSES code for a back or unobserved task, else null. observed: when the executor list it comes from was read.
+# main: a TASK_MAINS code, null while no current phase is proven (unobserved, or stopping without evidence); control: a
+# TASK_CONTROLS code or null; transfer: send or fetch while main is transferring, else null.
 # eta_source: progress (current rate), history (comparable completed tasks), declared (hours), or null.
 # added: precise queue entry time without rounding. finished: observed change into its ended word (done, failed, missing, stopped, bad),
 # never inferred from first sight or an older entry.
@@ -1217,7 +1234,10 @@ API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "sinc
 # stage_title: short display name for this queue entry, or null when unavailable.
 # title: a workspace step's "<label>, step i/n" (queue/ws.py), else null; group: the dir holding
 # its workspace (queue/taskstate.py dir_rows), else null
-API_BASE = ("version", "now", "hub", "labels", "words")
+# states: the main-state dictionary (taskstate.classify): mains [[code, text, [words]]] in display order, blocked [words],
+# controls [[code, text]], causes [[code, text]]
+API_STATES = ("mains", "blocked", "controls", "causes")
+API_BASE = ("version", "now", "hub", "labels", "words", "states")
 API_TASKS = API_BASE + ("checked", "queue_ok", "tasks")
 # detail=1 includes execution (bounded log and resources), related jobs and why.timeline.
 API_TASK_PAGE = API_BASE + ("queue_ok", "key", "task", "why", "pipeline", "transfer", "execution", "jobs")

@@ -2,7 +2,7 @@
 (() => {
   const API = "api/v10/", SPEAKS = 10, LIVE = 1500, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
   const $ = id => document.getElementById(id);
-  const legend = {words: {}, order: [], labels: {}};
+  const legend = {words: {}, order: [], labels: {}, mains: [], mainOf: {}, blocked: []};
   const S = {view: null, docs: {}, error: null, timer: null, seq: 0, pending: null, noRetry: false, scroll: {},
     signedOut: false, requests: new Set(), copies: new Map()};
   const VALIDATED = Symbol("unchanged reading");
@@ -59,7 +59,8 @@
   const percent = x => Number.isFinite(x) ? Math.round(x) + "%" : "—";
   const blank = why => why && why !== "—" ? h("span",{title:why},"—") : "—";
   const label = m => m == null ? "" : legend.labels[m] || m;
-  const said = w => Object.hasOwn(mains,w) ? taskText1({word:w}) : glossary[w] || legend.words[w] || w;
+  const known = w => legend.order.includes(w) || Object.hasOwn(legend.mainOf,w);
+  const said = w => known(w) ? taskText1({word:w}) : glossary[w] || legend.words[w] || w;
   const badge = (word, text, why) => h("span", {class:"state", "data-state":word, title:why || null}, text);
 
   function meter(frac) {
@@ -92,7 +93,7 @@
     for (const {controller} of S.requests) controller.abort();
     S.requests.clear();
     clearCopyFeedback();
-    Object.assign(legend, {words:{}, order:[], labels:{}, hub:null});
+    Object.assign(legend, {words:{}, order:[], labels:{}, hub:null, mains:[], mainOf:{}, blocked:[]});
     S.view?.root.replaceChildren();
     S.view = null;
     $("view").replaceChildren(h("p", {class:"muted"}, "请登录后查看任务。"));
@@ -179,6 +180,8 @@
       legend.words = Object.fromEntries(d.words.map(([key,text]) => [key,glossary[text] || text]));
       legend.order = d.words.map(w => w[0]);
     }
+    if (d.states) Object.assign(legend, {mains:d.states.mains.map(m => m[0]), blocked:d.states.blocked,
+      mainOf:Object.fromEntries(d.states.mains.flatMap(([m,,words]) => words.map(w => [w,m])))});
     if (d.labels) legend.labels = d.labels;
     legend.hub = d.hub;
   }
@@ -202,25 +205,27 @@
   const fmt = n => n.toLocaleString("zh-CN");
   const count = n => h("span", {class:"muted"}, "(" + fmt(n) + ")");
   const jump = (href, text) => h("a", {class:"jump", href}, text);
-  // A task's main state and its reason, for every place that shows, counts, sorts or filters tasks.
-  const mains = {pending:["waiting","等待","待分配"], dependencies:["waiting","等待","等待依赖"],
-    sending:["waiting","等待","已分配待接收"], ready:["waiting","等待","已就绪待领取"],
-    running:["running","运行"], overdue:["running","运行","超出预计"], back:["back","回收"],
-    stopping:["stopping","正在停止"], missing:["blocked","受阻","缺少输入"], bad:["blocked","受阻","配置无法读取"],
-    unobserved:["unobserved","待确认"], failed:["failed","失败"], stopped:["stopped","已停止"], done:["done","已完成"]};
-  const wordsOf = (...groups) => Object.keys(mains).filter(w => groups.includes(mains[w][0]));
-  const active = wordsOf("running"), endedWords = wordsOf("done", "failed", "stopped"), blockedWords = wordsOf("blocked");
-  const waitingWords = wordsOf("waiting"), unassigned = ["pending", "dependencies"];
-  const mainOrder = ["running","back","stopping","waiting","blocked","unobserved","failed","stopped","done"];
-  const mainRank = t => (i => i < 0 ? mainOrder.length : i)(mainOrder.indexOf(mains[t.word]?.[0]));
-  function taskWhy(t, moving) {
-    if (t.word === "back") return {partial:"保存部分进度",results:"结果回传"}[t.cause];
-    if (t.word === "sending" && moving) return "输入传输中";
-    return mains[t.word]?.[2];
+  // The backend derives each task's main state, control and transfer (states in every document); only their text lives here.
+  const mainText = {waiting:"等待中", transferring:"传输中", running:"运行中", stopped:"已停止", failed:"已失败", done:"已完成",
+    cancelled:"已取消", blocked:"受阻", unobserved:"待确认"};
+  const controlText = {stopping:"停止中", cancelling:"取消中", moving:"移动中"};
+  const wordText = {pending:"待分配", dependencies:"等待依赖", sending:"已分配待接收", ready:"已就绪待领取", back:"等待回收",
+    overdue:"超出预计", missing:"缺少输入", bad:"配置无法读取"};
+  const transferText = {send:"输入传输中", fetch:"结果回传中"}, backText = {partial:"保存部分进度", results:"结果回传"};
+  const mainOf = t => t.main !== undefined ? t.main : legend.mainOf[t.word] ?? null;
+  const groupOf = t => legend.blocked.includes(t.word) ? "blocked" : mainOf(t) || "unobserved";
+  const groups = () => legend.mains.flatMap(m => m === "failed" ? ["blocked",m] : m === "waiting" ? [m,"unobserved"] : [m]);
+  const isRunning = t => mainOf(t) === "running";
+  const unassigned = ["pending", "dependencies"];
+  const mainRank = t => (i => i < 0 ? groups().length : i)(groups().indexOf(groupOf(t)));
+  const taskWhy = t => t.transfer ? transferText[t.transfer] : t.word === "back" ? backText[t.cause] || wordText.back : wordText[t.word];
+  function taskText1(t) {
+    if (t.main === undefined && !known(t.word)) return said(t.word);
+    const g = groupOf(t), c = controlText[t.control];
+    return g === "unobserved" && c ? c : [mainText[g], c || taskWhy(t)].filter(Boolean).join(" · ");
   }
-  const taskText1 = (t, moving) => mains[t.word] ? [mains[t.word][1],taskWhy(t,moving)].filter(Boolean).join(" · ") : said(t.word);
-  const taskState = (t, moving) => badge(mains[t.word]?.[0] || t.word,taskText1(t,moving));
-  const taskList = (words, extra) => link("tasks", {word:words.join(",") || "all", ...extra});
+  const taskState = t => badge(groupOf(t) === "unobserved" && t.control ? "stopping" : groupOf(t), taskText1(t));
+  const taskList = ({word = [], main = []}) => link("tasks", {word:word.join(",") || "all", main:main.join(",")});
   function notice(text, action) {
     return h("div", {class:"notice"}, icon("alert"), h("div", null, text), action);
   }
@@ -254,14 +259,14 @@
   function taskProgress(t) {
     if (!t) return "—";
     const frac = progressValue(t);
-    if (frac == null) return active.includes(t.word) ? blank(t.epochs > 0 ? "已完成 " + fmt(t.epochs) + " 项" : "未上报") : "—";
+    if (frac == null) return isRunning(t) ? blank(t.epochs > 0 ? "已完成 " + fmt(t.epochs) + " 项" : "未上报") : "—";
     return h("span",{class:"line",title:t.total ? fmt(t.epochs) + " / " + fmt(t.total) + " 项" : null},
       meter(frac),h("span",null,pct(frac)));
   }
 
-  const taskEta = t => t.finished == null && active.includes(t.word) ? t.eta : null;
+  const taskEta = t => t.finished == null && isRunning(t) ? t.eta : null;
   function taskRemaining(t, now, {ended = false} = {}) {
-    if (!t || t.finished != null || !active.includes(t.word)) return ended ? relative(t?.finished,now) : "—";
+    if (!t || t.finished != null || !isRunning(t)) return ended ? relative(t?.finished,now) : "—";
     if (!t.eta) return blank(t.frac === 1 ? "阶段完成" : t.frac != null ? "等待测速" : t.epochs > 0 ? "总量未知" : "暂无估算");
     const source = {history:"按同类任务历史耗时估算",declared:"按任务申报时长估算"}[t.eta_source] || "按当前阶段进度估算";
     const title = source + " · 预计 " + full(t.eta);
@@ -331,19 +336,19 @@
   }
 
   function metrics(d, n) {
-    const sum = words => words.reduce((a,w) => a + (n[w] || 0), 0);
+    const sum = words => words.reduce((a,w) => a + (n[w] || 0), 0), m = d.mains || {};
     const f = d.finish, left = n.all - (n.done || 0);
-    const metric = (title, value, words, hint) => h(words ? "a" : "div", {class:"metric", title:hint, href:words ? taskList(words) : null},
+    const metric = (title, value, filter, hint) => h(filter ? "a" : "div", {class:"metric", title:hint, href:filter ? taskList(filter) : null},
       h("span", {class:"metric-name"}, title), h("strong", null, d.queue_ok ? value : "—"));
     const partial = f.unknown || f.stuck;
     const hint = "已估算 " + fmt(f.tasks || 0) + " 个任务，缺少估算 " + fmt(f.unknown || 0) + " 个，受阻 " + fmt(f.stuck || 0) + " 个";
     const duration = clock(h("span"),d.now,at => f.eta > at ? span(f.eta - at) + (partial ? "（部分）" : "") :
       f.tasks || f.unknown ? "未知" : f.stuck ? "受阻" : left ? "未知" : "已完成");
     return h("section", {class:"panel metrics", "aria-label":"队列统计"},
-      metric("运行", fmt(sum(active)), active),
-      metric("等待", fmt(sum(waitingWords)), waitingWords),
-      metric("回收", fmt(n.back || 0), ["back"]),
-      metric("受阻", fmt(sum(blockedWords)), blockedWords),
+      metric("运行", fmt(m.running || 0), {main:["running"]}),
+      metric("等待", fmt(m.waiting || 0), {main:["waiting"]}),
+      metric("传输", fmt(m.transferring || 0), {main:["transferring"]}),
+      metric("受阻", fmt(sum(legend.blocked)), {word:legend.blocked}),
       metric("预计剩余时间", duration, null, hint));
   }
 
@@ -801,7 +806,7 @@
       root, need: () => ["summary"],
       paint(d) {
         const n = totals(d), issues = attention(d,n);
-        document.title = d.queue_ok ? "概览 · " + ((n.running || 0) + (n.overdue || 0)) + " 个任务运行中" : "队列不可用";
+        document.title = d.queue_ok ? "概览 · " + (d.mains?.running || 0) + " 个任务运行中" : "队列不可用";
         current.replaceChildren(...issues.slice(0, 2),
           issues.length > 2 ? h("details", {class:"alerts",open:current.querySelector(".alerts")?.open},
             h("summary",null,`另有 ${issues.length-2} 条提醒`), issues.slice(2)) : "",
@@ -844,25 +849,30 @@
   function Tasks(params) {
     const f = Object.fromEntries(["sort","dir"].map(k => [k,params.get(k) || ""]));
     if (!COLS.some(([k]) => k === f.sort)) f.sort = "";
-    let normalize = (f.sort && f.dir === "desc" ? "desc" : "") !== f.dir || [...params.keys()].some(k => !["word","sort","dir"].includes(k));
+    let normalize = (f.sort && f.dir === "desc" ? "desc" : "") !== f.dir || [...params.keys()].some(k => !["word","main","sort","dir"].includes(k));
     if (normalize) f.dir = f.sort && f.dir === "desc" ? "desc" : "";
-    const w = params.get("word");
-    const words = new Set(w && w !== "all" ? w.split(",").filter(Boolean) : []);
+    const listed = k => (v => new Set(v && v !== "all" ? v.split(",").filter(Boolean) : []))(params.get(k));
+    const words = listed("word"), mains = listed("main");
     let doc, limit = history.state?.limit || PAGE;
     const presets = h("div",{class:"presets",role:"group","aria-label":"快捷视图"});
-    const views = [
-      ["全部",[]],["运行",active,"eta"],["等待",waitingWords,"rank"],["回收",["back"]],["受阻",blockedWords,"rank"],
-      ["已结束",endedWords,"end","desc"],["已就绪",["ready"],"rank"],["待分配",["pending"],"rank"],["等待依赖",["dependencies"],"rank"],
+    const views = () => [
+      ["全部",{}],["运行",{main:["running"]},"eta"],["传输",{main:["transferring"]}],["等待",{main:["waiting"]},"rank"],
+      ["受阻",{word:legend.blocked},"rank"],["已结束",{main:["done","failed","stopped","cancelled"]},"end","desc"],
+      ["已就绪",{word:["ready"]},"rank"],["待分配",{word:["pending"]},"rank"],["等待依赖",{word:["dependencies"]},"rank"],
     ];
-    const valid = states => states.filter(w => legend.order.includes(w));
-    const matches = states => words.size === valid(states).length && valid(states).every(w => words.has(w));
+    const valid = ({word = [], main = []}) => [word.filter(w => legend.order.includes(w)), main.filter(m => groups().includes(m))];
+    const same = (set, list) => set.size === list.length && list.every(x => set.has(x));
+    const matches = filter => (([w,m]) => same(words,w) && same(mains,m))(valid(filter));
     const place = t => t.where || t.last_site || null;
-    function preset(states,sort="",dir="") {
-      words.clear();
-      for (const w of states) if (legend.order.includes(w)) words.add(w);
+    function preset(filter,sort="",dir="") {
+      const [w,m] = valid(filter);
+      words.clear(); mains.clear();
+      for (const x of w) words.add(x);
+      for (const x of m) mains.add(x);
       Object.assign(f,{sort,dir});
       change();
     }
+    const here = () => link("tasks", {...f, word:[...words].join(",") || "all", main:[...mains].join(",")});
     const body = h("div", {class:"results task-table"});
     const more = btn("more", "", () => { limit += PAGE; remember({limit}); draw(); });
     const warning = h("div");
@@ -871,8 +881,7 @@
 
     function change() {
       limit = PAGE;
-      const hash = link("tasks", {...f, word:[...words].join(",") || "all"});
-      history.replaceState({...history.state,limit}, "", hash);
+      history.replaceState({...history.state,limit}, "", here());
       draw();
     }
 
@@ -898,10 +907,10 @@
       if (!doc) return;
       const focus = document.activeElement;
       const refocus = root.contains(focus) && focus !== more ? focus.getAttribute("aria-label") : null;
-      presets.replaceChildren(...views.filter(([,states])=>!states.length || valid(states).length).map(([name,states,sort="",dir=""])=>
-        h("button",{type:"button", "aria-pressed":String(matches(states)),"aria-label":name,
-          onclick:()=>preset(states,sort,dir)},name)));
-      const rows = doc.tasks.filter(t => !words.size || words.has(t.word)).sort(order);
+      presets.replaceChildren(...views().filter(([,filter])=>!Object.keys(filter).length || valid(filter).flat().length).map(([name,filter,sort="",dir=""])=>
+        h("button",{type:"button", "aria-pressed":String(matches(filter)),"aria-label":name,
+          onclick:()=>preset(filter,sort,dir)},name)));
+      const rows = doc.tasks.filter(t => (!words.size || words.has(t.word)) && (!mains.size || mains.has(groupOf(t)))).sort(order);
       const heading = (k,text) => h("button", {type:"button", "aria-label":"按此列排序：" + text, onclick:() => sort(k)},
         text, k === f.sort ? f.dir ? " ↓" : " ↑" : null);
       const layout = "task-row";
@@ -923,9 +932,9 @@
       root, need: () => ["tasks"],
       paint(d) {
         doc = d;
-        const known = cleanTaskWords(words, legend.order);
+        const known = cleanTaskWords(words, legend.order) | cleanTaskWords(mains, groups());
         if (known || normalize) {
-          history.replaceState(history.state, "", link("tasks", {...f, word:[...words].join(",") || "all"}));
+          history.replaceState(history.state, "", here());
           normalize = false;
         }
         document.title = "任务";
@@ -1052,7 +1061,7 @@
     const word=t?.word || why.word || planned?.word, name=taskName(t || planned || {key});
     const step=t?.phase || (t?.stage_title ? null : stepName(shortGroup(t?.step || planned?.step)));
     const machine=t?.where || t?.last_site || planned?.last_site;
-    const failure=why.fail_tail, pending=unassigned.includes(word), p=why.placement;
+    const failure=why.fail_tail, pending=unassigned.includes(word), p=why.placement, shown=t || {word};
     const sites=!p?.why && p?.by_site?.length>1 ? p.by_site : [];
     const reason=p?.why?.code==="dependencies" && d.pipeline?.has_links ? "等待上游任务完成。" :
       p?.why ? placementReason(p.why) : sites.length ? "暂无可用机器。" :
@@ -1062,12 +1071,12 @@
       word==="unobserved" ? "暂时无法确认执行状态。" :
       problemWords.includes(word) ? why.stopped || failure?.why || said(why.failure_class) : null;
     const hint=guidance(why.action);
-    dialog.replaceChildren(...[closeBar(keyText(name),dialog,step && step!==name ? h("span",{class:"task-name"},step) : null,taskState(t || {word},!!d.transfer)),
+    dialog.replaceChildren(...[closeBar(keyText(name),dialog,step && step!==name ? h("span",{class:"task-name"},step) : null,taskState(shown)),
       checkQueue(d),
       explanation ? h("p",{class:"explanation"},taskText(explanation,t)) : null,
       sites.map(([n,r]) => h("p",{class:"explanation"},h("strong",null,label(n))," · ",placementReason(r))),
       hint ? h("p",{class:"hint"},hint) : null,
-      resourceTable(["优先级","机器","进度","开始",active.includes(word) ? "预计剩余" : "结束","最近进展","加入"],
+      resourceTable(["优先级","机器","进度","开始",isRunning(shown) ? "预计剩余" : "结束","最近进展","加入"],
         [[t?.nice ?? "—",machineLink(machine) || "—",taskProgress(t),relative(t?.since,d.now),taskRemaining(t,d.now,{ended:true}),
         relative(t?.last,d.now),relative(t?.added ?? d.execution?.added,d.now)]]),
       d.transfer ? section("传输",transferTable([transferRow(d.transfer,d)])) : null,

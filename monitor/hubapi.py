@@ -12,6 +12,7 @@ A request that cannot be answered prints {version, error: {kind, text}} instead 
 (bad_request: unknown, repeated, missing or malformed parameter) or 4 (not_found: no such document, or nothing under that
 parameter), or 5 (failed: queue temporarily unreadable).
 """
+from collections import Counter
 import json
 import os
 import re
@@ -59,7 +60,13 @@ def head(now):
     import cfg
     M = cfg.mtab()
     return dict(version=P.API_VERSION, now=epoch(now), hub=M.hub(), labels={n: m.get("label", n) for n, m in M.MACHINES.items()},
-                words=[list(x) for x in P.TASK_WORDS.items()])
+                words=[list(x) for x in P.TASK_WORDS.items()], states=states())
+
+
+def states():
+    return cut(P.API_STATES, dict(mains=[[m, text, list(words)] for m, (text, words) in P.TASK_MAINS.items()],
+                                  blocked=list(P.TASK_BLOCKED), controls=[list(x) for x in P.TASK_CONTROLS.items()],
+                                  causes=[list(x) for x in P.TASK_CAUSES.items()]))
 
 
 def task_times(db, tasks):
@@ -138,7 +145,8 @@ def rower(d, times):
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
                                     rank=t["rank"], note=None if t["state"] == P.S_CLAIMED else x.get("note") or None,
-                                    cause=t.get("cause"), observed=epoch(t.get("observed"))))
+                                    cause=t.get("cause"), observed=epoch(t.get("observed")),
+                                    main=t.get("main"), control=t.get("control"), transfer=t.get("transfer")))
     return row
 
 
@@ -270,6 +278,7 @@ def summary_doc(now, d, o, *, row=None, machine=None):
         attention=[cut(P.API_ATTENTION, dict(id=a["id"], text=a["text"], since=epoch(a.get("since")), more=list(a.get("more") or [])))
                    for a in o["attention"]],
         running=[row(t) for t in o["tasks"].values() if t["word"] in P.ACTIVE_WORDS],
+        mains=dict(Counter(t.get("main") or "unobserved" for t in o["tasks"].values())),
         machines=machines, steps=steps, soon=[row(t) for t in o["soon"]], window=P.SUMMARY_WINDOW, done=o["done"], failed=o["failed"],
         recent=recent, completions=bins, expires=expires, finish=cut(P.API_FINISH, dict(o["finish"], eta=epoch(o["finish"]["eta"])))))
 
@@ -307,11 +316,8 @@ def task(now, key, d=None, *, detail=None):
     current = queue.get(key, {})
     related = [] if detail else None
     transfer = execution = None
-    # Most detail requests concern running or waiting tasks and need no job directory at all.
-    site = d["relay"].get(current.get("assigned")) or {}
-    observed = (site.get("tasks") or {}).get(key)
-    transferring = current.get("assigned") and (not observed or observed.get("state") == P.S_DONE)
-    if current and (detail or transferring):
+    # Only an assigned task can be transferring; unassigned ones without detail need no job directory at all.
+    if current and (detail or current.get("assigned")):
         directory = cfg.state(P.JOBS)
         try:
             records = list(displayed_jobs(directory))
@@ -320,13 +326,13 @@ def task(now, key, d=None, *, detail=None):
             d = dict(d, jobs_unavailable=True)
         else:
             d = dict(d, hub_jobs=[j for j, _ in records])
+            moving = SU.TS.transfer_jobs([current], d["hub_jobs"]).get(key)
             for j, ref in records:
                 if not task_transfer_job(j, key) or current.get("added") is None or j["started"] < current["added"]:
                     continue
                 if detail:
                     related.append(job_row(j, ref))
-                if (j["state"] == "running" and j.get("to") == current.get("assigned")
-                        and P.same_claim(j, current.get("claim_token"))):
+                if j is moving:
                     transfer = transfer_row(directory, j, ref)
     rows = SU.display_rows(d, now)
     with D.reader() as db:

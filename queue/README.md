@@ -369,6 +369,12 @@ newer than the placement; anything else is unknown, never empty. A done assignme
 executor's copy is claimed, running, held by a worker, of another claim or unreadable, or while a live placement has no
 trustworthy report, the Hub waits and neither fetches nor reports it done. A retired assignment (no placement left) is held
 only by a fresh report of a live copy. The workspace guard, `advance`, dispatch and `taskq wait` use this one judgement.
+Each task row also carries a main state (`main`, from `proto.TASK_MAINS`): waiting, transferring, running, stopped, failed,
+done or cancelled, derived from the status word and kept in no column. It is `transferring` only while a Hub send or fetch job
+runs for the same key, executor and claim token, started after the submission; `transfer` then names its direction. An active
+`rm` or `move` intent, or a stop in progress, sets `control` over the last evidenced main state (none when the claim has no fresh
+report). An unobserved task has no main state, only its cause. Every document carries `states`, the dictionary of main states,
+blocked words, controls and causes, so the Web learns groups and order from the Hub; summaries count `mains`.
 `taskq status --all --json` reads the Hub's `tasks` document (`proto.API_TASKS`, `proto.API_TASK`).
 The CLI and Web use the same state codes, machine keys, fractional progress and Unix timestamps.
 For result evidence, `taskq status --inventory` reports copies and logs under `proto.INVENTORY_*`.

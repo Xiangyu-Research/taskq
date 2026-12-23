@@ -6,6 +6,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { execFileSync } = require("node:child_process");
+const states = JSON.parse(execFileSync("python3",["-B","-c","import json, sys; sys.path[:0] = [sys.argv[1] + '/queue', sys.argv[1] + '/monitor']; import hubapi; print(json.dumps(hubapi.states()))",
+  path.join(__dirname,"..")],{encoding:"utf8"}));
 const source = fs.readFileSync(path.join(__dirname, "ui/app.js"), "utf8");
 const suffix = /\n  go\(\);\n\}\)\(\);\s*$/;
 assert.match(source, suffix);
@@ -162,6 +164,7 @@ function seed(f) {
   body.advance(20001);
   await rejected;
 
+  f.learn({states});
   const mixed = [{word:"running",frac:0.45},{word:"done",frac:null},{word:"pending"},{word:"running",frac:0}];
   const sorted = dir => [...mixed].sort((a,b) => f.compareOrder(f.progressValue(a),f.progressValue(b),dir)).map(f.progressValue);
   assert.deepEqual(sorted("desc"), [1, .45, 0, null]);
@@ -328,7 +331,7 @@ function seed(f) {
   assert.equal(cells(cases.old_done)[2],"已确认 7.7 GiB","a live job without a current reading shows its job total with its meaning");
   assert.equal(ended(cases.partial,{state:"done"})[0],"部分回收");
   assert.equal(ended(cases.copying,{state:"done"})[0],"正常结束");
-  assert.equal(ended(cases.copying,{state:"failed",rc:3})[0],"失败（退出码 3）");
+  assert.equal(ended(cases.copying,{state:"failed",rc:3})[0],"已失败（退出码 3）");
   assert.equal(ended(cases.copying,{state:"lost",ended:null})[4],"未知");
   assert.equal(meters(f.transferRow({...job,progress:cases.copying,state:"done",ended:NOW},doc,"ended")),0);
   const detail = f.transferDetail({...job,progress:cases.retry},doc).body.map(x => x.textContent).join("");
@@ -441,13 +444,21 @@ function seed(f) {
   assert.doesNotMatch(listed(),/结果暂不可用/,"unmatched rows leave after a short notice");
   assert.equal((listed().match(/已发布/g) || []).length,5);
   }
-  assert.equal(f.taskText1({word:"sending"}),"等待 · 已分配待接收");
-  assert.equal(f.taskText1({word:"back"}),"回收","an old row without a cause gets the cautious text");
-  assert.equal(f.taskText1({word:"sending"},true),"等待 · 输入传输中");
-  assert.equal(f.taskText1({word:"back",cause:"partial"}),"回收 · 保存部分进度");
-  assert.equal(f.taskText1({word:"back",cause:"results"}),"回收 · 结果回传");
-  assert.equal(f.taskText1({word:"overdue"}),"运行 · 超出预计");
-  assert.equal(f.taskText1({word:"running"}),"运行");
+  assert.equal(f.taskText1({word:"sending"}),"等待中 · 已分配待接收");
+  assert.equal(f.taskText1({word:"back"}),"等待中 · 等待回收","without a cause or a running fetch it only waits to come back");
+  assert.equal(f.taskText1({word:"sending",main:"transferring",transfer:"send"}),"传输中 · 输入传输中");
+  assert.equal(f.taskText1({word:"back",main:"transferring",transfer:"fetch",cause:"results"}),"传输中 · 结果回传中");
+  assert.equal(f.taskText1({word:"back",cause:"partial"}),"等待中 · 保存部分进度");
+  assert.equal(f.taskText1({word:"back",cause:"results"}),"等待中 · 结果回传");
+  assert.equal(f.taskText1({word:"overdue"}),"运行中 · 超出预计");
+  assert.equal(f.taskText1({word:"running"}),"运行中");
+  assert.equal(f.taskText1({word:"missing",main:"failed"}),"受阻 · 缺少输入","a blocked task is not shown as an execution failure");
+  assert.equal(f.taskText1({word:"failed",main:"failed"}),"已失败");
+  assert.equal(f.taskText1({word:"cancelled",main:"cancelled"}),"已取消");
+  assert.equal(f.taskText1({word:"stopping",main:"running",control:"stopping"}),"运行中 · 停止中","a control overlays the last evidenced main");
+  assert.equal(f.taskText1({word:"stopping",main:null,control:"cancelling"}),"取消中","without evidence only the control shows");
+  assert.equal(f.taskText1({word:"unobserved",main:null,cause:"stale"}),"待确认");
+  assert.equal(f.taskText1({word:"sending",main:"waiting"}),"等待中 · 已分配待接收","speed or job fields are never read to guess a transfer");
   assert.equal(f.progressValue({word:"back",frac:0.4}),0.4,"results on the way back are not counted as complete");
   assert.equal(f.progressValue({word:"back"}),null);
   const delayedCopies = [];

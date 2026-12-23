@@ -83,6 +83,9 @@ ok("rm: the one in use is stopped in the hub queue only (its executor is not con
    taskq.stopped_info(K[0]) and not contacted and it_of(K[0], "rm")["state"] == I.ACTIVE
    and f"{K[0]}: stopped; the hub stops it on site-res at its next pass; removed once it is released" in b.getvalue(), b.getvalue())
 ok("rm again: refused politely (already being removed)", cli("rm", K[0]) == 0 and len(I.rows(key=K[0])) == 1)
+import taskstate as TS  # noqa: E402
+ok("the active rm is the task's control overlay (cancelling); other tasks have none",
+   TS.controls(taskq.read_tasks()) == {K[0]: "cancelling"})
 I.run()
 ok("pass: still claimed, nothing removed", K[0] in keys() and it_of(K[0], "rm")["state"] == I.ACTIVE)
 tq("release", "--worker", "site-res", K[0])
@@ -114,6 +117,7 @@ with contextlib.redirect_stdout(b):
 ok("move: labels resolve to keys before stopping in the hub queue, its executor not contacted", rc == 0 and taskq.stopped_info(k) and not contacted
    and f"{k}: stopped; the hub stops it on site-res at its next pass; sent only to site-slurm once released" in b.getvalue(), b.getvalue())
 ok("move: only() sends it only to the target", I.only() == {k: dict(to="site-slurm", restart=False)})
+ok("the active move is the task's control overlay (moving)", TS.controls(taskq.read_tasks()).get(k) == "moving")
 ok("move while one is under way: refused", cli("move", k, "--to", "site-slurm2") == taskq.REFUSED)
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
 import wait as W  # noqa: E402

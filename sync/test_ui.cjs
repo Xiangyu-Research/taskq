@@ -4,9 +4,11 @@ const { chromium, webkit } = require("playwright");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const cases = JSON.parse(execFileSync("python3",[path.join(__dirname,"..","queue","testdata","transfer_cases.py")],{encoding:"utf8"}));
+const states = JSON.parse(execFileSync("python3",["-B","-c","import json, sys; sys.path[:0] = [sys.argv[1] + '/queue', sys.argv[1] + '/monitor']; import hubapi; print(json.dumps(hubapi.states()))",
+  path.join(__dirname,"..")],{encoding:"utf8"}));
 const now = 1800000000;
 const base = { version:10, now, checked: now - 30, queue_ok: true, labels: { one: "First", two: "Second" },
-  words: ["overdue", "running", "ready", "pending", "dependencies", "failed", "done"].map(w => [w, w]) };
+  words: ["overdue", "running", "ready", "pending", "dependencies", "failed", "done"].map(w => [w, w]), states };
 const running = [
   { key: "train/small", stage_title:"小样本训练", step: "train", exp: "sun", where: "one", word: "running", frac: 0.45, eta: now + 90000 },
   { key: "train/<b>& ?#%例", stage_title:"验证 <b>& ?#%例", step: "train", phase: "Verification", group: "moon", where: "two", word: "running", frac: 0.998, eta: now + 180, since: now - 120, last: now - 60, added:now-2000.9 },
@@ -31,7 +33,8 @@ const summary = { ...base, attention: [], running, machines: running.map(t => ({
   name:t.where, label:base.labels[t.where], count:{running:1,ready:t.where==="one"?1:0,sending:4}, slots:1, running:[t], held:[]
 })), steps:[{step:"train",total:2,count:{running:2}}, {step:"score",total:205,count:{done:203,ready:1,dependencies:1}}],
   recent:[tasks[3],tasks[4]],completions:[0,0,0,0,0,0,0,0,0,1,0,2],
-  finish:{tasks:1,unknown:1,over:604800,eta:now+180}, soon:[running[1]], window:86400, done:3,failed:0 };
+  finish:{tasks:1,unknown:1,over:604800,eta:now+180}, soon:[running[1]], window:86400, done:3,failed:0,
+  mains:{running:2,waiting:2,done:203} };
 Object.assign(summary.machines[0],{slots:2,open_slots:1,free_slots:0,gpu:{util:72,used:8192,total:16384}});
 summary.machines[0].environments=[{name:"analysis",state:"ok"}];
 summary.machines[0].drains=[{target:"one/gpu0",why:"fixture maintenance",value:"soft",until:null}];
@@ -213,8 +216,9 @@ async function test(browser) {
   assert.equal(await p.locator(".overview .section-title a, .overview .disclosure").count(),0);
   assert.equal(await p.locator(".overview h1").count(),0);
   assert.equal(await p.locator(".history,.job-log").count(),0);
-  assert.deepEqual(await p.locator(".metric").allTextContents(),["运行2","等待2","回收0","受阻0","预计剩余时间3 分钟（部分）"]);
-  assert.match(await p.locator(".metric").filter({hasText:/^等待/}).getAttribute("href"),/word=pending%2Cdependencies%2Csending%2Cready/);
+  assert.deepEqual(await p.locator(".metric").allTextContents(),["运行2","等待2","传输0","受阻0","预计剩余时间3 分钟（部分）"]);
+  assert.match(await p.locator(".metric").filter({hasText:/^等待/}).getAttribute("href"),/word=all&main=waiting$/);
+  assert.match(await p.locator(".metric").filter({hasText:/^受阻/}).getAttribute("href"),/word=missing%2Cbad/);
   assert.equal(await p.locator(".metrics").evaluate(e => getComputedStyle(e).borderBottomWidth),"0px");
   assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
   assert.equal(await p.locator(".backup-status").count(),0);
@@ -232,7 +236,7 @@ async function test(browser) {
   assert.equal((await cached).status(),browser.browserType() === webkit ? 200 : 304);
   await ready();
   assert.equal(await p.locator("#banner").isVisible(),false);
-  overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:3,count:{pending:3}}]};
+  overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:3,count:{pending:3}}],mains:{...summary.mains,waiting:5}};
   await p.locator(".metric").filter({hasText:/^等待/}).locator("strong").filter({hasText:"5"}).waitFor({timeout:9000});
   assert.equal(await p.locator(".overview .notice").count(),0,"historical failures alone need no action");
   assert.doesNotMatch(await text(".overview"),/完成趋势|等待分布|看事件|查看全部|全部运行中任务/);
@@ -315,9 +319,9 @@ async function test(browser) {
   await p.click('[aria-label="按此列排序：预计剩余"]');
   assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[0].stage_title);
   await p.click('.presets [aria-label="已就绪"]');
-  assert.equal(await text(".task-row .state"),"等待 · 已就绪待领取");
+  assert.equal(await text(".task-row .state"),"等待中 · 已就绪待领取");
   await p.click('.presets [aria-label="等待依赖"]');
-  assert.equal(await text(".task-row .state"),"等待 · 等待依赖");
+  assert.equal(await text(".task-row .state"),"等待中 · 等待依赖");
   await p.locator(".task-row .identity").click();
   await dialog.locator(".explanation").filter({hasText:"upstream"}).waitFor();
   assert.match(await text("dialog"),/等待依赖/);
@@ -366,8 +370,8 @@ async function test(browser) {
   for (const [key,said,other] of [["back-partial","保存部分进度","结果回传"],["back-results","结果回传","保存部分进度"]]) {
     await p.evaluate(k => { location.hash = "task?key=" + k; }, key);
     await dialog.locator("table.pipeline").waitFor();
-    assert.match(await text("dialog table.pipeline"),new RegExp("回收 · " + said),key);
-    assert.match(await text("dialog"),new RegExp("^[\\s\\S]*回收 · " + said + "[\\s\\S]*流水线"),key);
+    assert.match(await text("dialog table.pipeline"),new RegExp("等待中 · " + said),key);
+    assert.match(await text("dialog"),new RegExp("^[\\s\\S]*等待中 · " + said + "[\\s\\S]*流水线"),key);
     assert.doesNotMatch(await text("dialog"),new RegExp(other),key);
     await closeDialog();
   }

@@ -126,9 +126,10 @@ with a whole percentage and the amounts on hover, sizes in binary units (KiB, Mi
 - **概览** shows the queue, cumulative completions and GPU hours, CPU and GPU utilization by machine,
   and transfer volume and average bandwidth by direction. One time range applies to all charts. Open `/ui/#activity` for the event log.
 - **任务** lists tasks with priority, machine, progress, start, and either time remaining or the recorded end. Every task has one
-  main state with its reason, the same in lists, details, pipelines, counts, sorting and filters: 运行 (超出预计 when past its
-  estimate), 等待 (待分配, 等待依赖, 已分配待接收 or 输入传输中, 已就绪待领取), 回收 (结果回传 or 保存部分进度), 正在停止, 受阻
-  (缺少输入, 配置无法读取), 待确认, 失败, 已停止, 已完成. Quick views pick a main state, or one waiting reason.
+  main state, the same in lists, details, pipelines, counts, sorting and filters: 等待中, 传输中 (输入发送或结果回传), 运行中,
+  已停止, 已失败, 已完成, 已取消. The detail word says why (待分配, 等待依赖, 已就绪待领取, 超出预计 and so on); 受阻 marks a
+  missing input or an unreadable definition; 停止中, 取消中 and 移动中 overlay the last known state; 待确认 with its reason means
+  the Hub has no trustworthy report. Quick views pick a main state, or one waiting reason.
   **等待依赖** shows tasks waiting for upstream work in the latest scheduling pass. **待分配** lists the other unassigned tasks.
   The time remaining uses live progress first; hover over it to see whether it comes from progress, historical runtimes or declared hours. A task's
   details give its waiting reason or failure, its pipeline steps with the machines each ran on and for how long, its events and log.

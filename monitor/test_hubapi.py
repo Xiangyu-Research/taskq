@@ -99,6 +99,12 @@ ok("summary: version, when it was made and the last pass in seconds, the hub, ev
    s["version"] == P.API_VERSION and s["now"] == int(NOW.timestamp()) and s["checked"] == HA.epoch("2026-10-16 11:35:00")
    and s["hub"] == "hub" and s["labels"]["site-slurm"] == "Slurm" and s["window"] == P.SUMMARY_WINDOW and s["queue_ok"] is True, s)
 ok("summary: the words in display order, each with its text", s["words"] == [list(x) for x in P.TASK_WORDS.items()])
+ok("every document carries the main-state dictionary: mains in order with their words, blocked words, controls and causes",
+   s["states"] == HA.states() and [m for m, _, _ in s["states"]["mains"]] == list(P.TASK_MAINS)
+   and s["states"]["mains"][-1][:2] == ["cancelled", "cancelled"] and s["states"]["blocked"] == ["missing", "bad"]
+   and dict(s["states"]["causes"])["unmatched"] and [c for c, _ in s["states"]["controls"]] == ["stopping", "cancelling", "moving"])
+ok("summary: tasks counted by main state, unobserved apart", sum(s["mains"].values()) == len(SU.display_rows(d, NOW))
+   and s["mains"]["running"] == 2 and set(s["mains"]) <= {*P.TASK_MAINS, "unobserved"}, s["mains"])
 order = [w for w, _ in s["words"]]
 ok("pending work and dependencies stay above stopped history",
    order.index("ready") < order.index("pending") < order.index("dependencies") < order.index("stopped"))
@@ -217,6 +223,9 @@ T = {x["key"]: x for x in t["tasks"]}
 ok("tasks: the fields of API_TASKS, plain JSON, every submitted key once",
    tuple(t) == P.API_TASKS and json.loads(json.dumps(t)) == t and sorted(x["key"] for x in t["tasks"]) == keys[:7] and t["queue_ok"] is True
    and all(tuple(x) == P.API_TASK for x in t["tasks"]))
+ok("tasks: main, control and transfer of each task as the backend derived them",
+   [(T[k]["main"], T[k]["control"], T[k]["transfer"]) for k in (RUN, LATE, WAIT, FAIL, DONE)]
+   == [("running", None, None)] * 2 + [("waiting", None, None), ("failed", None, None), ("done", None, None)])
 ok("tasks: words by name", [T[k]["word"] for k in (RUN, LATE, WAIT, HELD, FAIL, FREE, DONE)]
    == ["running", "overdue", "ready", "sending", "failed", "pending", "done"], [T[k]["word"] for k in keys[:7]])
 ok("rank counts the unfinished tasks of the hub queue in its order; a task not in the queue has no nice, rank or note",
@@ -227,8 +236,9 @@ ok("tasks: no project table required", all(not x["exp"] for x in t["tasks"]), t[
 publishing = dict(d, queue=dict(queue, tasks=[dict(queue["tasks"][0], assigned="site-res", claim_token="claim"), queue["tasks"][1]]),
                   hub_jobs=[dict(step=FETCH.step, key=DONE, claim_token="claim", to="site-res", state="running", started=since)])
 pending, running = HA.tasks(NOW, publishing)["tasks"]
-ok("a pending publication stays ranked and absent from recent completions",
+ok("a pending publication stays ranked and absent from recent completions; its running fetch makes it transferring",
    pending["word"] == "unobserved" and (pending["rank"], running["rank"]) == (1, 2)
+   and (pending["main"], pending["transfer"], pending["cause"]) == ("transferring", "fetch", "publication")
    and not HA.summary(NOW, publishing)["recent"], pending)
 
 with patch("cfg.config_dir", return_value=fixture.tmpdir()) as config:

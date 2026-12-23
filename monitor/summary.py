@@ -72,7 +72,7 @@ def task_rows(d, now):
     if d.get("jobs_unavailable"):
         # Missing evidence is no proof that an assigned result reached the store.
         pending = {t["key"] for t in queue if t.get("assigned") and t.get("state") == P.S_DONE}
-        return TS.observe(queue, now, d["relay"], pending=pending)
+        return TS.observe(queue, now, d["relay"], [], pending=pending)
     return TS.observe(queue, now, d["relay"], d.get("hub_jobs"))
 
 

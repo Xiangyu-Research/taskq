@@ -15,7 +15,7 @@ import ws as WS  # noqa: E402
 # Internal rows, history and API filters use codes. Render labels only when formatting output.
 OVERDUE, RUNNING, SENDING, READY, BACK = "overdue", "running", "sending", "ready", "back"
 DEPENDENCIES = "dependencies"
-FAILED, MISSING, STOPPED, BAD, PENDING, DONE = "failed", "missing", "stopped", "bad", "pending", "done"
+FAILED, MISSING, STOPPED, BAD, PENDING, DONE, CANCELLED = "failed", "missing", "stopped", "bad", "pending", "done", "cancelled"
 STOPPING, UNOBSERVED = P.S_STOPPING, P.S_UNOBSERVED
 # hub queue state -> word; claimed by a worker on the hub itself, or unclaimed but its log still changing (busy), it is running
 HUB_WORDS = {P.S_FAILED: FAILED, P.S_INPUT: MISSING, P.S_STOPPED: STOPPED, P.S_BAD: BAD, P.S_DONE: DONE,
@@ -100,23 +100,77 @@ def effective_state(t, now):
     return state
 
 
-def observe(queue, now, sites=None, hub_jobs=None, *, pending=None):
+def transfer_jobs(queue, hub_jobs):
+    """The running Hub send or fetch job of each task's current claim -> {key: job}. Its step gives the direction."""
+    by = {}
+    for j in hub_jobs or ():
+        if isinstance(j, dict) and j.get("state") == "running" and j.get("step") in P.TASK_TRANSFERS and isinstance(j.get("key"), str):
+            by.setdefault(j["key"], []).append(j)
+    out = {}
+    for x in queue:
+        added = x.get("added")
+        for j in by.get(x["key"], ()):
+            if (x.get("assigned") and j.get("to") == x["assigned"] and P.same_claim(j, x.get("claim_token"))
+                    and P.valid_stamp(added) and P.valid_stamp(j.get("started")) and j["started"] >= added):
+                out[x["key"]] = j
+    return out
+
+
+def controls(queue):
+    """Active taskq rm and move operations that still apply to these submissions -> {key: control code}."""
+    import intents as I
+    import taskq
+    if not queue or not taskq.ST().db:
+        return {}
+    hub = {x["key"]: x for x in queue}
+    return {it["key"]: "cancelling" if it["kind"] == "rm" else "moving" for it in I.rows()
+            if it["key"] in hub and I.current(it, hub)}
+
+
+def read_jobs():
+    """Hub jobs once per projection; None when they cannot be read (no transfer evidence, publications stay pending)."""
+    import jobs
+    try:
+        return jobs.jobs(cfg.state(P.JOBS), strict=True)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def observe(queue, now, sites=None, hub_jobs=None, *, pending=None, control=None):
     """Read any missing Hub observations once, then project the supplied queue or selected tasks."""
     import hubstate as HS
     placement = HS.placement() if any(t.get("state") in P.UNCLAIMED for t in queue) else {}
+    control = controls(queue) if control is None else control
     if not any(t.get("assigned") for t in queue):
-        return compute(queue, {}, now, placement=placement)
+        return compute(queue, {}, now, placement=placement, control=control)
     if sites is None:
         sites, _ = HS.view_sites()
+    if hub_jobs is None:
+        hub_jobs = read_jobs()
     if pending is None:
         import relay_store as ST
         pending = ST.pending_publications(queue, hub_jobs, sites=sites)
-    return compute(queue, sites, now, pending=pending, placement=placement)
+    return compute(queue, sites, now, pending=pending, placement=placement, hub_jobs=hub_jobs, control=control)
 
 
-def compute(queue, sites, now, *, pending=(), placement=None):
+def classify(row, job, control):
+    """Main state, control overlay and transfer direction of one projected row (proto.TASK_MAINS)."""
+    word = row["word"]
+    main = P.TASK_MAIN.get(word)
+    if job and (main == "waiting" or row["cause"] == "publication"):
+        main = "transferring"
+    row["transfer"] = P.TASK_TRANSFERS[job["step"]] if main == "transferring" else None
+    if word == STOPPING:
+        control = control or "stopping"
+        main = row["evidence"]
+    row["main"], row["control"] = main, control
+
+
+def compute(queue, sites, now, *, pending=(), placement=None, hub_jobs=(), control=None):
     tasks, dirs = {}, {}
     decisions = (placement or {}).get("tasks", {})
+    moving = transfer_jobs(queue, hub_jobs)
+    control = control or {}
     rank = 0
     for x in queue:
         k = x["key"]
@@ -148,6 +202,11 @@ def compute(queue, sites, now, *, pending=(), placement=None):
                     cause = "unconfirmed" if f else "claim"
         elif word == UNOBSERVED:
             cause = "unknown"
+        evidence = None
+        if word == STOPPING:
+            g = claim_snapshot(dict(x, state=P.S_CLAIMED), sites, now) if assigned else None
+            base = SITE_WORDS.get(effective_state(g, now)) if g else RUNNING if not assigned and x.get("worker") else None
+            evidence = P.TASK_MAIN.get(base) if P.TASK_MAIN.get(base) in ("waiting", "running") else None
         if word != DONE:
             rank += 1
         if w := WS.of_task(sp):
@@ -165,7 +224,7 @@ def compute(queue, sites, now, *, pending=(), placement=None):
                 reason = decision.get("why") or {}
                 if state == P.S_FREE and decision.get("op") == "wait" and reason.get("code") == "dependencies":
                     row["word"] = DEPENDENCIES
-        row["cause"] = cause
+        row["cause"], row["evidence"] = cause, evidence
         if f or word == UNOBSERVED and isinstance(site, dict):
             row["observed"] = (f or {}).get("observed", site.get("time"))
         if f and word == BACK:
@@ -180,6 +239,8 @@ def compute(queue, sites, now, *, pending=(), placement=None):
                        epochs=pg["epochs"], total=pg["total"])
             if row["eta"] and row["eta"] < now.timestamp() - P.SUMMARY_OVERDUE:
                 row["word"] = OVERDUE
+        classify(row, moving.get(k), control.get(k))
+        row.pop("evidence", None)
     rows = dir_rows(list(dirs.values()))
     for k, d in dirs.items():
         tasks[k]["step"], tasks[k]["group"] = rows[d]

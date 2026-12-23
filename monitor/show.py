@@ -75,7 +75,8 @@ def gather(key, q=None, rows=None, *, detail=True):
         rows = summary.display_rows(summary.observations(dict(tasks=list(q))), now)
     row = rows[key]
     word = row["word"]
-    out = dict(key=key, word=word, text=P.TASK_WORDS[word], where=row["where"], frac=row["frac"],
+    out = dict(key=key, word=word, text=P.TASK_WORDS[word], main=row["main"], control=row["control"], transfer=row["transfer"],
+               where=row["where"], frac=row["frac"],
                eta=row["eta"], eta_source=row.get("eta_source") or ("progress" if row["eta"] else None), queued=True)
     sp = x.get("spec")
     places = []
@@ -169,7 +170,10 @@ def suggest(o):
 
 def show(o, *, detail=False):
     import reasons
-    lines = [f"{o['key']}: {o['text']}" + (f" on {o['where']}" if o.get("where") else "")
+    head = [P.TASK_MAINS[o["main"]][0]] if o.get("main") and P.TASK_MAINS[o["main"]][0] != o["text"] else []
+    head += [P.TASK_CONTROLS[o["control"]]] if o.get("control") and o["control"] != o["word"] else []
+    lines = [f"{o['key']}: {', '.join([*head, o['text']])}" + (f" ({o['transfer']})" if o.get("transfer") else "")
+             + (f" on {o['where']}" if o.get("where") else "")
              + (f", {round(o['frac'] * 100)}%" if o.get("frac") is not None else "") + (f", expected {hm(o['eta'])}" if o.get("eta") else "")]
     if o.get("eta_source") in ("history", "declared"):
         lines[0] += f" ({o['eta_source']})"
