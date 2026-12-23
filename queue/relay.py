@@ -399,7 +399,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
         # Keep partial output acknowledgements separate from successful publication.
         # A failed step retains its original claim; never let a retry race the pull.
         mounted = (k or {}).get("frozen", {}).get("store", {}).get("params", {}).get("mounted")
-        held = ast == proto.S_STOPPED and tstate == proto.S_CLAIMED and ready_hold(a)
+        held = ast == proto.S_STOPPED and tstate == proto.S_CLAIMED and proto.ready_held(a.get("stopped"))
         if held or (mounted and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"])):
             generation = at if at is not None else a.get("note") or a.get("added", since)
             # A capacity stop gets a fresh receipt, even after a previous manual stop.
@@ -524,7 +524,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
                 stuck[alert_id("site", name, "orphan", key)] = alert(
                     f"{key} on {L} is a different submission; keeping both the placement and the executor copy")
                 continue
-            if a and a["state"] in (proto.S_DONE, proto.S_STOPPED, proto.S_BAD, proto.S_FAILED) and proto.worker_holds(a, now):
+            if a and a["state"] in proto.TERMINAL + (proto.S_FAILED,) and proto.worker_holds(a, now):
                 continue  # terminal marker while the worker still owns the copy
             if key in mine and (not a or k):
                 acts.extend(assigned(t, key, k, a))
@@ -679,10 +679,6 @@ def site_for(name, c, s, now):
 
 def held_all(ctxs):
     return refill.holders({n: c["view"] for n, c in ctxs.items() if c.get("rs") is not None})
-
-
-def ready_hold(remote):
-    return (remote.get("stopped") or "").endswith(" " + proto.READY_HOLD)
 
 
 def candidates(s, ctxs, held, now, decisions):
@@ -1130,7 +1126,7 @@ def lease_view(a, token, now):
     """The common executor lease projection for both status and targeted progress reads."""
     state = proto.S_CLAIMED if a["state"] == proto.S_DONE and proto.worker_holds(a, now) else a["state"]
     row = dict(state=state, worker=a.get("worker"), since=a.get("since"))
-    if state == proto.S_STOPPED and ready_hold(a):
+    if state == proto.S_STOPPED and proto.ready_held(a.get("stopped")):
         row["ready_hold"] = True
     for field in ("worker_held", "control_error", "idle_since"):
         if field in a:

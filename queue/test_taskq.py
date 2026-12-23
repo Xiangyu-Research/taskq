@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+from collections import Counter
 import os
 import shutil
 import signal
@@ -1249,6 +1250,22 @@ with patch.object(taskq, "TQ", TQX):
     wrote = taskq.write_fail_tail("x/t2", dict(ft, machine="site-slurm2"))
 check("write_fail_tail (the hub's copy) records the machine; show prints it", wrote is True
       and json.load(open(xp("failtail", "x/t2")))["machine"] == "site-slurm2" and "on site-slurm2" in tqx("show", "x/t2")[1])
+with patch.object(taskq, "TQ", TQX):
+    store, reads = taskq.ST(), Counter()
+    real_get = store.get
+
+    def racing_get(kind, key, **kw):
+        reads[kind, key] += 1
+        body = real_get(kind, key, **kw)
+        if kind == "failtail" and key == "x/t1":
+            store.drop("failtail", key)
+        return body
+    t1 = [t for t in taskq.read_tasks() if t["key"] == "x/t1"]
+    with patch.object(taskq, "ST", lambda: store), patch.object(store, "get", racing_get):
+        row = taskq.status_rows(t1, full=None)[0]
+    check("status_rows reads each control record once: a retry clearing the failure meanwhile cannot mix two observations",
+          reads["failtail", "x/t1"] == 1 and reads["inputs", "x/t1"] == 1
+          and row["state"] == "failed" and row["failures"] == 1 and row["fail_tail"]["lines"] == ft["lines"] and not row["progress"])
 rc, _ = tqx("remove", "x/t1", "x/t2")
 check("remove deletes failtail too", rc == 0 and not os.path.exists(xp("failtail", "x/t1")) and not os.path.exists(xp("failtail", "x/t2")))
 

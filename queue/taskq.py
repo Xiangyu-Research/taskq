@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from typing import NamedTuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
@@ -549,6 +550,25 @@ def released_at(key):
     return r and r[0]
 
 
+class Marks(NamedTuple):
+    stop: object = None
+    input: object = None
+    fail: object = None
+    released: object = None
+    error: bool = False
+
+
+def marks(key):
+    """A task's control records, each read once per observation; error: one of them could not be read (a stop record still counts)."""
+    try:
+        stop = stopped_info(key, strict=True)
+        if stop is not None:
+            return Marks(stop, input_info(key), fail_tail(key), released_info(key))
+        return Marks(None, input_info(key, strict=True), fail_tail(key, strict=True), released_info(key))
+    except (OSError, ValueError):
+        return Marks(error=True)
+
+
 def _mark_released(key, worker, why):
     ST().put("released", key, f"{time.time()} {worker} {proto.RELEASE_WHY[why]}\n")
 
@@ -565,24 +585,27 @@ _OBSERVE_CLAIM = object()
 CONTROL_ERROR = "queue control record unreadable; retry after storage recovers"
 
 
-def state(t, f, ci=_OBSERVE_CLAIM):
-    """-> (state, note): done / stopped (taskq.py stop) / input (missing inputs, taskq.py missing) / claimed / busy / failed / free / stale (claim expired, can be claimed again) / bad (spec cannot be resolved).
-    f: facts for the same validated definition, or None if validation failed."""
+def unreadable(st, f):
+    """state() said bad because a control record could not be read, not because the spec is invalid."""
+    return st == proto.S_BAD and f is not None
+
+
+def state(t, f, ci=_OBSERVE_CLAIM, m=None):
+    """-> (state, note): done / stopped (taskq.py stop) / input (missing inputs, taskq.py missing) / claimed / busy / failed / free / stale (claim expired, can be claimed again) / bad (spec cannot be resolved, or unreadable()).
+    f: facts for the same validated definition, or None if validation failed. m: marks() already read in this observation."""
     if f is None:
         return "bad", t.get("bad", "")
     if f["done"]:
         return "done", ""
     key = t["key"]
     ci = claim_info(key) if ci is _OBSERVE_CLAIM else ci
-    try:
-        stop = stopped_info(key, strict=True)
-        if stop is not None:
-            owner = (ci or {}).get("assigned") or (ci or {}).get("worker")
-            return "stopped", f"stopped ({stop})" + (f", job {owner} still holds it and is stopping" if owner else "")
-        inp = input_info(key, strict=True)
-        ft = fail_tail(key, strict=True)
-    except (OSError, ValueError):
+    m = marks(key) if m is None else m
+    if m.stop is not None:
+        owner = (ci or {}).get("assigned") or (ci or {}).get("worker")
+        return "stopped", f"stopped ({m.stop})" + (f", job {owner} still holds it and is stopping" if owner else "")
+    if m.error:
         return proto.S_BAD, CONTROL_ERROR
+    inp, ft = m.input, m.fail
     cs = claim_state(key, f["log_age"], ci)
     if inp is not None and (ci is None or cs and cs[0] == "stale"):
         return "input", f"missing inputs ({time.strftime('%m-%d %H:%M', time.localtime(inp[0]))} {inp[1]})"
@@ -590,7 +613,7 @@ def state(t, f, ci=_OBSERVE_CLAIM):
     if cs and cs[0] != "stale":
         return cs
     if age is not None and age < FRESH_LOG:
-        rel = released_at(key)
+        rel = m.released and m.released[0]
         if rel is None or f["at"] - age > rel + 5:  # the log moved on after the release (or was never released): someone outside the queue is training
             # (at and age come from the same measurement: time.time() here would drift by however long reading the facts took)
             return "busy", f"part log updated {age / 60:.0f} minutes ago"
@@ -656,16 +679,17 @@ def _claim(a, pick):
         print(e, file=sys.stderr)
         return PAUSED, None
     with Lock():
-        tasks = read_tasks()  # a task added meanwhile has no facts yet: claimed next time
-        for t in sorted((t for t in tasks if t["key"] in F), key=lambda t: (t["nice"], not has_progress(t, F[t["key"]]), t["order"], t["key"])):
+        tasks = [t for t in read_tasks() if t["key"] in F]  # a task added meanwhile has no facts yet: claimed next time
+        M = {t["key"]: marks(t["key"]) for t in tasks}
+        for t in sorted(tasks, key=lambda t: (t["nice"], not has_progress(t, F[t["key"]], M[t["key"]]), t["order"], t["key"])):
             if t["key"] in a.exclude or checked[t["key"]] != t:
                 continue  # a removed key may have been queued again after we checked the files
-            st, note = state(t, F[t["key"]])
-            if note == CONTROL_ERROR and pick(t) is not None:
+            st, note = state(t, F[t["key"]], m=M[t["key"]])
+            if unreadable(st, F[t["key"]]) and pick(t) is not None:
                 blocked = blocked or t["key"]
             if st == "busy" and pick(t) is not None:
                 busy_ahead += 1
-            if st not in ("free", "stale"):
+            if st not in proto.UNCLAIMED:
                 continue
             out = pick(t)
             if out is None:
@@ -691,7 +715,7 @@ def _claim(a, pick):
     return NOTHING, None
 
 
-def has_progress(t, f):
+def has_progress(t, f, m=None):
     """This task is half-done on this machine: claim it first within the same nice, so released and adopted tasks are not queued behind unstarted ones. Same for training, inference and other steps:
     the output dir has a checkpoint (the spec's resume), or this machine's data dir has a part log from after the task was added (it ran, then was stopped / hit the time limit / stalled and released),
     no failure record, and the last release was not for missing inputs or skip (a redone task: logs from before `added` do not count). f: on-disk facts (facts())."""
@@ -699,10 +723,11 @@ def has_progress(t, f):
         return False
     if f["resumable"] or not f["ran"]:
         return f["resumable"]
-    rel = released_info(t["key"])
+    m = marks(t["key"]) if m is None else m
+    rel = m.released
     if rel and rel[2] in (proto.RELEASE_WHY["missing"], proto.RELEASE_WHY["skip"]):
         return False
-    return not failed(t["key"])
+    return m.fail is None and not m.error
 
 
 def run_args(t):
@@ -1188,9 +1213,9 @@ def take(site, key, token, *, expected=None, commit=True):
             if ci and ci.get("assigned") and not mine:
                 return NOTHING, f"{key}: already assigned to {ci['assigned']}"
             st, note = state(t, f, ci)
-            if note == CONTROL_ERROR:
+            if unreadable(st, f):
                 return PAUSED, f"{key}: {note}"
-            if st in ("done", "stopped", "bad") or (not mine and st not in ("free", "stale")):
+            if st in proto.TERMINAL or (not mine and st not in proto.UNCLAIMED):
                 return NOTHING, f"{key}: {st} {note}"
             if _selected(t) != expected:
                 return NOTHING, f"{key}: submission, priority or move changed after planning"
@@ -1377,7 +1402,7 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
     if not proto.valid_stamp(added):
         raise ValueError("invalid executor submission")
     if action in ("remove", "remove-held"):
-        if action == "remove-held" and not (stopped or "").endswith(" " + proto.READY_HOLD):
+        if action == "remove-held" and not proto.ready_held(stopped):
             raise ValueError("missing capacity stop")
         rc = remove_keys([key], idle=idle, added=added, held_stop=stopped if action == "remove-held" else None)
         return dict(status={0: "ok", GONE: "absent", REFUSED: "refused"}[rc], added=added,
@@ -1416,16 +1441,15 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
                 with queue_publish_fence():
                     write_stop(key, "stopped-from-hub-queue")
         else:
-            kind = _MARK_EDITS[action][0]
-            if action == "input-ok":
-                mark = input_info(key, strict=True)
-                matches = mark and mark[0] == input_since and ST().no_claim(key)
-            elif action == "forget":
-                matches = failure and frozen.identical(failure, fail_tail(key, strict=True))
-            else:
-                matches = stopped and stopped == stopped_info(key, strict=True)
-            if action != "resume" and stopped_info(key, strict=True) is not None:
+            kind, m = _MARK_EDITS[action][0], marks(key)
+            if m.error or action != "resume" and m.stop is not None:
                 matches = False
+            elif action == "input-ok":
+                matches = m.input and m.input[0] == input_since and ST().no_claim(key)
+            elif action == "forget":
+                matches = failure and frozen.identical(failure, m.fail)
+            else:
+                matches = stopped and stopped == m.stop
             if not matches or not clear_mark(kind, key):
                 return dict(status="refused", message="executor control changed")
     return dict(status="ok", added=added)
@@ -1548,20 +1572,19 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
                     print(f"not in queue: {k}", file=sys.stderr)
         bad = []
         for k, t in by.items():
-            f, ci = F.get(k), claim_info(k)
+            f, ci, m = F.get(k), claim_info(k), marks(k)
             cs = claim_state(k, f["log_age"] if f else None, ci)
             if ci and ci.get("assigned"):
                 bad.append(f"{k}: assigned to {ci['assigned']}, stop it first, remove after it is released")
             elif cs and cs[0] == "claimed":
                 bad.append(f"{k}: claimed ({cs[1]}), someone holds it")
             elif held_stop is not None:
-                if (ci and (not cs or cs[0] != "stale") or state(t, f, ci)[0] != "stopped"
-                        or stopped_info(k, strict=True) != held_stop):
+                if (ci and (not cs or cs[0] != "stale") or state(t, f, ci, m)[0] != "stopped" or m.stop != held_stop):
                     bad.append(f"{k}: capacity stop changed")
             elif idle is not None:
-                if (_idle_lease(k) != lease or state(t, f, ci)[0] != idle[1] or has_progress(t, f)):
+                if (_idle_lease(k) != lease or state(t, f, ci, m)[0] != idle[1] or has_progress(t, f, m)):
                     bad.append(f"{k}: no longer idle")
-            elif f and state(t, f, ci)[0] == "busy":
+            elif f and state(t, f, ci, m)[0] == "busy":
                 bad.append(f"{k}: busy, someone is working on it")
         if bad:
             if guard is None:
@@ -1725,24 +1748,25 @@ def status_rows(tasks, full=(), snapshot=None):
     else:
         F = _saved_facts((t for t in tasks if specs[t["key"]] is not None), snapshot)
     out = []
-    tails = ST().names("failtail") if full is None or full else ()
-    failures = {k: fail_tail(k) for k in specs if ST().name(k) in tails and (full is None or k in full)}
+    M = {t["key"]: marks(t["key"]) for t in tasks}
+    failures = {k: m.fail for k, m in M.items() if m.fail is not None and (full is None or k in full)}
     history = {}
     # Executor bundles report local failures but have no Hub event log.
     if failures and not cfg.on_executor():
         import events
-        history = events.retry_times({k: ft["machine"] for k, ft in failures.items() if ft and ft.get("machine")},
+        history = events.retry_times({k: ft["machine"] for k, ft in failures.items() if ft.get("machine")},
                                      added={t["key"]: t.get("added") for t in tasks if t["key"] in failures})
     for t in tasks:
         f = F.get(t["key"])
         ci = claim_info(t["key"])
-        st, note = state(t, f, ci)
+        m = M[t["key"]]
+        st, note = state(t, f, ci, m)
         row = dict(t, spec=specs[t["key"]], state=st, note=note)
-        if st in (proto.S_DONE, proto.S_STOPPED, proto.S_BAD):
+        if st in proto.TERMINAL:
             lease = claim_state(t["key"], f["log_age"] if f else None, ci)
             row["worker_held"] = bool(lease and lease[0] == proto.S_CLAIMED and not (ci or {}).get("assigned"))
         ci = ci or {}
-        if note == CONTROL_ERROR or ci.get("assigned") and not ci.get("token"):
+        if unreadable(st, f) or ci.get("assigned") and not ci.get("token"):
             row["control_error"] = True
         row.update(worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"), assigned=ci.get("assigned"), beat=ci.get("beat"))
         if st == proto.S_CLAIMED and not ci.get("assigned") and not proto.known_local_claim(ci):
@@ -1755,10 +1779,10 @@ def status_rows(tasks, full=(), snapshot=None):
         if full is not None and t["key"] not in full:
             continue
         ft = failures.get(t["key"])
-        row.update(input_since=(input_info(t["key"]) or (None,))[0], log_age=f["log_age"] if f else None,
+        row.update(input_since=(m.input or (None,))[0], log_age=f["log_age"] if f else None,
                    task_log_age=(f["tag_age"].get(str(ci.get("log") or ci.get("worker") or ci.get("assigned"))) if f and ci else None),
                    out_age=f["out_age"] if f and st == "claimed" else None, failures=int(ft is not None),
-                   skipped_by=sorted(skipped(t["key"])), progress=has_progress(t, f),
+                   skipped_by=sorted(skipped(t["key"])), progress=has_progress(t, f, m),
                    fail_tail=ft, retry_at=retry_at(t["key"], ft, history), stall=None)
     return out
 
