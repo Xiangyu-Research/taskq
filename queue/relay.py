@@ -1910,7 +1910,20 @@ def status_cmd(prog, name):
         bad = [f"{k} ({v})" for k, v in envs.items() if v != proto.ENV_STATE["ok"]]
         print(" · ".join([f"{len(envs)-len(bad)}/{len(envs)} environments ready", *bad]))
     print(f"{rs['free'] / 1e9:.0f} GB free" if rs.get("free") is not None else "free space unknown")
+    print(code_line(rs.get("bundle")))
     return 0
+
+
+def code_line(have):
+    """Which bundle the executor runs, against the one the hub last built for every executor (and its core commit)."""
+    (key, wanted), = (ST.load_state("bundle_for").get("bundle_for") or {"": None}).items()
+    if not have:
+        return "code unknown"
+    if wanted is None:
+        return f"code {have}"
+    if have != wanted:
+        return f"code {have} · switching to {wanted} (core {key.split(':')[0][:7]}) when its workers are idle"
+    return f"code {have} (core {key.split(':')[0][:7]}, current)"
 
 
 def job_lines(js, now):

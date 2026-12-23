@@ -207,7 +207,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 
 | command | what it does |
 |---|---|
-| `taskq site status` | machine capacity, task counts, environment readiness and issues |
+| `taskq site status` | machine capacity, task counts, environment readiness, the code it runs and issues |
 | `taskq site bundle` | build, push and switch current |
 | `taskq site resend` | verify frozen definitions on an executor and recover missing acknowledgements without changing its queue |
 | `taskq site env` | inspect environments on `MACHINE`. Use `MACHINE --build [ENV ...]` to start a build. Add `--wait` to build in the foreground or `-n` to preview |

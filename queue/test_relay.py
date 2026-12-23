@@ -2891,6 +2891,12 @@ def test_site_status_format():
     out = buf.getvalue()
     assert "unobserved 1" in out and "1/2 environments ready" in out and "b (building)" in out, out
     assert "free space unknown" in out and "taskq jobs site-res" in out and "private-worker" not in out, out
+    with patched(relay.ST, load_state=lambda *a: {}):
+        assert relay.code_line("b1") == "code b1" and relay.code_line(None) == "code unknown"
+    with patched(relay.ST, load_state=lambda *a: dict(bundle_for={"0123456789abc:cfg": "b1"})):
+        assert relay.code_line("b1") == "code b1 (core 0123456, current)", relay.code_line("b1")
+    with patched(relay.ST, load_state=lambda *a: dict(bundle_for={"0123456789abc:cfg": "b2"})):
+        assert "switching to b2 (core 0123456)" in relay.code_line("b1"), relay.code_line("b1")
 
 
 if __name__ == "__main__":
