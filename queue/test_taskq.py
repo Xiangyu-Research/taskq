@@ -135,6 +135,9 @@ def claim(worker, expected, reason, *args):
     return out
 
 
+rc, out, err = runner(ENV, "split")("next", "--worker", "99", "--envs", "none")
+check("nothing to claim: one stderr line counts the tasks it refused by reason", rc == 10 and not out
+      and err.startswith(taskq.proto.NEXT_REFUSED) and set(json.loads(err[len(taskq.proto.NEXT_REFUSED):])) == {"env"}, (rc, out, err))
 K103, key2 = "D103_y/V_save/0", "D121_x/V_save/2"
 claim("100", key2, "claim by nice first, skip done and freshly logged")
 claim("101", K103, "an already claimed task is skipped")

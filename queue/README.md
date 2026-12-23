@@ -367,8 +367,9 @@ table). This file and `../README.md` refer to them by name.
 The hub queue and each executor queue are the same kind of queue (`queue/taskq.py`): `tasks.jsonl` has one task per line (nice `nice`,
 arrival `order`, key, frozen `spec`, workspace metadata in `params`, and timestamp `added`, plus the protocol fields `recipe` and `exp`), `claims/<key>/` is a claim (heartbeat every `BEAT`, stale after `STALE_BEAT` without one), and
 there are records for failures, skips, missing inputs, releases and stops. Each running worker also rewrites `usage/<worker>.json`
-every `WORKER_USAGE_EVERY` seconds (`proto.WORKER_USAGE`: its tasks, its job's end, GPU, CPU and memory use) and removes it when it
-ends; the status operation hands the fresh ones to the hub, and the console's machine details join them with the Slurm job list.
+every `WORKER_USAGE_EVERY` seconds (`proto.WORKER_USAGE`: its tasks, its job's end, GPU, CPU and memory use, since when it is
+idle, and the most common reason its last `taskq next` left tasks unclaimed with their count, a code from `proto.MISFIT`; a report
+without a field shows it as unknown) and removes it when it ends; the status operation hands the fresh ones to the hub, and the console's machine details join them with the Slurm job list.
 Task states are in `proto.STATES`. The hub keeps the same
 records in its database `taskq.db` instead of files (`queue/qstore.py`, tables `task`, `claim`, `mark`, `switch`, `intent`), each
 edit one transaction; executor queues stay files. Only the hub queue has a master switch (the `queue` row of `switch`); an executor's
@@ -618,7 +619,9 @@ task there is tried against each worker of the executor by the worker's own rule
 task's needs, the environment and its pinned version); a task may match several workers and is bound to none, the worker still
 claims it with `taskq next`. A resource the worker does not declare is not a limit. A GPU memory limit counts only where the type's
 `capacity` proves it; otherwise the worker stays a candidate. `plan` starts workers only for a worker with matching tasks; when
-tasks wait that no worker matches, its reason names the most common mismatch (`proto.MISFIT`) and the count.
+tasks wait that no worker matches, its reason names the most common mismatch (`proto.MISFIT`) and the count. The same codes come
+back from workers: `taskq next` prints the refusals of a pass that claimed nothing (`proto.NEXT_REFUSED`), and the worker writes the
+top one into its usage report, shown in the console's machine details.
 
 #### Workers in Slurm jobs
 

@@ -545,8 +545,10 @@
       ...m.held.map(t=>notice(["暂缓执行 · ",taskRef(t)," · ",taskText(alertText(t.why),t)])),
       ...(cluster ? (detailed ? [section("我的作业",m.worker_stats ? clusterJobs(m.worker_stats,d.now) : slurmTable(m.squeue)),
         m.worker_stats ? section("资源占用",clusterUse(m.worker_stats)) : null,
+        m.worker_stats ? section("领取",workerClaims(m.worker_stats,d.now)) : null,
         section("任务",runningTasks(m,d.now))] : [empty("正在读取机器详情…")]) :
         detailed ? [section("GPU 占用",gpuUse(m)),section("CPU 与内存",hostUse(m)),
+          m.worker_stats ? section("领取",workerClaims(m.worker_stats,d.now)) : null,
           section("任务",d.queue_ok ? runningTasks(m,d.now) : empty("无法获取运行中的任务"))] : [empty("正在读取机器详情…")]),
       ].filter(x => x != null && x !== false));
     dialog.scrollTop = scroll;
@@ -616,6 +618,14 @@
   }
 
   const empty = text => h("p", {class:"empty muted"}, text);
+  const misfit = {limits:"资源超过单份上限", env:"缺少环境", env_version:"环境版本未就绪", time:"剩余时限不足"};
+  function workerClaims(jobs, now) {
+    const shown = jobs.filter(j => j.state === "RUNNING");
+    return shown.length ? resourceTable(["作业","空闲","最常见的拒领"],shown.map(j => [j.job,
+      j.idle_since ? relative(j.idle_since,now) : (j.tasks || []).length ? "—" : blank("未知"),
+      j.refused == null ? "未知" : j.refused.code ? (misfit[j.refused.code] || j.refused.code) + " · " + j.refused.n + " 个任务" : "无"]))
+      : empty("没有运行中的作业");
+  }
 
   const decimal = x => x.toLocaleString("zh-CN",{maximumFractionDigits:2});
   function linePlot(title, period, times, series, format, {percentScale=false, minimum=1, cumulative=false}={}) {

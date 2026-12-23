@@ -19,6 +19,7 @@ w.qdir = fixture.tmpdir()
 w.W, w.host, w.ncpu, w.mem_mb, w.end = "4242", "n1", 2, 4096, int(time.time()) + 3600
 w.gpu_samples, w.gpu_mem = ((int(time.time()), {"u0": 80, "u1": 60}),), [3000, 16000]
 w.usage_due, w.usage_ticks, w.usage_at = 0, {}, None
+w.refused, w.idle_since = None, 0
 busy = subprocess.Popen([sys.executable, "-c", "while True: pass"], start_new_session=True)
 try:
     r = C.Run(busy.pid, "runs/a/train", token="t")
@@ -36,6 +37,8 @@ try:
     path = w.usage_file()
     with open(path) as f:
         report = json.load(f)
+    fixture.ok("a worker that has not tried to claim yet reports its refusals as unknown; a busy one has no idle time",
+               report["refused"] is None and report["idle_since"] is None, report)
     fixture.ok("the report has the fields of WORKER_USAGE, its tasks, its job's end and the mean GPU use",
                tuple(report) == C.proto.WORKER_USAGE and report["tasks"] == ["runs/a/train"] and report["ends"] == w.end
                and report["gpu_util"] == 70 and (report["gpu_used"], report["gpu_total"]) == (3000, 16000)
@@ -79,3 +82,23 @@ with patch.object(relay.HS, "site", return_value=dict(time=1000, job_usage={"9":
     cpu = relay.job_cpu("x", {"9": dict(cpu_time=340, cpus=4), "10": dict(cpu_time=5, cpus=2)}, 1100)
 fixture.ok("the hub turns two readings of a job's CPU time into the share of its cpus used between them",
            cpu["9"]["cpu"] == 60.0 and cpu["10"]["cpu"] is None)
+
+X = C.proto.EXIT
+said = []
+with patch.object(C, "say", said.append):
+    w.refused = None
+    w.note_refused(X["nothing"], C.proto.NEXT_REFUSED + json.dumps({"limits": 3, "env": 1}))
+    w.note_refused(X["nothing"], C.proto.NEXT_REFUSED + json.dumps({"limits": 2}))
+    fixture.ok("nothing to claim: the most common refusal and its count are kept, and said once while it stays the same",
+               w.refused == dict(code="limits", n=2) and len(said) == 1 and "3 tasks need more memory" in said[0], (w.refused, said))
+    w.note_refused(X["nothing"], "")
+    fixture.ok("nothing to claim without a refusal line: none refused", w.refused == {})
+    for err in (C.proto.NEXT_REFUSED + "{", C.proto.NEXT_REFUSED + json.dumps({"bogus": 1})):
+        w.refused = dict(code="env", n=1)
+        w.note_refused(X["nothing"], err)
+        fixture.ok("an unreadable refusal line changes nothing", w.refused == dict(code="env", n=1))
+    w.note_refused(X["next_ok"], "")
+    fixture.ok("a claim clears the refusal", w.refused == {})
+    w.refused = dict(code="env", n=1)
+    w.note_refused(X["paused"], "boom")
+    fixture.ok("a queue error keeps the last refusal", w.refused == dict(code="env", n=1))

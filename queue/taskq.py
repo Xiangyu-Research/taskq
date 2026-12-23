@@ -5,6 +5,7 @@ Worker calls: next / beat / release / missing. Queue edits: add / set / show / r
 Each task executes one frozen pipeline step.
 """
 import argparse
+import collections
 import fcntl
 from contextlib import contextmanager, ExitStack, nullcontext
 from functools import lru_cache
@@ -705,6 +706,8 @@ def _claim(a, pick):
                 continue
             out = pick(t)
             if out is None:
+                if (refused := getattr(a, "refused", None)) is not None:
+                    refused.add(t["key"])
                 continue
             if busy_ahead >= a.free_slots and time.time() < a.patience_until:
                 return WAIT, None  # keep the slot for an earlier task; wait until its log is older than 15 minutes
@@ -750,7 +753,7 @@ def run_args(t):
 
 def allocation_fits(deadline, min_left=0):
     """No limit on resident workers or an unknown Slurm limit; otherwise more than min_left must remain."""
-    return not deadline or deadline - time.time() > min_left
+    return S.time_fits(deadline - time.time() if deadline else None, min_left)
 
 
 def cmd_next(a):
@@ -779,20 +782,25 @@ def cmd_next(a):
             return False
         return True
 
+    why = {}
+
     def pick(t):
         s = spec_of(t)
         if S.kind_of(s) != a.device:
             return None
         names = S.envs_of(s)
         if not {e for e in names if not proto.is_ws_env(e)} <= envs:
-            return None
-        if not allocation_fits(deadline, min_left):
-            return None
-        if not S.fits(s.get("res"), a.mem_mb, a.gpu_mem)[0]:
-            return None
-        if s.get("env_pins") and not ready(tuple(names), tuple(s["env_pins"].items())):
-            return None
-        return t["key"] + "\n" + " ".join(shlex.quote(x) for x in run_args(t))
+            why[t["key"]] = "env"
+        elif not allocation_fits(deadline, min_left):
+            why[t["key"]] = "time"
+        elif not S.fits(s.get("res"), a.mem_mb, a.gpu_mem)[0]:
+            why[t["key"]] = "limits"
+        elif s.get("env_pins") and not ready(tuple(names), tuple(s["env_pins"].items())):
+            why[t["key"]] = "env_version"
+        else:
+            return t["key"] + "\n" + " ".join(shlex.quote(x) for x in run_args(t))
+        return None
+    a.refused = set()
     sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
     def on_sig(n, _f):
@@ -805,6 +813,8 @@ def cmd_next(a):
             print(out + "\n" + a.token)  # third line: the token for this claim (beat, release --token)
             sys.stdout.flush()
             printed = True
+        elif rc == NOTHING and (counts := collections.Counter(why[k] for k in a.refused if k in why)):
+            print(proto.NEXT_REFUSED + json.dumps(dict(counts), sort_keys=True), file=sys.stderr)
         return rc
     except IncompleteQueue as e:
         return _err(f"cannot claim from an incomplete queue: {e}", PAUSED)

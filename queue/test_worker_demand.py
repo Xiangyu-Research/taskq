@@ -3,6 +3,7 @@
 hardware a type proves (capacity), what plan says when no worker matches or none can start, and the refusals workers report."""
 import os
 import sys
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -16,6 +17,8 @@ import proto  # noqa: E402
 import refill  # noqa: E402
 import resident as RS  # noqa: E402
 import slurm as SL  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
+import hubapi as HA  # noqa: E402
 
 ok = fixture.ok
 RES, SLU = "site-res", "site-slurm"
@@ -95,4 +98,10 @@ paused = rs_of(row("a/0"), taskq=dict(tasks=[row("a/0")], paused=True))
 d = refill.demand(SLU, paused)
 ok("a queue refusing claims gives no demand, and plan says so", d.refusing and not d.waiting and "refuses claims" in slurm_plan(paused)[1])
 
+now = datetime.fromtimestamp(1000, timezone.utc)
+old = HA.worker_stats(RES, dict(time=1000, worker_usage=[dict(worker="site-res-gpu0", sampled=1000)]), now)
+new = HA.worker_stats(RES, dict(time=1000, worker_usage=[dict(worker="site-res-gpu0", sampled=1000, refused={}, idle_since=900)]), now)
+ok("an old report without the fields shows them as unknown; a new one passes them on",
+   old and old[0]["refused"] is None and old[0]["idle_since"] is None and new[0]["refused"] == {} and new[0]["idle_since"] == 900,
+   (old, new))
 fixture.finish()

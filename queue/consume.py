@@ -173,6 +173,7 @@ class Worker:
         self.pad_base = gpu_pad.pad_base() if self.device == "gpu" else None
         self.gpu_wait, self.gpu_quiet, self.gpu_samples, self.gpu_mem = None, None, (), None
         self.usage_due, self.usage_ticks, self.usage_at = 0, {}, None
+        self.refused = None
         for name, default in proto.WORK_LIMITS.items():
             setattr(self, name, num("TASKQ_" + name, default))
         self.PATIENCE = num("TASKQ_PATIENCE", 0 if self.device == "cpu" else 1200)
@@ -508,6 +509,25 @@ class Worker:
         except OSError:
             pass
 
+    def note_refused(self, rc, err):
+        """Keep the last claim scan's most common refusal for the usage report; say it when it changes."""
+        if rc == X["next_ok"]:
+            self.refused = {}
+            return
+        if rc != X["nothing"]:
+            return
+        line = next((ln for ln in reversed((err or "").splitlines()) if ln.startswith(proto.NEXT_REFUSED)), None)
+        try:
+            counts = json.loads(line[len(proto.NEXT_REFUSED):]) if line else {}
+        except ValueError:
+            counts = None
+        if not isinstance(counts, dict) or not all(c in proto.MISFIT and type(n) is int for c, n in counts.items()):
+            return
+        top = dict(zip(("code", "n"), max(counts.items(), key=lambda kv: (kv[1], kv[0])))) if counts else {}
+        if top and top.get("code") != (self.refused or {}).get("code"):
+            say(f"nothing to claim: {top['n']} task{'s' if top['n'] > 1 else ''} {proto.MISFIT[top['code']]} this worker")
+        self.refused = top
+
     # ---------- usage report (proto.QUEUE["usage"]) ----------
     def usage_file(self):
         return os.path.join(self.qdir, proto.QUEUE["usage"], proto.safe(self.W) + ".json")
@@ -550,7 +570,8 @@ class Worker:
                       tasks=sorted(r.key for r in self.runs.values() if not r.detached), sampled=int(now), ends=self.end or None,
                       gpu_util=round(sum(recent.values()) / len(recent)) if recent else None,
                       gpu_used=self.gpu_mem[0] if self.gpu_mem else None, gpu_total=self.gpu_mem[1] if self.gpu_mem else None,
-                      cpu=cpu, cpus=self.ncpu, mem_used=None if rss is None else rss // 2**20, mem_limit=self.mem_mb or None)
+                      cpu=cpu, cpus=self.ncpu, mem_used=None if rss is None else rss // 2**20, mem_limit=self.mem_mb or None,
+                      refused=self.refused, idle_since=None if self.runs else self.idle_since or None)
         path = self.usage_file()
         tmp = f"{path}.{os.getpid()}.tmp"
         try:
@@ -1158,6 +1179,7 @@ class Worker:
                 jt = f"{self.W}-{time.strftime('%Y%m%d%H%M%S')}" if self.tag_each else self.W
                 with self.defer_shutdown():
                     rc, out, err = self.claim(jt)
+                    self.note_refused(rc, err)
                     if rc == X["next_ok"]:
                         err_since = 0
                         if not self.start(out, jt):

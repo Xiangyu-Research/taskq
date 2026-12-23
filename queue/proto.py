@@ -152,13 +152,16 @@ QUEUE = dict(
 # a worker's usage/<safe worker>.json, rewritten every WORKER_USAGE_EVERY seconds. worker: its name (a Slurm job id, or the
 # resident worker's id); gpus: its CUDA_VISIBLE_DEVICES or null; tasks: the keys it runs; sampled: when written; ends: when its
 # job ends (null: unknown or never); gpu_util: mean % over its GPUs at the last sample; gpu_used / gpu_total, mem_used / mem_limit:
-# MiB; cpu: % of its cpus used by it and its tasks since the previous report
+# MiB; cpu: % of its cpus used by it and its tasks since the previous report; refused: its last claim scan's most common
+# refusal, {code (MISFIT), n: tasks}, {} when that scan refused none (null in an older worker's report: unknown); idle_since:
+# when it last ran out of tasks (null while it runs one)
 WORKER_USAGE = ("worker", "host", "gpus", "tasks", "sampled", "ends", "gpu_util", "gpu_used", "gpu_total", "cpu", "cpus",
-                "mem_used", "mem_limit")
+                "mem_used", "mem_limit", "refused", "idle_since")
 # why a worker template cannot claim a task of its device, in the words "<n> staged tasks <words> <worker>": the Hub's match
 # (refill.demand) and the worker's claim scan (taskq next) use the same codes
 MISFIT = dict(limits="need more memory than one slot of", env="need an environment missing on",
               env_version="wait for their pinned environment version on", time="need more time than is left on")
+NEXT_REFUSED = "refused: "  # taskq next exiting with nothing to claim while it refused tasks: one stderr line, this then JSON {MISFIT code: tasks}
 WORKER_USAGE_EVERY = 60
 WORKER_USAGE_FRESH = 300      # an older report (its worker gone without removing it) is not shown
 CLAIM_INFO = "info"
@@ -1237,8 +1240,9 @@ API_MACHINE = ("name", "label", "paused", "drains", "read", "stale", "count", "s
 # that reported or holds tasks; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it
 # runs; elapsed / left: seconds run / until its time limit; reason: why it waits; start_eta: predicted start of a pending job
 # (taskq site eta), null when unknown; usage from WORKER_USAGE, the scheduler and recent GPU logs, null when unavailable
+# (refused null: its report predates that field, unknown, not none)
 API_WORKER_STATS = ("job", "state", "node", "elapsed", "left", "reason", "start_eta", "gpu", "tasks", "gpu_util", "gpu_used",
-                    "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled")
+                    "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled", "refused", "idle_since")
 API_HELD = ("key", "why", "since", "stage_title")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
 # workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)
