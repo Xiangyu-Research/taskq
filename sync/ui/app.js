@@ -1427,7 +1427,7 @@
   const problemWords = ["failed","bad","missing","stopped"];
   const causes = {results:"任务已结束，结果正在回传，进度按实际回传前的记录显示。",partial:"任务已在执行端停止，正在回收已产生的部分结果。",
     publication:"结果已回传，等待发布确认。",stale:"执行端的观测已过期，暂时无法确认状态。",claim:"已领取，执行端尚未确认收到任务。",
-    unconfirmed:"执行端有此任务的记录，但状态无法确认。",unknown:"暂时无法确认执行状态。"};
+    unconfirmed:"执行端有此任务的记录，但状态无法确认。",unmatched:"执行端有同名任务，但不是这次分配的提交，暂时无法确认状态。",unknown:"暂时无法确认执行状态。"};
   // Keep protocol values intact for URLs, filtering and sorting.
   const glossary = {
     planned:"已计划", observed:"仅有观测记录",

@@ -135,7 +135,7 @@ def compute(queue, sites, now, *, pending=(), placement=None):
             if not x.get("claim_token") or stale_observation(site, now, k):
                 word, cause = UNOBSERVED, "stale"
             elif k not in site["tasks"]:
-                word = SENDING
+                word, cause = (UNOBSERVED, "unmatched") if k in (site.get("unmatched") or ()) else (SENDING, None)
             else:
                 f = claim_snapshot(x, sites)
                 word = SITE_WORDS.get(effective_state(f, now), UNOBSERVED) if f else UNOBSERVED

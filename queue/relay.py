@@ -1124,8 +1124,10 @@ def submit(name, subs):
 
 def lease_view(a, token, now):
     """The common executor lease projection for both status and targeted progress reads."""
-    state = proto.S_CLAIMED if a["state"] == proto.S_DONE and proto.worker_holds(a, now) else a["state"]
+    state = a["state"]
     row = dict(state=state, worker=a.get("worker"), since=a.get("since"))
+    if state in proto.TERMINAL and proto.worker_holds(a, now):
+        row["worker_held"] = True
     if state == proto.S_STOPPED and proto.ready_held(a.get("stopped")):
         row["ready_hold"] = True
     for field in ("worker_held", "control_error", "idle_since"):
@@ -1175,7 +1177,8 @@ def job_cpu(name, usage, at):
 
 
 def write_status(name, rs, st, *, view=None, observed=None):
-    out = site_view(name, rs, st) if view is None else view
+    rt = remote_rows(rs)
+    out = site_view(name, rs, st, rt=rt) if view is None else view
     mine = {proto.safe(k) for k in out}
     segs = [x for x in rs.get("seglogs") or [] if S.part_key(x.get("name", ""), mine)]
     tails = {k: v for k, v in (rs.get("tails") or {}).items() if k in out}
@@ -1184,7 +1187,7 @@ def write_status(name, rs, st, *, view=None, observed=None):
         {k: j.get(k) for k in ("id", "name", "state", "started", "ended", "rc")}
         for j in rs["jobs"] if isinstance(j, dict)]
     at = observed if observed is not None else time.time()
-    HS.put_site(name, dict(time=at, tasks=out, seglogs=segs, tails=tails, job_usage=job_cpu(name, rs.get("job_usage"), at),
+    HS.put_site(name, dict(time=at, tasks=out, unmatched=sorted(k for k in rt if k not in out), seglogs=segs, tails=tails, job_usage=job_cpu(name, rs.get("job_usage"), at),
                            tail_clipped=sorted(k for k in (rs.get("tail_clipped") or ()) if k in out), squeue=rs.get("squeue"),
                            resources=rs.get("resources"), free=rs.get("free"), worker_jobs=workers,
                            environments=rs.get("environments"), worker_usage=rs.get("worker_usage"),

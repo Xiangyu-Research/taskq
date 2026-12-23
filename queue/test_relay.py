@@ -292,6 +292,27 @@ def assign(s, ctxs, *args, **kwargs):
     return relay.assign(s, {n: context(n, c) for n, c in ctxs.items()}, *args, dry=True, **kwargs)
 
 
+def test_unmatched_rows():
+    import taskstate
+    from datetime import datetime
+    K = "D1_x/tr/0"
+    hub = [mtask(K, claim_token="tok")]
+
+    def word(rs, st):
+        with patch.object(HS, "put_site") as put:
+            relay.write_status(NAME, rs, st)
+        snap = put.call_args.args[1]
+        row = taskstate.compute(hub, {NAME: dict(snap, time=time.time())}, datetime.now())[K]
+        return row["word"], row["cause"]
+
+    replaced = keymap(K)
+    replaced["keys"][NAME][K]["remote_added"] = 800.0
+    assert word(RS(rtask(K, "claimed", "123")), replaced) == (taskstate.UNOBSERVED, "unmatched")
+    assert word(RS(rtask(K, "claimed", "123")), keymap()) == (taskstate.UNOBSERVED, "unmatched")
+    assert word(RS(), keymap(K)) == (taskstate.SENDING, None)
+    ok("an executor row of another submission, or with no placement, is unobserved, not still being sent; a complete empty report stays sending")
+
+
 def test_plan():
     K = A = "D1_x/tr/0"
     st = keymap(K)
@@ -308,9 +329,10 @@ def test_plan():
         for hub in ([], [mtask(K)], [mtask(K, "done")], [mtask(K, "stopped")]):
             assert not relay.plan(S0(hub), NAME, RS(held), st)[0]
         observed = relay.site_view(NAME, RS(held), st)[K]
-        assert observed["worker_held"]
-        if status == "done":
-            assert observed["claim_confirmed"] is False
+        assert observed["worker_held"] and observed["state"] == status
+        from datetime import datetime
+        import taskstate
+        assert taskstate.effective_state(observed, datetime.now()) == (proto.S_STOPPING if status == "stopped" else proto.S_UNOBSERVED)
     unreadable = dict(rtask(K, "bad"), control_error=True)
     for hub in ([], [mtask(K)], [mtask(K, "done")], [mtask(K, "stopped")]):
         assert not relay.plan(S0(hub), NAME, RS(unreadable), st)[0]
@@ -1337,7 +1359,9 @@ def test_claim_round():
         acts, stuck = relay.plan(S0([row], [old]), NAME, rs, st)
         assert ops(acts) == [("fetch", key)] and not stuck, (acts, stuck)
     rs["taskq"]["tasks"][0].update(worker="worker", beat=time.time())
-    assert relay.site_view(NAME, rs, st)[key]["state"] == "claimed"
+    from datetime import datetime
+    import taskstate
+    assert taskstate.effective_state(relay.site_view(NAME, rs, st)[key], datetime.now()) == "claimed"
     assert ops(relay.plan(S0([row]), NAME, rs, st)[0]) == []
     rs["taskq"]["tasks"][0].update(worker_held=False)
     st["keys"][NAME][key]["claim_token"] = "old"
@@ -2951,6 +2975,7 @@ if __name__ == "__main__":
     test_deploy_cleanup()
     test_deploy_safety()
     test_site_status_format()
+    test_unmatched_rows()
     shutil.rmtree(T)
     shutil.rmtree(STATE_DIR)
     print("all passed")
