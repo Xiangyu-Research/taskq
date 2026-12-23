@@ -634,9 +634,9 @@ job's end (cancelled by someone else, preemption) counts it; at `JOB_CUTS` it is
 On the longest allocation it can stop the task at once (`proto.JOB_LIMIT_WHY`) if the run held
 at least `JOB_LIMIT_FULL` of the job's run time. This interval ends at the `sacct` end time, not when the hub noticed it. A run the worker took later in the job only counts towards
 `JOB_CUTS`, since a whole job may still fit it. Either way the problem `site:<machine>:cut:<key>` stands until `taskq resume <key>`,
-which starts the count again. Your own cancels and node failures are not counted, nor a time limit or preemption on a task that
-reports finished epochs there (its next run continues). Relay state `jobfate` keeps, per executor, the
-jobs followed, the run of cancels and the count per task.
+which starts the count again. Your own cancels and node failures are not counted, nor a time limit or preemption after which the task
+reports more finished epochs than at its last cut (its next run continues; one that restarts from zero counts). Relay state `jobfate` keeps, per executor, the
+jobs followed, the run of cancels and the count and finished epochs per task.
 
 ### Sending tasks: relay -> refill.choose
 

@@ -1843,8 +1843,9 @@ def push_switches(name, rs, dry, now=False, run=None):
 
 def job_fate(s, name, rs, st, dry, now=None, run=None, *, view=None):
     """Worker jobs of name that ended since the last pass (its executor type's job_ends; Slurm reads sacct): one event each
-    (proto.EV_JOB_END). A task whose run was cut by its job's end (cancelled by someone else; time limit or preemption while it
-    has no finished epochs) counts it; at proto.JOB_CUTS, or at once for a time limit on a run that had the job (not late, proto.JOB_LIMIT_FULL),
+    (proto.EV_JOB_END). A task whose run was cut by its job's end (cancelled by someone else; time limit or preemption that
+    finished no epoch beyond its last cut) counts it; at proto.JOB_CUTS, or at once for a time limit on a run that had the job (not
+    late, proto.JOB_LIMIT_FULL),
     it is stopped in the hub queue. Kept in relay's bookkeeping (jobfate)
     → (lines, {problem id: alert}): site:<machine>:jobs while the last proto.JOB_CANCELS worker jobs there were all cancelled by
     someone else before they started, site:<machine>:cut:<key> while a task stopped that way stays stopped. dry: only the
@@ -1889,14 +1890,16 @@ def job_fate(s, name, rs, st, dry, now=None, run=None, *, view=None):
             for k in e["keys"] if e["cut"] else []:
                 if k in e.get("inconclusive", ()):
                     continue  # no evidence it used a full, longest allocation
-                if e["cut"] != "cancel" and S.epochs_done(view.get(k) or {}) > 0:
-                    continue
                 origin = ((old.get("known") or {}).get(e["job"], {}).get("placements") or {}).get(k)
                 if not origin or origin != generation(hub.get(k)):
                     continue  # historical report only; never infer a live assignment from a key alone
                 if (cuts.get(k) or {}).get("origin") != origin:
                     cuts[k] = dict(n=0, origin=origin)
-                c = cuts[k]
+                c, done = cuts[k], S.epochs_done(view.get(k) or {})
+                grew = done > c.get("epochs", 0)
+                c["epochs"] = max(done, c.get("epochs", 0))
+                if e["cut"] != "cancel" and grew:
+                    continue
                 c.update(n=c["n"] + 1, why=e["why"], job=e["job"], t=now, limit=e["cut"] == "limit" and k not in e.get("late", ()))
         if r["running"]:
             streak = {}
@@ -1946,7 +1949,7 @@ def cut_stopped(k, c):
 
 def cut_words(c, L):
     if c.get("limit"):
-        return (f"its run on {L} cannot finish within the worker job's time limit and has no finished epochs, so each new run would start "
+        return (f"its run on {L} cannot finish within the worker job's time limit and finished no new epoch, so each new run would start "
                 f"from zero (job {c['job']} {c['why']})")
     return f"its runs on {L} were cut {c['n']} times by the end of their worker job (last: job {c['job']} {c['why']})"
 

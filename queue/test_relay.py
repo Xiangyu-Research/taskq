@@ -3014,9 +3014,9 @@ def test_job_fate():
 
             finished_at = SL._when("2026-12-04T10:00:00")
 
-            def ends(i, row, saved=False, since=None):
+            def ends(i, row, epochs=0, since=None):
                 view.clear()
-                view[K] = dict(runs=[dict(epochs_done=3)] if saved else [])
+                view[K] = dict(runs=[dict(epochs_done=epochs)] if epochs else [])
                 t = dict(rtask(K, "claimed", worker=str(i)), **({} if since is None else dict(since=since)))
                 one(RS(t, squeue=[job(i), job(504)]))
                 one(RS(squeue=[job(504)]), [f"{i}|{row}"])
@@ -3025,24 +3025,31 @@ def test_job_fate():
             tl = "TIMEOUT|0:0|2026-12-01T10:00:00|2026-12-04T10:00:00|3-00:00:00|None"
             pre = "PREEMPTED|0:0|2026-12-01T10:00:00|2026-12-01T12:00:00|02:00:00|None"
             assert ends(701, f"CANCELLED by {me}|0:15|2026-12-01T10:00:00|2026-12-01T12:00:00|01:00:00|None") == 0
-            assert ends(702, tl, saved=True) == 0
+            assert ends(702, tl, epochs=3) == 0
             assert ends(703, "NODE_FAIL|0:0|2026-12-01T10:00:00|2026-12-01T12:00:00|02:00:00|None") == 0
-            assert ends(704, pre, saved=True) == 0
+            assert ends(704, pre, epochs=5) == 0
             assert ends(705, pre) == 1 and len(runs) == 1
             w = [a[1] for a, _ in evs]
             assert "was cancelled by you after running 1.0 h" in w[0] and "hit its time limit after 72.0 h" in w[1] and "its node failed" in w[2] \
                 and "was preempted after 2.0 h" in w[4], w
-            ok("job_fate: your own cancels, node failures, and a time limit or preemption on a task with finished epochs are not counted; a "
-               "preemption without them counts towards JOB_CUTS")
+            ok("job_fate: your own cancels, node failures, and a time limit or preemption after which the task finished more epochs than at its last cut "
+               "are not counted; a preemption without new epochs counts towards JOB_CUTS")
             assert ends(706, tl, since=finished_at - 3 * 86400) == 2 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
             lines, p = one(RS(squeue=[job(504)]))
-            assert list(p) == [cid] and p[cid]["data"]["limit"] and "cannot finish within the worker job's time limit and has no finished epochs" in p[cid]["msg"] \
+            assert list(p) == [cid] and p[cid]["data"]["limit"] and "cannot finish within the worker job's time limit and finished no new epoch" in p[cid]["msg"] \
                 and f"taskq resume {K}" in p[cid]["msg"], p
             assert any(kw.get("key") == K and "start from zero" in a[1] for a, kw in evs), evs
             stopped.pop(K)
             assert one(RS(squeue=[job(504)]))[1] == {} and "cuts" not in ST.load_state()["jobfate"][NAME]
-            ok("job_fate: a time limit on a task without finished epochs stops it at the first cut (it would restart from zero), with the same "
+            ok("job_fate: a time limit on a task without new epochs stops it at the first cut (it would restart from zero), with the same "
                "problem saying so and taskq resume")
+            full = finished_at - 3 * 86400
+            assert [ends(i, tl, epochs=e, since=full) for i, e in ((720, 6), (721, 8), (722, 12))] == [0, 0, 0] and not stopped
+            assert ends(723, tl, epochs=12, since=full) == 1 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
+            stopped.pop(K)
+            one(RS(squeue=[job(504)]))
+            ok("job_fate: a task whose finished epochs keep growing across full time limits keeps going; once a full cut adds no epoch "
+               "(it restarted from zero) it is stopped")
             n = len(runs)
             assert ends(710, tl.replace("3-00:00:00", "06:00:00"), since=finished_at - 6 * 3600) == 0
             assert ends(711, tl.replace("2026-12-04T10:00:00", "Unknown"), since=finished_at - 3 * 86400) == 0
