@@ -21,7 +21,7 @@ b = ["1", "GPU-bbb", "2500", "16384"]
 cards = [a, b]
 sel = ["-i", "0,1"]
 pid = str(os.getpid())
-worker = SimpleNamespace(nvsel=sel, gpu_wait=None, say=Mock(), runs={}, gpu_samples=(),
+worker = SimpleNamespace(nvsel=sel, gpu_wait=None, gpu_gb=None, say=Mock(), runs={}, gpu_samples=(),
                          changed=0, ADD_AFTER=900, UTIL_MAX=90, pad_base=None,
                          gpu_quiet=None, idle_since=1, GPU_QUIET=0, GPU_OTHERS_MB=1024, GPU_OTHERS_UTIL=10)
 
@@ -128,6 +128,11 @@ ok("prior training cannot contribute samples", gpu_share.utilization(samples, {"
 worker.runs.clear()
 worker.nvsel = ["-i", "1"]
 with patch.object(C, "gpu_query", side_effect=[None, [b]]):
-    ok("Slurm leaves the card memory unknown on probe failure, then recovers", gpu_share.admit(worker, resident=False) is None
+    ok("a failed probe keeps the card memory measured before; the next probe reads it again", worker.gpu_gb == 16
+       and gpu_share.admit(worker, resident=False) is None and worker.gpu_gb == 16 and gpu_share.admit(worker, resident=False) is None
+       and worker.gpu_gb == 16)
+worker.gpu_gb = None
+with patch.object(C, "gpu_query", side_effect=[None, [b]]):
+    ok("never measured: a failed probe leaves it unknown, then the next one reads it", gpu_share.admit(worker, resident=False) is None
        and worker.gpu_gb is None and gpu_share.admit(worker, resident=False) is None and worker.gpu_gb == 16)
 fixture.finish()
