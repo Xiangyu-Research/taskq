@@ -1,6 +1,7 @@
 """The resident executor type (scheduler="resident" in the table; interface in executors.py): one worker per workers entry,
 each run as a job named by its worker id in <root>/proto.ROOT["jobs"] (queue/jobs.py, from the bundle in use). The status
 script reads that jobs dir (read_status); plan decides which workers to start and start_worker starts them."""
+import collections
 import os
 import shlex
 import sys
@@ -129,6 +130,17 @@ def plan(name, rs, run, *, drains=None):
             continue
         subs.append(dict(w, retry=retry) if retry else w)
     return subs, "; ".join(why), failed
+
+
+def idle(name, rs, *, drains=None):
+    import refill
+    if rs.get("jobs") is None or refill.claim_refusal(rs):
+        return {}
+    drained, last = refill.worker_drains(name, drains), {j["name"]: j for j in rs["jobs"]}
+    held = collections.Counter(str(t["worker"]) for t in (rs.get("taskq") or {}).get("tasks", ())
+                               if t.get("worker") and t["state"] in (proto.S_CLAIMED, proto.S_BUSY))
+    return {w["name"]: 0 if w["name"] in drained or (last.get(w["id"]) or {}).get("state") == "failed"
+            else max(0, w["slots"] - held[w["id"]]) for w in M.workers(name)}
 
 
 def describe(w):

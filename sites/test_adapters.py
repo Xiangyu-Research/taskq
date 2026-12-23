@@ -600,6 +600,26 @@ def slurm_topup():
     ok("a failed or incomplete count probe stops submission for this pass")
 
 
+def idle_slots():
+    t = lambda key, state, worker=None: dict(key=key, state=state, worker=worker)  # noqa: E731
+    rs = dict(jobs=[dict(name="site-res-gpu1", state="running"), dict(name="site-res-cpu", state="failed")],
+              taskq=dict(tasks=[t("a", proto.S_BUSY, "site-res-gpu1"), t("b", proto.S_FREE)]))
+    assert RS.idle("site-res", rs, drains={}) == dict(gpu1=0, gpu0=1, cpu=0)
+    assert RS.idle("site-res", rs, drains={"site-res/gpu0": dict(why="w", until=None)}) == dict(gpu1=0, gpu0=0, cpu=0)
+    assert RS.idle("site-res", dict(rs, jobs=None), drains={}) == {}
+    assert RS.idle("site-res", dict(rs, taskq=dict(rs["taskq"], paused=True)), drains={}) == {}
+    ok("resident.idle: a worker that runs or would start and holds no task has its slot free; a busy, failed or drained one has"
+       " none; unreadable jobs or a queue refusing claims: nothing known")
+    job = lambda jid, state="RUNNING", name="late-plover": [jid, name, state, "1:00", "long", "node"]  # noqa: E731
+    rs = dict(squeue=[job("1"), job("2"), job("3", "PENDING"), job("4", name="other")],
+              taskq=dict(tasks=[t("a", proto.S_BUSY, "1"), t("b", proto.S_FREE)]))
+    assert SL.idle("site-slurm", rs, drains={}) == dict(gpu=1)
+    assert SL.idle("site-slurm", dict(rs, squeue=[job("1")]), drains={}) == dict(gpu=0)
+    assert SL.idle("site-slurm", rs, drains={"site-slurm": dict(why="w", until=None)}) == dict(gpu=0)
+    assert SL.idle("site-slurm", dict(rs, squeue=None), drains={}) == {}
+    ok("slurm.idle: free slots of our running worker jobs; a queued job, another's job or a drained executor gives none")
+
+
 def main():
     ws = {w["name"]: w for w in M.workers("site-res")}
     w, w0, cw = ws["gpu1"], ws["gpu0"], ws["cpu"]
@@ -637,6 +657,7 @@ def main():
     assert RS.start_worker("site-res", Fake([("jobs.py start", (1, "boom\n"))]), w) == (False, "boom")
     ok("resident.start_worker: failure → (False, output)")
     resident()
+    idle_slots()
 
     setup()
     machine_names()

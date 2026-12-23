@@ -4,6 +4,7 @@ queue/worker.sbatch starts worker_start.sh under the root's code/current when th
 cpus, memory (the table's jobs gpu entry), QOS and time limit (its qos), logs, TASKQ_ROOT and TASKQ_MACHINE on the command
 line. run: fn(command) → (exit code, output)."""
 import calendar
+import collections
 from contextlib import contextmanager
 import json
 import os
@@ -307,6 +308,19 @@ def plan(name, rs, run, *, drains=None):
         if free > 0:
             subs.append((q, duration, free, "gpu"))
     return subs, "" if subs else "all QOS full", {}
+
+
+def idle(name, rs, *, drains=None):
+    import refill
+    rows, workers = rs.get("squeue"), M.workers(name, "gpu")
+    if rows is None or not workers or not rs.get("taskq") or refill.claim_refusal(rs):
+        return {}
+    w = workers[0]
+    if w["name"] in refill.worker_drains(name, drains):
+        return {w["name"]: 0}
+    held = collections.Counter(str(t["worker"]) for t in rs["taskq"].get("tasks", ())
+                               if t.get("worker") and t["state"] in (proto.S_CLAIMED, proto.S_BUSY))
+    return {w["name"]: sum(max(0, w["slots"] - held[r[0]]) for r in rows if len(r) > 2 and worker_job(r[1]) and r[2] == "RUNNING")}
 
 
 END_FIELDS = "JobID,State,ExitCode,Submit,End,Elapsed,Reason"

@@ -13,6 +13,10 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
   plan(name, rs, run, *, drains=None)
                                -> (subs, why none, {problem id: alert}): workers to start this pass (relay.topup).
                                drains maps site and worker targets to active controls, including planned drains for a dry run.
+  idle(name, rs, *, drains=None)
+                               -> {worker name: task slots free now}: a slot is free when its worker runs or would be started this
+                               pass and holds no task in it; a drained, failed or queued worker has none; {} when its state
+                               cannot be read (relay's directed moves)
   describe(sub)                -> one sub in words (taskq plan)
   start(name, subs, run)       -> (messages, {problem id: alert}): start subs (relay.submit); run returns exit code, stdout and stderr separately
   job_ends(name, rs, known, run, now)
