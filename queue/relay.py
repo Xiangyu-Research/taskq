@@ -888,7 +888,7 @@ def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, bas
             workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of)
             allowed, _ = refill.targets(t, workers, rejected, move=only.get(t["key"]), held=held.get(t["key"], ()))
             slots = (sites[n].slots.get(refill.kind_of(t["spec"])) for n in allowed if n in sites)
-            return any(r is not None and r.free for r in slots)
+            return any(r is not None and r.room(t["nice"]) for r in slots)
 
         try:
             scanned = slot_components(work, possible)

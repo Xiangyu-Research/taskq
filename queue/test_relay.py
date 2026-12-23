@@ -2538,6 +2538,13 @@ def test_ws_waits():
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
         out, _ = assign(S0([mtask(ka, "free", None, recipe=proto.WS_RECIPE, spec=frozen)]), {NAME: dict(rs=RS(), st={})}, {}, placed)
     assert out == {NAME: []} and placed["tasks"][ka]["kind"] == "workspace" and relay.placement_summary(placed["tasks"][ka]) == why, (out, placed)
+    low = "D9_low/tr/0"
+    placed = {}
+    with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(NAME, ready=1):
+        out, _ = assign(S0([mtask(ka, "free", None, recipe=proto.WS_RECIPE, spec=frozen), mtask(low, nice=9)]),
+                        {NAME: dict(rs=RS(dict(rtask(low, "free"), nice=9)), st=keymap(low))}, {}, placed)
+    assert out == {NAME: []} and placed["tasks"][ka]["kind"] == "workspace", (out, placed.get("tasks"))
+    ok("a waiting workspace step that could only displace a less urgent copy still gets its workspace check, and displaces nothing")
     acts, _ = fixture.relay_plan(S0([mtask(ka, recipe=proto.WS_RECIPE, spec=frozen)]), NAME, RS(), {})
     assert [(x["op"], x["key"], x.get("why")) for x in acts] == [("release", ka, why)], acts
     write_bytes(os.path.join(b, proto.WS_DONE, "1"), b"")

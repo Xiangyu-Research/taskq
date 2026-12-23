@@ -205,6 +205,10 @@ class Ready:
         """The copy a task of this nice would displace: the lowest-ranked retractable one, only when strictly less urgent."""
         return self.pool[0] if self.pool and self.pool[0]["nice"] > nice else None
 
+    def room(self, nice):
+        """A task of this nice gets a slot here: one is free, or it would displace a copy (victim)."""
+        return bool(self.free) or self.victim(nice) is not None
+
     def displace(self, victim, by):
         self.pool.remove(victim)
         self.excess.append(dict(victim, by=by))
@@ -264,11 +268,9 @@ class Site:
         if isinstance(build, Why):
             return build
         slots = self.slots[kind]
-        victim = None
-        if not slots.free:
-            victim = slots.victim(task["nice"]) if displace else None
-            if victim is None:
-                return slots.full()
+        if not (slots.free or displace and slots.room(task["nice"])):
+            return slots.full()
+        victim = None if slots.free else slots.victim(task["nice"])
         sends = candidate.inputs if candidate is not None else "new"
         quote = None
         if sends:
