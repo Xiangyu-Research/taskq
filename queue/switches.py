@@ -55,6 +55,42 @@ def _active(now=None, db=None):
     return {(r["name"], r["target"]): r for r in rows(now, db=db)}
 
 
+class Controls:
+    """The switches in force at one moment, read once for a whole pass. Drains this pass plans (windows, automatic) join it."""
+
+    def __init__(self, active=(), error=None, now=None):
+        self.now = time.time() if now is None else now
+        self.active = {(r["name"], r["target"]): r for r in active}
+        self.error = error
+
+    @classmethod
+    def read(cls, now=None, db=None):
+        now = time.time() if now is None else now
+        try:
+            return cls(rows(now, db=db), now=now)
+        except (OSError, sqlite3.Error, ValueError) as e:
+            return cls(error=f"cannot confirm Hub switches: {e}", now=now)
+
+    def get(self, name, target=""):
+        if self.error:
+            raise OSError(self.error)
+        return self.active.get((name, target))
+
+    def paused(self, machine):
+        if self.error:
+            return self.error
+        r = self.active.get(("pause", machine))
+        return why(r) if r else None
+
+    def drains(self):
+        if self.error:
+            raise OSError(self.error)
+        return {target: r for (name, target), r in self.active.items() if name == "drain"}
+
+    def drain(self, target, row):
+        self.active[("drain", target)] = dict(row, name="drain", target=target)
+
+
 def get(name, target="", now=None):
     return _active(now).get((name, target))
 
@@ -271,15 +307,16 @@ def next_at(hm, now=None):
     raise ValueError(f"no occurrence of {hm} found in the next three local days")
 
 
-def window_drains(dry=False, now=None, planned=None):
+def window_drains(dry=False, now=None, planned=None, controls=None):
     """Each pass, before sending: drain ("on", by proto.WINDOW_BY) every worker outside its window until the window next starts,
-    unless that worker or its machine is drained already → messages. planned receives the same drains even on a dry run."""
+    unless that worker or its machine is drained already → messages. planned receives the same drains even on a dry run;
+    controls: the pass's snapshot (read now when not given), which receives them too."""
     import cfg
     M = cfg.mtab()
     now = time.time() if now is None else now
     out = []
     drains = planned if planned is not None else {}
-    drains.update({r["target"]: r for r in rows(now) if r["name"] == "drain"})
+    drains.update(controls.drains() if controls is not None else {r["target"]: r for r in rows(now) if r["name"] == "drain"})
     for name in M.executors():
         for w in M.workers(name):
             v, target = w.get("window"), f"{name}/{w['name']}"
@@ -291,8 +328,12 @@ def window_drains(dry=False, now=None, planned=None):
             if not dry and not put("drain", target, "on", until, why_, who=proto.WINDOW_BY, now=now, automatic=True):
                 if current := get("drain", name, now) or get("drain", target, now):
                     drains[current["target"]] = current
+                    if controls is not None:
+                        controls.drain(current["target"], current)
                 continue
             drains[target] = dict(why=why_, until=until)
+            if controls is not None:
+                controls.drain(target, dict(value="on", why=why_, until=until, by=proto.WINDOW_BY, t=now))
             out.append(f"{'would drain' if dry else 'drained'} {target} ({why_}) until {when(until)}")
     return out
 

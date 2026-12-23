@@ -72,8 +72,13 @@ def view_sites():
     Scheduling readers keep using sites(); a failed display row must not become
     affirmative executor state.
     """
+    return site_views(*site_records())
+
+
+def site_records():
+    """-> ({executor: its stored record}, {executor: why its record cannot be decoded}): one read shared by a pass."""
     with _db() as db:
-        return site_views(*_site_records(db))
+        return _site_records(db)
 
 
 def _site_records(db):
