@@ -1207,6 +1207,10 @@ runs the pending schema upgrades in one transaction. It keeps the newest `proto.
 the command after a successful upgrade leaves the existing database and executor roots untouched.
 Database upgrades preserve claims and frozen placements so existing executor copies finish under their original assignments.
 Rolling back across the schema boundary requires restoring the matching Hub snapshot.
+A step that removes fields from task definitions (schema 16: place, hours, resume, resumable and `res.cpus`) cannot keep a placed
+copy that still carries them, since the copy's identity is its frozen definition: it refuses, changing nothing, and the listing names
+those copies (`cannot apply yet`). Cutover order: stop `taskq hub run`, update the code, run `taskq self migrate` and let each copy it
+names finish or move it back to the Hub, run `taskq self migrate --apply`, then start the loop again.
 
 ### Moving a dir tree
 
