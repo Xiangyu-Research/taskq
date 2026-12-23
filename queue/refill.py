@@ -47,8 +47,10 @@ def eligible(name, sp, *, base_of=None):
     if name not in M.MACHINES:
         return [], Why("worker", dict(code="unknown_site"))
     kind = kind_of(sp)
+    if not kind:
+        return [], Why("worker", dict(code="no_device"))
     fits, short = [], {}
-    for w in M.workers(name, kind) if kind else ():
+    for w in M.workers(name, kind):
         ok, why = worker_fit(w, sp)
         if ok:
             fits.append(w["name"])
@@ -234,6 +236,8 @@ class Site:
         quote, a build to request)."""
         sp = task["spec"]
         kind = kind_of(sp)
+        if not kind:
+            return Why("worker", dict(code="no_device"))
         if kind not in self.slots:
             return Why("worker", dict(code="no_worker", device=kind))
         if self.refusing:

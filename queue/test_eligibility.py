@@ -33,6 +33,12 @@ with patch.object(R.EV, "base_of", return_value="base"), patch.object(switches, 
         ok(f"{fields}: move and assignment with a worker drain preserve the scheduler's rejection",
            site not in workers and why.kind == reason and str(why) in (move or "") and str(why) in (blocked or ""),
            (workers, why, move, blocked))
+    nodev = step(dict(key="a/2", cmd="true", env="base", out="a/2", done="DONE"))
+    nodev.pop("device", None)
+    workers, rejected = R.static_options(nodev, {})
+    ok("a spec without a device matches no worker, and the reason says it names no device",
+       not workers and all(r.kind == "worker" and str(r) == "the task names no device (gpu or cpu)" for r in rejected.values()) and rejected,
+       rejected)
     ok("matching workers drained", "maintenance" in switches.assignment_block(None, site, dict(device="gpu", env="base")))
     with patch.dict(R.M.MACHINES, clear=True):
         ok("a stale worker drain cannot admit work on a removed executor",

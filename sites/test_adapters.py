@@ -558,7 +558,9 @@ def slurm_topup():
     limits = {"short": "00:30:00", "edge": ("01:00:00", 0)}
     with patch.dict(job, qos=limits):
         assert proto.MIN_LEFT == 3600 and SL.job_hours(name) == 0 and not M.workers(name)
-        assert not plan(limits=limits)[0]
+        assert plan(limits=limits)[:2] == ([], "no QOS has a time limit above 60 minutes")
+        assert plan(limits={"x": 5})[:2] == ([], SL._qos_bad({"x": 5}))
+        assert plan(limits={})[:2] == ([], "no jobs kind has a qos in the machine table")
         limits["ok"] = "01:30:00"
         errors = SL.check(name, M.machine(name))
         assert len(errors) == 2 and all(any(k in e for e in errors) for k in ("short", "edge")), errors
@@ -566,7 +568,8 @@ def slurm_topup():
         assert plan("QOS|ok|1|0", limits=limits)[0] == [("ok", "01:30:00", 1, "gpu")]
         assert not SL.usable_limits({"bad": "100:00:00:00", "bad2": "0-"})
         assert SL.usable_limits({"a": "1-00", "b": "0-01:30", "c": "90"}) == {"a": 86400, "b": 5400, "c": 5400}
-    ok("QOS at or below the worker claim threshold are excluded from placement and submission")
+    ok("QOS at or below the worker claim threshold are excluded from placement and submission; no QOS, none long enough and an"
+       " invalid qos entry each say so")
 
     work = [ready]
     env = "ws-" + "a" * proto.WS_ENV_HASH

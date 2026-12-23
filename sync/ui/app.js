@@ -964,6 +964,7 @@
       case "no_executors": return "未配置执行机器";
       case "targets": return "无法解析配置中的目标机器";
       case "unknown_site": return "执行机器不存在";
+      case "no_device": return "任务没有指定设备（gpu 或 cpu）";
       case "no_worker": return `没有可用的 ${r.device} 工作进程`;
       case "limits": {
         const units = {mem:"MB 内存",gpu_mem:"GB 显存"};

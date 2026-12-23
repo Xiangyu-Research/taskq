@@ -5,6 +5,7 @@ _MESSAGES = {
     "no_executors": "no executors configured",
     "targets": "configured targets could not be resolved",
     "unknown_site": "no such executor",
+    "no_device": "the task names no device (gpu or cpu)",
     "no_worker": "no {device} worker",
     "managed_base": "env {env} needs a managed base {base}",
     "env_absent": "env {env} not configured",

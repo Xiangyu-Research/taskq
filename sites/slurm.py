@@ -274,9 +274,10 @@ def plan(name, rs, run, *, drains):
     qos = qos_of(name)
     if not qos:
         return [], "no jobs kind has a qos in the machine table", {}
+    short = _qos_bad(qos) or f"no QOS has a time limit above {proto.MIN_LEFT // 60} minutes"
     workers = M.workers(name, "gpu")
     if not workers:
-        return [], f"no QOS with more than {proto.MIN_LEFT // 60} minutes to claim", {}
+        return [], short, {}
     worker = workers[0]
     if drain := refill.worker_drains(name, drains).get(worker["name"]):
         return [], f"drained ({drain})", {}
@@ -288,7 +289,7 @@ def plan(name, rs, run, *, drains):
         return [], "no GPU tasks in the queue (none prepared, none running)", {}
     usable = list(usable_limits(qos))
     if not usable:
-        return [], f"no QOS with more than {proto.MIN_LEFT // 60} minutes to claim", {}
+        return [], short, {}
 
     rc, out = run(probe(usable))
     counts = parse(out) if not rc else {}
