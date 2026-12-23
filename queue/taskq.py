@@ -1292,10 +1292,11 @@ NICE_RANGE = "nice must be a signed 64-bit integer"
 
 def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=False, receipts=None):
     """Queue frozen steps. A duplicate delivery confirms the exact original definition.
-    For advancement, a None error marks a stale selection skipped without raising an alert.
+    For advancement, a None error marks a stale selection skipped without raising an alert. A received item with first set (a
+    directed move) goes ahead of the queue order.
     """
     import ws
-    messages, errors, pending, previous = [], {}, {}, {}
+    messages, errors, pending, previous, first = [], {}, {}, {}, set()
     for item in new:
         raw = item.get("spec")
         try:
@@ -1316,6 +1317,8 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
         if partial:
             previous[key] = item["predecessor_added"]
         row = dict(key=key, nice=item["nice"], spec=s, params=s["params"], recipe=proto.WS_RECIPE, exp=None)
+        if receive and item.get("first"):
+            first.add(key)
         if not frozen.identical(pending.setdefault(key, row), row):
             errors[key] = f"{proto.VERIFY_REFUSED if verify_only else 'cannot add: '}{key}: conflicting definitions in this request"
             if not (partial or verify_only):
@@ -1378,8 +1381,11 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
                 if partial:
                     continue
                 return REFUSED, messages, errors
-            order += 1
-            row.update(order=order, added=time.time())
+            if key in first:
+                row.update(order=min((t["order"] for t in tasks), default=order + 1) - 1, added=time.time())
+            else:
+                order += 1
+                row.update(order=order, added=time.time())
             tasks.append(row)
             inserted.append(row)
             verb = "would add" if dry_run else "added"
@@ -1420,7 +1426,8 @@ def executor_edits(action, requests):
         if any(r["spec"]["key"] != k for k, r in requests.items()):
             raise ValueError("inconsistent task identity")
         rows = {}
-        new = [dict(nice=r["nice"] if action == "add" else 0, spec=r["spec"]) for r in requests.values()]
+        new = [dict(nice=r["nice"] if action == "add" else 0, spec=r["spec"], first=action == "add" and r.get("first") is True)
+               for r in requests.values()]
         try:
             _, _, errors = add_tasks(new, receive=True, verify_only=action == "verify", receipts=rows)
         except S.SpecError as e:  # add validates a single step

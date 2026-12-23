@@ -89,6 +89,17 @@ stop = taskq.stopped_info(key)
 assert RM.edit(site, "remove-held", key, added=added, stopped=stop).status == "ok"
 fixture.passed("return cleanup requires the same submission and exact capacity stop")
 
+later = spec("test/later")
+assert RM.edit(site, "add", "test/other", spec=other, nice=6).status == "ok"
+assert RM.edit(site, "add", "test/later", spec=later, nice=6).status == "ok"
+added = RM.edit(site, "add", key, spec=sp, nice=6, first=True).added
+order = {k: taskq.find_task(k)["order"] for k in (key, "test/other", "test/later")}
+assert order[key] < order["test/other"] < order["test/later"], order
+assert RM.edit(site, "add", key, spec=sp, nice=6, first=True).added == added and taskq.find_task(key)["order"] == order[key]
+for k in ("test/other", "test/later"):
+    assert RM.edit(site, "remove", k, idle=(taskq.find_task(k)["added"], "free")).status == "ok"
+fixture.passed("a directed move's add (first) goes ahead of the executor's queue order; a repeated delivery keeps it")
+
 frame = taskq.proto.JSON_MARK + json.dumps(dict(action="stop", bundle="abcd", rows={key: dict(status="ok", added=added)})) + "\n"
 for rc, out in ((137, frame), (124, frame), (2, "cannot verify: " + key), (255, ""), (0, frame + frame),
                 (0, frame[:-3]), (0, frame.replace("stop", "resume")), (0, frame.replace(key, "another")),
