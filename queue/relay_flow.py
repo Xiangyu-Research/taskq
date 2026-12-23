@@ -109,6 +109,12 @@ def task_transfer_job(job, key):
     return job.get("key") == key and job.get("step") in proto.TASK_TRANSFER_STEPS
 
 
+def partial_return(state, generation):
+    """The placement's synced_failure receipt for one partial return: a capacity hold (state None, generation its stop record)
+    or a failed or stopped copy of mounted outputs."""
+    return f"return-{generation}" if state is None else f"{state}-{generation}"
+
+
 def failed(job):
     return job is not None and job["state"] in ("failed", "stopped")
 

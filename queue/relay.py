@@ -53,7 +53,7 @@ import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
-from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, Placement, ProgressID, failed  # noqa: E402
+from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, Placement, ProgressID, failed, partial_return  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
 import ws  # noqa: E402
@@ -403,7 +403,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None):
         if held or (mounted and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"])):
             generation = at if at is not None else a.get("note") or a.get("added", since)
             # A capacity stop gets a fresh receipt, even after a previous manual stop.
-            sync = "return-" + a["stopped"] if held else f"{ast}-{generation}"
+            sync = partial_return(None, a["stopped"]) if held else partial_return(ast, generation)
             if k.get("synced_failure") != sync:
                 phase, job = history.status(FETCH, key, since, now, sync)
                 if phase in (Phase.START, Phase.DONE):

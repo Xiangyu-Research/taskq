@@ -28,7 +28,7 @@ from proto import alert, alert_id  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
-from relay_flow import ExecutorSubmission, Placement  # noqa: E402
+from relay_flow import ExecutorSubmission, Placement, partial_return  # noqa: E402
 
 
 class Gone(RelayError):
@@ -754,7 +754,7 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
         # A lost reply never turns an idle handback into an unconditional removal.
         if retry and "drop_if_held" in rec:
             held_stop = rec["drop_if_held"]
-        if held_stop is not None and rec.get("synced_failure") != "return-" + held_stop:
+        if held_stop is not None and rec.get("synced_failure") != partial_return(None, held_stop):
             return "missing Store acknowledgement for the capacity stop"
         retry_idle = retry and "drop_if_idle" in rec
         if retry_idle:
