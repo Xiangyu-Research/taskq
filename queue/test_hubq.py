@@ -62,7 +62,8 @@ def norm(s):
     tasks = {}
     for t in s.pop("tasks"):
         t = {k: v for k, v in t.items() if k not in VARIABLE}
-        t["note"] = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", "<time>", t.get("note") or "")
+        t["note"] = t.get("note") or ""
+        t = {k: re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", "<time>", v) if isinstance(v, str) else v for k, v in t.items()}
         if t.get("fail_tail"):
             t["fail_tail"] = {k: v for k, v in t["fail_tail"].items() if k not in ("time", "occurred")}
         tasks[t["key"]] = t
