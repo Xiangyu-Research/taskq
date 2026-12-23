@@ -569,10 +569,16 @@ def last_submission(db, key):
     return dict(added=added, t=row[0] if row else None, word=row[1] if row else None)
 
 
-def cancellations(db, limit):
-    """The latest cancellations, newest first, as dict(key, added, t)."""
-    return [dict(key=k, added=added, t=t) for t, k, added in db.execute(
+def cancellations(db, limit, starts):
+    """-> (the latest cancellations, newest first, as dict(key, added, t, latest): latest is whether no later submission of the
+    key is known; {window: how many cancellations since its start} for starts {window: epoch})."""
+    rows = [dict(key=k, added=added, t=t) for t, k, added in db.execute(
         f"SELECT t, key, added FROM progress WHERE {SAMPLE} AND {WORD}=? ORDER BY t DESC LIMIT ?", (proto.CANCELLED, limit))]
+    for r in rows:
+        r["latest"] = last_submission(db, r["key"])["added"] == r["added"]
+    counts = {w: db.execute(f"SELECT COUNT(*) FROM progress WHERE {SAMPLE} AND {WORD}=? AND t>=?", (proto.CANCELLED, t)).fetchone()[0]
+              for w, t in starts.items()}
+    return rows, counts
 
 
 def outcomes(db, since):

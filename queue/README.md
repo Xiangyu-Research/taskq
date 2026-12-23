@@ -448,7 +448,9 @@ File queues support local removal, stop and resume. Moves and intent changes req
   `wait` reports the end of the submission it follows, and a key already gone when it starts as gone, saying how its last
   submission ended. The closing sample is no completion and no observed time: an interval running then ends at its last
   running observation (none when that lies before the window), so a cancellation adds no GPU hours and a completion first
-  seen at its removal is not counted at the removal time.
+  seen at its removal is not counted at the removal time. The Hub's `history` document counts every cancellation of each window
+  and lists the latest `HISTORY_CANCELLED`, each marked whether it is still its key's latest submission; the console links
+  only those to the task page.
 - `taskq move <key> --to <executor> [--restart]`: stops it where it is, resumes it once released, and `refill.choose` sends it only to
   that executor (`intents.only`) until it is assigned there. A task half-done elsewhere needs `--restart`. The target must pass
   the same configuration checks as a new assignment (`refill.eligible`). Moving clears its skip record for that target.

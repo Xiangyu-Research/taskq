@@ -671,9 +671,10 @@ def history(now):
             raise Refused("failed", "Scheduler history is unavailable")
         series, incomplete = workload.cumulative(db, now)
         samples, since = telemetry.history(db, series)
-        cancelled = [cut(P.API_CANCELLED, dict(c, at=c["t"])) for c in events.cancellations(db, P.HISTORY_CANCELLED)]
+        cancelled, counts = events.cancellations(db, P.HISTORY_CANCELLED, {w: rows[0][0] for w, rows in series.items()})
     return cut(P.API_HISTORY, dict(head(now), series=series, incomplete=incomplete, samples=samples, since=since,
-                                   cancelled=cancelled))
+                                   cancelled=[cut(P.API_CANCELLED, dict(c, at=c["t"])) for c in cancelled],
+                                   cancelled_counts=counts))
 
 
 DOCS = dict(index=index, history=history, summary=summary, tasks=tasks, task=task, transfers=transfers, ended=ended,

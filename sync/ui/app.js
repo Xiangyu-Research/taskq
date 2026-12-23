@@ -735,12 +735,14 @@
     return root;
   }
 
-  function cancelledList(rows, now) {
+  function cancelledList(rows, count, now) {
     return h("section",{class:"panel cancelled","aria-label":"本期已取消"},
-      h("div",{class:"chart-values"},h("strong",null,"本期已取消 "+fmt(rows.length)+" 个任务")),
+      h("div",{class:"chart-values"},h("strong",null,"本期已取消 "+fmt(count)+" 个任务"),
+        count > rows.length ? h("span",{class:"muted"},"下表列出最近 "+fmt(rows.length)+" 条") : null),
       rows.length ? h("div",{class:"table-scroll"},h("table",null,
         h("thead",null,h("tr",null,["任务","提交时间","取消时间"].map(x=>h("th",null,x)))),
-        h("tbody",null,rows.map(c=>h("tr",null,h("td",null,h("a",{class:"ref",href:taskLink(c.key)},keyText(c.key))),
+        h("tbody",null,rows.map(c=>h("tr",null,h("td",null,c.latest ? h("a",{class:"ref",href:taskLink(c.key)},keyText(c.key))
+          : h("span",{title:"同名任务此后已重新提交，任务页显示的是新的提交"},keyText(c.key)," · 已重新提交")),
           h("td",null,relative(c.added,now)),h("td",null,relative(c.at,now))))))) : null);
   }
 
@@ -779,7 +781,7 @@
           gpu && data.incomplete ? h("small",null,fmt(data.incomplete)+" 个任务的运行记录不完整，仅累计可核实的 GPU 时间。") : null),
         usageCharts(period,times.slice(1),machines,name),
         trafficChart(period,times,routes,name,data.since),
-        cancelledList(data.cancelled.filter(c=>c.at>=times[0]),data.now));
+        cancelledList(data.cancelled.filter(c=>c.at>=times[0]),data.cancelled_counts[period],data.now));
       if (data.since && data.since>times[0]) charts.append(h("small",null,
         "机器和传输自 "+full(data.since)+" 开始采样。更早的传输仅包含保留的记录。"));
       if (ref) restoreFocus(charts,ref);
@@ -792,7 +794,7 @@
         const read = await get("history");
         if (S.view !== view) return;
         if (!ranges.every(([key])=>Array.isArray(read.series?.[key]) && read.series[key].length > 1 &&
-          read.series[key].every(r=>Array.isArray(r) && r.length === 3 && r.every(Number.isFinite)) && Array.isArray(read.cancelled) &&
+          read.series[key].every(r=>Array.isArray(r) && r.length === 3 && r.every(Number.isFinite)) && Array.isArray(read.cancelled) && Number.isFinite(read.cancelled_counts?.[key]) &&
           Array.isArray(read.samples?.[key]?.machines) && Array.isArray(read.samples[key].routes))) throw new Error();
         data = read;
         draw();

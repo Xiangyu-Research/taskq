@@ -1197,9 +1197,10 @@ API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words"
 # at each boundary. incomplete counts completions with missing or partial runtime evidence.
 # samples: same windows -> machines (CPU and GPU means and bin values in %, null if absent)
 # and routes (bytes per bin by source/destination). since: start of resource and traffic monitoring.
-# cancelled: the latest HISTORY_CANCELLED submissions removed with taskq rm, newest first, each API_CANCELLED.
-API_HISTORY = ("version", "now", "labels", "series", "incomplete", "samples", "since", "cancelled")
-API_CANCELLED = ("key", "added", "at")
+# cancelled: the latest HISTORY_CANCELLED submissions removed with taskq rm, newest first, each API_CANCELLED; latest: no later
+# submission of the key is known. cancelled_counts: series window -> every cancellation since its first boundary.
+API_HISTORY = ("version", "now", "labels", "series", "incomplete", "samples", "since", "cancelled", "cancelled_counts")
+API_CANCELLED = ("key", "added", "at", "latest")
 # Queue forecast (monitor/summary.py finish). eta schedules tasks on compatible worker slots with serial transfers.
 # tasks counts the steps in that schedule and work sums their remaining runtime in seconds.
 # pace reports historical running seconds per day within SUMMARY_PACE.

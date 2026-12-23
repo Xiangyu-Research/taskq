@@ -363,6 +363,23 @@ with patch.object(events.time, "time", return_value=start + 70):
 spans = [[(r["start"] - start, r["end"] - start) for r in events.runs(db, start + w)[0] if r["key"] == k] for w in (0, 50)]
 ok("a removed run ends at its last running observation; a window after it holds no run", spans == [[(0, 40)], []], spans)
 
+for i in range(54):
+    enqueue(f"c/many/{i:02d}")
+rm(*[f"c/many/{i:02d}" for i in range(54)])
+k = "c/renamed"
+enqueue(k)
+rm(k)
+enqueue(k)
+total = db.execute(f"SELECT COUNT(*) FROM progress WHERE {events.SAMPLE} AND {events.WORD}=?", (proto.CANCELLED,)).fetchone()[0]
+history = HA.history(datetime.now())
+counts = history["cancelled_counts"]
+ok("the history counts every cancellation of each period, not only the listed ones",
+   total > 54 and counts["day"] == total and counts["hour"] == total and len(history["cancelled"]) == proto.HISTORY_CANCELLED,
+   (total, counts, len(history["cancelled"])))
+rows = {c["key"]: c for c in history["cancelled"]}
+ok("a cancellation followed by a new submission of the same name is not the key's latest; others are",
+   rows[k]["latest"] is False and rows["c/many/53"]["latest"] is True, rows.get(k))
+
 import workload  # noqa: E402
 series, _ = workload.cumulative(db, datetime.now())
 ok("cancellations add no completed task and no GPU hours", series["day"][-1][1:] == [0, 0], series["day"][-1])
