@@ -749,7 +749,8 @@ def site_for(name, c, s, now, entered=()):
     cached -= missing
     return refill.Site(name, slots, cached, envs, (disk_of(name, rs), rs.get("free", 0) / 1e9), conf["budget"][1],
                        busy=bool(reserved), reserved=sum(reserved.values()), refused=refused, drained=drained, ws=c["ws"],
-                       writers=writers, refusing=refill.claim_refusal(rs), accepts=rs.get("accepts") or ())
+                       writers=writers, refusing=refill.claim_refusal(rs), accepts=rs.get("accepts") or (),
+                       capacity=capacity(name, rs))
 
 
 def held_all(s, ctxs):
@@ -809,7 +810,8 @@ def movers(s, ctxs, sites, entering, moves, stuck):
     def free(n, sp):
         kind = refill.kind_of(sp)
         return sum(taskq.allocation_fits(end, proto.MIN_LEFT) for w in M.workers(n)
-                   if w["kind"] == kind and refill.worker_fit(w, sp)[0] for end in idle[n].get(w["name"], ()))
+                   if w["kind"] == kind and refill.worker_fit(w, sp, sites[n].capacity.get(w["name"]))[0]
+                   for end in idle[n].get(w["name"], ()))
 
     def local(n, key):
         """A copy's place in its executor's own claim order (taskq next)."""
@@ -1076,12 +1078,19 @@ def stranded(s, ctxs, now=None):
     return back, stuck
 
 
+def capacity(name, rs):
+    """What this executor's type proves about each worker's hardware from its report (sites/executors.py capacity)."""
+    read = getattr(EX.of(name), "capacity", None)
+    return read(name, rs) if read and rs is not None else {}
+
+
 def topup(name, rs, run=None, *, drains):
-    """Ask this executor's adapter which workers to start."""
+    """Ask this executor's adapter which workers to start, for the one match of its queue against its worker templates."""
     def probe(cmd):
         rc, out, err = run(name, cmd) if run else C.run_on(name, cmd, timeout=300)
         return rc, out + err
-    return EX.of(name).plan(name, rs, probe, drains=drains)
+    demand = refill.demand(name, rs, capacity=capacity(name, rs))
+    return EX.of(name).plan(name, rs, probe, drains=drains, demand=demand)
 
 
 def newer_tail(name, remote, hub):

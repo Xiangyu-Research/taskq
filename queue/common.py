@@ -407,6 +407,11 @@ def slot_memory_mb(mb, slots):
     return int(mb // slots) if mb is not None else None
 
 
+def gpu_gb(mib):
+    """A card's memory in MiB as the whole GB a task's res.gpu_mem is compared with."""
+    return (mib + 512) // 1024
+
+
 def slot_cpus(cpus, slots):
     """CPUs per concurrent task, or None when the host's CPU count is not known yet."""
     return max(1, int(cpus) // slots) if str(cpus).isdigit() and int(cpus) > 0 else None

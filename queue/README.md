@@ -74,7 +74,8 @@ resident, slurm; see "Executor types"):
 - `scheduler="slurm"`: write `jobs=dict(gpu=...)` (sbatch options, plus `qos` and `slots`; Slurm executors run only GPU worker jobs).
   `qos` says how many jobs and how long: `{QOS: (time limit per job, jobs left for others)}` fills each QOS up to its limit minus
   the reserve. Finite job limits must exceed `MIN_LEFT` so a worker can claim a task. The hub skips shorter limits and
-  `taskq check` reports them. Without `qos` it submits no jobs.
+  `taskq check` reports them. Without `qos` it submits no jobs, and its plan says whether workers started elsewhere
+  report there (unknown when no worker report was read).
   An entry's `slots` (default 1) is how many trainings one job runs at once (not an sbatch option: the worker reads the entry from the
   machine table when the job starts, so a change applies to jobs already queued); each
   task then gets its share of the job's cores and memory.
@@ -606,10 +607,18 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 | `check(name, m)` | `taskq check` | problems with the fields this type needs |
 | `workers(name, m)` | `mtab.workers` | worker list |
 | `read_status(A)`, `parse_status(name, raw)` | `site_ops status`, `relay.remote_status` | read scheduler state inside the executor bundle and parse it on the hub (`jobs`, `squeue`) |
-| `plan(name, rs, run, *, drains=None)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | choose workers given the queue and drain controls, describe the plan and start workers |
+| `plan(name, rs, run, *, drains, demand)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | choose workers given the queue, drain controls and worker demand, describe the plan and start workers |
+| `capacity(name, rs)` (optional) | `relay.capacity` | fixed hardware per worker (`gpu_mem`) proven by the report; never free memory or one node of many |
 | `job_ends(name, rs, known, run, now)` | `relay.job_fate` | report worker jobs that ended and the tasks they held |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
 | `worker_cmd(name, w)` | `taskq machines show` | the command that starts a worker, or None |
+
+Worker demand is one match per pass (`refill.demand`, computed in `relay.topup` and passed to `plan`): each staged unclaimed
+task there is tried against each worker of the executor by the worker's own rules (device, one slot's CPU and memory against the
+task's needs, the environment and its pinned version); a task may match several workers and is bound to none, the worker still
+claims it with `taskq next`. A resource the worker does not declare is not a limit. A GPU memory limit counts only where the type's
+`capacity` proves it; otherwise the worker stays a candidate. `plan` starts workers only for a worker with matching tasks; when
+tasks wait that no worker matches, its reason names the most common mismatch (`proto.MISFIT`) and the count.
 
 #### Workers in Slurm jobs
 

@@ -216,7 +216,8 @@ def test_slurm_topup_ready():
     subs, why, _ = topup(NAME, dict(taskq=cpu), run=probe(f"QOS|{q}|10|0\n"))
     assert subs == [] and "CPU" not in why, (subs, why)
     with mpatch(NAME, jobs=jobs_qos(NAME, gpu=None)):
-        assert topup(NAME, dict(taskq=two), run=probe("")) == ([], "no jobs kind has a qos in the machine table", {})
+        subs, why, alerts = topup(NAME, dict(taskq=two), run=probe(""))
+        assert not subs and not alerts and why.startswith("submits no worker jobs: no jobs kind has a qos in the machine table"), why
     ok("Slurm executor: pure CPU tasks submit no jobs; a machine whose jobs gpu entry has no qos submits nothing")
 
 
@@ -2006,8 +2007,8 @@ def test_decision_safety():
             out, _ = assign(S0([mtask(K)]), {NAME: resume}, {}, placed)
             assert not out[NAME] and placed["tasks"][K]["kind"] == "refusing", (out, placed)
         free = dict(rtask(K2, "free"), spec=dict(cand["spec"]))
-        for w in M.workers(NAME):
-            assert next(relay.refill.worker_tasks(NAME, RS(free, paused=True), w), None) is None
+        d = relay.refill.demand(NAME, RS(free, paused=True))
+        assert d.refusing and not d.waiting and not d.active, d
     ok("an executor whose queue refuses claims (format refusal, unreadable rows) gets no take and no resume; another healthy"
        " executor still takes the task")
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """How tasks are sent to executors (choose, Site); queue/relay.py calls this each pass. How many workers to start is each executor
-type's plan (sites/executors.py), which may use the type-neutral worker_tasks here. The rules are described in queue/README.md.
+type's plan (sites/executors.py), given the type-neutral demand computed here. The rules are described in queue/README.md.
 Step preferences are frozen at submission. Available workers and job limits come from the current machine table.
 """
 from functools import cache, lru_cache
@@ -35,11 +35,25 @@ class Why(NamedTuple):
         return text(self.reason)
 
 
-def worker_fit(w, sp):
-    """Only reject known shortfalls in the resources available per slot."""
+def worker_fit(w, sp, capacity=None):
+    """Only reject known shortfalls in the resources available per slot. capacity: what the executor type can prove about
+    this worker's hardware (executors.py capacity), {} or None when nothing is proven."""
     slots = w["slots"]
     mb = C.memory_mb(w.get("mem"))
-    return S.fits(sp.get("res"), C.slot_memory_mb(mb or None, slots))
+    return S.fits(sp.get("res"), C.slot_memory_mb(mb or None, slots), (capacity or {}).get("gpu_mem"))
+
+
+def env_short(name, sp, base_of=None):
+    """The static environment comparison: why executor name cannot provide sp's environments, or None."""
+    have = M.machine(name).get("envs") or {}
+    for env in S.envs_of(sp):
+        if proto.is_ws_env(env):
+            base = (base_of or EV.base_of)(env)
+            if base and not M.is_spec(have.get(base)):
+                return Why("env", dict(code="managed_base", env=env, base=base))
+        elif env not in have:
+            return Why("env", dict(code="env_absent", env=env))
+    return None
 
 
 def eligible(name, sp, *, base_of=None):
@@ -58,14 +72,8 @@ def eligible(name, sp, *, base_of=None):
             short[w["name"]] = why
     if not fits:
         return [], Why("worker", dict(code="limits", workers=short) if short else dict(code="no_worker", device=kind))
-    have = M.machine(name).get("envs") or {}
-    for env in S.envs_of(sp):
-        if proto.is_ws_env(env):
-            base = (base_of or EV.base_of)(env)
-            if base and not M.is_spec(have.get(base)):
-                return [], Why("env", dict(code="managed_base", env=env, base=base))
-        elif env not in have:
-            return [], Why("env", dict(code="env_absent", env=env))
+    if why := env_short(name, sp, base_of):
+        return [], why
     return fits, None
 
 
@@ -203,8 +211,9 @@ class Site:
     add request features its bundle reports (proto.ADD_FEATURES)."""
 
     def __init__(self, name, slots, cached=(), envs=(), root=(None, 0.0), keep=0, refused=None, busy=False, drained=None,
-                 ws=None, reserved=0, writers=(), refusing=None, accepts=()):
+                 ws=None, reserved=0, writers=(), refusing=None, accepts=(), capacity=None):
         self.name, self.slots, self.cached, self.envs, self.refusing = name, slots, set(cached), set(envs), refusing
+        self.capacity = capacity or {}
         self.accepts = set(accepts)
         self.root, self.keep, self.busy, self.reserved, self.writers = root, keep, busy, reserved, list(writers)
         self.refused = refused or {}
@@ -242,6 +251,12 @@ class Site:
             return Why("worker", dict(code="no_worker", device=kind))
         if self.refusing:
             return Why("refusing", self.refusing)
+        if self.capacity:
+            templates = {w["name"]: w for w in M.workers(self.name, kind)}
+            short = {w: worker_fit(templates[w], sp, self.capacity.get(w))[1] for w in workers if w in templates}
+            workers = [w for w in workers if not short.get(w)]
+            if not workers:
+                return Why("worker", dict(code="limits", workers=short))
         if all(w in self.drained for w in workers):
             return Why("drained", dict(code="drained", device=kind, detail=self.drained[workers[0]]))
         if reason := self.refused.get(task["key"]):
@@ -477,31 +492,65 @@ def worker_drains(name, drains):
             if (d := drains.get(f"{name}/{w['name']}") or drains.get(name))}
 
 
-def worker_tasks(name, rs, worker, *, running=False):
-    """Yield specs this worker can claim. Slurm can also queue successors for active jobs."""
-    if claim_refusal(rs):
-        return
+class Demand(NamedTuple):
+    """The one match between an executor's authorized queue rows and its worker templates, shared by every executor type.
+    waiting / active: {worker name: [keys]} of unclaimed rows it could claim / claimed rows it runs (successor demand); a key
+    may appear under several workers. refused: {worker name: {code: count}} of unclaimed rows of its device it could not claim.
+    refusing: the queue's own claim refusal (claim_refusal)."""
+    waiting: dict
+    active: dict
+    refused: dict
+    refusing: dict = None
+
+    def why_none(self, w):
+        """Why worker w has nothing to claim, in words naming the most common refusal."""
+        counts = self.refused.get(w["name"]) or {}
+        if not counts:
+            return None
+        code, n = max(counts.items(), key=lambda kv: (kv[1], kv[0]))
+        return f"{n} staged {'' if w['kind'] == 'gpu' else w['kind'].upper() + ' '}task{'s' if n > 1 else ''} {proto.MISFIT[code]} {w['id']}"
+
+
+def task_fit(name, sp, w, *, markers=None, now=0, active=False, capacity=None, base_of=None):
+    """Whether worker template w of executor name can claim sp → None, or the refusal code (proto.MISFIT); "device" for another
+    device. A running row only needs the device and resources (its successor needs the same worker)."""
+    if kind_of(sp) != w["kind"]:
+        return "device"
+    if not worker_fit(w, sp, capacity)[0]:
+        return "limits"
+    if active:
+        return None
+    if env_short(name, sp, base_of):
+        return "env"
+    if pins := sp.get("env_pins"):
+        if M.managed_envs(name, S.envs_of(sp)) != pins.keys():
+            return "env_version"
+        if any(M.marker_state((markers or {}).get(e), digest, now) != proto.ENV_STATE["ok"] for e, digest in pins.items()):
+            return "env_version"
+    return None
+
+
+def demand(name, rs, *, capacity=None, base_of=None):
+    """Match each claimable or running row of rs's queue against each worker template of name once → Demand. capacity:
+    {worker name: proven hardware (executors.py capacity)}. Rows the Hub has not authorized are the caller's check."""
+    waiting, active, refused = {}, {}, {}
+    if refusing := claim_refusal(rs):
+        return Demand(waiting, active, refused, refusing)
     tq = rs.get("taskq") or {}
-    declared = M.machine(name).get("envs") or {}
-    markers = rs.get("envs_st") or {}
+    markers, now = rs.get("envs_st") or {}, rs.get("now") or 0
+    workers = M.workers(name)
+    base_of = base_of or cache(EV.base_of)
     for t in tq.get("tasks", ()):
-        active = running and t["state"] == proto.S_CLAIMED and t.get("claim_confirmed", True)
-        if t.get("control_error") or (not active and t["state"] not in UNCLAIMED):
+        running = t["state"] == proto.S_CLAIMED and t.get("claim_confirmed", True)
+        if t.get("control_error") or (not running and t["state"] not in UNCLAIMED):
             continue
         sp = t.get("spec") or {}
-        if kind_of(sp) != worker["kind"] or not worker_fit(worker, sp)[0]:
-            continue
-        if active:
-            yield sp
-            continue
-        names = S.envs_of(sp)
-        if any(e not in declared and not proto.is_ws_env(e) for e in names):
-            continue
-        # The staged pins, not today's spec, determine what taskq next can claim.
-        if pins := sp.get("env_pins"):
-            if M.managed_envs(name, names) != pins.keys():
-                continue
-            if any(M.marker_state(markers.get(e), digest, rs.get("now") or 0) != proto.ENV_STATE["ok"]
-                   for e, digest in pins.items()):
-                continue
-        yield sp
+        for w in workers:
+            code = task_fit(name, sp, w, markers=markers, now=now, active=running, capacity=(capacity or {}).get(w["name"]),
+                            base_of=base_of)
+            if code is None:
+                (active if running else waiting).setdefault(w["name"], []).append(t.get("key"))
+            elif code != "device" and not running:
+                c = refused.setdefault(w["name"], {})
+                c[code] = c.get(code, 0) + 1
+    return Demand(waiting, active, refused)

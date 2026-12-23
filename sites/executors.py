@@ -10,9 +10,11 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
   read_status(A)               -> raw scheduler state (JSON-able) or None; runs on the executor inside site_ops status (A: its args)
   parse_status(name, raw)      -> {field: value} merged into the remote status (relay.parse_sched; raw is never None); a
                                resident type gives jobs: its workers' runs as queue/jobs.py dicts, named by worker id
-  plan(name, rs, run, *, drains)
+  plan(name, rs, run, *, drains, demand)
                                -> (subs, why none, {problem id: alert}): workers to start this pass (relay.topup).
-                               drains maps site and worker targets to active controls, including planned drains for a dry run.
+                               drains maps site and worker targets to active controls, including planned drains for a dry run;
+                               demand is the one match of the executor's authorized rows against its worker templates
+                               (refill.Demand), which every type reads instead of matching tasks itself.
   idle(name, rs, *, drains)
                                -> {worker name: [allocation end per task slot free now]}: a slot is free when its worker runs,
                                or plan would start it this pass, and holds no task in it; a drained, failed or queued worker has
@@ -30,7 +32,8 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
   worker_cmd(name, w)          -> the command that starts worker w, or None (taskq machines show)
 A resident type also provides stop_worker(name, run, w) -> (ok, output): stop worker w for a drain (relay.push_switches), and
 jobs_cmd(name, sub, *args) -> the shell form of queue/jobs.py <sub> on its jobs dir there (relay, monitor/health.py).
-A type may provide owns_jobtag(name, tag) -> whether a job tag in the task logs (proto.ENV jobtag)
+A type may provide capacity(name, rs) -> {worker name: dict(gpu_mem=GB)}: hardware its report proves for each worker, a hard limit
+that rules a task out at dispatch and worker start (only fixed hardware, never free memory or one node of many); and owns_jobtag(name, tag) -> whether a job tag in the task logs (proto.ENV jobtag)
 came from one of machine name's workers (mtab.machine_of_jobtag, for display), and job_usage() -> {job id: dict(left, cpus,
 mem_limit, cpu_time, mem_used)} for its running jobs, run on the executor inside site_ops status (seconds, MiB; what cannot be read
 is left out), so the console shows what jobs of workers that do not report their own use (older bundles) use.

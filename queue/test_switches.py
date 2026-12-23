@@ -32,6 +32,7 @@ sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import db as D  # noqa: E402
 import switches as SW  # noqa: E402
+import refill  # noqa: E402
 import cfg  # noqa: E402
 M = cfg.mtab()
 
@@ -150,7 +151,7 @@ SW.drop("drain", "site-res")
 SW.drop("drain", "site-res/gpu1")
 import resident  # noqa: E402
 rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dict(device="gpu"))]))
-subs, why, _ = resident.plan("site-res", rs, None, drains=SW.Controls.read().drains())
+subs, why, _ = resident.plan("site-res", rs, None, drains=SW.Controls.read().drains(), demand=refill.demand("site-res", rs))
 ok("resident.plan: only the undrained GPU worker is started", [w["id"] for w in subs] == [ws["gpu1"]["id"]] and "drained" in why, (subs, why))
 import relay  # noqa: E402
 RM = relay.RM

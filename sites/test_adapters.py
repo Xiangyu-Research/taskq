@@ -28,6 +28,7 @@ import executors as EX  # noqa: E402
 import mtab as M  # noqa: E402
 import cfg  # noqa: E402
 import proto  # noqa: E402
+import refill  # noqa: E402
 import jobs as J  # noqa: E402
 import events  # noqa: E402
 import taskq  # noqa: E402
@@ -551,7 +552,7 @@ def slurm_topup():
         run = Fake([("sacctmgr", (rc, counts))])
         rs = dict(taskq=dict(tasks=[ready] if tasks is None else tasks, paused=paused))
         with patch.dict(job, qos=limits):
-            subs, why, alerts = SL.plan(name, rs, run, drains={})
+            subs, why, alerts = SL.plan(name, rs, run, drains={}, demand=refill.demand(name, rs))
         assert bool(run.calls) == bool(counts or rc), run.calls
         return subs, why, alerts
 
@@ -560,7 +561,8 @@ def slurm_topup():
         assert proto.MIN_LEFT == 3600 and SL.job_hours(name) == 0 and not M.workers(name)
         assert plan(limits=limits)[:2] == ([], "no QOS has a time limit above 60 minutes")
         assert plan(limits={"x": 5})[:2] == ([], SL._qos_bad({"x": 5}))
-        assert plan(limits={})[:2] == ([], "no jobs kind has a qos in the machine table")
+        assert plan(limits={})[:2] == ([], "submits no worker jobs: no jobs kind has a qos in the machine table;"
+                                          " workers started elsewhere: unknown (no worker reports read)")
         limits["ok"] = "01:30:00"
         errors = SL.check(name, M.machine(name))
         assert len(errors) == 2 and all(any(k in e for e in errors) for k in ("short", "edge")), errors

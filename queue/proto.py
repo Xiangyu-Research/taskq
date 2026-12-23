@@ -155,6 +155,10 @@ QUEUE = dict(
 # MiB; cpu: % of its cpus used by it and its tasks since the previous report
 WORKER_USAGE = ("worker", "host", "gpus", "tasks", "sampled", "ends", "gpu_util", "gpu_used", "gpu_total", "cpu", "cpus",
                 "mem_used", "mem_limit")
+# why a worker template cannot claim a task of its device, in the words "<n> staged tasks <words> <worker>": the Hub's match
+# (refill.demand) and the worker's claim scan (taskq next) use the same codes
+MISFIT = dict(limits="need more memory than one slot of", env="need an environment missing on",
+              env_version="wait for their pinned environment version on", time="need more time than is left on")
 WORKER_USAGE_EVERY = 60
 WORKER_USAGE_FRESH = 300      # an older report (its worker gone without removing it) is not shown
 CLAIM_INFO = "info"

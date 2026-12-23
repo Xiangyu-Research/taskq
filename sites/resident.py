@@ -87,12 +87,12 @@ def resources():
     return result
 
 
-def plan(name, rs, run, *, drains):
+def plan(name, rs, run, *, drains, demand):
     """Workers a resident executor should start -> (workers, why none, {problem id: alert}). Each worker's newest job (rs["jobs"],
     queue/jobs.py dicts named by worker id) decides: running, leave it; failed, start it again after each wait of
     proto.WORKER_WAITS (the sub carries retry: why), and once those restarts are used up it is an alert until taskq retry worker;
     none yet, done after its idle time, stopped, or lost to a reboot, nothing to wait for. A worker is started only when it is
-    not drained and a staged unclaimed task of its kind is there."""
+    not drained and demand (refill.Demand) gives it a staged unclaimed task."""
     if rs.get("jobs") is None:
         return [], "cannot read its workers' jobs", {}
     import refill
@@ -108,8 +108,8 @@ def plan(name, rs, run, *, drains):
             if note:
                 why.append(note)
             continue
-        if next(refill.worker_tasks(name, rs, w), None) is None:
-            why.append(f"no staged unclaimed {R.kname(w['kind'])}task over there for {w['id']}")
+        if not demand.waiting.get(w["name"]):
+            why.append(demand.why_none(w) or f"no staged unclaimed {R.kname(w['kind'])}task over there for {w['id']}")
             continue
         subs.append(dict(w, retry=retry) if retry else w)
     return subs, "; ".join(why), failed
@@ -137,6 +137,21 @@ def startable(name, rs, w, drained):
     if now < at:
         return None, None, f"{w['id']} failed ({last_run}); started again from {time.strftime('%H:%M', time.localtime(at))}", {}
     return True, f"{last_run}; restart {len(done) + 1} of {tries}", "", {}
+
+
+def capacity(name, rs):
+    """{worker name: dict(gpu_mem=GB)} from the card totals in this report: a card's memory is fixed hardware, while its free
+    memory is not evidence."""
+    import common as C
+    gpus = ((rs or {}).get("resources") or {}).get("gpus")
+    total = {str(g.get("index")): g["total"] for g in gpus if isinstance(g, dict) and type(g.get("total")) is int and g["total"] > 0} \
+        if isinstance(gpus, list) else {}
+    out = {}
+    for w in M.workers(name, "gpu"):
+        cards = str(w["gpu"]).split(",")
+        if all(c in total for c in cards):
+            out[w["name"]] = dict(gpu_mem=C.gpu_gb(min(total[c] for c in cards)))
+    return out
 
 
 def idle(name, rs, *, drains):

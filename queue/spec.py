@@ -201,6 +201,11 @@ def fits(res, mem_mb=None, gpu_mem=None):
     return not short, short
 
 
+def time_fits(left, min_left=P.MIN_LEFT):
+    """Seconds left in an allocation (None: no limit or unknown) leave room to claim: more than min_left."""
+    return left is None or left > min_left
+
+
 def expand(v, data, repo=REPO):
     """Expand {data} and {repo} to this machine's paths at run time."""
     if isinstance(v, list):

@@ -77,7 +77,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/spec.py` | `test_spec.py` |
 | `queue/advance.py` | `test_example.py`, `test_advance.py`, `test_workspace_schedule.py` |
 | `queue/ws.py` | `test_ws.py`, `test_health.py` |
-| `queue/refill.py`, `queue/budget.py` | `test_refill.py`, `test_budget.py`, `test_eligibility.py`, `test_relay.py`, `test_envs.py` |
+| `queue/refill.py`, `queue/budget.py` | `test_refill.py`, `test_budget.py`, `test_eligibility.py`, `test_relay.py`, `test_envs.py`, `test_worker_demand.py` |
 | `queue/relay.py`, `queue/relay_remote.py`, `queue/relay_transfer.py` | `test_relay.py`, `test_copy_removal.py`, `test_relay_pass.py`, `test_pass_order.py`, `test_relay_retire.py`, `test_copy_trust.py`, `test_stage_recovery.py`, `test_take.py`, `test_idle_remove.py`, `test_races.py`, `test_bundle_paths.py` |
 | `queue/relay_store.py`, `queue/site_ops.py`, `queue/mounted.py` | `test_relay_store.py`, `test_workspace_copy.py`, `test_executor_edits.py`, `test_publication.py`, `test_relay.py`, `test_worker_usage.py`, `test_copy_trust.py` |
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
@@ -87,7 +87,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/db.py`, `queue/events.py`, `queue/tasklog.py`, `queue/hubstate.py` | `test_db.py`, `test_history.py`, `test_tasklog.py`, `test_common.py`, `test_relay.py`, `test_cancel.py` |
 | `queue/migrate.py` | `test_migrate.py`, `test_hubq.py` |
 | `sites/executors.py` | `test_executors.py`, `test_adapters.py` |
-| `sites/resident.py`, `sites/slurm.py`, `sites/remote.py`, `queue/setup.sh` | `test_adapters.py`, `test_executors.py`, `test_bundle_paths.py`, `test_e2e.py` (the Slurm chain), `test_switches.py` (resident plans) |
+| `sites/resident.py`, `sites/slurm.py`, `sites/remote.py`, `queue/setup.sh` | `test_adapters.py`, `test_executors.py`, `test_bundle_paths.py`, `test_e2e.py` (the Slurm chain), `test_switches.py` (resident plans), `test_worker_demand.py` |
 | `sites/envs.py`, `sites/envs_cli.py` | `test_envs.py`, `test_pinned_task_env.py` |
 | `sites/machine_name.py` | `test_adapters.py`, `test_relay.py`, `test_db.py` |
 | `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py`, `test_agent_lifecycle.py`, `test_agent_clock.py`, `test_registry.py` |

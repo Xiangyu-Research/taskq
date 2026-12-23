@@ -22,6 +22,7 @@ cfg.use_config()
 import proto  # noqa: E402
 import mtab as M  # noqa: E402
 import remote as R  # noqa: E402
+import spec as S  # noqa: E402
 from proto import alert  # noqa: E402
 
 RESIDENT = False
@@ -94,7 +95,7 @@ def usable_limits(qos):
         seconds = dur(t)
         if t == "UNLIMITED" or seconds == 0:
             out[q] = None
-        elif seconds is not None and seconds > proto.MIN_LEFT:
+        elif seconds is not None and S.time_fits(seconds):
             out[q] = seconds
     return out
 
@@ -268,14 +269,26 @@ def squeue(text):
     return [ln.split("|") for ln in text.splitlines() if ln.strip()]
 
 
-def plan(name, rs, run, *, drains):
-    """Fill each usable GPU QOS for claimable work or ongoing training, retaining queue time for successors."""
+def plan(name, rs, run, *, drains, demand):
+    """Fill each usable GPU QOS for claimable work or ongoing training (demand, refill.Demand), retaining queue time for
+    successors. Without a qos it submits nothing and says whether any worker started elsewhere reports here."""
     import refill
     qos = qos_of(name)
-    if not qos:
-        return [], "no jobs kind has a qos in the machine table", {}
-    short = _qos_bad(qos) or f"no QOS has a time limit above {proto.MIN_LEFT // 60} minutes"
     workers = M.workers(name, "gpu")
+    if not qos:
+        why = "submits no worker jobs: no jobs kind has a qos in the machine table"
+        reports = rs.get("worker_usage")
+        if not isinstance(reports, list):
+            return [], f"{why}; workers started elsewhere: unknown (no worker reports read)", {}
+        if reports:
+            return [], f"{why}; {len(reports)} worker{'s' if len(reports) > 1 else ''} started elsewhere report{'' if len(reports) > 1 else 's'} here", {}
+        if not workers or not demand.waiting.get(workers[0]["name"]):
+            return [], f"{why}; no worker reports here", {}
+        label = M.machine(name)["label"]
+        return [], f"{why}; no worker reports here, so its staged tasks wait for one started by hand", {
+            R.kkey("topup", name, "no-source"): alert(f"{label}: tasks wait there but no worker reports and none is started"
+                                                      f" automatically (no qos for gpu in the machine table)", after=3600)}
+    short = _qos_bad(qos) or f"no QOS has a time limit above {proto.MIN_LEFT // 60} minutes"
     if not workers:
         return [], short, {}
     worker = workers[0]
@@ -283,10 +296,10 @@ def plan(name, rs, run, *, drains):
         return [], f"drained ({drain})", {}
     if not rs.get("taskq"):
         return [], "cannot read the task queue", {}
-    if rs["taskq"].get("paused"):
-        return [], "task queue refuses claims (on-disk format)", {}
-    if next(refill.worker_tasks(name, rs, worker, running=True), None) is None:
-        return [], "no GPU tasks in the queue (none prepared, none running)", {}
+    if demand.refusing:
+        return [], "task queue refuses claims (" + ("on-disk format" if demand.refusing["code"] == "claims_refused" else "unreadable rows") + ")", {}
+    if not demand.waiting.get(worker["name"]) and not demand.active.get(worker["name"]):
+        return [], demand.why_none(worker) or "no GPU tasks in the queue (none prepared, none running)", {}
     usable = list(usable_limits(qos))
     if not usable:
         return [], short, {}
