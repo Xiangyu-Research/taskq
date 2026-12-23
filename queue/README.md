@@ -353,7 +353,9 @@ the queue lock. An unknown outcome keeps the assignment until a fresh observatio
 A Hub assignment names its executor in `assigned` and keeps its claim token until release.
 Local workers keep their distinct `worker`, `host` and heartbeat fields. A worker that still holds
 the task can be writing results. Missing, stale or mismatched observations show as `unobserved`.
-Only a fresh executor report with no entry for the task can confirm that it is still being sent.
+Only a fresh executor report with no entry for the task can confirm that it is still being sent: a row there of another
+submission, or one the Hub has no placement for, is `unobserved` with cause `unmatched`. A done assignment stays `unobserved`
+(cause `publication`) until the Store confirms its results, judged exactly as the relay judges whether to fetch them.
 `taskq status --all --json` reads the Hub's `tasks` document (`proto.API_TASKS`, `proto.API_TASK`).
 The CLI and Web use the same state codes, machine keys, fractional progress and Unix timestamps.
 For result evidence, `taskq status --inventory` reports copies and logs under `proto.INVENTORY_*`.
