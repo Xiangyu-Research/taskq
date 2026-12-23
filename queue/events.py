@@ -7,6 +7,7 @@ Times (--since/--until/--at): "YYYY-MM-DD[ HH:MM[:SS]]" or relative "30m", "2h",
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -520,6 +521,44 @@ def snapshot(db, tasks, t=None):
     return len(rows)
 
 
+def cancel(db, tasks, t=None):
+    """Record each removed submission's cancellation as its last sample, inside the caller's removal transaction. A submission
+    already cancelled is skipped; the time is moved past any sample of the same key so no row is replaced."""
+    t = time.time() if t is None else t
+    rows = []
+    for x in tasks:
+        key, added = x["key"], x["added"]
+        if db.execute(f"SELECT 1 FROM progress WHERE key=? AND added=? AND {WORD}=?", (key, added, proto.CANCELLED)).fetchone():
+            continue
+        last, = db.execute("SELECT MAX(t) FROM progress WHERE key=?", (key,)).fetchone()
+        at = t if last is None or last < t else math.nextafter(last, math.inf)
+        rows.append((at, key, added, json.dumps(dict(word=proto.CANCELLED, why=proto.CANCEL_WHY))))
+    db.executemany("INSERT INTO progress(t,key,added,state,progress,site,data) VALUES(?,?,?,NULL,NULL,NULL,?)", rows)
+    return len(rows)
+
+
+def cancelled(db, identities):
+    """[(key, added)] -> the set of those submissions recorded as cancelled."""
+    out = set()
+    for key, added in identities:
+        if db.execute(f"SELECT 1 FROM progress WHERE key=? AND added=? AND {WORD}=?", (key, added, proto.CANCELLED)).fetchone():
+            out.add((key, added))
+    return out
+
+
+def last_submission(db, key):
+    """A key no longer queued -> its latest recorded submission's last sample as dict(added, t, word), or None."""
+    row = db.execute(f"SELECT added, t, {WORD} FROM progress WHERE key=? AND {SAMPLE} ORDER BY added DESC, t DESC LIMIT 1",
+                     (key,)).fetchone()
+    return dict(added=row[0], t=row[1], word=row[2]) if row else None
+
+
+def cancellations(db, limit):
+    """The latest cancellations, newest first, as dict(key, added, t)."""
+    return [dict(key=k, added=added, t=t) for t, k, added in db.execute(
+        f"SELECT t, key, added FROM progress WHERE {SAMPLE} AND {WORD}=? ORDER BY t DESC LIMIT ?", (proto.CANCELLED, limit))]
+
+
 def outcomes(db, since):
     """Completions and failures in the window, including failures reported by an executor."""
     done, failed = [], []
@@ -588,7 +627,8 @@ def runs(db, since):
                 active[identity] = run
                 intervals.append(run)
         elif run := active.pop(identity, None):
-            run.update(end=t, done=word in ("done", "back"), failed=word in ("failed", "bad", "missing"))
+            run.update(end=last[2] if word == proto.CANCELLED else t, done=word in ("done", "back"),
+                       failed=word in ("failed", "bad", "missing"))
         previous[identity] = word, site, t
     return intervals, moves
 

@@ -649,6 +649,9 @@ TASK_CAUSES = dict(results="the executor finished; results come back", partial="
                    publication="done; results not yet published", stale="no fresh executor list",
                    unmatched="the executor list holds another claim for this task", claim="the executor list does not hold this claim",
                    unconfirmed="the executor could not confirm its state", unknown="the hub state cannot be read")
+# a successful taskq rm on the Hub: the removed unfinished submission's last progress sample (queue/events.py cancel)
+CANCELLED, CANCEL_WHY = "cancelled", "removed with taskq rm"
+HISTORY_CANCELLED = 50  # the Hub history document lists this many latest cancellations
 TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have no total; overview total, progress, eta)
 
 # ---------------- alerts (problem ids in health.py; plain.py explains them by kind) ----------------
@@ -1188,7 +1191,9 @@ API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words"
 # at each boundary. incomplete counts completions with missing or partial runtime evidence.
 # samples: same windows -> machines (CPU and GPU means and bin values in %, null if absent)
 # and routes (bytes per bin by source/destination). since: start of resource and traffic monitoring.
-API_HISTORY = ("version", "now", "labels", "series", "incomplete", "samples", "since")
+# cancelled: the latest HISTORY_CANCELLED submissions removed with taskq rm, newest first, each API_CANCELLED.
+API_HISTORY = ("version", "now", "labels", "series", "incomplete", "samples", "since", "cancelled")
+API_CANCELLED = ("key", "added", "at")
 # Queue forecast (monitor/summary.py finish). eta schedules tasks on compatible worker slots with serial transfers.
 # tasks counts the steps in that schedule and work sums their remaining runtime in seconds.
 # pace reports historical running seconds per day within SUMMARY_PACE.

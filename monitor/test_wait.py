@@ -31,7 +31,7 @@ with patch.object(taskq, "off_hub", return_value=False):
     with patch.object(subprocess, "Popen", delayed):
         rc = W.main(["slow", "--timeout", "0.2"])
     fixture.ok("a blocked queue read has a hard deadline", rc == W.P.WAIT_EXIT["timeout"] and time.monotonic() - start < 2)
-    with patch.object(W, "poll", return_value=({"slow": "done"}, [])), \
+    with patch.object(W, "poll", return_value=({"slow": ["done", 1.0]}, [])), \
             patch.object(time, "monotonic", side_effect=[0, 0, 2]):
         fixture.ok("a late success cannot override timeout", W.main(["slow", "--timeout", "1"]) == W.P.WAIT_EXIT["timeout"])
     with patch.object(W, "poll", side_effect=OSError("late fixture")), \
@@ -40,7 +40,7 @@ with patch.object(taskq, "off_hub", return_value=False):
     with patch.object(W, "poll", side_effect=W.WaitUsage("fixture non-Hub")):
         fixture.ok("a bounded probe identifies off-Hub use without labelling it unreadable",
                    W.main(["slow"]) == W.P.WAIT_EXIT["usage"])
-    with patch.object(W, "poll", return_value=({"slow": "pending"}, [])) as probe, \
+    with patch.object(W, "poll", return_value=({"slow": ["pending", 1.0]}, [])) as probe, \
             patch.object(time, "sleep") as asleep:
         fixture.ok("zero timeout only probes once, and never sleeps", W.main(["slow", "--timeout", "0"]) == W.P.WAIT_EXIT["timeout"]
                    and probe.call_count == 1 and not asleep.called)
@@ -56,7 +56,7 @@ def timing_every(every, timeout):
     def sleep(delta):
         slept.append(delta)
         clock[0] += delta
-    with patch.object(W, "poll", return_value=({"slow": "pending"}, [])), \
+    with patch.object(W, "poll", return_value=({"slow": ["pending", 1.0]}, [])), \
             patch.object(time, "monotonic", side_effect=lambda: clock[0]), patch.object(time, "sleep", side_effect=sleep):
         assert W.main(["slow", "--every", str(every), "--timeout", str(timeout)]) == W.P.WAIT_EXIT["timeout"]
     return slept
@@ -76,7 +76,7 @@ row = dict(key=key, state=W.P.S_DONE, assigned=site, since=10, claim_token="curr
 job = dict(id=1, step="relay_fetch", key=key, to=site, claim_token="current-fixture", started=11, ended=12, state="failed")
 with patch.object(taskq, "display_status", return_value={"tasks": [row]}), patch.object(ST, "load_state", return_value={}):
     with patch.object(JB, "jobs", return_value=[job]):
-        observation = W.snapshot()[0]
+        observation = {k: v[0] for k, v in W.snapshot()[0].items()}
         fixture.ok("wait uses generation-bound unknown rather than returning success after a failed fetch",
                    observation[key] == "unobserved" and W.verdict("done", observation[key]) is None)
         why = show.gather(key, [row])
@@ -89,14 +89,14 @@ with patch.object(taskq, "display_status", return_value={"tasks": [row]}), patch
         fixture.ok("waiting for another key avoids unrelated job scans", W.snapshot({"other"})[0] == {})
     with patch.object(JB, "jobs", return_value=[job, dict(job, id=2, started=13, state="done")]):
         fixture.ok("wait can succeed once the same generation really completed its fetch",
-                   W.verdict("done", W.snapshot()[0][key]) == "reached")
+                   W.verdict("done", W.snapshot()[0][key][0]) == "reached")
     with patch.object(JB, "jobs", return_value=[dict(job, claim_token="previous-fixture")]):
         fixture.ok("stale failures from another claim do not mask a present result",
-                   W.verdict("done", W.snapshot()[0][key]) == "reached")
+                   W.verdict("done", W.snapshot()[0][key][0]) == "reached")
     with patch.object(JB, "jobs", return_value=[]), patch.object(ST, "load_state", return_value={
             "keys": {site: {key: {"claim_token": "current-fixture", "fetch_status": "pending"}}}}):
         fixture.ok("a durable pending receipt is respected even when job history is absent",
-                   W.verdict("done", W.snapshot()[0][key]) is None)
+                   W.verdict("done", W.snapshot()[0][key][0]) is None)
 
 fixture.ok("an active stop cannot settle wait", W.verdict("settled", "stopping") is None)
 fixture.finish()

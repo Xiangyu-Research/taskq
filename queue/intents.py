@@ -214,7 +214,7 @@ def cmd_rm(a):
                 print(f"{k}: {_stopping(ci)}; removed once it is released (taskq intents)")
             else:
                 free.append(k)
-    return taskq.remove_keys(free, selected=selected) if free else 0
+    return taskq.remove_keys(free, selected=selected, cancel=True) if free else 0
 
 
 def cmd_move(a):
@@ -279,7 +279,7 @@ def _finish_rm(db, it):
         return (current(it, hub) and taskq.ST().no_claim(k)
                 and db.execute("SELECT 1 FROM intent WHERE id=? AND state=?", (it["id"], ACTIVE)).fetchone())
 
-    rc = taskq.remove_keys([k], guard=ready, on_removed=lambda: save(db, it, "done", "released, removed"))
+    rc = taskq.remove_keys([k], guard=ready, on_removed=lambda: save(db, it, "done", "released, removed"), cancel=True)
     return rc == 0
 
 

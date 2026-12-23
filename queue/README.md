@@ -428,7 +428,14 @@ File queues support local removal, stop and resume. Moves and intent changes req
 - `taskq rm` of a task in use: stopped at once in the hub queue (the next pass stops it on its executor), removed once released;
   resuming it or replacing it with a new task of the same name cancels the removal. The intent checks the original task and its
   own stop record together. Older intents without those identifiers are dropped and leave the stop for manual review.
-  Unclaimed tasks are removed at once. Use `-n` for a preview.
+  Unclaimed tasks are removed at once. Use `-n` for a preview. Only this removal records a cancellation: in the same
+  transaction that deletes the task (and closes its intent), each removed submission without results gets one last progress
+  sample with the word `cancelled`, its key and entry time, and no state, progress or site; if that write fails nothing is removed.
+  A task whose results are in the Store is cleanup and stays done. Stops, moves, retries, executor cleanup, dry runs and refused
+  or revoked removals record nothing. A repeat writes nothing, and a later submission of the same key does not inherit it.
+  `taskq progress`, `taskq show <key>`, the Hub's `task` document (not queued, word `cancelled` or `done`, with `added` and
+  `ended`; a key never recorded is not found) and its `history` document (`cancelled`) read it back. A cancellation is neither a
+  completion nor a failure, and an interval running at the time ends at its last observation, so it adds no GPU hours.
 - `taskq move <key> --to <executor> [--restart]`: stops it where it is, resumes it once released, and `refill.choose` sends it only to
   that executor (`intents.only`) until it is assigned there. A task half-done elsewhere needs `--restart`. The target must pass
   the same configuration checks as a new assignment (`refill.eligible`). Moving clears its skip record for that target.

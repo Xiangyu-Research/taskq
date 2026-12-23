@@ -735,6 +735,15 @@
     return root;
   }
 
+  function cancelledList(rows, now) {
+    return h("section",{class:"panel cancelled","aria-label":"本期已取消"},
+      h("div",{class:"chart-values"},h("strong",null,"本期已取消 "+fmt(rows.length)+" 个任务")),
+      rows.length ? h("div",{class:"table-scroll"},h("table",null,
+        h("thead",null,h("tr",null,["任务","提交时间","取消时间"].map(x=>h("th",null,x)))),
+        h("tbody",null,rows.map(c=>h("tr",null,h("td",null,h("a",{class:"ref",href:taskLink(c.key)},keyText(c.key))),
+          h("td",null,relative(c.added,now)),h("td",null,relative(c.at,now))))))) : null);
+  }
+
   function overviewHistory() {
     const ranges = [["hour","过去 1 小时 · 每分钟"],["day","过去 1 天 · 每小时"],
       ["week","过去 1 周 · 每天"],["month","过去 1 个月 · 每天"],["year","过去 1 年 · 每月"]];
@@ -769,7 +778,8 @@
           linePlot("查看累计值",period,times,[{values,unit}],decimal,{minimum:gpu ? 0.01 : 1,cumulative:true}),
           gpu && data.incomplete ? h("small",null,fmt(data.incomplete)+" 个任务的运行记录不完整，仅累计可核实的 GPU 时间。") : null),
         usageCharts(period,times.slice(1),machines,name),
-        trafficChart(period,times,routes,name,data.since));
+        trafficChart(period,times,routes,name,data.since),
+        cancelledList(data.cancelled.filter(c=>c.at>=times[0]),data.now));
       if (data.since && data.since>times[0]) charts.append(h("small",null,
         "机器和传输自 "+full(data.since)+" 开始采样。更早的传输仅包含保留的记录。"));
       if (ref) restoreFocus(charts,ref);
@@ -782,7 +792,7 @@
         const read = await get("history");
         if (S.view !== view) return;
         if (!ranges.every(([key])=>Array.isArray(read.series?.[key]) && read.series[key].length > 1 &&
-          read.series[key].every(r=>Array.isArray(r) && r.length === 3 && r.every(Number.isFinite)) &&
+          read.series[key].every(r=>Array.isArray(r) && r.length === 3 && r.every(Number.isFinite)) && Array.isArray(read.cancelled) &&
           Array.isArray(read.samples?.[key]?.machines) && Array.isArray(read.samples[key].routes))) throw new Error();
         data = read;
         draw();
@@ -1014,6 +1024,8 @@
   function scheduling(why, t) {
     const claim = why.claim || {}, p = why.placement, failure = why.fail_tail;
     const rows = [["调度中心队列",why.queued ? why.state==="claimed" ? "已分配" : (t?.word ? taskText1(t) : said(why.word || why.state)) : "未入队"]];
+    if (why.ended) rows.push(["上次提交",({cancelled:"已取消",done:"已完成后移出队列"}[why.word] || "已移出队列，没有结束记录")
+      + " · 提交于 " + full(why.added) + " · 结束于 " + full(why.ended)]);
     const machines = list => list.map(label).join(", ");
     if (why.queued) rows.push(["配置匹配的机器",machines(why.places || []) || placementReason(why.places_reason)]);
     if (claim.assigned || claim.host) rows.push(["领取机器",machineLink(claim.assigned || claim.host)]);

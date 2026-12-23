@@ -738,11 +738,11 @@ with patch.object(taskq.cfg, "data_dir", return_value=""), patch.object(RM, "sto
     sm = HA.summary(NOW)
     ok("split hub reports old store data", sm["queue_ok"] and any(a["id"] == "stale:store" for a in sm["attention"]))
     ok("split hub uses saved completion for the same task", HA.task(NOW, K[0])["task"]["word"] == "done")
-    ok("split hub wait uses the saved completion without reading the store", W.snapshot()[0][K[0]] == "done")
+    ok("split hub wait uses the saved completion without reading the store", W.snapshot()[0][K[0]][0] == "done")
     saved["tasks"][K[0]]["added"] = "old"
     D.set_meta(c, "store_status", saved)
     ok("an older instance does not mark a new task done", HA.task(NOW, K[0])["task"]["word"] == "pending")
-    ok("split hub wait does not reach completion from an earlier generation", W.snapshot()[0][K[0]] == "pending")
+    ok("split hub wait does not reach completion from an earlier generation", W.snapshot()[0][K[0]][0] == "pending")
 c.close()
 
 # Console documents. These use the same fixture and queue transaction as the CLI.

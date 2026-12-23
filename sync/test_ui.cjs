@@ -88,7 +88,8 @@ async function test(browser) {
           routes:[{source:"one",destination:"two",bytes:Array(n).fill(3600000)},
             {source:"two",destination:"one",bytes:Array(n).fill(1800000)}]}];
       }));
-      return r.fulfill({json:{...base,series,samples,incomplete:2,since:now-86400},headers:{Age:"0"}});
+      const cancelled=[{key:"train/cancelled",added:now-7200,at:now-600},{key:"train/older",added:now-9e6,at:now-8e6}];
+      return r.fulfill({json:{...base,series,samples,incomplete:2,since:now-86400,cancelled},headers:{Age:"0"}});
     }
     if (filename === "summary") {
       if (offline) return r.abort();
@@ -196,6 +197,9 @@ async function test(browser) {
   assert.doesNotMatch(await text(".overview"), /Progress by step/);
   assert.doesNotMatch(await text(".overview"),/即将完成|未完成/);
   assert.match(await text(".completions .chart-values"),/本期 24 个任务[\s\S]*每小时平均 1 个任务[\s\S]*累计 204 个任务/);
+  assert.match(await text(".panel.cancelled"),/本期已取消 1 个任务[\s\S]*train\/cancelled/);
+  assert.doesNotMatch(await text(".panel.cancelled"),/train\/older/);
+  assert.equal(await p.locator('.panel.cancelled a[href="#task?key=train%2Fcancelled"]').count(),1);
   assert.match(await text(".machine-plots"),/First[\s\S]*CPU 平均 20%[\s\S]*GPU 平均 50%[\s\S]*Second[\s\S]*GPU 平均 —/);
   assert.equal(await p.locator(".machine-plots polyline.cpu").count(),2);
   assert.match(await text(".traffic-list"),/平均带宽[\s\S]*123.6 MiB[\s\S]*1.5 KiB\/s[\s\S]*First → Second[\s\S]*82.4 MiB[\s\S]*1,000 B\/s/);

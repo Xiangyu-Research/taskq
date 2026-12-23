@@ -100,7 +100,7 @@ ok("another executor cannot take the successor while the conflict stands", secon
 
 for what, at in (("an expired conflict", time.time() - 2 * P.SITE_FRESH), ("a conflict reported before the assignment", done["since"] - 1)):
     R.write_status(res, conflict, G.load_state("keys"), observed=at)
-    state = (wait.snapshot([first])[0][first], first in ws.blocking_keys([done], [], G.load_state("keys")))
+    state = (wait.snapshot([first])[0][first][0], first in ws.blocking_keys([done], [], G.load_state("keys")))
     ok(f"{what} does not hold wait or the workspace", state == ("done", False), state)
     s, ctxs, picked, decisions = run_pass({res: None, slurm: empty})
     ok(f"{what} with a failed read lets dispatch pick the successor and the after-dependent",

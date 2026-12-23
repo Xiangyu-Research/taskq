@@ -5,7 +5,9 @@
 
 Each task's word is the one taskq status shows (queue/taskstate.py, as of the last pass for executors). --until (default
 settled): running = running, overdue, coming back or done; done; failed = failed or spec unreadable; settled = done, failed, spec
-unreadable or stopped (a task stopped by a `taskq move` under way has not settled: the move resumes it). A task that settles in another word ends its wait early. Prints a line whenever a word changes. Checks every
+unreadable, stopped or cancelled (a task stopped by a `taskq move` under way has not settled: the move resumes it). Each key follows
+the submission first seen: one removed with taskq rm is cancelled, a later one under the same key is not followed. A task that
+settles in another word ends its wait early. Prints a line whenever a word changes. Checks every
 --every seconds (default 60), doubling up to 10 minutes unless a longer initial interval is explicitly chosen.
 --timeout (default 24h): 90s, 30m, 6h, 2d. Exit codes (proto.WAIT_EXIT):
 0 every task reached, 1 some settled in another word, 4 a key not known or removed from the queue without results, 5 cannot read, 124 timed out.
@@ -34,8 +36,10 @@ class WaitUsage(ValueError):
 TIMER_CHUNK = 24 * 3600
 
 
-def snapshot(keys=None):
-    """Read queue, stop ownership and move generation in the same SQLite snapshot."""
+def snapshot(keys=None, tracked=None):
+    """Read queue, stop ownership and move generation in the same SQLite snapshot. tracked: {key: added} of the submissions
+    followed so far; one no longer queued is cancelled only when its own cancellation is recorded."""
+    import events
     import intents as I
     import taskq
     import taskstate as TS
@@ -50,12 +54,18 @@ def snapshot(keys=None):
         q = [row for row in status["tasks"] if keys is None or row["key"] in keys]
         rows = TS.observe(q, datetime.now())
         moves = I.only(store.conn(), resuming=True, hub={row["key"]: row for row in q}) if has_db else {}
-        return {k: t["word"] for k, t in rows.items()}, list(moves)
+        out = {k: [t["word"], t["added"]] for k, t in rows.items()}
+        lost = [(k, a) for k, a in (tracked or {}).items() if not P.same_stamp((out.get(k) or [None, None])[1], a)]
+        ended = events.cancelled(store.conn(), lost) if has_db and lost else set()
+        for k, a in lost:
+            out[k] = [P.CANCELLED if (k, a) in ended else None, a]
+        return out, list(moves)
 
 
-def poll(end, keys):
+def poll(end, keys, tracked):
     """Bound the whole read, including a blocked filesystem or a subprocess on the store."""
-    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--snapshot", *keys], start_new_session=True,
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--snapshot", json.dumps(dict(keys=keys, tracked=tracked))],
+                         start_new_session=True,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         while True:
@@ -107,10 +117,10 @@ def main(argv):
         return P.WAIT_EXIT["usage"] if e.code else 0
     # Start the deadline before the first project/plugin import in the child.
     # Zero means one immediate bounded check, not an unlimited wait.
-    end, step, last, out = time.monotonic() + (a.timeout or P.SITE_STATUS_TIMEOUT), a.every, {}, {}
+    end, step, last, out, tracked = time.monotonic() + (a.timeout or P.SITE_STATUS_TIMEOUT), a.every, {}, {}, {}
     while time.monotonic() < end:
         try:
-            cur, mv = poll(end, a.keys)
+            cur, mv = poll(end, a.keys, tracked)
         except subprocess.TimeoutExpired:
             break
         except (OSError, ValueError) as e:
@@ -124,7 +134,9 @@ def main(argv):
         for k in a.keys:
             if k in out:
                 continue
-            w = cur.get(k)
+            w, added = cur.get(k) or (None, None)
+            if added is not None:
+                tracked.setdefault(k, added)
             if w != last.get(k, ""):
                 print(f"{datetime.now():%H:%M} {k}: {P.TASK_WORDS.get(w, w) if w else 'not known'}", flush=True)
                 last[k] = w
@@ -151,7 +163,8 @@ def main(argv):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--snapshot"]:
         try:
-            print(json.dumps(snapshot(set(sys.argv[2:]))))
+            ask = json.loads(sys.argv[2])
+            print(json.dumps(snapshot(set(ask["keys"]), ask["tracked"])))
         except WaitUsage:
             sys.exit(P.WAIT_EXIT["usage"])
     else:

@@ -56,7 +56,7 @@ def unplace():
 
 
 def state():
-    return (wait.snapshot([key])[0][key], key in ws.blocking_keys([t], [], G.load_state("keys")),
+    return (wait.snapshot([key])[0][key][0], key in ws.blocking_keys([t], [], G.load_state("keys")),
             len(A.plan(s)[0]))
 
 

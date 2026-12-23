@@ -304,6 +304,7 @@ def snapshot(data, now, rows):
 
 def task(now, key, d=None, *, detail=None):
     import cfg
+    import events
     import summary as SU
     import show
     import task_detail
@@ -350,7 +351,10 @@ def task(now, key, d=None, *, detail=None):
         if detail:
             execution = task_detail.execution(current, node, d, now)
             execution["changes"] = task_detail.progress(db, key, current.get("added"))
+        gone = events.last_submission(db, key) if db is not None and queue_ok and key not in queue else None
     o = show.gather(key, queue.values(), rows, detail=bool(detail))
+    if not o and gone:
+        o = show.gone(key, gone)
     if not o and pipeline:
         word = next(n["word"] for n in pipeline["nodes"] if n["key"] == key)
         o = dict(key=key, word=word if queue_ok else "unknown", text="No queue record", queued=False)
@@ -659,6 +663,7 @@ def activity(now, source=None, site=None, key=None, cursor=None):
 
 
 def history(now):
+    import events
     import telemetry
     import workload
     with D.reader() as db:
@@ -666,7 +671,9 @@ def history(now):
             raise Refused("failed", "Scheduler history is unavailable")
         series, incomplete = workload.cumulative(db, now)
         samples, since = telemetry.history(db, series)
-    return cut(P.API_HISTORY, dict(head(now), series=series, incomplete=incomplete, samples=samples, since=since))
+        cancelled = [cut(P.API_CANCELLED, dict(c, at=c["t"])) for c in events.cancellations(db, P.HISTORY_CANCELLED)]
+    return cut(P.API_HISTORY, dict(head(now), series=series, incomplete=incomplete, samples=samples, since=since,
+                                   cancelled=cancelled))
 
 
 DOCS = dict(index=index, history=history, summary=summary, tasks=tasks, task=task, transfers=transfers, ended=ended,

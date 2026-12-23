@@ -83,8 +83,8 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
 | `queue/ws_files.py` | `test_ws_files.py`, `test_relay.py` |
 | `queue/switches.py`, `queue/consumers/drain.py` | `test_switches.py` |
-| `queue/intents.py` | `test_intents.py`, `test_refill.py` |
-| `queue/db.py`, `queue/events.py`, `queue/tasklog.py`, `queue/hubstate.py` | `test_db.py`, `test_history.py`, `test_tasklog.py`, `test_common.py`, `test_relay.py` |
+| `queue/intents.py` | `test_intents.py`, `test_refill.py`, `test_cancel.py` |
+| `queue/db.py`, `queue/events.py`, `queue/tasklog.py`, `queue/hubstate.py` | `test_db.py`, `test_history.py`, `test_tasklog.py`, `test_common.py`, `test_relay.py`, `test_cancel.py` |
 | `queue/migrate.py` | `test_migrate.py`, `test_hubq.py` |
 | `sites/executors.py` | `test_executors.py`, `test_adapters.py` |
 | `sites/resident.py`, `sites/slurm.py`, `sites/remote.py`, `queue/setup.sh` | `test_adapters.py`, `test_executors.py`, `test_bundle_paths.py`, `test_e2e.py` (the Slurm chain), `test_switches.py` (resident plans) |

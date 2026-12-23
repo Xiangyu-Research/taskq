@@ -124,7 +124,7 @@ on hover (details show the full time), states as coloured labels, tasks and mach
 with a whole percentage and the amounts on hover, sizes in binary units (KiB, MiB, GiB), and "—" for a missing value with the reason on hover.
 
 - **概览** shows the queue, cumulative completions and GPU hours, CPU and GPU utilization by machine,
-  and transfer volume and average bandwidth by direction. One time range applies to all charts. Open `/ui/#activity` for the event log.
+  transfer volume and average bandwidth by direction, and the tasks cancelled with `taskq rm` in the period. One time range applies to all charts. Open `/ui/#activity` for the event log.
 - **任务** lists tasks with priority, machine, progress, start, and either time remaining or the recorded end. Every task has one
   main state, the same in lists, details, pipelines, counts, sorting and filters: 等待中, 传输中 (输入发送或结果回传), 运行中,
   已停止, 已失败, 已完成, 已取消. The detail word says why (待分配, 等待依赖, 已就绪待领取, 超出预计 and so on); 受阻 marks a
@@ -173,8 +173,8 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and its failed hub jobs; the hub's next pass clears the failure on the executor (<key>...; worker <machine>/<worker>: restart a failed resident worker) |
-| `taskq rm` | remove tasks by key; one in use is stopped (on its executor at the hub's next pass) and removed once released (`-n`: only show) |
-| `taskq wait` | wait until tasks are running, done, failed or settled, then exit (reads only; the exit code says which, `proto.WAIT_EXIT`) |
+| `taskq rm` | remove tasks by key; one in use is stopped (on its executor at the hub's next pass) and removed once released; an unfinished one is recorded as cancelled (`-n`: only show) |
+| `taskq wait` | wait until tasks are running, done, failed or settled (cancelled included), then exit (reads only; follows the submission it first saw; the exit code says which, `proto.WAIT_EXIT`) |
 
 **One-step operations** (kept in the hub database and carried on by each pass; `taskq intents` lists them)
 

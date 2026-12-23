@@ -1567,8 +1567,13 @@ def _idle_lease(key):
     return claim_info(key), released
 
 
-def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None, added=None, held_stop=None):
-    """Check files outside the lock and revalidate the whole selection and ownership before deleting."""
+class _NotRecorded(Exception):
+    pass
+
+
+def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None, added=None, held_stop=None, cancel=False):
+    """Check files outside the lock and revalidate the whole selection and ownership before deleting. cancel (a user's taskq rm
+    on the Hub): each removed submission without results gets its cancellation in the same transaction, or nothing is removed."""
     by = ({k: selected[k] for k in requested} if selected is not None
           else {t["key"]: t for t in read_tasks(keys=requested)})
     if idle is not None or added is not None:
@@ -1587,6 +1592,14 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
         run = S.one_task(by[key]["spec"], cfg.data_dir()) if key in F else None
         if run and (run["final"] or run["resumable"] or S.progress_of(run)["epochs"]):
             return _err(f"not removed: {key} has progress", REFUSED)
+    try:
+        return _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease if idle is not None and by else None,
+                              cancel)
+    except _NotRecorded as e:
+        return _err(f"not removed: cannot record the cancellation ({e})", REFUSED)
+
+
+def _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease, cancel):
     with Lock():
         if added is not None and not have_queue():
             raise DiskError("executor queue unavailable")
@@ -1623,6 +1636,12 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
             return REFUSED
         if not by:
             return GONE
+        if cancel and _DB:
+            import events
+            try:
+                events.cancel(_DB.conn(), [t for k, t in by.items() if not (F.get(k) or {}).get("done")])
+            except sqlite3.Error as e:
+                raise _NotRecorded(e) from None
         if _DB:
             _DB.remove_tasks(by)
         else:
