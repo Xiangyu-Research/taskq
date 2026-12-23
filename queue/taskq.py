@@ -554,7 +554,6 @@ class Marks(NamedTuple):
     stop: object = None
     input: object = None
     fail: object = None
-    released: object = None
     error: bool = False
 
 
@@ -563,8 +562,8 @@ def marks(key):
     try:
         stop = stopped_info(key, strict=True)
         if stop is not None:
-            return Marks(stop, input_info(key), fail_tail(key), released_info(key))
-        return Marks(None, input_info(key, strict=True), fail_tail(key, strict=True), released_info(key))
+            return Marks(stop, input_info(key), fail_tail(key))
+        return Marks(None, input_info(key, strict=True), fail_tail(key, strict=True))
     except (OSError, ValueError):
         return Marks(error=True)
 
@@ -613,7 +612,7 @@ def state(t, f, ci=_OBSERVE_CLAIM, m=None):
     if cs and cs[0] != "stale":
         return cs
     if age is not None and age < FRESH_LOG:
-        rel = m.released and m.released[0]
+        rel = released_at(key)
         if rel is None or f["at"] - age > rel + 5:  # the log moved on after the release (or was never released): someone outside the queue is training
             # (at and age come from the same measurement: time.time() here would drift by however long reading the facts took)
             return "busy", f"part log updated {age / 60:.0f} minutes ago"
@@ -723,10 +722,10 @@ def has_progress(t, f, m=None):
         return False
     if f["resumable"] or not f["ran"]:
         return f["resumable"]
-    m = marks(t["key"]) if m is None else m
-    rel = m.released
+    rel = released_info(t["key"])
     if rel and rel[2] in (proto.RELEASE_WHY["missing"], proto.RELEASE_WHY["skip"]):
         return False
+    m = marks(t["key"]) if m is None else m
     return m.fail is None and not m.error
 
 
