@@ -269,30 +269,43 @@ c.executescript(D.SCHEMA)
 c.execute("PRAGMA user_version=15")
 old = dict(place=None, hours=None, resume=None, resumable=False)
 params = dict(ws="/w", step="s1", n=1, place=None)
-spec = dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(params), **old)
+spec = dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(params), res=dict(mem="4G", cpus=2), **old)
 task = dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, params=params, spec=spec)
 c.execute("INSERT INTO task VALUES(?,?,?,?,?,?)", ("w/1", 1, 0, json.dumps(params), frozen.task_json(task), 5.0))
 c.execute("INSERT INTO task VALUES('w/2',2,0,'{}',NULL,6.0)")
 D.set_meta(c, "ws:/w", dict(steps=[dict(spec, plan_id="v1")], needs={}))
-c.execute("INSERT INTO placed VALUES('s','w/2',?)", (json.dumps(dict(frozen=dict(version=1, store=dict(key="w/2", hours=None)))),))
-before = list(c.iterdump())
-error = ""
-try:
-    MG.upgrade_db(c, print)
-except MG.Stop as exc:
-    error = str(exc)
-ok(f"schema 16 stops while a placement still carries retired fields ({error})",
-   "w/2 on s" in error and list(c.iterdump()) == before and D.user_version(c) == 15)
+for held in (dict(hours=None), dict(res=dict(cpus=2))):
+    c.execute("DELETE FROM placed")
+    c.execute("INSERT INTO placed VALUES('s','w/2',?)", (json.dumps(dict(frozen=dict(version=1, store=dict(key="w/2", **held)))),))
+    before = list(c.iterdump())
+    error = ""
+    try:
+        MG.upgrade_db(c, print)
+    except MG.Stop as exc:
+        error = str(exc)
+    ok(f"schema 16 stops while a placement still carries {sorted(held)} ({error})",
+       "w/2 on s" in error and list(c.iterdump()) == before and D.user_version(c) == 15)
+listed = os.path.join(T, "listed.db")
+c.execute("VACUUM INTO ?", (listed,))
+with patch.object(D, "path", return_value=listed):
+    rc, out, err = run()
+    rc2, out2, err2 = run("--apply")
+lc = sqlite3.connect(listed)
+ok("schema 16 refusal in the listing: says it cannot apply yet and why, changes nothing; --apply refuses",
+   rc == 0 and "cannot apply yet" in out and "w/2 on s" in out and "(listed only, nothing changed)" in out
+   and rc2 == 1 and "w/2 on s" in out2 + err2 and D.user_version(lc) == 15 and list(lc.iterdump()) == before, (out, out2, err2))
+lc.close()
 c.execute("DELETE FROM placed")
 c.execute("INSERT INTO placed VALUES('s','w/2',?)", (json.dumps(dict(frozen=dict(version=1, store=dict(key="w/2")))),))
 MG.upgrade_db(c, print)
 params2, raw = c.execute("SELECT params,spec FROM task WHERE key='w/1'").fetchone()
 got = frozen.unpack_task(dict(task, params=json.loads(params2)), json.loads(raw))
 step = D.get_meta(c, "ws:/w")["steps"][0]
-ok("schema 16 strips place, hours and resume fields from Hub tasks, their parameters and frozen plans",
+ok("schema 16 strips place, hours, resume and res.cpus fields from Hub tasks, their parameters and frozen plans",
    D.user_version(c) == 16 and json.loads(params2) == dict(ws="/w", step="s1", n=1)
-   and got == dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(ws="/w", step="s1", n=1))
-   and step == dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(ws="/w", step="s1", n=1), plan_id="v1")
+   and got == dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(ws="/w", step="s1", n=1), res=dict(mem="4G"))
+   and step == dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(ws="/w", step="s1", n=1), res=dict(mem="4G"),
+                   plan_id="v1")
    and c.execute("SELECT spec FROM task WHERE key='w/2'").fetchone() == (None,))
 c.close()
 

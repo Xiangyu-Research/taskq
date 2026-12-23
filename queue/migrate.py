@@ -263,6 +263,10 @@ def _retire(s):
     hit = [k for k in RETIRED_FIELDS if k in s]
     for k in hit:
         del s[k]
+    for d in (s, s.get("params")):
+        if isinstance(d, dict) and isinstance(d.get("res"), dict) and "cpus" in d["res"]:
+            del d["res"]["cpus"]
+            hit.append("res.cpus")
     p = s.get("params")
     if isinstance(p, dict) and "place" in p:
         del p["place"]
@@ -281,7 +285,7 @@ def db_16(db, say, dry):
         if any(_retire(copy.deepcopy(kept.get(x))) for x in ("store", "worker")):
             held.append(f"{key} on {site}")
     if held:
-        raise Stop(f"{len(held)} placements still carry place, hours or resume fields ({', '.join(sorted(held)[:5])}): "
+        raise Stop(f"{len(held)} placements still carry place, hours, resume or res.cpus fields ({', '.join(sorted(held)[:5])}): "
                    "move them back to the Hub or let them finish, then migrate")
     count = 0
     for key, params, raw in db.execute("SELECT key,params,spec FROM task").fetchall():
@@ -301,11 +305,11 @@ def db_16(db, say, dry):
                 plans += 1
                 if not dry:
                     D.set_meta(db, k, plan)
-    say(f"remove place, hours and resume fields from {count} Hub tasks and {plans} frozen plans")
+    say(f"remove place, hours, resume and res.cpus fields from {count} Hub tasks and {plans} frozen plans")
 
 
 DB_STEPS = {
-    16: ("remove the retired place, hours and resume task fields", db_16),
+    16: ("remove the retired place, hours, resume and res.cpus task fields", db_16),
     15: ("store task keys directly, bind progress to submissions and retire stored results", db_15),
     14: ("store private and shared roots per placement", db_14),
     13: ("remove unused pipeline template data", db_13),
