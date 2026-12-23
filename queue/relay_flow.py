@@ -1,7 +1,9 @@
 """Typed transfer lifecycle shared by the relay planner, dispatcher and CLI."""
+import copy
+import hashlib
 import json
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, NamedTuple
 
@@ -27,24 +29,88 @@ class Placement:
         return proto.same_claim(row, self.claim_token) and proto.same_stamp(row.get("staged"), self.staged)
 
 
+_PARSED = {}
+
+
+def _definition(key, frozen):
+    """A frozen placement -> (digest, store spec, worker spec), parsed by the current reader; None when unusable or of another
+    key. Parsed once per stored object."""
+    hit = _PARSED.get(id(frozen))
+    if hit and hit[0] is frozen and hit[1] == key:
+        return hit[2]
+    import spec as S
+    out = None
+    if isinstance(frozen, dict) and type(frozen.get("version")) is int and frozen["version"] == 1 and isinstance(frozen.get("store"), dict):
+        try:
+            store = S.from_sent(frozen["store"])
+            worker = S.from_sent(frozen["worker"] if "worker" in frozen else S.sendable(frozen["store"]))
+            if store.get("key") == key and worker.get("key") == key:
+                body = json.dumps(frozen, sort_keys=True, separators=(",", ":"), default=str)
+                out = hashlib.sha256(body.encode()).hexdigest(), store, worker
+        except (S.SpecError, KeyError, TypeError, ValueError):
+            out = None
+    if len(_PARSED) > 4096:
+        _PARSED.clear()
+    _PARSED[id(frozen)] = (frozen, key, out)
+    return out
+
+
+@dataclass(frozen=True)
+class Copy:
+    """One placement record in the current format: its assignment, its executor acceptance and the definition frozen at
+    dispatch. Only Copy.of builds one; an equal Copy is the same generation."""
+    placement: Placement
+    accepted: bool
+    remote_added: float | None
+    dropping: bool
+    definition: str
+    store: dict = field(compare=False, repr=False)
+    worker: dict = field(compare=False, repr=False)
+
+    @classmethod
+    def of(cls, key, rec):
+        """None unless rec has a valid token and staging time, a boolean acceptance with the matching executor entry time (an
+        acceptance still to verify has none, unless a removal recorded the row it removes) and a definition of this key."""
+        if not isinstance(rec, dict):
+            return None
+        placement = Placement.of(rec)
+        accepted, remote = rec.get("accepted"), rec.get("remote_added")
+        dropping = bool(rec.get("drop_pending") or rec.get("dropped"))
+        if not placement.valid() or type(accepted) is not bool:
+            return None
+        if accepted or remote is not None:
+            if not proto.valid_stamp(remote) or not accepted and not dropping:
+                return None
+        parsed = _definition(key, rec.get("frozen"))
+        if parsed is None:
+            return None
+        return cls(placement, accepted, remote, dropping, *parsed)
+
+    def same(self, key, row):
+        return Copy.of(key, row) == self
+
+    def spec(self, *, worker=False):
+        return copy.deepcopy(self.worker if worker else self.store)
+
+
 @dataclass(frozen=True)
 class ExecutorSubmission:
     placement: Placement
     remote_added: float
 
-    def matches(self, row):
-        """The placement it names, either still to accept (first acceptance) or accepted with exactly this entry time."""
-        if not self.placement.matches(row):
+    def matches(self, key, row):
+        """The current placement it names, either still to accept (first acceptance) or accepted with exactly this entry time."""
+        c = Copy.of(key, row)
+        if c is None or c.dropping or c.placement != self.placement:
             return False
-        if row.get("accepted") is True:
-            return proto.same_stamp(row.get("remote_added"), self.remote_added)
-        return row.get("accepted") is False and row.get("remote_added") is None
+        return proto.same_stamp(c.remote_added, self.remote_added) if c.accepted else c.remote_added is None
 
 
 @dataclass(frozen=True)
 class ProgressID(ExecutorSubmission):
-    """Hub entry, assignment, staged copy and executor entry. Only Hub times share a clock."""
+    """Hub entry, assignment, staged copy, executor entry and frozen definition. Only Hub times share a clock."""
     added: float
+    definition: str
 
     def valid(self):
         return (self.placement.valid() and proto.valid_stamp(self.remote_added)

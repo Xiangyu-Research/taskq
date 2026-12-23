@@ -24,7 +24,7 @@ fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
 key = sample.enqueue("audit/retry")
 assert Q.run(["take", "--worker", site, "--token", "retry-token", key])[0] == 0
 place = dict(keys={site: {key: dict(accepted=True, claim_token="retry-token", staged=time.time(), remote_added=900.0,
-                                    frozen=dict(version=1, store=dict(key=key)))}})
+                                    frozen=sample.frozen(key))}})
 legacy = dict(time=time.strftime("%F %T", time.localtime(now - 1)), job="worker", lines=["old error"], why="old error", log="old.txt")
 
 

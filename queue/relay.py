@@ -525,12 +525,12 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
         try:
             if (t or {}).get("control_error") or (a or {}).get("control_error"):
                 continue
-            if k and not ST.conforms(k):
+            if k is not None and ST.record(key, k) is None:
                 stuck[alert_id("site", name, "invalid", key)] = alert(
                     f"{key} on {L} has a placement record not in the current format; nothing is done with it or its executor copy"
                     " until it is handled", state=(a or {}).get("state"))
                 continue
-            rel = ST.copy_of(k, a) if a and k else ST.SAME
+            rel = ST.copy_of(key, k, a) if a and k is not None else ST.SAME
             if rel == ST.OTHER or rel == ST.UNCONFIRMED and key not in mine:
                 stuck[alert_id("site", name, "orphan", key)] = alert(
                     f"{key} on {L} is a different submission; keeping both the placement and the executor copy" if rel == ST.OTHER else
@@ -539,7 +539,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
                 continue
             if a and a["state"] in proto.TERMINAL + (proto.S_FAILED,) and proto.worker_holds(a, now):
                 continue  # terminal marker while the worker still owns the copy
-            if key in mine and (not a or k):
+            if key in mine and (not a or k is not None):
                 steps = assigned(t, key, k, a)
             else:
                 steps = orphan(a, key, k, t)
@@ -551,15 +551,15 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking=None):
     for real, k in keys.items():  # remote task dropped but paths left (drop_remote recorded dropped): remove them again
         if real in mine or real in rt or mt.get(real, {}).get("control_error"):
             continue
-        if not ST.conforms(k):
+        if (c_ := ST.record(real, k)) is None:
             stuck[alert_id("site", name, "invalid", real)] = alert(
                 f"{real} on {L} has a placement record not in the current format; nothing is done with it until it is handled")
             continue
         if k.get("dropped"):
             acts.append(dict(op="drop", key=real, gone=True))
-        elif k.get("claim_token") and k.get("staged") and real not in history.staging:
+        elif not c_.accepted and not c_.dropping and real not in history.staging:
             # A claim may have gone away after placement but before remote add.
-            acts.append(dict(op="abandon", key=real, placement=Placement.of(k)))
+            acts.append(dict(op="abandon", key=real, placement=c_.placement))
     bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group"),
                                                occurred=taskq.failure_epoch(x["tail"]))
                                  for x in acts if x["op"] == "failtail"})
@@ -629,7 +629,7 @@ def retractable(t, c, name, now):
     key = t["key"]
     a = c["rt"].get(key)
     rec = ST.keys_of(c["st"], name).get(key)
-    return (a and rec and ST.copy_of(rec, a) == ST.SAME and (not rec.get("drop_pending") or rec.get("drop_if_idle"))
+    return (a and rec is not None and ST.copy_of(key, rec, a) == ST.SAME and (not rec.get("drop_pending") or rec.get("drop_if_idle"))
             and rec.get("claim_token") == t.get("claim_token") and not t.get("control_error")
             and not a.get("control_error") and a["state"] in proto.UNCLAIMED
             and not (a["state"] == proto.S_FREE and a.get("worker"))
@@ -675,7 +675,7 @@ def site_for(name, c, s, now):
         if t["state"] != proto.S_CLAIMED:
             continue
         a = rt.get(key) if key in keys else None
-        unconfirmed = not a or ST.copy_of(keys[key], a) != ST.SAME
+        unconfirmed = not a or ST.copy_of(key, keys[key], a) != ST.SAME
         if unconfirmed:
             staging = True
             reserved[key] = remaining(key)
@@ -703,7 +703,7 @@ def site_for(name, c, s, now):
     envs = M.ready_envs(name, c["envs"]) | {k for k, d in c["ws"].items() if d == proto.ENV_STATE["ok"]}
     ready, missing = set(), set()
     for key, rec in keys.items():
-        if ST.conforms(rec) and rec["accepted"] is True:
+        if (c_ := ST.record(key, rec)) is not None and c_.accepted:
             (missing if rt.get(key, {}).get("state") == proto.S_INPUT else ready).update(ST.inputs_of(rec))
     ready -= missing
     disk = (conf["ssh"], rs.get("dev"))
@@ -725,7 +725,7 @@ def candidates(s, ctxs, held, now, decisions):
         keys = ST.keys_of(st, name)
         waiting.update(a["key"] for a in c.get("acts", ()) if a["op"] in ("drop", "fetch", "rstop", "abandon"))
         for a in c.get("rt", {}).values():
-            if (a.get("control_error") or a["key"] in keys and ST.copy_of(keys[a["key"]], a) != ST.SAME
+            if (a.get("control_error") or a["key"] in keys and ST.copy_of(a["key"], keys[a["key"]], a) != ST.SAME
                     or a["state"] == proto.S_DONE and a["key"] in keys
                     or a["state"] in (*proto.UNCLAIMED, proto.S_CLAIMED, proto.S_BUSY) or proto.worker_holds(a, now)):
                 waiting.add(a["key"])
@@ -1177,7 +1177,7 @@ def site_view(name, rs, st, *, rt=None):
     now = time.time()
     for real, rec in ST.keys_of(st, name).items():
         a = rt.get(real)
-        if a and ST.copy_of(rec, a) == ST.SAME:
+        if a and ST.copy_of(real, rec, a) == ST.SAME:
             f = (rs.get("tasks") or {}).get(real) or {}
             out[real] = dict(lease_view(a, rec.get("claim_token"), now), runs=f.get("runs") or [], final=f.get("final"),
                              resumable=f.get("resumable"), ran=a.get("progress"), debug=f.get("debug") or {})
@@ -1726,7 +1726,7 @@ def unsafe_worker_targets(s, name, rs, st, *, live=False):
         key = remote["key"]
         local, placement = hub.get(key) or {}, placements.get(key)
         claim = (taskq.claim_info(key) or {}) if live and local.get("claim_token") else None
-        if (not placement or ST.copy_of(placement, remote) != ST.SAME or local.get("state") in (proto.S_STOPPED, proto.S_DONE, proto.S_BAD)
+        if (placement is None or ST.copy_of(key, placement, remote) != ST.SAME or local.get("state") in (proto.S_STOPPED, proto.S_DONE, proto.S_BAD)
                 or local.get("assigned") != name or local.get("control_error") or not proto.same_claim(placement, local.get("claim_token"))
                 or claim is not None and not proto.owns_assignment(claim, name, local.get("claim_token"))
                 or live and taskq.stopped_info(key) is not None):

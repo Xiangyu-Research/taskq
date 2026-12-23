@@ -355,9 +355,12 @@ Local workers keep their distinct `worker`, `host` and heartbeat fields. A worke
 the task can be writing results. Missing, stale or mismatched observations show as `unobserved`.
 Only a fresh executor report with no entry for the task can confirm that it is still being sent: a row there of another
 submission, or one the Hub has no placement for, is `unobserved` with cause `unmatched`.
-A placement is current when it holds the definition frozen at dispatch (`version` and `store`) and a boolean `accepted`:
-accepted with the executor's entry time (`remote_added`), or not yet accepted without one (a drop may record the row it
-removes). An executor row is this placement's copy only when it is accepted and the row has that entry time; a not yet accepted
+A placement is current when it has a claim token and staging time, holds the definition frozen at dispatch (`version` 1
+and a `store`, plus `worker` when that differs, each read by the current definition reader and naming the placement's key)
+and a boolean `accepted`: accepted with the executor's entry time (`remote_added`), or not yet accepted without one (a drop
+may record the row it removes). Its generation is the token, staging time, entry time and frozen definition together; a
+fetch checks it before listing results and again before the first Store write and at each receipt, and a placement being
+removed is never fetched. An executor row is this placement's copy only when it is accepted and the row has that entry time; a not yet accepted
 placement is confirmed only by the resend check above. Any other placement is reported (`site:<name>:invalid:<key>`) and
 gets no progress, logs, worker, stop, resume, fetch or drop until it is handled by hand.
 A report proves something only when it is readable, lists its tasks, is fresher than `SITE_FRESH` and, for a missing row, is

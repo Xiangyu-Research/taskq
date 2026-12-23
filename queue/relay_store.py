@@ -15,7 +15,7 @@ cfg.use_config()
 from taskq_api import RelayError  # noqa: E402
 import hubstate as HS  # noqa: E402
 import proto  # noqa: E402
-from relay_flow import FETCH, History, Placement, failed  # noqa: E402
+from relay_flow import FETCH, Copy, History, failed  # noqa: E402
 
 DIR = cfg.state("relay")  # on the hub: bundles and stage locks
 
@@ -30,20 +30,34 @@ def keys_of(st, name):
     return (st.get("keys") or {}).get(name) or {}
 
 
+def record(key, rec):
+    """The placement record under key in the current format (relay_flow.Copy), or None: missing or not current."""
+    return Copy.of(key, rec)
+
+
 def placement_id(site, key, row):
-    """Opaque identifier for exactly one placed generation, even after the Hub claim is gone."""
-    placement = Placement.of(row or {})
-    if not placement.valid():
+    """Opaque identifier for exactly one accepted generation (assignment, staging, executor entry, frozen definition), even
+    after the Hub claim is gone."""
+    c = record(key, row)
+    if c is None or not c.accepted:
         return None
-    body = json.dumps([site, key, placement.claim_token, placement.staged], separators=(",", ":"))
+    body = json.dumps([site, key, c.placement.claim_token, c.placement.staged, c.remote_added, c.definition], separators=(",", ":"))
     return hashlib.sha256(body.encode()).hexdigest()
 
 
-def fetch_receipt(name, key, placement: Placement, *, confirmed=False, connection=None):
-    """Record the exact placement before touching the Store, or its committed reply."""
+def fetchable(key, row):
+    """Results are listed and published only from an accepted copy in the current format that is not being removed."""
+    c = record(key, row)
+    if c is None or not c.accepted or c.dropping:
+        raise RelayError(f"{key}: results are fetched only from an accepted placement in the current format")
+    return c
+
+
+def fetch_receipt(name, key, copy, *, confirmed=False, connection=None):
+    """Record the exact generation before touching the Store, or its committed reply."""
     def set_receipt(st):
         row = keys_of(st, name).get(key)
-        if not placement.matches(row):
+        if not copy.same(key, row) or copy.dropping:
             raise RelayError(f"{key}: placement changed while verifying results")
         row["fetch_status"] = "confirmed" if confirmed else "pending"
     update_state(set_receipt, "keys", site=name, key=key, connection=connection)
@@ -53,7 +67,7 @@ def orphan_receipt(name, key, placement, proof=None):
     """An orphan receipt is keyed to its exact placement, independently of job-history retention."""
     def update(st):
         row = keys_of(st, name).get(key)
-        if placement_id(name, key, row) != placement:
+        if placement_id(name, key, row) != placement or record(key, row).dropping:
             raise RelayError(f"{key}: the orphan placement changed before its receipt")
         row["orphan_receipt"] = dict(placement=placement, proof=proof)
     update_state(update, "keys", site=name, key=key)
@@ -62,26 +76,16 @@ def orphan_receipt(name, key, placement, proof=None):
 SAME, UNCONFIRMED, OTHER, INVALID = "same", "unconfirmed", "other", "invalid"
 
 
-def conforms(rec):
-    """A placement in the current format: a frozen definition, and either an acceptance still to verify (no entry time, unless
-    a removal recorded the row it removes) or an accepted one with its exact executor entry time."""
-    f = rec.get("frozen") if isinstance(rec, dict) else None
-    if not (isinstance(f, dict) and f.get("version") == 1 and isinstance(f.get("store"), dict)):
-        return False
-    if rec.get("accepted") is False:
-        return rec.get("remote_added") is None or bool(rec.get("drop_pending") or rec.get("dropped"))
-    return rec.get("accepted") is True and proto.valid_stamp(rec.get("remote_added"))
-
-
-def copy_of(rec, row):
-    """How the executor row under a key relates to its placement: SAME only when the entry time recorded at acceptance
+def copy_of(key, rec, row):
+    """How the executor row under key relates to its placement: SAME only when the entry time recorded at acceptance
     matches it exactly, OTHER when it does not, UNCONFIRMED while the acceptance is still to verify against the frozen
     definition, INVALID for a placement not in the current format (reported, never acted on)."""
-    if not conforms(rec):
+    c = record(key, rec)
+    if c is None:
         return INVALID
-    if rec["accepted"] is False:
+    if not c.accepted:
         return UNCONFIRMED
-    return SAME if proto.same_submission(row, rec["remote_added"]) else OTHER
+    return SAME if proto.same_submission(row, c.remote_added) else OTHER
 
 
 SEEN, ABSENT, CONFLICT, UNKNOWN = "seen", "absent", "conflict", "unknown"

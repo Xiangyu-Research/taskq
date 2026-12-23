@@ -144,27 +144,26 @@ def put_site(name, rec):
 
 
 def _progress_ids(db):
-    """Only accepted placements in the current format (relay_store.conforms) that still own the Hub claim. Leave inventories
-    in SQLite."""
-    from relay_flow import Placement, ProgressID
+    """Accepted placements in the current format (relay_flow.Copy) that still own the Hub claim. SQL selects the
+    candidates and only the fields the judgment reads; inventories stay in SQLite."""
+    from relay_flow import Copy, ProgressID
     if db is None:
         return {}
     ids = {}
-    for site, key, added, token, staged, remote in db.execute("""
-            SELECT p.site, p.key, t.added, json_extract(p.body,'$.claim_token'),
-                   json_extract(p.body,'$.staged'), json_extract(p.body,'$.remote_added')
+    fields = ("claim_token", "staged", "accepted", "remote_added", "drop_pending", "dropped", "frozen")
+    for site, key, added, *values in db.execute(f"""
+            SELECT p.site, p.key, t.added, {", ".join(f"p.body -> '$.{f}'" for f in fields)}
               FROM placed p JOIN task t USING(key) JOIN claim c USING(key)
-             WHERE json_type(p.body,'$.accepted') = 'true'
-               AND json_type(p.body,'$.frozen.version') = 'integer' AND json_extract(p.body,'$.frozen.version') = 1
-               AND json_type(p.body,'$.frozen.store') = 'object'
-               AND json_type(p.body,'$.staged') IN ('integer','real')
-               AND json_type(p.body,'$.remote_added') IN ('integer','real')
-               AND NOT coalesce(json_extract(p.body,'$.dropped'),0)
-               AND json_extract(p.body,'$.drop_pending') IS NULL
+             WHERE json_valid(p.body) AND json_type(p.body,'$.accepted') = 'true'
+               AND json_type(p.body,'$.frozen') = 'object'
                AND CASE WHEN json_valid(c.info) THEN
                    json_extract(c.info,'$.assigned') = p.site
                    AND json_extract(c.info,'$.token') = json_extract(p.body,'$.claim_token') END"""):
-        identity = ProgressID(placement=Placement(token, staged), remote_added=remote, added=added)
+        rec = {f: json.loads(v) for f, v in zip(fields, values) if v is not None}
+        c = Copy.of(key, rec)
+        if c is None or c.dropping:
+            continue
+        identity = ProgressID(placement=c.placement, remote_added=c.remote_added, added=added, definition=c.definition)
         if identity.valid():
             ids.setdefault(site, {})[key] = identity
     return ids

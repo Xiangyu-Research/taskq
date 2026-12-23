@@ -119,7 +119,7 @@ logname = Path(P.task_log(legacy, "other-worker")).name
 
 def record(**rec):
     G.update_state(lambda st: st.setdefault("keys", {}).setdefault(site, {}).update(
-        {legacy: dict(claim_token=token, staged=time.time(), **rec)}), "keys")
+        {legacy: dict(dict(claim_token=token, staged=time.time()), **rec)}), "keys")
 
 
 def legacy_report(state, dry=False):
@@ -141,9 +141,22 @@ def legacy_report(state, dry=False):
                 ops=[a for a in acts if a["key"] == legacy], stuck=[v for k, v in stuck.items() if legacy in k])
 
 
-for what, rec in (("accepted without an executor entry time", dict(accepted=True, frozen=frozen)),
-                  ("accepted without a frozen definition", dict(accepted=True, remote_added=123.0)),
-                  ("with no acceptance field", dict(frozen=frozen))):
+other_store = sample.frozen("audit/other")["store"]
+BAD = (("accepted without an executor entry time", dict(accepted=True, frozen=frozen)),
+       ("accepted without a frozen definition", dict(accepted=True, remote_added=123.0)),
+       ("with no acceptance field", dict(frozen=frozen)),
+       ("with an empty frozen store", dict(accepted=True, remote_added=123.0, frozen=dict(version=1, store={}))),
+       ("with a boolean format version", dict(accepted=True, remote_added=123.0, frozen=dict(frozen, version=True))),
+       ("with a valid definition of another task", dict(accepted=True, remote_added=123.0, frozen=dict(version=1, store=other_store))),
+       ("whose worker definition names another task", dict(accepted=True, remote_added=123.0,
+                                                           frozen=dict(frozen, worker=R.S.sendable(other_store)))),
+       ("with a zero executor time", dict(accepted=True, remote_added=0, frozen=frozen)),
+       ("with a boolean executor time", dict(accepted=True, remote_added=True, frozen=frozen)),
+       ("with a text acceptance", dict(accepted="yes", remote_added=123.0, frozen=frozen)),
+       ("with an executor time but no acceptance", dict(accepted=False, remote_added=123.0, frozen=frozen)),
+       ("with a zero staging time", dict(accepted=True, remote_added=123.0, frozen=frozen, staged=0)),
+       ("with an empty token", dict(accepted=True, remote_added=123.0, frozen=frozen, claim_token="")))
+for what, rec in BAD:
     record(**rec)
     before = G.load_state("keys")["keys"][site][legacy]
     for state_ in ("claimed", "free", "stopped", "done"):
@@ -153,6 +166,92 @@ for what, rec in (("accepted without an executor entry time", dict(accepted=True
            and (got["unsafe"] == [legacy]) == (state_ == "free"), got)
     got = legacy_report("free", dry=True)
     ok(f"a dry run of a copy {what} changes nothing either", got["rec"] == before and got["ops"] == [], got)
+def refused_everywhere(what):
+    """Fetch (full, partial, orphan), resend and drop of the current record: refused before any executor or Store call."""
+    before = G.load_state("keys")["keys"][site][legacy]
+    calls = []
+
+    def called(name):
+        return lambda *a, **kw: calls.append(name) or {}
+    with patch.object(RT.RM, "op", called("list")), patch.object(RT.RM, "store_op", called("publish")), \
+            patch.object(RT.RM, "edit", called("edit")), patch.object(RT.RM, "verify", called("verify")):
+        refusals = 0
+        for kw in (dict(token=token), dict(token=token, partial="failed"), dict(placement=G.placement_id(site, legacy, before) or "none")):
+            try:
+                RT.fetch(site, legacy, say=lambda _: None, **kw)
+            except RT.RelayError:
+                refusals += 1
+        try:
+            RT.resend(site, say=lambda _: None, only=legacy, token=token)
+        except RT.RelayError:
+            refusals += 1
+        dropped = RT.drop_remote(site, legacy)
+    after = G.load_state("keys")["keys"][site][legacy]
+    ok(f"a copy {what}: fetch, resend and drop are refused before listing, publishing or editing; no receipt",
+       refusals == 4 and calls == [] and after == before and "fetch_status" not in after and "orphan_receipt" not in after
+       and (dropped is not None or before.get("drop_pending") or before.get("dropped")), (refusals, calls, dropped, after))
+
+
+for what, rec in BAD:
+    record(**rec)
+    refused_everywhere(what)
+G.update_state(lambda st: st["keys"][site].update({legacy: {}}), "keys")
+refused_everywhere("whose record is empty")
+for what, rec in (("being dropped", dict(drop_pending=token)), ("already dropped", dict(dropped=time.time()))):
+    record(accepted=True, remote_added=123.0, frozen=frozen, **rec)
+    ok(f"a copy {what} is a current record, never fetched", G.record(legacy, G.load_state("keys")["keys"][site][legacy]).dropping)
+    before = G.load_state("keys")["keys"][site][legacy]
+    calls = []
+    with patch.object(RT.RM, "op", lambda *a, **kw: calls.append("list")), patch.object(RT.RM, "store_op", lambda *a, **kw: calls.append("publish")):
+        for kw in (dict(token=token), dict(placement=G.placement_id(site, legacy, before))):
+            try:
+                RT.fetch(site, legacy, say=lambda _: None, **kw)
+                calls.append("fetched")
+            except RT.RelayError:
+                pass
+    ok(f"a copy {what}: no listing, publication or receipt", calls == [] and G.load_state("keys")["keys"][site][legacy] == before, calls)
+
+record(accepted=True, remote_added=123.0, frozen=frozen)
+listing = dict(done=True, items=[], links=[], mounted_dirs=[])
+for change, edit in (("its staging", dict(staged=time.time() + 5)), ("its executor entry", dict(remote_added=124.0)),
+                     ("its frozen definition", dict(frozen=RT.frozen_placement(dict(lt["spec"], cmd="other"), worker))),
+                     ("its acceptance", dict(accepted=False, remote_added=None)), ("a removal", dict(drop_pending=token))):
+    record(accepted=True, remote_added=123.0, frozen=frozen)
+    published, listed = [], []
+
+    def concurrent(*a, **kw):
+        listed.append(a)
+        G.update_state(lambda st: st["keys"][site][legacy].update(
+            {k: v for k, v in edit.items() if v is not None}) or [st["keys"][site][legacy].pop(k) for k, v in edit.items() if v is None], "keys")
+        return listing
+    with patch.object(RT.RM, "op", concurrent), patch.object(RT.RM, "store_op", lambda *a, **kw: published.append(a)):
+        try:
+            RT.fetch(site, legacy, token=token, say=lambda _: None)
+            published.append("fetched")
+        except RT.RelayError:
+            pass
+    rec_ = G.load_state("keys")["keys"][site][legacy]
+    ok(f"a change of {change} while listing results stops the fetch before the Store: no publish, no receipt",
+       listed and published == [] and "fetch_status" not in rec_, (listed, published, rec_))
+record(accepted=True, remote_added=123.0, frozen=frozen)
+published = []
+with patch.object(RT.RM, "op", lambda *a, **kw: listing), patch.object(RT.RM, "store_op", lambda *a, **kw: published.append(a)):
+    try:
+        RT.fetch(site, legacy, token=token, say=lambda _: None)
+    except RT.RelayError:
+        pass
+ok("control: the unchanged current copy reaches the Store", len(published) == 1, published)
+G.update_state(lambda st: st["keys"][site][legacy].pop("fetch_status", None), "keys")
+record(accepted=True, remote_added=123.0, frozen=frozen)
+lease = Q.claim_info(legacy)
+with patch.object(RT.taskq, "claim_info", return_value=dict(lease, token="someone-else")), \
+        patch.object(RT.RM, "op", side_effect=AssertionError("listed")), patch.object(RT.RM, "store_op", side_effect=AssertionError("published")):
+    try:
+        RT.fetch(site, legacy, token=token, say=lambda _: None)
+        lost = False
+    except RT.RelayError:
+        lost = True
+ok("without Hub ownership of the claim a fetch lists and publishes nothing", lost)
 record(accepted=True, remote_added=123.0)
 G.update_state(lambda st: st.setdefault("keys", {}).setdefault(site, {})[legacy].update(remote_added=123.0), "keys")
 ok("a record without a frozen definition gets no targeted refresh", legacy not in R.HS.progress_ids().get(site, {}))
@@ -168,11 +267,15 @@ got = legacy_report("free")
 ok("a pending acceptance without a frozen definition is reported and not verified", got["ops"] == [] and len(got["stuck"]) == 1, got)
 F = RF.Placement(token, 5.0)
 ok("a first acceptance may record the executor time",
-   RF.ExecutorSubmission(F, 7.0).matches(dict(claim_token=token, staged=5.0, accepted=False)))
+   RF.ExecutorSubmission(F, 7.0).matches(legacy, dict(claim_token=token, staged=5.0, accepted=False, frozen=frozen)))
 ok("an exact recheck of an accepted copy does not borrow the reply's time",
-   not RF.ExecutorSubmission(F, 7.0).matches(dict(claim_token=token, staged=5.0, accepted=True)))
-ok("and compares the recorded one", RF.ExecutorSubmission(F, 7.0).matches(dict(claim_token=token, staged=5.0, accepted=True, remote_added=7.0))
-   and not RF.ExecutorSubmission(F, 7.0).matches(dict(claim_token=token, staged=5.0, accepted=True, remote_added=8.0)))
+   not RF.ExecutorSubmission(F, 7.0).matches(legacy, dict(claim_token=token, staged=5.0, accepted=True, frozen=frozen)))
+ok("and compares the recorded one", RF.ExecutorSubmission(F, 7.0).matches(legacy, dict(claim_token=token, staged=5.0, accepted=True, remote_added=7.0, frozen=frozen))
+   and not RF.ExecutorSubmission(F, 7.0).matches(legacy, dict(claim_token=token, staged=5.0, accepted=True, remote_added=8.0, frozen=frozen)))
+ok("a submission never matches a record of another definition or one being removed",
+   not RF.ExecutorSubmission(F, 7.0).matches(legacy, dict(claim_token=token, staged=5.0, accepted=False, frozen=dict(version=1, store=other_store)))
+   and not RF.ExecutorSubmission(F, 7.0).matches(legacy, dict(claim_token=token, staged=5.0, accepted=True, remote_added=7.0, frozen=frozen,
+                                                                drop_pending=token)))
 record(accepted=True, remote_added=123.0, frozen=frozen)
 
 st = G.load_state("keys")

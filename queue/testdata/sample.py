@@ -88,3 +88,7 @@ if __name__ == "__main__":
             os.execvp("bash", ["bash", str(HERE / "run_task.sh"), "--spec", json.dumps(obj)])
         else:
             raise ValueError(mode)
+
+
+def frozen(key, **kw):
+    return dict(version=1, store=step(dict(dict(key=key, cmd="true", env="base", out=key, done="DONE"), **kw)))

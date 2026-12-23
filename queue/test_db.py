@@ -14,7 +14,7 @@ import time
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-from testdata import fixture  # noqa: E402
+from testdata import fixture, sample as SA  # noqa: E402
 fixture.use()
 T = fixture.tmpdir()
 os.environ["TASKQ_DB"] = os.path.join(T, "hub", "taskq.db")
@@ -375,13 +375,14 @@ ok("a site snapshot includes all local shared-cache users and the requested meta
                                                            "k2": dict(private="mounted/q", shared=[])}}, cold={"a": {"v/w": 1}}))
 with D.tx(db):
     db.execute("UPDATE placed SET body='{' WHERE site='a' AND key='k2'")
-    db.execute("UPDATE placed SET body=? WHERE site='a' AND key='k1'", (json.dumps(dict(claim_token="token", staged=3)),))
-    RS.fetch_receipt("a", "k1", RS.Placement("token", 3), connection=db)
+    current = dict(claim_token="token", staged=3, accepted=True, remote_added=2.0, frozen=SA.frozen("k1"))
+    db.execute("UPDATE placed SET body=? WHERE site='a' AND key='k1'", (json.dumps(current),))
+    RS.fetch_receipt("a", "k1", RS.record("k1", current), connection=db)
     pending = json.loads(db.execute("SELECT body FROM placed WHERE site='a' AND key='k1'").fetchone()[0])
     ok("receipt shares the caller's transaction and cannot see unrelated placement corruption",
        pending["fetch_status"] == "pending" and "fetch_status" not in HS.relay("keys", site="a", key="k1")["keys"]["a"]["k1"])
 try:
-    RS.fetch_receipt("a", "k1", RS.Placement("token", 2), confirmed=True)
+    RS.fetch_receipt("a", "k1", RS.record("k1", dict(current, staged=2)), confirmed=True)
     raise AssertionError("an old confirmation replaced the current receipt")
 except RS.RelayError:
     pass

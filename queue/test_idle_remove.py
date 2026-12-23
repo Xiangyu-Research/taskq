@@ -16,7 +16,7 @@ os.environ.update(TASKQ_ROOT=str(root), TASKQ_DATA=str(data), TASKQ_DIR=str(root
                   TASKQ_STATE=str(root / "state"), TASKQ_MACHINE="slurm-login")
 import relay_transfer as RT  # noqa: E402
 import taskq  # noqa: E402
-from testdata.sample import enqueue  # noqa: E402
+from testdata.sample import enqueue, frozen  # noqa: E402
 
 site, key = "slurm-login", "experiment/one"
 out = data / key
@@ -74,13 +74,15 @@ def remote(name, action, k, **args):
 
 idle = plan()
 expected = RT.Placement("assignment", 123)
-placement = dict(claim_token=expected.claim_token, staged=expected.staged, private="mounted/" + "1" * 64)
+placement = dict(claim_token=expected.claim_token, staged=expected.staged, private="mounted/" + "1" * 64, accepted=False,
+                 frozen=frozen(key))
 RT.ST.update_state(lambda st: st.update(keys={site: {key: placement}}), "keys")
 with patch.object(RT.RM, "op", return_value=True) as paths:
     for status in ("refused", "absent"):
         with patch.object(RT.RM, "edit", return_value=RT.RM.Edit(status)):
             assert RT.drop_remote(site, key, expected=expected, idle=idle)
         paths.assert_not_called()
+        assert "remote_added" not in RT.ST.keys_of(RT.ST.load_state("keys"), site)[key]
     with patch.object(RT.RM, "edit", return_value=RT.RM.Edit("unknown")), TestCase().assertRaises(RT.Unconfirmed):
         RT.drop_remote(site, key, expected=expected, idle=idle)
     # Lost request: a new result must survive a retry even if the caller saw an empty queue.

@@ -14,7 +14,7 @@ CORE = os.path.dirname(HERE)  # root of the scheduler code
 sys.path.insert(0, os.path.join(CORE, "queue"))
 import cfg as _cfg  # noqa: E402
 REPO = _cfg.REPO  # project repo root (cfg.py)
-from testdata import fixture  # noqa: E402
+from testdata import fixture, sample as SA  # noqa: E402
 
 fixture.use()
 sys.path.insert(0, HERE)
@@ -150,13 +150,17 @@ def hub_side():
         pass
     assert G.load_state("cold") == {"cold": {"m": {"ds/z": 1}}}
     ok("partial relay updates isolate fields and roll back on undeclared writes")
-    G.update_state(lambda st: st["keys"]["m"]["t/1"].update(claim_token="current", staged=10), "keys")
+    G.update_state(lambda st: st["keys"]["m"]["t/1"].update(claim_token="current", staged=10, accepted=True, remote_added=9.0,
+                                                             frozen=SA.frozen("t/1")), "keys")
+
+    def gen(token="current", staged=10, **kw):
+        return G.record("t/1", dict(dict(G.keys_of(G.load_state("keys"), "m")["t/1"], claim_token=token, staged=staged), **kw))
     import json
     import qstore
     store = qstore.DbStore()
     try:
         with store.tx():
-            G.fetch_receipt("m", "t/1", G.Placement("current", 10), connection=store.conn())
+            G.fetch_receipt("m", "t/1", gen(), connection=store.conn())
             body = store.q("SELECT body FROM placed WHERE site='m' AND key='t/1'").fetchone()[0]
             assert json.loads(body)["fetch_status"] == "pending"
             raise RuntimeError("abandon lease edit")
@@ -164,19 +168,19 @@ def hub_side():
         assert str(exc) == "abandon lease edit"
     assert "fetch_status" not in G.keys_of(G.load_state("keys"), "m")["t/1"]
     with store.tx():
-        G.fetch_receipt("m", "t/1", G.Placement("current", 10), connection=store.conn())
+        G.fetch_receipt("m", "t/1", gen(), connection=store.conn())
     ok("a pending fetch commits or rolls back with the Hub lease check")
     assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "pending"
-    for token, staged in (("obsolete", 10), ("current", 9)):
+    for other in (gen("obsolete"), gen(staged=9), gen(remote_added=8.0), gen(frozen=SA.frozen("t/1", cmd="false"))):
         try:
-            G.fetch_receipt("m", "t/1", G.Placement(token, staged), confirmed=True)
+            G.fetch_receipt("m", "t/1", other, confirmed=True)
             raise AssertionError("another placement cannot confirm the result")
         except G.RelayError:
             pass
         assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "pending"
-    G.fetch_receipt("m", "t/1", G.Placement("current", 10), confirmed=True)
+    G.fetch_receipt("m", "t/1", gen(), confirmed=True)
     assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "confirmed"
-    ok("the durable receipt validates the same claim token and staging identity at both transitions")
+    ok("the durable receipt validates the same claim token, staging, executor entry and frozen definition at both transitions")
     G.update_state(lambda st: st["keys"]["m"].pop("t/1"))
 
 
