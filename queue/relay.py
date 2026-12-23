@@ -445,7 +445,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                 why = f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles"
             elif transfer(STAGE, key, since)[0] in (Phase.START, Phase.DONE):
                 if k is None and t.get("spec"):
-                    workers, _ = refill.eligible(name, t["spec"])
+                    routes, base_of = pass_routes(s)
+                    workers = refill.static_options(t["spec"], routes, base_of=base_of)[0].get(name)
                     if not workers or switches.drain_rows(name, workers, now, active=pass_controls(s).active):
                         return steps
                 why = reason_text(ws_wait(t))
@@ -777,6 +778,11 @@ def slot_components(tasks, possible):
     return {t["key"] for t in tasks if find(("task", t["key"])) in live}
 
 
+def pass_routes(s):
+    """The pass's one eligibility answer: refill.static_options' memo and the env base lookup it was computed with."""
+    return s.setdefault("routes", {}), s.setdefault("base_of", cache(EV.base_of))
+
+
 def arrivals(s):
     """Keys whose current claim came by a directed move (intents.arrivals), read once per pass."""
     if "arrived" not in s:
@@ -917,7 +923,7 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     now = time.time()
     moves = s["moves"] = s["moves"] if "moves" in s else intents.only(hub=s["by_key"], bad=s.setdefault("intent_bad", []))
     held = {k: v for k, v in held_all(s, ctxs).items() if not moves.get(k, {}).get("restart")}
-    routes, base_of = s.setdefault("routes", {}), cache(EV.base_of)
+    routes, base_of = pass_routes(s)
     decisions, sites, why, competing = {}, {}, {}, {}
     for n, c in ctxs.items():
         c["editing"] = {a["key"] for a in c.get("acts", ()) if a["op"] != "rnice"}
@@ -1017,7 +1023,7 @@ def stranded(s, ctxs, now=None):
     problem."""
     now = now or time.time()
     s = index_queue(s)
-    back, stuck, routes = {}, {}, s.setdefault("routes", {})
+    back, stuck, (routes, base_of) = {}, {}, pass_routes(s)
     controls = pass_controls(s)
     active = controls.active
     for n in M.executors():
@@ -1044,7 +1050,7 @@ def stranded(s, ctxs, now=None):
             elif not retractable(t, c, n, now):
                 continue
             k = refill.kind_of(t["spec"])
-            workers, rejected = refill.static_options(t["spec"], routes)
+            workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of)
             rows = switches.drain_rows(n, workers[n], active=active) if n in workers else []
             if n in workers and (not rows or any(r.get("until") for r in rows)):
                 continue
