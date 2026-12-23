@@ -313,6 +313,25 @@ def test_unmatched_rows():
     ok("an executor row of another submission, or with no placement, is unobserved, not still being sent; a complete empty report stays sending")
 
 
+def test_publication_agrees():
+    import taskstate
+    from datetime import datetime
+    K = "D1_x/tr/0"
+    st = keymap(K)
+    st["keys"][NAME][K]["claim_token"] = "tok"
+    t = mtask(K, "done", claim_token="tok")
+    rs = RS(rtask(K, "done"))
+    assert ops(relay.plan(S0([t]), NAME, rs, st)[0]) == [("fetch", K)]
+    sites = {NAME: dict(time=time.time(), tasks=relay.site_view(NAME, rs, st))}
+    pending = ST.pending_publications([t], [], placements=st, sites=sites)
+    row = taskstate.compute([t], sites, datetime.now(), pending=pending)[K]
+    assert pending == {K} and (row["word"], row["cause"]) == (taskstate.UNOBSERVED, "publication"), (pending, row)
+    gone = {NAME: dict(time=time.time(), tasks={})}
+    assert not ST.pending_publications([t], [], placements=keymap(), sites=sites)
+    assert not ST.pending_publications([t], [], placements=st, sites=gone)
+    ok("a done copy the plan still has to fetch is shown as awaiting publication, not as reached")
+
+
 def test_plan():
     K = A = "D1_x/tr/0"
     st = keymap(K)
@@ -2976,6 +2995,7 @@ if __name__ == "__main__":
     test_deploy_safety()
     test_site_status_format()
     test_unmatched_rows()
+    test_publication_agrees()
     shutil.rmtree(T)
     shutil.rmtree(STATE_DIR)
     print("all passed")

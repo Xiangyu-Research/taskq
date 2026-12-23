@@ -68,8 +68,15 @@ def publication_pending(task, placement, fetch, *, remote_done=False):
     return receipt != "confirmed" and (remote_done or receipt == "pending" or failed(fetch))
 
 
-def pending_publications(queue, hub_jobs=None, *, placements=None):
-    """Check only done assignments, sharing one snapshot of Hub jobs and placement receipts per view."""
+def remote_done(task, placement, seen):
+    """The executor reported this exact placement's copy done: its results must still reach the Store."""
+    token = task.get("claim_token")
+    return proto.same_claim(placement, token) and proto.same_claim(seen, token) and seen.get("state") == proto.S_DONE
+
+
+def pending_publications(queue, hub_jobs=None, *, placements=None, sites=None):
+    """Check only done assignments, sharing one snapshot of Hub jobs, placement receipts and executor reports per view;
+    the same judgement as relay.plan's for each task."""
     tasks = {t["key"]: t for t in queue if t.get("state") == proto.S_DONE and t.get("assigned")}
     if not tasks:
         return set()
@@ -82,11 +89,15 @@ def pending_publications(queue, hub_jobs=None, *, placements=None):
     history = History(hub_jobs, tasks)
     if placements is None:
         placements = load_state("keys")
+    if sites is None:
+        sites, _ = HS.view_sites()
     pending = set()
     for key, t in tasks.items():
         try:
             fetch = history.last(FETCH, key, t.get("since") or t.get("added") or 0)
-            held = publication_pending(t, keys_of(placements, t["assigned"]).get(key), fetch)
+            place = keys_of(placements, t["assigned"]).get(key)
+            seen = ((sites.get(t["assigned"]) or {}).get("tasks") or {}).get(key)
+            held = publication_pending(t, place, fetch, remote_done=remote_done(t, place, seen))
         except (KeyError, TypeError):
             # Relay diagnoses malformed transfer records. Only this key is uncertain.
             held = True

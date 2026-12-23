@@ -113,7 +113,7 @@ def observe(queue, now, sites=None, hub_jobs=None, *, pending=None):
         sites, _ = HS.view_sites()
     if pending is None:
         import relay_store as ST
-        pending = ST.pending_publications(queue, hub_jobs)
+        pending = ST.pending_publications(queue, hub_jobs, sites=sites)
     return compute(queue, sites, now, pending=pending, placement=placement)
 
 
