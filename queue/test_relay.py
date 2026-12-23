@@ -2481,8 +2481,12 @@ def test_ws_links():
     time.sleep(0.01)
     write_bytes(os.path.join(shared, "f.txt"), b"F2-new")
     relay.taskq.ST().claim_new(k2, dict(assigned=NAME, token="t2"))
-    said = []
-    assert RT.stage(NAME, k2, nice=5, token="t2", say=said.append) == k2, said
+    said, adds, real_edit = [], [], RM.edit
+    with patched(RM, edit=lambda n, action, key, **kw: (adds.append((action, key, kw.get("first"))), real_edit(n, action, key, **kw))[1]):
+        assert RT.stage(NAME, k2, nice=5, token="t2", say=said.append) == k2, said
+    order = {t["key"]: t["order"] for t in relay.remote_status(NAME)["taskq"]["tasks"]}
+    assert ("add", k2, None) in adds and order[k1] < order[k2], (adds, order)
+    ok("an ordinary stage never sends first: equal-nice tasks keep their staging order on the executor")
     assert open(os.path.join(D, specs[k2]["out"], "in/f.txt")).read() == "F2-new"
     r = subprocess.run(["bash", "-c", sp1["cmd"]], cwd=copy, capture_output=True, text=True)
     assert r.returncode == 0 and open(os.path.join(copy, "out.txt")).read() == "F1G", r.stderr

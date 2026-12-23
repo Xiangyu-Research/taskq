@@ -221,14 +221,14 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             if reply.status != "absent" or current.accepted or not proto.same_claim(old, token):
                 raise RelayError(f"{key}: cannot confirm the earlier placement: {reply.message}")
 
-        first = meta_op(name, "prepare_copy", request, len(ex["files"]))
-        if users := first.get("busy"):
+        prepared = meta_op(name, "prepare_copy", request, len(ex["files"]))
+        if users := prepared.get("busy"):
             if key not in users:
                 hold(name, key, users, say)
             return outcome("deferred")
         kept = False
         try:
-            reply = place_inputs(name, key, real, request, ex, first, staged, cancelled, say)
+            reply = place_inputs(name, key, real, request, ex, prepared, staged, cancelled, say)
             if not reply:
                 return
             staged_at = time.time()
