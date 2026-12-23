@@ -51,7 +51,7 @@ s = dict(now=NOW, ok={"hub": True, "site-res": False}, why={"site-res": "unreach
          taskq={"hub": dict(enabled=True, tasks=[dict(key=B, spec=dict(key=B, out="b",recipe="ws"), state="done", nice=0, assigned=None, note="", worker=None, host=None),
                                                  dict(key=A, spec=dict(key=A, out="a",recipe="ws"), state="claimed", nice=0, assigned="site-res", note="", added=123, claim_token="first"),
                                                  dict(key="extra/key", state="free", nice=5, assigned=None, note="", worker=None, host=None,
-                                                      spec=dict(key="extra/key", out="extra/out", recipe="r"))] + [dict(key=k, nice=8, state="free", spec=dict(key=k, out=k,recipe="ws")) for k in (C, keys[4])])},
+                                                      spec=dict(key="extra/key", out="extra/out", recipe="r"))] + [dict(key=k, nice=8, state="free", added=124, spec=dict(key=k, out=k,recipe="ws")) for k in (C, keys[4])])},
          jobs={"hub": [dict(id=1, name=f"relay_fetch:{A}", cmd="f", cwd="/", started=NOW.timestamp() - 600, step="relay_fetch", key=A,
                             to="site-res", label=f"relay_fetch:{A}",
                             state="running", rc=None, ended=None, pid=10, stop=None),
@@ -124,6 +124,7 @@ ok("progress snapshot: the hub queue not read -> nothing written", H.record_view
 _exp_db = H.PR.open_db()
 R = O.M.store()
 secondary = keys[4]
+fixture.submitted(_exp_db, (C, 124), (secondary, 124))
 
 
 def history(state, sites):
@@ -158,7 +159,7 @@ ok("log-index issues do not stop a successful task scan from observing a removed
    [r[2] for r in _xp(C)] == [.2, None])
 _save_progress({R: dict(tasks={C: w0, secondary: w1})}, 105)
 _save_progress({}, 106, collect={R: "fixture collect unavailable"},
-               task=dict(key=C, state=proto.S_CLAIMED, assigned="site-res", nice=0))
+               task=dict(key=C, state=proto.S_CLAIMED, assigned="site-res", nice=0, added=124))
 ok("an actual claim transition during an unreadable pass records the new state without historical progress",
    _xp(C)[-1][1:3] == (proto.S_CLAIMED, None))
 

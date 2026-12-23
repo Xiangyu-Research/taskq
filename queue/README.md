@@ -1178,9 +1178,13 @@ Each step inherits the submitted priority. The worker accepts progress written a
 sample gives the remaining time. Otherwise the rate uses observations from the same stage and claim.
 A new phase or total starts another series. Progress history separates submissions by `added`.
 The `data.word` field in `taskq progress --json` uses the same status codes as the Web API and `wait`.
-A history row whose data is not a JSON object (or null) is corrupt: every reader skips it (`taskq progress` shows its data as null),
-so it neither hides the history nor adds a transition. A sample counts only with a known status word and its submission's
-`added`; rows without them are skipped.
+A history sample (`events.sample_sql`, `sample_word`) has a non-empty key, a finite positive `added`, a JSON object as data and a
+known status word. `taskq progress` shows every row (corrupt data as null); every statistic, timeline, completion time, last
+executor and GPU-hour credit uses samples only, and compares each with the previous sample of the same submission, also one
+before the window (a run already going then is cut at the window start). A completion is a sample whose state turns done; a
+submission first seen done has none. The writer records only samples of submissions in the Hub queue at the moment of writing,
+checked in its transaction, and never one older than the latest sample, so a late observation cannot turn a removed, resubmitted
+or finished submission back into a running one.
 Progress refreshes reuse the validated executor observations from the merge transaction for both history and Web documents.
 Historical copies may supply progress for unassigned work. They never replace an active or uncertain claim's readings.
 For a dispatched step, the executor's

@@ -466,9 +466,16 @@ for age in (SU.P.SITE_FRESH - 1, SU.P.SITE_FRESH, SU.P.SITE_FRESH + 1, 0):
 
 
 t0 = time.time()
-events.snapshot(db, [dict(key="a", state="claimed"), dict(key="b", state="done"), dict(key="c", state="free")], t=t0 - 3 * 86400)
-events.snapshot(db, [dict(key="a", state="done"), dict(key="b", state="done", progress=1.0), dict(key="c", state="failed"),
-                     dict(key="d", state="done")], t=t0 - 60)
+fixture.submitted(db, *((k, 1.0) for k in "abcd"))
+
+
+def seen(key, state, word, **kw):
+    return dict(key=key, added=1.0, state=state, data=dict(word=word), **kw)
+
+
+events.snapshot(db, [seen("a", "claimed", "running"), seen("b", "done", "done"), seen("c", "free", "pending")], t=t0 - 3 * 86400)
+events.snapshot(db, [seen("a", "done", "done"), seen("b", "done", "done", progress=1.0), seen("c", "failed", "failed"),
+                     seen("d", "done", "done")], t=t0 - 60)
 done, failed = events.outcomes(db, t0 - 86400)
 got = [(c["key"], c["state"]) for c in done] + [(c["key"], "failed") for c in failed]
 ok("transitions: a claimed->done, c free->failed; b stays done, d's first record is not a change", got == [("a", "done"), ("c", "failed")])

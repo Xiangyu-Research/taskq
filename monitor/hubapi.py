@@ -84,7 +84,7 @@ def task_times(db, tasks):
                 (SELECT MIN(t) FROM progress WHERE key=s.key AND added=s.added AND {events.SAMPLE} AND {word}=s.word AND t>(
                      SELECT MAX(t) FROM progress WHERE key=s.key AND added=s.added AND {events.SAMPLE}
                         AND {word} IS NOT s.word AND {word} IS NOT '{TS.UNOBSERVED}')),
-                (SELECT site FROM progress WHERE key=s.key AND added=s.added AND site!=? AND state=?
+                (SELECT site FROM progress WHERE key=s.key AND added=s.added AND {events.SAMPLE} AND site!=? AND state=?
                      ORDER BY t DESC LIMIT 1)
             FROM selected s""",
             [v for item in batch for v in item] + [cfg.mtab().hub(), P.S_CLAIMED])

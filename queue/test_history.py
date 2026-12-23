@@ -48,8 +48,7 @@ ok("one failure is counted once around a corrupt row", [f["key"] for f in failed
 rows = {(r["key"], r["t"]): r for r in events.progress_rows(db)}
 ok("taskq progress keeps every row and shows corrupt data as none", rows["h/a", at + 1]["data"] is None
    and rows["h/old", at]["data"] == {} and rows["h/old", at + 1]["data"] == {"progress": 0.5}, rows["h/a", at + 1])
-ok("an old row without a word and a non-text word read as no word",
-   events.latest_rows(db, [("h/old", added), ("h/num", added)]) == [("claimed", None, "s", None), ("claimed", None, "s", None)])
+ok("an old row without a word and a non-text word are not samples", events.latest_rows(db, [("h/old", added), ("h/num", added)]) == [None, None])
 ok("the detail timeline skips corrupt rows", [c["word"] for c in task_detail.progress(db, "h/a", added)] == ["failed", "running"])
 ok("ended-task times skip corrupt rows", hubapi.task_times(db, {"h/a": dict(added=added, word="failed")})["h/a"][0] == at + 4)
 q = dict(tasks=[dict(key="h/a", added=added, state="claimed", assigned="s", since=at)])
@@ -63,21 +62,24 @@ ok("the summary survives a corrupt history row", survived is True, survived)
 tasks = [dict(key="h/a", added=added, state="failed", site="s", data=dict(word="failed")),
          dict(key="h/none", added=None, state="free", data=None),
          dict(key="h/new", added=at, state="free", data=dict(word="ready"))]
-ok("the first snapshot writes only changed or new submissions", events.snapshot(db, tasks, t=at + 10) == 2)
-ok("a snapshot of a generator writes its new submissions", events.snapshot(db, (dict(key=f"h/g{i}", added=at, state="free", data=None) for i in range(2)), t=at + 10) == 2)
+fixture.submitted(db, ("h/a", added), ("h/none", None), ("h/new", at), ("h/g0", at), ("h/g1", at), ("h/odd", at),
+                   *((f"h/b{i}", at) for i in range(700)))
+ok("the first snapshot writes only changed or new samples", events.snapshot(db, tasks, t=at + 10) == 1)
+ok("a snapshot of a generator writes its new submissions",
+   events.snapshot(db, (dict(key=f"h/g{i}", added=at, state="free", data=dict(word="ready")) for i in range(2)), t=at + 10) == 2)
 odd = [dict(key="h/odd", added=at, state="claimed", data=dict(word=5))]
-events.snapshot(db, odd, t=at + 10)
-ok("a non-text word is not rewritten on every pass", events.snapshot(db, odd, t=at + 11) == 0)
+ok("a non-text word is never written", events.snapshot(db, odd, t=at + 10) == 0 and events.snapshot(db, odd, t=at + 11) == 0)
 selects = []
 db.set_trace_callback(lambda sql: selects.append(sql) if sql.lstrip().upper().startswith(("SELECT", "WITH")) else None)
 try:
     ok("an unchanged snapshot writes nothing", events.snapshot(db, tasks, t=at + 11) == 0)
 finally:
     db.set_trace_callback(None)
-ok("an unchanged snapshot reads in one statement per batch", len(selects) == 1, selects)
-ok("NULL and exact REAL entry times select their own rows",
+ok("an unchanged snapshot reads in two statements per batch: the current submissions and their latest samples", len(selects) == 2,
+   selects)
+ok("exact REAL entry times select their own rows; no entry time selects none",
    events.latest_rows(db, [("h/none", None), ("h/a", added), ("h/a", added + 1e-6)])
-   == [("free", None, None, None), ("failed", None, "s", "failed"), None])
+   == [None, (at + 6, "failed", None, "s", "failed"), None])
 big = [dict(key=f"h/b{i}", added=at, state="free", data=dict(word="ready")) for i in range(700)]
 events.snapshot(db, big, t=at + 12)
 selects.clear()
@@ -86,7 +88,7 @@ try:
     unchanged = events.snapshot(db, big, t=at + 13)
 finally:
     db.set_trace_callback(None)
-ok("700 unchanged tasks: three statements, no writes", unchanged == 0 and len(selects) == 3, len(selects))
+ok("700 unchanged tasks: five statements, no writes", unchanged == 0 and len(selects) == 5, len(selects))
 fresh = summary.with_history(summary.observations(dict(tasks=[dict(key="h/empty", added=at, state="free")])), datetime.now())
 ok("starting with no history reads as none", events.runs(db, 0) != None and fresh is not None  # noqa: E711
    and hubapi.task_times(db, {"h/empty": dict(added=at, word="done")}).get("h/empty", (None,))[0] is None)
@@ -127,4 +129,62 @@ except (ValueError, TypeError) as e:
     survived = e
 ok("timings, the summary and cumulative use survive them", survived is True, survived)
 ok("no path guessing of old groups is left", not hasattr(workload, "legacy_group"))
+
+t9 = at + 1000
+for i, (state, word) in enumerate((("claimed", "running"), ("done", "bogus"), ("claimed", "running"), ("done", "done"))):
+    put("h/probe", t9 + i, state, json.dumps(dict(word=word)), add=t9)
+done, _ = events.outcomes(db, t9)
+ok("a done state with an unknown word between two runs is no completion: one finish, at the last row",
+   [d["t"] - t9 for d in done if d["key"] == "h/probe"] == [3.0], done)
+ok("and the run interval is unchanged", [(r["start"] - t9, r["end"] - t9) for r in events.runs(db, t9)[0] if r["key"] == "h/probe"]
+   == [(0.0, 3.0)])
+put("h/first", t9, "done", json.dumps(dict(word="done")), add=t9)
+put("h/first", t9 + 1, None, json.dumps(dict(word="done")), add=t9)
+ok("a submission first seen done, then seen out of the queue, has no completion",
+   not [d for d in events.outcomes(db, 0)[0] if d["key"] == "h/first"])
+for i, add in enumerate((None, 0, -1, float("inf"))):
+    put(f"h/badadd{i}", t9, "claimed", json.dumps(dict(word="running")), add=add)
+    put(f"h/badadd{i}", t9 + 1, "done", json.dumps(dict(word="done")), add=add)
+put("", t9, "claimed", json.dumps(dict(word="running")), add=t9)
+put("", t9 + 1, "done", json.dumps(dict(word="done")), add=t9)
+bad = {r["key"] for r in events.runs(db, 0)[0]} | {d["key"] for d in events.outcomes(db, 0)[0]}
+ok("a row with no, a non-positive or an infinite entry time, or an empty key, is in no statistic",
+   not {k for k in bad if k.startswith("h/badadd") or k == ""}, bad)
+put("h/late", t9, "claimed", json.dumps(dict(word="running")), add=t9)
+put("h/late", t9 + 5, "done", json.dumps(dict(word="done")), add=t9)
+fixture.submitted(db, ("h/late", t9))
+ok("an observation older than the latest sample never reverts a completion",
+   events.snapshot(db, [dict(key="h/late", added=t9, state="claimed", data=dict(word="running"))], t=t9 + 3) == 0
+   and events.latest_rows(db, [("h/late", t9)])[0][4] == "done")
+fixture.submitted(db, ("h/re", t9 + 1))
+ok("an observation of an earlier submission of the name is not written",
+   events.snapshot(db, [dict(key="h/re", added=t9, state="claimed", data=dict(word="running"))], t=t9 + 10) == 0)
+ok("nor one of a name no longer in the queue",
+   events.snapshot(db, [dict(key="h/gone", added=t9, state="claimed", data=dict(word="running"))], t=t9 + 10) == 0)
+fixture.submitted(db, ("h/w", t9))
+ok("no entry time, an unknown word, a non-object or no data are never written", events.snapshot(db, [
+    dict(key="h/w", added=None, state="claimed", data=dict(word="running")),
+    dict(key="h/w", added=t9, state="claimed", data=dict(word="bogus")),
+    dict(key="h/w", added=t9, state="claimed", data=["running"]),
+    dict(key="h/w", added=t9, state="claimed", data=None)], t=t9 + 10) == 0)
+t8 = at + 2000
+put("h/span", t8, "claimed", json.dumps(dict(word="sending")), add=t8)
+put("h/span", t8 + 5, "claimed", json.dumps(dict(word="running")), add=t8)
+put("h/span", t8 + 9, "done", json.dumps(dict(word="done")), add=t8)
+put("h/long", t8, "claimed", json.dumps(dict(word="running")), add=t8)
+put("h/long", t8 + 1, "claimed", "{", add=t8)
+put("h/long", t8 + 9, "done", json.dumps(dict(word="done")), add=t8)
+runs, moves = events.runs(db, t8 + 3)
+ok("a transfer that began before the window is measured from its start",
+   [(m[2], m[3]) for m in moves if m[0] == "h/span"] == [("sending", 5.0)], moves)
+span = [r for r in runs if r["key"] in ("h/span", "h/long")]
+ok("a run that began before the window is cut at the window start; one that began inside it is whole",
+   sorted((r["key"], r["start"] - t8, r["end"] - t8, r["cut"]) for r in span) == [("h/long", 3.0, 9.0, True), ("h/span", 5.0, 9.0, False)],
+   span)
+before = workload.cumulative(db, datetime.now())[0]["hour"][-1][2]
+t7 = at - 3000
+for i, (state, word) in enumerate((("claimed", "running"), ("done", "done"), ("claimed", "running"), ("done", "done"))):
+    put("h/twice", t7 + 10 * i, state, json.dumps(dict(word=word, gpu_share=1.0)), add=t7)
+after = workload.cumulative(db, datetime.now())[0]["hour"][-1][2]
+ok("a submission finishing twice is credited once, at its first finish", after - before == 10, (before, after))
 fixture.finish()

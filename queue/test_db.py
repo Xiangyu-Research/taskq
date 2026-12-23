@@ -275,27 +275,35 @@ ok("taskq notify: pushed with the title, logged as a notify event with --data", 
 
 # progress snapshots
 t0 = time.time()
-n1 = EV.snapshot(db, [dict(key="k1", state="running", progress=0.1, site="s"), dict(key="k2", state="queued", progress=None)], t=t0)
-n2 = EV.snapshot(db, [dict(key="k1", state="running", progress=0.1, site="s"), dict(key="k2", state="queued", progress=None)], t=t0 + 1)
-n3 = EV.snapshot(db, [dict(key="k1", state="running", progress=0.2, site="s"), dict(key="k2", state="queued", progress=None)], t=t0 + 2)
+
+
+def obs(key, state, word, added=1.0, **kw):
+    return dict(key=key, added=added, state=state, data=dict(word=word, **kw.pop("data", {})), **kw)
+
+
+fixture.submitted(db, *((k, 1.0) for k in ("k1", "k2", "a", "b", "c", "r1", "r2", "r3")))
+n1 = EV.snapshot(db, [obs("k1", "running", "running", progress=0.1, site="s"), obs("k2", "queued", "pending", progress=None)], t=t0)
+n2 = EV.snapshot(db, [obs("k1", "running", "running", progress=0.1, site="s"), obs("k2", "queued", "pending", progress=None)], t=t0 + 1)
+n3 = EV.snapshot(db, [obs("k1", "running", "running", progress=0.2, site="s"), obs("k2", "queued", "pending", progress=None)], t=t0 + 2)
 ok("progress: a row only when state, progress or site changed", (n1, n2, n3) == (2, 0, 1)
    and [r["progress"] for r in EV.progress_rows(db, key="k1")] == [0.1, 0.2])
-w1 = EV.snapshot(db, [dict(key="k1", state="claimed", progress=0.2, site="s", data=dict(word="sending"))], t=t0 + 3)
-w2 = EV.snapshot(db, [dict(key="k1", state="claimed", progress=0.2, site="s", data=dict(word="sending", epochs=3))], t=t0 + 4)
-w3 = EV.snapshot(db, [dict(key="k1", state="claimed", progress=0.2, site="s", data=dict(word="running"))], t=t0 + 5)
+w1 = EV.snapshot(db, [obs("k1", "claimed", "sending", progress=0.2, site="s")], t=t0 + 3)
+w2 = EV.snapshot(db, [obs("k1", "claimed", "sending", progress=0.2, site="s", data=dict(epochs=3))], t=t0 + 4)
+w3 = EV.snapshot(db, [obs("k1", "claimed", "running", progress=0.2, site="s")], t=t0 + 5)
 ok("progress: a change of word alone (taskstate: being sent -> running) is a row too; other data alone is not", (w1, w2, w3) == (1, 0, 1))
 
 # changes into done / failed, failures released on executors, results on the store
 t1 = t0 + 100
-EV.snapshot(db, [dict(key="a", state=None), dict(key="b", state="free"), dict(key="c", state="done")], t=t1)
-EV.snapshot(db, [dict(key="a", state="done"), dict(key="b", state="done"), dict(key="c", state="done")], t=t1 + 1)
+EV.snapshot(db, [obs("a", None, "pending"), obs("b", "free", "pending"), obs("c", "done", "done")], t=t1)
+EV.snapshot(db, [obs("a", "done", "done"), obs("b", "done", "done"), obs("c", "done", "done")], t=t1 + 1)
 ok("transitions: from not queued (no state) or another state counts, a task's first record does not",
    sorted(c["key"] for c in EV.outcomes(db, t1)[0]) == ["a", "b"])
-EV.snapshot(db, [dict(key="b", state="failed")], t=t1 + 2)
+EV.snapshot(db, [obs("b", "failed", "failed")], t=t1 + 2)
 EV.add("relay", "x failed on site-a", kind=proto.EV_FAILED, key="x", site="site-a", db=db, t=t1 + 3)
 ok("outcomes: hub queue failures and failures released by an executor, oldest first",
    [(r["key"], r["site"]) for r in EV.outcomes(db, t1)[1]] == [("b", None), ("x", "site-a")])
-EV.snapshot(db, [dict(key="b", state="done"), dict(key="a", added=1, state="done")], t=t1 + 4)
+fixture.submitted(db, ("a", 2.0))
+EV.snapshot(db, [obs("b", "done", "done"), obs("a", "done", "done", added=2.0)], t=t1 + 4)
 done, failed = EV.outcomes(db, t1 + 2)
 ok("the exact boundary includes done to failed, failed to done counts, a reused key starts fresh",
    [(r["key"], r["t"]) for r in done] == [("b", t1 + 4)] and [r["key"] for r in failed] == ["b", "x"])

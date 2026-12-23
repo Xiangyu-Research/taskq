@@ -1200,6 +1200,7 @@ try:
             patch.object(taskstate, "compute", wraps=taskstate.compute) as projections, \
             patch.object(hubapi, "task_titles", return_value={(MET2, 123): "Current run"}) as names, \
             patch.object(overview, "best_copy", side_effect=AssertionError("scanned historical copies")):
+        fixture.submitted(_snap_db, (MET2, 123))
         H.record_view(_view, _snap_db, active_only=True)
     with open(os.path.join(_TU.srv_dir(), H.proto.UI_SNAPSHOT)) as f:
         _snapshot = json.load(f)

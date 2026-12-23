@@ -117,6 +117,12 @@ def schema14(db):
     """)
 
 
+def submitted(db, *identities):
+    """Put bare (key, added) submissions in a Hub database's task table, so history writes for them are current."""
+    db.executemany("INSERT OR REPLACE INTO task(key,ord,nice,params,added) VALUES(?,0,0,'{}',?)", identities)
+    db.commit()
+
+
 def ok(what, cond, detail=None):
     """One check: print "PASS:what", or "FAIL:what" with detail (when given) and count the failure (run_tests.py counts the PASS: lines)."""
     global fails

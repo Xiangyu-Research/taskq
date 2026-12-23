@@ -777,6 +777,7 @@ ok("failed and stopped tasks get the time they ended and their last executor; ru
    HA.task_times(c, dict(broke=dict(added=1, word="failed"), halted=dict(added=1, word="stopped"),
                          recent=dict(added=1, word="running"))) == {"broke": (8, "site-res"), "halted": (6, "site-res")})
 
+fixture.submitted(c, ("executor-fail", 1), ("flicker", 1))
 for at, word in ((30, "running"), (40, "failed")):
     events.snapshot(c, [dict(key="executor-fail", added=1, state="claimed", site="site-res", data=dict(word=word))], t=at)
 ok("a failure on the executor while the Hub still holds the claim gets the time its word changed",
@@ -792,15 +793,20 @@ def snapshot(at, added, word):
     return events.snapshot(c, [task], t=at)
 
 
-ok("deduplication is per submission even for overlapping reads and matching words",
-   [snapshot(50, None, "sending"), snapshot(51, 9, "running"), snapshot(52, 10, "running"), snapshot(53, 9, "running"),
-    snapshot(54, 10, "done"), snapshot(55, 11, "done")] == [1, 1, 1, 0, 1, 1])
+with D.tx(c):
+    c.execute("INSERT INTO progress(key,added,t,state,site,data) VALUES(?,9,49,'claimed','site-res','{\"word\":\"running\"}')", (DONE,))
+fixture.submitted(c, (DONE, 10))
+written = [snapshot(50, None, "sending"), snapshot(51, 9, "running"), snapshot(52, 10, "running"), snapshot(53, 9, "running"),
+           snapshot(54, 10, "done")]
+fixture.submitted(c, (DONE, 11))
+ok("only the current submission is written: no entry time and an earlier submission are refused",
+   written + [snapshot(55, 10, "done"), snapshot(56, 11, "done")] == [0, 0, 1, 0, 1, 0, 1])
 runs, moves = events.runs(c, 50)
 ok("a new submission cannot complete an earlier run or transfer",
-   not moves and [(r["added"], r["end"]) for r in runs] == [(9, None), (10, 54)]
-   and events.outcomes(c, 50)[0] == [dict(t=54, key=DONE, added=10, state="done")])
+   not moves and [(r["added"], r["start"], r["end"], r["cut"]) for r in runs] == [(10, 52, 54, True)]
+   and events.outcomes(c, 50)[0] == [dict(t=54, key=DONE, added=10, state="done")], (runs, moves, events.outcomes(c, 50)[0]))
 ok("raw progress retains older submissions while the task page reports only its own",
-   [r["added"] for r in events.progress_rows(c, DONE)] == [None, 9, 10, 10, 11]
+   [r["added"] for r in events.progress_rows(c, DONE)] == [9, 10, 10, 11]
    and [r["at"] for r in WF.progress(c, DONE, 10)] == [54, 52])
 finished = next(row for row in HA.tasks(NOW, d)["tasks"] if row["key"] == DONE)
 ok("the task list reads the same submission's finish time and last executor",

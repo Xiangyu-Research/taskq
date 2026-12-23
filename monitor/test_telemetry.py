@@ -9,7 +9,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "queue", "testdata")]
 import fixture  # noqa: E402
 D = fixture.use_hub()
-import events  # noqa: E402
 import hubapi  # noqa: E402
 import jobs  # noqa: E402
 import overview  # noqa: E402
@@ -29,7 +28,9 @@ def sample(key, offset, word, share=None, added=1):
     if share is not None:
         details.update(gpu_share=share)
     state = "done" if word == "done" else "claimed"
-    events.snapshot(db, [dict(key=key, added=added, state=state, site="site-res", data=details)], t=at+offset)
+    db.execute("INSERT INTO progress(key,added,t,state,site,data) VALUES(?,?,?,?,?,?)",
+               (key, added, at+offset, state, "site-res", json.dumps(details)))
+    db.commit()
 
 
 sample("baseline", -4000, "pending")

@@ -417,15 +417,29 @@ def cmd_note(argv):
 
 
 # ---------------- progress snapshots ----------------
-USABLE = "CASE WHEN data IS NULL THEN 1 WHEN json_valid(data) THEN json_type(data) IN ('object','null') ELSE 0 END"
 _WORDS = ",".join(f"'{w}'" for w in proto.TASK_WORDS)
-WORD = (f"CASE WHEN json_valid(data) AND json_type(data)='object' AND json_type(data,'$.word')='text' "
-        f"AND json_extract(data,'$.word') IN ({_WORDS}) THEN json_extract(data,'$.word') END")
-SAMPLE = f"typeof(key)='text' AND typeof(added) IN ('integer','real') AND added>0 AND {WORD} IS NOT NULL"
+
+
+def word_sql(alias=""):
+    """SQL: a progress row's word when it is one of proto.TASK_WORDS in a JSON object, else NULL (word_of in Python)."""
+    d = f"{alias}.data" if alias else "data"
+    return (f"CASE WHEN json_valid({d}) AND json_type({d})='object' AND json_type({d},'$.word')='text' "
+            f"AND json_extract({d},'$.word') IN ({_WORDS}) THEN json_extract({d},'$.word') END")
+
+
+def sample_sql(alias=""):
+    """SQL: a progress row is a history sample (sample_word in Python): a non-empty text key, a finite positive Hub entry time
+    and a known word."""
+    c = f"{alias}." if alias else ""
+    return (f"typeof({c}key)='text' AND {c}key!='' AND typeof({c}added) IN ('integer','real') AND {c}added>0 AND {c}added<9e999"
+            f" AND {word_sql(alias)} IS NOT NULL")
+
+
+WORD, SAMPLE = word_sql(), sample_sql()
 
 
 def observation(data):
-    """A progress row's data -> dict ({} for none), or None when it is corrupt (USABLE)."""
+    """A progress row's data -> dict ({} for none), or None when it is corrupt."""
     try:
         value = json.loads(data) if data is not None else None
     except (TypeError, ValueError):
@@ -441,6 +455,11 @@ def word_of(obs):
     return w if isinstance(w, str) and w in proto.TASK_WORDS else None
 
 
+def sample_word(key, added, obs):
+    """The word of a history sample (the rule sample_sql applies in SQL); None when the row is not one."""
+    return word_of(obs) if isinstance(key, str) and key and proto.valid_stamp(added) else None
+
+
 def _family(v):
     return (isinstance(v, list) and len(v) == 5 and all(isinstance(x, str) for x in (v[0], v[1], v[2], v[4]))
             and isinstance(v[3], list) and all(isinstance(x, str) for x in v[3]))
@@ -450,41 +469,53 @@ def _share(v):
     return type(v) in (int, float) and v == v and abs(v) != float("inf")
 
 
-def latest_rows(db, identities, batch=300):
-    """[(key, added)] -> each submission's latest (state, progress, site, word) or None; one statement per batch, exact REAL
-    and NULL entry times."""
+def latest_rows(db, identities, batch=300, before=None):
+    """[(key, added)] -> each submission's latest sample (before that time, if given) as (t, state, progress, site, word), or None;
+    one statement per batch, exact REAL entry times."""
     out = [None] * len(identities)
-    word = WORD.replace("data", "p.data")
     for o in range(0, len(identities), batch):
         part = identities[o:o + batch]
         sql = (f"WITH s(i,key,added) AS (VALUES {','.join(['(?,?,?)'] * len(part))}), "
-               "r AS (SELECT i, (SELECT rowid FROM progress WHERE key=s.key AND added IS s.added ORDER BY t DESC LIMIT 1) AS id FROM s) "
-               f"SELECT r.i, p.state, p.progress, p.site, {word} FROM r JOIN progress p ON p.rowid=r.id")
-        for i, *row in db.execute(sql, [v for j, (k, added) in enumerate(part) for v in (o + j, k, added)]):
+               "r AS (SELECT i, (SELECT q.rowid FROM progress q WHERE q.key=s.key AND q.added=s.added AND "
+               f"{sample_sql('q')} AND q.t<? ORDER BY q.t DESC LIMIT 1) AS id FROM s) "
+               f"SELECT r.i, p.t, p.state, p.progress, p.site, {word_sql('p')} FROM r JOIN progress p ON p.rowid=r.id")
+        args = [v for j, (k, added) in enumerate(part) for v in (o + j, k, added)]
+        for i, *row in db.execute(sql, [*args, float("inf") if before is None else before]):
             out[i] = tuple(row)
     return out
 
 
+def current_submissions(db, keys, batch=500):
+    """{key: its entry time in the Hub queue} for those of keys still there."""
+    keys = list(dict.fromkeys(keys))
+    out = {}
+    for o in range(0, len(keys), batch):
+        part = keys[o:o + batch]
+        out.update(db.execute(f"SELECT key, added FROM task WHERE key IN ({','.join('?' * len(part))})", part))
+    return out
+
+
 def snapshot(db, tasks, t=None):
-    """Record each task instance's first observation and changes in state, progress, site or word."""
+    """Record each current submission's first sample and its changes in state, progress, site or word. A record that is not a
+    sample, names a submission no longer in the Hub queue, or is older than the latest recorded sample is not written."""
     t = time.time() if t is None else t
-    tasks = list(tasks)
-    latest = latest_rows(db, [(x["key"], x.get("added")) for x in tasks])
+    tasks = [x for x in tasks if sample_word(x.get("key"), x.get("added"), x.get("data")) is not None]
     rows = []
-    for i, x in enumerate(tasks):
-        identity = x["key"], x.get("added")
-        previous = latest[i]
-        current = (x.get("state"), x.get("progress"), x.get("site"), word_of(x.get("data") or {}))
-        if previous == current:
-            continue
-        if (previous is not None and previous[1] is not None and previous[2] in x.get("unknown_sources", ())
-                and previous[0] == current[0] and previous[3] == current[3]
-                and (current[1] is None or current[2] != previous[2] and current[1] <= previous[1])):
-            # A failed source read cannot remove its previous observation. Do
-            # publish proven state changes and stronger independent evidence.
-            continue
-        rows.append((t, *identity, *current[:3], json.dumps(x.get("data"), ensure_ascii=False)))
     with D.tx(db):
+        live = current_submissions(db, (x["key"] for x in tasks))
+        tasks = [x for x in tasks if proto.same_stamp(live.get(x["key"]), x["added"])]
+        latest = latest_rows(db, [(x["key"], x["added"]) for x in tasks])
+        for x, previous in zip(tasks, latest):
+            current = (x.get("state"), x.get("progress"), x.get("site"), word_of(x["data"]))
+            if previous is not None and (previous[0] >= t or previous[1:] == current):
+                continue
+            if (previous is not None and previous[2] is not None and previous[3] in x.get("unknown_sources", ())
+                    and previous[1] == current[0] and previous[4] == current[3]
+                    and (current[1] is None or current[2] != previous[3] and current[1] <= previous[2])):
+                # A failed source read cannot remove its previous observation. Do
+                # publish proven state changes and stronger independent evidence.
+                continue
+            rows.append((t, x["key"], x["added"], *current[:3], json.dumps(x["data"], ensure_ascii=False)))
         db.executemany("INSERT INTO progress(t,key,added,state,progress,site,data) VALUES(?,?,?,?,?,?,?)", rows)
     return len(rows)
 
@@ -498,9 +529,9 @@ def outcomes(db, since):
     # A missing row yields SQL NULL. A recorded NULL state still counts as a prior observation.
     sql = f"""
         SELECT p.t, p.key, p.added, p.state, NULL FROM progress p
-        WHERE p.t >= ? AND p.state IN (?, ?) AND {USABLE} AND (
+        WHERE p.t >= ? AND p.state IN (?, ?) AND {sample_sql('p')} AND (
             SELECT prev.state IS NOT p.state FROM progress prev
-            WHERE prev.key=p.key AND prev.added IS p.added AND prev.t<p.t AND {USABLE}
+            WHERE prev.key=p.key AND prev.added=p.added AND prev.t<p.t AND {sample_sql('prev')}
             ORDER BY prev.t DESC LIMIT 1)
         UNION ALL
         SELECT t, key, NULL, ?, site FROM log
@@ -524,8 +555,16 @@ def runs(db, since):
     intervals, moves = [], []
     if db is None:
         return intervals, moves
+    rows = db.execute(f"SELECT key,added,t,site,data FROM progress WHERE t>=? AND {SAMPLE} ORDER BY t", (since,)).fetchall()
+    identities = list(dict.fromkeys((k, added) for k, added, *_ in rows))
     previous, active = {}, {}
-    rows = db.execute(f"SELECT key,added,t,site,data FROM progress WHERE t>=? AND {SAMPLE} ORDER BY t", (since,))
+    for identity, last in zip(identities, latest_rows(db, identities, before=since)):
+        if last is not None:
+            t, _, _, site, word = last
+            previous[identity] = word, site, t
+            if word in proto.ACTIVE_WORDS:
+                active[identity] = dict(key=identity[0], added=identity[1], start=since, end=None, done=False, cut=True, site=site)
+                intervals.append(active[identity])
     for k, added, t, site, data in rows:
         obs = observation(data)
         word = word_of(obs)
