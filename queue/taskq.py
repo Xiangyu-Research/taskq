@@ -1005,8 +1005,9 @@ def _uncertain_lease(key, lease):
 def assignment_release_block(key):
     """Under the Hub queue lock, keep ownership until publication has ceased."""
     import jobs
+    from relay_flow import FETCH
     try:
-        jobs.require_idle(cfg.state(proto.JOBS), f"relay_fetch:{key}")
+        jobs.require_idle(cfg.state(proto.JOBS), f"{FETCH.step}:{key}")
     except jobs.Busy:
         return f"{key}: fetch still running, retry release after it finishes"
     except RuntimeError as e:

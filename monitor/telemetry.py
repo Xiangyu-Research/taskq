@@ -9,6 +9,7 @@ import db as D
 import jobs
 import proto as P
 import switches
+from relay_flow import FETCH
 
 M = cfg.mtab()
 CURSOR = "telemetry:cursor"
@@ -112,7 +113,7 @@ def traffic(job, sample, seen):
     if prior > 0 and sample.get("last"):
         receiving = sample.get("receiving")
         bins = [[sample["last"], sample.get("channel") or job.get("to"),
-                 job.get("step") == "relay_fetch" if receiving is None else receiving, prior], *bins]
+                 job.get("step") == FETCH.step if receiving is None else receiving, prior], *bins]
     for at, channel, receiving, size in bins:
         new = size - min(seen, size)
         seen -= size - new

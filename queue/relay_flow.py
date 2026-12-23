@@ -207,6 +207,28 @@ RESTAGE = Transfer("restage", STAGE.verb, "restaging missing inputs for {key} to
 FETCH = Transfer("fetch", "fetch", "fetching {key} from {label}", "fetch of {key} from {label}",
                  "fetch a finished task, verify it and put it in the store data dir", "{key} is done on {label}; started its fetch ({job})")
 TRANSFERS = {op.op: op for op in (STAGE, RESTAGE, FETCH)}
+assert set(proto.TASK_TRANSFERS) == {STAGE.step, FETCH.step}
+
+
+class Op(NamedTuple):
+    edit: str | None = None
+    copy: bool = False
+    yields: bool = False
+    changes_queue: bool = False
+    clears: bool = False
+    competes: bool = False
+
+
+OPS = dict(forget=Op("forget", True, changes_queue=True, competes=True), rresume=Op("resume", True, changes_queue=True, competes=True),
+           rnice=Op("set-nice", True), rstop=Op("stop", changes_queue=True, clears=True),
+           drop=Op(yields=True, changes_queue=True, clears=True), abandon=Op(yields=True, clears=True),
+           withdraw=Op(yields=True, changes_queue=True), rhold=Op(yields=True, changes_queue=True), fetch=Op(clears=True),
+           stage=Op(competes=True), restage=Op(competes=True))
+NO_OP = Op()
+
+
+def op(action):
+    return OPS.get(action["op"] if isinstance(action, dict) else action, NO_OP)
 
 def task_transfer_job(job, key):
     """Use explicit transfer identity rather than guessing ownership from a shared key string."""

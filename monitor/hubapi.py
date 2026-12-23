@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
 sys.path.insert(0, HERE)
 import db as D  # noqa: E402
 import proto as P  # noqa: E402
+from relay_flow import FETCH  # noqa: E402
 
 CODES = dict(bad_request=P.EXIT["api_bad"], not_found=P.EXIT["api_none"], failed=P.EXIT["api_read"])
 
@@ -476,9 +477,9 @@ def route(sample, j):
         for part in (sample.get("bytes"), sample.get("wait"), sample.get("files")):
             if part and part.get("channel"):
                 receiving = part.get("receiving")
-                return part["channel"], j.get("step") == "relay_fetch" if receiving is None else receiving
+                return part["channel"], j.get("step") == FETCH.step if receiving is None else receiving
     channel, receiving = sample.get("channel") or j.get("to"), sample.get("receiving")
-    return channel, j.get("step") == "relay_fetch" if receiving is None else receiving
+    return channel, j.get("step") == FETCH.step if receiving is None else receiving
 
 
 _WIRE = ("traffic", "receiving", "channel", "stream_started")

@@ -53,7 +53,7 @@ import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
-from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, Placement, failed, partial_return  # noqa: E402
+from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, Placement, failed, op as relay_op, partial_return  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
 import ws  # noqa: E402
@@ -661,7 +661,7 @@ def separate_admissions(c):
     c["editing"] = {a["key"] for a in actions if a["op"] != "rnice"}
     for a in actions:
         # A verification just reads an earlier add receipt.
-        if a["op"] in ("rresume", "forget", STAGE.op, RESTAGE.op) and not a.get("verify"):
+        if relay_op(a).competes and not a.get("verify"):
             c["pending"][a["key"]] = a
         else:
             c["acts"].append(a)
@@ -741,13 +741,13 @@ def candidates(s, ctxs, held, now, decisions):
                if rec.get("dropped") or rec.get("drop_pending") or n in s.get("unread", ())}
     for name, c in ctxs.items():
         keys = ST.keys_of(st, name)
-        waiting.update(a["key"] for a in c.get("acts", ()) if a["op"] in ("drop", "fetch", "rstop", "abandon"))
+        waiting.update(a["key"] for a in c.get("acts", ()) if relay_op(a).clears)
         for a in c.get("rt", {}).values():
             if (a.get("control_error") or a["key"] in keys and ST.copy_of(a["key"], keys[a["key"]], a) != ST.SAME
                     or a["state"] == proto.S_DONE and a["key"] in keys
                     or a["state"] in (*proto.UNCLAIMED, proto.S_CLAIMED, proto.S_BUSY) or proto.worker_holds(a, now)):
                 waiting.add(a["key"])
-    waiting.update(j["key"] for j in hub_jobs if j.get("step") == "relay_fetch" and running(j))
+    waiting.update(j["key"] for j in hub_jobs if j.get("step") == FETCH.step and running(j))
     tasks = []
     for key, t in s["by_key"].items():
         if t["state"] != proto.S_FREE or t.get("bad") or not t.get("spec"):
@@ -938,7 +938,7 @@ def remote_edit_current(name, action, planned):
         return op == "rstop" and (taskq.claim_info(key) or {}).get("assigned") == planned["assigned"]
     if not proto.owns_assignment(taskq.claim_info(key), name, planned.get("claim_token")):
         return False
-    if op in ("rresume", "rnice", "forget"):
+    if relay_op(op).copy:
         rec = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
         if (not proto.same_claim(rec, planned.get("claim_token")) or ST.copy_of(key, rec, action) != ST.SAME
                 or "copy_id" in action and ST.placement_id(name, key, rec) != action["copy_id"]):
@@ -997,18 +997,18 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         with store.read_snapshot() if store.db else taskq.Lock():
             if not remote_edit_current(name, action, planned):
                 return f"{L}: skipped outdated {op} for {key}"
-            if op in ("rresume", "forget") and (why := taskq.assignment_block(name, (planned or {}).get("spec"))):
+            if relay_op(op).competes and (why := taskq.assignment_block(name, (planned or {}).get("spec"))):
                 return f"{L}: did not {'resume' if op == 'rresume' else 'retry'} {key}: {why}"
+        cmd = relay_op(op).edit
         if op == "forget":
-            cmd, args = "forget", dict(failure=action["failure"])
+            args = dict(failure=action["failure"])
             done = f"cleared the failure record of {key} on {L} so it runs again there ({action['why']})"
         elif op == "rnice":
-            cmd, args = "set-nice", dict(nice=action["nice"])
-            done = f"{key} on {L} set to nice {action['nice']}"
+            args, done = dict(nice=action["nice"]), f"{key} on {L} set to nice {action['nice']}"
         elif op == "rresume":
-            cmd, args, done = "resume", dict(stopped=action["stopped"]), f"resumed {key} on {L}"
+            args, done = dict(stopped=action["stopped"]), f"resumed {key} on {L}"
         else:
-            cmd, args, done = "stop", {}, f"stopped {key} on {L}"
+            args, done = {}, f"stopped {key} on {L}"
         reply = RM.edit(name, cmd, key, added=action["added"], **args)
         if reply.status == "unknown":
             raise RT.Unconfirmed(f"executor did not confirm {cmd} for {key}")
@@ -1087,7 +1087,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
     for a in acts:
         k, op = a["key"], a["op"]
         try:
-            if op in ("drop", "abandon", "withdraw", "rhold"):
+            if relay_op(op).yields:
                 yield_slot(a, k, a["why"] if op in ("withdraw", "rhold") else a.get("release"))
                 continue
             token = tokens.get(k)
@@ -1147,7 +1147,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                         msgs.append(f"started the build of {k} on {L} for the tasks that need it ({M.hub()} job {jid})")
                 except jobs.Busy:
                     msgs.append(f"an env build for {L} is running; {k} waits for it")
-            elif op in ("forget", "rstop", "rresume", "rnice"):
+            elif relay_op(op).edit:
                 msgs.append(remote_edit(a))
         except RT.Unconfirmed as e:
             if unavailable is not None:
@@ -1803,10 +1803,10 @@ def finish(s, name, c, more, why, dry):
     wanted = []
     for a in acts + more:
         key = a["key"]
-        if a["op"] in ("drop", "rstop", "rresume", "rnice", "forget"):
+        if a["op"] == "drop" or relay_op(a).edit:
             remote = c.get("rt", {}).get(key, {})
             a = dict(a, added=remote.get("added"))
-            if a["op"] in ("rresume", "rnice", "forget"):
+            if relay_op(a).copy:
                 a["copy_id"] = ST.placement_id(name, key, keys.get(key))
             if a["op"] == "rresume":
                 a["stopped"] = remote.get("stopped")
@@ -1834,8 +1834,7 @@ def finish(s, name, c, more, why, dry):
                 f"{L}: would {sdesc}" if sdesc else f"{L}: submitting no jobs ({swhy})"] + notes, stuck
     unavailable = set()
     msgs = c["messages"] = notes + execute(name, wanted, s, stuck=stuck, unavailable=unavailable)
-    changed = {"rstop", "rhold", "rresume", "forget", "drop", "withdraw"}
-    reread = rs is not None and name not in unavailable and any(a["op"] in changed for a in wanted)
+    reread = rs is not None and name not in unavailable and any(relay_op(a).changes_queue for a in wanted)
     if reread:
         wse = c.get("wse", ())
         report = dict(observed=time.time(), rs=remote_status(name, wse), wse=wse)

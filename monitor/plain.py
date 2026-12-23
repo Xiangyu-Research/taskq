@@ -9,12 +9,13 @@ CORE = os.path.dirname(HERE)  # root of the scheduling code
 sys.path.insert(0, os.path.join(CORE, "queue"))
 import cfg  # noqa: E402
 import proto  # noqa: E402
+from relay_flow import FETCH, STAGE  # noqa: E402
 cfg.use_config()
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 
 # Display names of core steps; experiment-table steps use their label, else their name
-STEPS = {"train": "training", "relay_fetch": "fetch results", "relay_stage": "stage data",
+STEPS = {"train": "training", FETCH.step: "fetch results", STAGE.step: "stage data",
          proto.ENV_BUILD: "build env"}
 QUIET = ["train"]  # core intermediate steps: not listed in progress reports (table steps set quiet)
 PLAN_TITLES = cfg.plan_titles()
@@ -117,7 +118,7 @@ def problem(pid, p):
                     return f"There is an unrecognized task in the {site} queue"
                 return f"{site} is running {key_name(key)}, but the hub queue has not assigned it there; it may be training twice"
         if kind == "relayadd":
-            what = dict(relay_stage="stage data", relay_fetch="fetch").get(d.get("step"), "next step")
+            what = {STAGE.step: "stage data", FETCH.step: "fetch"}.get(d.get("step"), "next step")
             return f"Could not queue the {what} for {key_name(d.get('key', ''))} on {M.label(M.hub())}; {M.label(part[1])} will wait, the next pass retries"
         if kind == "topup":
             return f"Submitting more jobs to {M.label(part[1])} failed; its queue will slowly drain"
