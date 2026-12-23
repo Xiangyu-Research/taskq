@@ -1111,6 +1111,25 @@ def test_assign():
                 assert out[NAME] == [], (n, out)
         ok("an input transfer to a full executor is stopped and its claim withdrawn for a strictly more urgent task, which waits for"
            " the freed slot; equal nice displaces nothing, and once the urgent task holds the slot the displaced one cannot take it back")
+        def from_store(store_view, collect=None):
+            s_ = S0([mtask(K, nice=3), mtask(K3, "free", None, nice=3, order=1), mtask(K2, "free", None, nice=3, order=2)])
+            s_["src"]["store"] = dict(tasks={K2: store_view})
+            if collect:
+                s_["collect"] = dict(store=collect)
+            shown = {}
+            with mpatch(NAME, ready=1), mpatch("site-slurm", ready=1):
+                out, _ = assign(s_, {NAME: dict(rs=RS(rtask(K, "free")), st=keymap(K)), "site-slurm": dict(rs=RS(), st={})}, placed=shown)
+            return {n: ops(v) for n, v in out.items()}, shown["tasks"]
+        out, shown = from_store(dict(resumable=True, runs=[]))
+        assert out == {NAME: [], "site-slurm": [("take", K2)]} and shown[K3]["kind"] == "mixed", (out, shown)
+        out, shown = from_store(dict(runs=[dict(epochs_done=4)]))
+        assert out == {NAME: [], "site-slurm": [("take", K2)]}, out
+        out, shown = from_store(dict(resumable=True, runs=[]), collect="unreachable")
+        assert out == {NAME: [], "site-slurm": []} and shown[K2]["why"]["code"] == shown[K3]["why"]["code"] == "store_unknown", (out, shown)
+        out, shown = from_store(dict(final=True, runs=[]))
+        assert out == {NAME: [], "site-slurm": [("take", K3)]} and shown[K2]["why"]["code"] == "store_done", (out, shown)
+        ok("progress returned to the Store goes with the task: it may be sent to any executor (not only where it ran), ranks ahead"
+           " of an equal task without progress, and nothing starts while the Store cannot be read; complete results there stay")
 
         E1, E2 = "D7_f/ev/0", "D8_g/ev/0"
         ctask = lambda key, nice=3: dict(mtask(key, "free", None, nice=nice), spec=dict(mtask(key)["spec"], device="cpu"))  # noqa: E731

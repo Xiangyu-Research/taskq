@@ -314,7 +314,7 @@ ok("refill.site_progress: a checkpoint alone (no epochs) counts as progress", RF
    and not RF.site_progress(dict(final=False, runs=[dict(epochs_done=0)], resumable=False)))
 src = {"src": {"res-host": {"tasks": {"guest/x": dict(final=False, runs=[dict(epochs_done=0, end=None)], resumable=True)}},
                "slurm-login": {"tasks": {}}}}
-ok("refill.progress: a checkpoint alone counts as progress", RF.progress(src, "guest/x") and not RF.progress(src, "guest/y"))
+ok("refill.store_progress: a checkpoint alone counts as progress", RF.store_progress(src, "guest/x") is True and RF.store_progress(src, "guest/y") is False)
 
 # ---------------- template values in commands, env var names ----------------
 ok("executor expands only data and repo, quotes paths on request and leaves shell variables alone",

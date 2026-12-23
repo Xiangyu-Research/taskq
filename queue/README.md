@@ -95,6 +95,10 @@ When the limit shrinks, the same order picks the waiting copies that yield. Unst
 excess or displaced copies with progress the executor first records a capacity stop. The Hub returns writable outputs and part
 logs to the Store. Only after the Store verifies and acknowledges that stop can the executor remove the matching copy and the Hub
 release the assignment.
+Progress on the Store goes with the task: staging sends the writable outputs as the copy's baseline, so the next run resumes
+from them on whichever executor the task is sent to, and the task ranks as one with progress. Progress on an executor keeps the
+task there. A free task waits only while the Store cannot be read this pass (`store_unknown`), or when its results there are
+already complete (`store_done`).
 
 ### Project file
 
@@ -659,7 +663,8 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    The scheduler, worker and Slurm simulation compare RAM in MB. GPU memory limits use GB.
    - `refill.eligible` checks the frozen spec against each machine's placement, per-slot resources, job time limit and
      configured environments. A task needing one uninterrupted allocation must fit with a minute for worker startup.
-     A move pins the target. Existing progress pins the task to its holders unless the move requests `--restart`.
+     A move pins the target. Progress on an executor pins the task to its holders unless the move requests `--restart`;
+     progress on the Store does not pin.
      If every remaining executor skipped the task, the hub reports `tqblocked`.
    - Prefer a ready environment, then a free slot, then machine order. `Site.fit` needs an undrained matching worker,
      an executor queue that hands out work (`refill.claim_refusal`: not refusing claims for its on-disk format, no unreadable

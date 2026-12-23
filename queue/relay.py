@@ -730,7 +730,7 @@ def site_for(name, c, s, now, entered=()):
         if inbound:
             cl["inbound"].append(key)
             if job.get("id") is not None and t.get("claim_token") and not t.get("control_error") and key not in c["editing"]:
-                hold = rec is not None and bool(refill.site_progress(c["view"].get(key)) or refill.progress(s, key))
+                hold = rec is not None and bool(refill.site_progress(c["view"].get(key)) or refill.store_progress(s, key) is not False)
                 cl["retractable"].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold, transfer=job["id"]))
         elif not confirmed:
             cl["protected"].append(key)
@@ -739,7 +739,7 @@ def site_for(name, c, s, now, entered=()):
             if retractable(t, c, name, now):
                 # Excess copies with progress need a fenced partial return before removal.
                 hold = bool(a["state"] != proto.S_FREE
-                            or refill.site_progress(c["view"].get(key)) or refill.progress(s, key))
+                            or refill.site_progress(c["view"].get(key)) or refill.store_progress(s, key) is not False)
                 cl["retractable"].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold))
     slots = {kind: refill.Ready(kind, conf["ready"], **cl) for kind, cl in classes.items()}
     refused = {key: dict(code="refused", bundle=r["bundle"], detail=r.get("err"))
@@ -800,7 +800,7 @@ def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, bas
                     or a["state"] in (*proto.UNCLAIMED, proto.S_CLAIMED, proto.S_BUSY) or proto.worker_holds(a, now)):
                 waiting.add(a["key"])
     waiting.update(j["key"] for j in s["moving"].values() if j.get("step") == FETCH.step)
-    tasks = []
+    tasks, stored = [], set()
     for key, t in s["by_key"].items():
         if t["state"] != proto.S_FREE or t.get("bad") or not t.get("spec"):
             continue
@@ -811,10 +811,12 @@ def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, bas
                 decisions[key] = dict(op="wait", kind="store", why=reason)
             else:
                 tasks.append(t)
+                if refill.store_progress(s, key):
+                    stored.add(key)
         except Exception as e:  # noqa: BLE001  isolate a bad task
             decisions[key] = dict(op="error", why=dict(code="error", detail=f"{type(e).__name__}: {e}"[:300]))
     tasks.extend(s["by_key"][key] for key in entering)
-    tasks.sort(key=lambda t: refill.priority(t, held))
+    tasks.sort(key=lambda t: refill.priority(t, held.keys() | stored))
     work = [t for t in tasks if t.get("recipe") == proto.WS_RECIPE and t["key"] not in entering]
     if work:
         def possible(t):
@@ -964,7 +966,7 @@ def stranded(s, ctxs, now=None):
             if rows:
                 why = f"every {k} worker on {L} drained for {h:.0f} h ({switches.why(rows[0])})"
             try:
-                half = refill.site_progress(view.get(key)) or refill.progress(s, key)
+                half = refill.site_progress(view.get(key)) or refill.store_progress(s, key) is not False
             except Exception:  # noqa: BLE001
                 half = True
             if not half:

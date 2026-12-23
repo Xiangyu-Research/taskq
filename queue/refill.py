@@ -104,15 +104,30 @@ def static_options(sp, memo=None, *, base_of=None):
     return workers, rejected
 
 
-def progress(s, key):
-    """Reason to protect the Store copy, or None when it is safe to start fresh."""
+def store_progress(s, key):
+    """Whether the Store holds results or progress of this task (results returned by a partial return or a fetch): True, False,
+    or None when the Store observation of this pass cannot say."""
     if not s.get("src") or s.get("collect"):
-        return dict(code="store_unknown")
+        return None
+    found = False
     for d in s["src"].values():
         if not isinstance(d.get("tasks"), dict) or key in (d.get("stuck") or []) or key in (d.get("errors") or {}):
-            return dict(code="store_unknown")
-        if site_progress((d.get("tasks") or {}).get(key)):
-            return dict(code="store_progress")
+            return None
+        found = found or site_progress((d.get("tasks") or {}).get(key))
+    return found
+
+
+def progress(s, key):
+    """Reason a free task cannot be sent now because of what the Store holds, or None. Progress on the Store travels with the
+    task to whichever executor it is sent to (staging sends the writable outputs), so it only ranks the task; results already
+    complete there, or a Store that cannot be read this pass, keep it back."""
+    found = store_progress(s, key)
+    if found is None:
+        return dict(code="store_unknown")
+    if found:
+        for d in s["src"].values():
+            if ((d.get("tasks") or {}).get(key) or {}).get("final"):
+                return dict(code="store_done")
     return None
 
 

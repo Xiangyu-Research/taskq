@@ -33,7 +33,7 @@ _MESSAGES = {
     "error": "{detail}",
     "copy": "waiting for the previous copy to be fetched or removed",
     "store_unknown": "cannot verify results on the store",
-    "store_progress": "previous progress on the store",
+    "store_done": "its results are already complete on the store",
     "planned": "planned for {site}",
     "workspace": "waiting for {owner} to release the workspace {path}",
     "mount": "waiting for {owner} to release mount {path}",

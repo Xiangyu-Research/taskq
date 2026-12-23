@@ -92,6 +92,11 @@ events = [json.loads(line.removeprefix(P.XFER_MARK)) for line in trace.getvalue(
 assert {(e["verified"], e["verify_total"]) for e in events if e["phase"] == "finalizing"} == {(0, 2), (1, 2), (2, 2)}
 assert first["deleted"] == [str(local / "old")] and (local / "link").read_text() == "one"
 replay(req, first["receipt"])
+import ws  # noqa: E402
+copy = M.export(dict(spec, out=ws.mounted_copy(key)), str(data))
+assert [ws.mounted_copy(key) + "/out/first", 3] == [r[:2] for r in copy["files"] if r[0].endswith("/first")][0] and "first" in copy["writable"]["out"][0], copy
+fixture.passed("a partial return is what the next staging sends: the returned outputs are in the copy's writable baseline, so a "
+               "run on any executor resumes from them")
 with patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
     second = publish(dict(req, partial="failed-2"))
     assert not any(Path(c.args[0]) == local / "first" for c in digest.call_args_list)
