@@ -192,7 +192,8 @@ s = snap()
 ok("step 1's done marker -> the hub queue sees it done", s["taskq"][HUB]["tasks"][0]["state"] == P.S_DONE)
 with patch.object(ws, "relay_keys", return_value={K1}):
     done, stuck = advance.run(s)
-ok("advance: done but the copy still has a relay record -> nothing", done == [] and stuck == {} and list(queue()) == [K1])
+ok("advance: done but the copy still has a relay record -> not queued, a delayed reason", done == [] and list(queue()) == [K1]
+   and list(stuck) == [P.alert_id("ws", "held", K2)] and stuck[P.alert_id("ws", "held", K2)]["after"] > 0, stuck)
 say = []
 done, stuck = advance.run(s, dry=True, say=say)
 ok(f"advance dry: would queue, changes nothing ({say})", done == [f"would queue {K2}"] and say[0].startswith(f"would queue {K2} (nice 5): step 2/3 (infer)")

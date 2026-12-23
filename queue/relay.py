@@ -748,9 +748,8 @@ def candidates(s, ctxs, held, now, decisions):
         except Exception as e:  # noqa: BLE001  isolate a bad task
             decisions[key] = dict(op="error", why=dict(code="error", detail=f"{type(e).__name__}: {e}"[:300]))
     tasks.sort(key=lambda t: refill.priority(t, held))
-    blocking = s.get("blocking") or {}
-    failed = blocking.get("failed", failed_keys({n: c.get("rt") or {} for n, c in ctxs.items()}))
-    waits = ws_waits(tasks, s["taskq"][taskq.queue_host()], st, failed, jobs=hub_jobs, blocked=blocking.get("keys"))
+    blocking = s.get("blocking") or dict(failed=failed_keys({n: c.get("rt") or {} for n, c in ctxs.items()}))
+    waits = ws_waits(tasks, s["taskq"][taskq.queue_host()], st, blocking["failed"], jobs=hub_jobs, blocked=blocking.get("keys"))
     for key, why in waits.items():
         decisions[key] = dict(op="wait", kind="workspace", why=why)
     return [t for t in tasks if t["key"] not in waits]

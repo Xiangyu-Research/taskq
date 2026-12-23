@@ -374,6 +374,9 @@ def check(adv=False, src_ok=True):
     for n in UNBUILT:
         if proto.alert_id("site", n, "env") in stuck:
             ENV_PROBLEMS[n] = stuck.pop(proto.alert_id("site", n, "env"))
+    held = [k for k in stuck if k.startswith(proto.alert_id("ws", "held") + ":")]
+    for k in held:
+        LOG.append(f"held: {stuck.pop(k)['msg']}")
     bad = [m for m in msgs if "failed" in m or "could not" in m]
     if bad or stuck:
         raise AssertionError(f"check failed: {bad}; stuck: {stuck}")

@@ -10,7 +10,7 @@ CORE = os.path.dirname(HERE)  # root of the scheduling code
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto  # noqa: E402
-from proto import alert_id  # noqa: E402
+from proto import alert, alert_id  # noqa: E402
 cfg.use_config()
 sys.path.insert(0, os.path.join(CORE, "monitor"))
 sys.path.insert(0, os.path.join(CORE, "sites"))
@@ -31,14 +31,14 @@ def plan(s):
     keys = {t["key"] for t in tasks}
     # A fetch for a task no longer queued can still be writing the successor's files.
     keys.update(j.get("key") for j in jobs if j.get("step") == FETCH.step and j.get("state") == "running")
-    busy, candidates = set(), []
+    busy, candidates = {}, []
     now = datetime.now()
     for t in tasks:
         w = ws.of_task(t)
         if not w:
             continue
         if TS.effective_state(t, now) != proto.S_DONE:
-            busy.add(w["ws"])
+            busy[w["ws"]] = None
         elif w["step"] < w["n"]:
             path, i = ws.parse_key(t["key"])
             key = ws.key_of(path, i+1)
@@ -48,21 +48,34 @@ def plan(s):
         return [], {}
     try:
         placed = ST.load_state("keys")
-        busy.update(ws.staged_dirs(ws.blocking_keys(tasks, jobs, placed)))
+        held = ws.staged_dirs(ws.blocking_keys(tasks, jobs, placed))
     except (RuntimeError, OSError, sqlite3.DatabaseError, ValueError) as e:
         return [], {alert_id("advance", "store"): f"cannot verify published results ({e})"}
+    busy = {**held, **busy}
     todo, stuck = [], {}
     for root, key, prev in candidates:
         if root in busy:
+            if (owner := busy[root]) is not None:
+                stuck[alert_id("ws", "held", key)] = alert(f"{root}: {key} not queued yet: {held_why(owner, placed)}", after=60, key=key, owner=owner)
             continue
         try:
             step = ws.next_spec(prev)
         except (ws.WsError, OSError) as e:
             stuck[alert_id("ws", "pipeline", prev["key"])] = f"{root}: {key} not queued: {e}"
             continue
-        busy.add(root)
+        busy[root] = None
         todo.append(dict(nice=prev["nice"], spec=step, predecessor_added=prev.get("added")))
     return todo, stuck
+
+
+def held_why(owner, placed):
+    """Why a done step's workspace cannot be written again: its executor copy (or its removal) or its unpublished results."""
+    for name, recs in (placed.get("keys") or {}).items():
+        if owner in recs:
+            if recs[owner].get("dropped") or recs[owner].get("drop_pending"):
+                return f"removing the copy of {owner} on {M.label(name)} is not confirmed yet; it finishes once {M.label(name)} answers"
+            return f"the copy of {owner} on {M.label(name)} is not retired yet; it is removed once {M.label(name)} answers"
+    return f"the results of {owner} are not confirmed as published yet (a fetch, its receipt or an executor report still holds them)"
 
 
 def run(s, dry=False, say=None):
@@ -99,7 +112,7 @@ def log(lines, stuck, live):
     cur = dict(lines=[ln for ln in lines if not ln.startswith(acted)], stuck=sorted(stuck))
     out = [ln for ln in lines if ln.startswith(acted)]
     if C.changed("advance", cur):
-        out += cur["lines"] + [f"stuck {stuck[k]}" for k in cur["stuck"]]
+        out += cur["lines"] + [f"stuck {v['msg'] if isinstance(v := stuck[k], dict) else v}" for k in cur["stuck"]]
         if not out:
             out = ["nothing to queue"]
     if out:

@@ -80,7 +80,8 @@ def run_pass(reports, dry=True):
             patch.object(R.RT, "lock_problem", return_value={}):
         s, ctxs = R.prepare_pass(s, dry, {}, stuck, lambda part: None)
     decisions = {}
-    picked = [t["key"] for t in R.candidates(s, ctxs, {}, time.time(), decisions)]
+    with patch.object(R, "failed_keys", side_effect=AssertionError("dispatch judged failures again")):
+        picked = [t["key"] for t in R.candidates(s, ctxs, {}, time.time(), decisions)]
     return s, ctxs, picked, decisions
 
 

@@ -369,6 +369,10 @@ newer than the placement; anything else is unknown, never empty. A done assignme
 executor's copy is claimed, running, held by a worker, of another claim or unreadable, or while a live placement has no
 trustworthy report, the Hub waits and neither fetches nor reports it done. A retired assignment (no placement left) is held
 only by a fresh report of a live copy. The workspace guard, `advance`, dispatch and `taskq wait` use this one judgement.
+Readable is not writable: `taskq wait` reports a published step done at once, but its workspace takes the next step only once
+the executor copy is retired too (no placement left). A copy still there, or one whose removal is unconfirmed, keeps protecting
+the workspace for as long as it takes; `advance` then reports `ws:held:<next step>` after an hour, naming the copy or the
+unpublished results, and never treats the wait itself as cleanup done.
 Each task row also carries a main state (`main`, from `proto.TASK_MAINS`): waiting, transferring, running, stopped, failed,
 done or cancelled, derived from the status word and kept in no column. It is `transferring` only while a Hub send or fetch job
 runs for the same key, executor and claim token, started after the submission; `transfer` then names its direction. An active

@@ -52,16 +52,40 @@ for flag in ("worker_held", "control_error"):
     ok(f"{flag} overrides a visible marker", A.plan(snap([dict(done, **{flag: True})])) == ([], {}))
 assigned = dict(done, assigned="exec", claim_token="current", since=10)
 fetch = dict(key=task["key"], step="relay_fetch", state="failed", claim_token="current", to="exec", started=11)
-ok("a failed fetch prevents advance", A.plan(snap([assigned], [fetch])) == ([], {}))
+nxt = ws.key_of(root, 2)
+held_id = proto.alert_id("ws", "held", nxt)
+
+
+def held(plan_):
+    todo, stuck = plan_
+    v = stuck.get(held_id)
+    return not todo and isinstance(v, dict) and v["after"] > 0 and v["data"]["owner"] == task["key"] and v["msg"]
+
+
+with patch.object(A.ST, "load_state", return_value={}):
+    why = held(A.plan(snap([assigned], [fetch])))
+    ok("a failed fetch prevents advance and says so after a delay", why and "not confirmed as published" in why, why)
 with patch.object(A.ST, "load_state", return_value={"keys": {"exec": {task["key"]: dict(claim_token="current", fetch_status="pending")}}}):
-    ok("an unconfirmed publication survives job pruning", A.plan(snap([assigned])) == ([], {}))
+    ok("an unconfirmed publication survives job pruning", held(A.plan(snap([assigned]))))
+published = dict(claim_token="current", fetch_status="confirmed", accepted=True, staged=10)
+with patch.object(A.ST, "load_state", return_value={"keys": {"exec": {task["key"]: published}}}):
+    why = held(A.plan(snap([assigned])))
+    ok("a published copy still on its executor protects the workspace, with a reason", why and "not retired yet" in why, why)
+with patch.object(A.ST, "load_state", return_value={"keys": {"exec": {task["key"]: dict(published, dropped=time.time() - 30 * 86400)}}}):
+    why = held(A.plan(snap([assigned])))
+    ok("an unconfirmed removal protects the workspace however long it takes", why and "removing the copy" in why, why)
+with patch.object(A.ST, "load_state", return_value={"keys": {}}), patch.object(A.ST.HS, "view_sites", return_value=({}, None)):
+    todo, stuck = A.plan(snap([assigned]))
+    ok("published and retired: an offline executor does not hold the next step", len(todo) == 1 and not stuck, stuck)
+ok("an active step holds its workspace without a held problem",
+   A.plan(snap([dict(task, state=proto.S_DONE), dict(task, key=ws.key_of(root, 9), state="claimed")]))[1].get(held_id) is None)
 with patch.object(A.ST, "load_state", side_effect=OSError("offline")):
     todo, stuck = A.plan(snap([assigned]))
     ok("storage errors block advance and report a problem", not todo and "offline" in str(stuck))
 with patch.object(ws, "next_spec", side_effect=ws.WsError("invalid")):
     todo, stuck = A.plan(s)
     ok("a broken frozen definition produces no task", not todo and "invalid" in str(stuck))
-key = ws.key_of(root, 2)
+key = nxt
 orphan = dict(fetch, key=key, state="running")
 ok("a running orphan fetch protects its own key", A.plan(snap([done], [orphan])) == ([], {}))
 with patch.object(A.ST, "load_state", return_value={}) as load:

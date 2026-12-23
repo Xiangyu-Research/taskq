@@ -85,7 +85,9 @@ ok("a retired assignment without a fresh report is published", state() == ("done
 R.write_status(site, dict(taskq=dict(tasks=[live]), tasks={}), G.load_state("keys"))
 ok("a fresh report of a live copy without a placement blocks wait, the workspace and advance",
    state() == ("unobserved", True, 0), state())
-ok("advance does not queue the successor", A.run(s) == ([], {}) and [x["key"] for x in Q.read_tasks()] == [key])
+did, why = A.run(s)
+ok("advance does not queue the successor and says why after a delay", did == [] and list(why) == [P.alert_id("ws", "held", ws.key_of(str(root), 2))]
+   and why[P.alert_id("ws", "held", ws.key_of(str(root), 2))]["after"] > 0 and [x["key"] for x in Q.read_tasks()] == [key], why)
 s2 = R.index_queue(dict(s, taskq={Q.queue_host(): Q.local_status()}, st=G.load_state("keys"), src={R.M.hub(): dict(tasks={})}))
 ok("dispatch lists no candidate", R.candidates(s2, {site: dict(rt=R.remote_rows(dict(taskq=dict(tasks=[live]))))}, {},
                                               time.time(), {}) == [])

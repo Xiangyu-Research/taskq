@@ -674,7 +674,7 @@ ALERTS = dict(
     web=("machine",),  # the hub's ui_proxy could not be handed to the file service (sync/web.py record)
     intent=("id",),  # taskq rm / move failed or gave up this pass, or its step raised (queue/intents.py)
     backup=("sub", "machine"),  # copying backup_paths to a backup machine failed (failed), could not be started (start), or its step raised (error)
-    ws=("sub", "key"),  # a workspace's next step was not queued (pipeline: its pipeline file or dir is not right now; add: adding failed; error: the step raised)
+    ws=("sub", "key"),  # a workspace's next step was not queued (pipeline: its pipeline file or dir is not right now; held: its predecessor's copy or results still protect it; add: adding failed; error: the step raised)
 )
 # types found by reading one machine (its probe or its status; the machine: the id's machine part, else the data's): while a pass cannot
 # read that machine, the last pass's ones stand as they were instead of going away (health.update)
