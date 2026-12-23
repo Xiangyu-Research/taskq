@@ -109,7 +109,7 @@ none). Another executor that the task may use takes it when it has more such fre
 behind there, or when nothing there would go before it while the copy has something before it where it is; idle executors
 first, then machine order. When that executor is full, its own copies yield by the displacement rule above and the move waits
 for the slot. The copy is then withdrawn (or its input transfer stopped), or, with progress, held and returned to the Store as
-above, and only after that is confirmed is the claim released; the copy's slot is filled again in the normal order. The move
+above, and only after that is confirmed is the claim released; the copy's slot is filled again in the normal order once the withdrawal is confirmed (the next pass, as for displacement). The move
 is recorded as a `direct` intent naming both executors: from then on only the target takes the task (`intents.only`, also
 checked by the take), and it goes ahead of the target's queue order (the executor add's `first`: an order below every queued
 task, kept when that stage starts in a later pass). The intent is done once the target holds the claim; it is given up when the
