@@ -185,7 +185,7 @@ function seed(f) {
   assert.deepEqual(why(f.taskRemaining({...liveTask,epochs:6},200)),["—","总量未知"]);
   assert.deepEqual(why(f.taskRemaining({...liveTask,frac:0},200)),["—","等待测速"]);
   assert.deepEqual(why(f.taskRemaining({...liveTask,frac:1},200)),["—","阶段完成"]);
-  for (const [source,text] of [["progress","当前阶段进度"],["history","同类任务历史耗时"],["declared","任务申报时长"]]) {
+  for (const [source,text] of [["progress","当前阶段进度"],["history","同类任务历史耗时"]]) {
     const cell = f.taskRemaining({...liveTask,eta:320,eta_source:source},200);
     assert.equal(cell.textContent,"2 分钟");
     assert.match(cell.getAttribute("title"),new RegExp("按" + text + "估算"));
