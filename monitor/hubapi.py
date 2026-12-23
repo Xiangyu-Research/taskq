@@ -63,23 +63,25 @@ def head(now):
 
 
 def task_times(db, tasks):
-    """Batch when each current ended submission (done, failed, missing, stopped, bad) entered that state, and its last executor."""
+    """Batch when each current ended submission (done, failed, missing, stopped, bad) got its word, and its last executor.
+    The word decides, not the Hub state: an executor's failure shows while the Hub still holds the claim."""
     import cfg
     import taskstate as TS
-    ended = {w: s for s, w in TS.HUB_WORDS.items() if w in (TS.DONE, TS.FAILED, TS.MISSING, TS.STOPPED, TS.BAD)}
-    picked = [(k, t["added"], ended[t["word"]]) for k, t in tasks.items() if t["word"] in ended and t["added"] is not None]
+    ended = (TS.DONE, TS.FAILED, TS.MISSING, TS.STOPPED, TS.BAD)
+    picked = [(k, t["added"], t["word"]) for k, t in tasks.items() if t["word"] in ended and t["added"] is not None]
     if not db or not picked:
         return {}
     results = {}
+    word = "COALESCE(CASE WHEN json_valid(data) THEN json_extract(data,'$.word') END, state)"  # rows from before words were recorded
     # Bind REAL values directly. A decimal JSON conversion can round an instance timestamp.
     for i in range(0, len(picked), 300):
         batch = picked[i:i+300]
         marks = ",".join(["(?,?,?)"] * len(batch))
         rows = db.execute(f"""
-            WITH selected(key,added,state) AS (VALUES {marks})
+            WITH selected(key,added,word) AS (VALUES {marks})
             SELECT s.key,
-                (SELECT MIN(t) FROM progress WHERE key=s.key AND added=s.added AND state=s.state AND t>(
-                     SELECT MAX(t) FROM progress WHERE key=s.key AND added=s.added AND state IS NOT s.state)),
+                (SELECT MIN(t) FROM progress WHERE key=s.key AND added=s.added AND {word}=s.word AND t>(
+                     SELECT MAX(t) FROM progress WHERE key=s.key AND added=s.added AND {word} IS NOT s.word)),
                 (SELECT site FROM progress WHERE key=s.key AND added=s.added AND site!=? AND state=?
                      ORDER BY t DESC LIMIT 1)
             FROM selected s""",

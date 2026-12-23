@@ -775,6 +775,11 @@ ok("failed and stopped tasks get the time they ended and their last executor; ru
    HA.task_times(c, dict(broke=dict(added=1, word="failed"), halted=dict(added=1, word="stopped"),
                          recent=dict(added=1, word="running"))) == {"broke": (8, "site-res"), "halted": (6, "site-res")})
 
+for at, word in ((30, "running"), (40, "failed")):
+    events.snapshot(c, [dict(key="executor-fail", added=1, state="claimed", site="site-res", data=dict(word=word))], t=at)
+ok("a failure on the executor while the Hub still holds the claim gets the time its word changed",
+   HA.task_times(c, {"executor-fail": dict(added=1, word="failed")}) == {"executor-fail": (40, "site-res")})
+
 
 def snapshot(at, added, word):
     task = dict(key=DONE, added=added, state="done" if word == "done" else "claimed", site="site-res", data=dict(word=word))
