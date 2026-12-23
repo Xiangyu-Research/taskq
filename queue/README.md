@@ -695,7 +695,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      trigger a build. A worker that claims an excess task before the conditional stop or removal keeps it.
    - `queue/budget.py` reserves inputs and remaining output on each filesystem, keeping at least the second `budget`
      value free. Executors share one budget when their machine table entries name the same `volume`, or else when they have
-     the same ssh name and report the same device; shared inputs count once per executor. A new task is charged its inputs and
+     the same ssh name and report the same device (one that reports no device shares with none); shared inputs count once per executor. A new task is charged its inputs and
      output; a first staging of a claimed task its inputs (its output is already reserved); a restaging only the missing
      shared inputs; a resume or retry nothing. A copy on that filesystem whose writes cannot be ruled out keeps new transfers
      there waiting, and the reason names it and the evidence still missing: a running input transfer, an executor row without
