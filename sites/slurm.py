@@ -275,6 +275,13 @@ def plan(name, rs, run, *, drains, demand):
     import refill
     qos = qos_of(name)
     workers = M.workers(name, "gpu")
+    worker = workers[0] if workers else None
+    if worker and (drain := refill.worker_drains(name, drains).get(worker["name"])):
+        return [], f"drained ({drain})", {}
+    if not rs.get("taskq"):
+        return [], "cannot read the task queue", {}
+    if demand.refusing:
+        return [], "task queue refuses claims (" + ("on-disk format" if demand.refusing["code"] == "claims_refused" else "unreadable rows") + ")", {}
     if not qos:
         why = "submits no worker jobs: no jobs kind has a qos in the machine table"
         reports = rs.get("worker_usage")
@@ -282,7 +289,7 @@ def plan(name, rs, run, *, drains, demand):
             return [], f"{why}; workers started elsewhere: unknown (no worker reports read)", {}
         if reports:
             return [], f"{why}; {len(reports)} worker{'s' if len(reports) > 1 else ''} started elsewhere report{'' if len(reports) > 1 else 's'} here", {}
-        if not workers or not demand.waiting.get(workers[0]["name"]):
+        if not worker or not demand.waiting.get(worker["name"]):
             return [], f"{why}; no worker reports here", {}
         label = M.machine(name)["label"]
         return [], f"{why}; no worker reports here, so its staged tasks wait for one started by hand", {
@@ -291,13 +298,6 @@ def plan(name, rs, run, *, drains, demand):
     short = _qos_bad(qos) or f"no QOS has a time limit above {proto.MIN_LEFT // 60} minutes"
     if not workers:
         return [], short, {}
-    worker = workers[0]
-    if drain := refill.worker_drains(name, drains).get(worker["name"]):
-        return [], f"drained ({drain})", {}
-    if not rs.get("taskq"):
-        return [], "cannot read the task queue", {}
-    if demand.refusing:
-        return [], "task queue refuses claims (" + ("on-disk format" if demand.refusing["code"] == "claims_refused" else "unreadable rows") + ")", {}
     if not demand.waiting.get(worker["name"]) and not demand.active.get(worker["name"]):
         return [], demand.why_none(worker) or "no GPU tasks in the queue (none prepared, none running)", {}
     usable = list(usable_limits(qos))

@@ -1957,6 +1957,12 @@ def test_stranded():
         SW.drop("drain", f"{R2}/gpu1")
         ok("stranded: also when the executor has no worker of the task's kind, or every worker of that kind is drained one by one; one"
            " drained worker among several is not enough")
+        vram = dict(res, spec=dict(res["spec"], res=dict(gpu_mem=48)))
+        cards = dict(gpus=[dict(index=0, total=24576), dict(index=1, total=24576)])
+        assert run([vram], RS(rtask(K, "free")), name=R2) == ({}, {})
+        back, _ = run([vram], RS(rtask(K, "free"), resources=cards), name=R2)
+        assert [x[:2] for x in back[R2]] == [("withdraw", K)] and "gpu_mem" in back[R2][0][2], back
+        ok("stranded: a task sent while card memory was unproven is handed back once the executor's report proves its cards too small")
         young = mtask("D1_y/tr/0", since=now - 60, claim_token="tok2")
         moving = mtask("D1_z/tr/0", since=now - 60, claim_token="tok3")
         s = S0([old, young, moving])

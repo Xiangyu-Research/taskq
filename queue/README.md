@@ -609,7 +609,7 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 | `workers(name, m)` | `mtab.workers` | worker list |
 | `read_status(A)`, `parse_status(name, raw)` | `site_ops status`, `relay.remote_status` | read scheduler state inside the executor bundle and parse it on the hub (`jobs`, `squeue`) |
 | `plan(name, rs, run, *, drains, demand)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | choose workers given the queue, drain controls and worker demand, describe the plan and start workers |
-| `capacity(name, rs)` (optional) | `relay.capacity` | fixed hardware per worker (`gpu_mem`) proven by the report; never free memory or one node of many |
+| `capacity(name, rs)` (optional) | `refill.capacity` | fixed hardware per worker (`gpu_mem`) proven by the report; never free memory or one node of many |
 | `job_ends(name, rs, known, run, now)` | `relay.job_fate` | report worker jobs that ended and the tasks they held |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
 | `worker_cmd(name, w)` | `taskq machines show` | the command that starts a worker, or None |
@@ -619,7 +619,9 @@ task there is tried against each worker of the executor by the worker's own rule
 task's needs, the environment and its pinned version); a task may match several workers and is bound to none, the worker still
 claims it with `taskq next`. A resource the worker does not declare is not a limit, and a worker that cannot read its memory or GPU memory claims with that
 limit unknown. A GPU memory limit counts only where the type's
-`capacity` proves it; otherwise the worker stays a candidate. `plan` starts workers only for a worker with matching tasks; when
+`capacity` proves it; otherwise the worker stays a candidate. The proven limits of a pass also enter its eligibility answer
+(`refill.static_options`), so dispatch, `taskq move --to` and the hand-back of stranded tasks all treat a proven shortfall as an
+executor the task cannot run on. `plan` starts workers only for a worker with matching tasks; when
 tasks wait that no worker matches, its reason names the most common mismatch (`proto.MISFIT`) and the count. The same codes come
 back from workers: `taskq next` prints the refusals of a pass that claimed nothing (`proto.NEXT_REFUSED`), and the worker writes the
 top one into its usage report, shown in the console's machine details.

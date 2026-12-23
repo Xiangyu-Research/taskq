@@ -56,7 +56,7 @@ def env_short(name, sp, base_of=None):
     return None
 
 
-def eligible(name, sp, *, base_of=None):
+def eligible(name, sp, *, base_of=None, capacity=None):
     """Return matching worker names, or the first static reason the executor cannot take this spec."""
     if name not in M.MACHINES:
         return [], Why("worker", dict(code="unknown_site"))
@@ -65,7 +65,7 @@ def eligible(name, sp, *, base_of=None):
         return [], Why("worker", dict(code="no_device"))
     fits, short = [], {}
     for w in M.workers(name, kind):
-        ok, why = worker_fit(w, sp)
+        ok, why = worker_fit(w, sp, (capacity or {}).get(w["name"]))
         if ok:
             fits.append(w["name"])
         else:
@@ -77,17 +77,27 @@ def eligible(name, sp, *, base_of=None):
     return fits, None
 
 
-def static_options(sp, memo=None, *, base_of=None):
-    """Matching workers and rejection reasons in machine order. Cache only within this pass."""
+def capacity(name, rs):
+    """What this executor's type proves about each worker's hardware from its report (sites/executors.py capacity)."""
+    import executors as EX
+    read = getattr(EX.of(name), "capacity", None)
+    return read(name, rs) if read and rs is not None else {}
+
+
+def static_options(sp, memo=None, *, base_of=None, capacity=None):
+    """Matching workers and rejection reasons in machine order. capacity: {executor: {worker: proven hardware}} of this pass.
+    Cache only within this pass."""
+    capacity = capacity or {}
     if memo is not None:
-        key = (kind_of(sp), tuple(S.envs_of(sp)), tuple(sorted((sp.get("res") or {}).items())))
+        key = (kind_of(sp), tuple(S.envs_of(sp)), tuple(sorted((sp.get("res") or {}).items())),
+               tuple(sorted((n, tuple(sorted((w, c.get("gpu_mem")) for w, c in v.items()))) for n, v in capacity.items() if v)))
         if key in memo:
             return memo[key]
     workers, rejected = {}, {}
     if base_of is None:
         base_of = cache(EV.base_of)
     for name in M.executors():
-        fits, why = eligible(name, sp, base_of=base_of)
+        fits, why = eligible(name, sp, base_of=base_of, capacity=capacity.get(name))
         if why:
             rejected[name] = why
         else:
@@ -368,6 +378,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     inputs = lru_cache(maxsize=32)(mounted.readonly)
     base_of = base_of or cache(EV.base_of)
     routes = {} if routes is None else routes
+    proven = {n: site.capacity for n, site in sites.items()}
 
     def inventory_of(sp):
         @cache
@@ -389,7 +400,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
         behind = len(mover["ahead"] - moved)
         if mover["free"] > behind:
             return None
-        workers, rejected = static_options(sp, routes, base_of=base_of)
+        workers, rejected = static_options(sp, routes, base_of=base_of, capacity=proven)
         allowed, _ = targets(task, {n: w for n, w in workers.items() if n != frm}, rejected)
         better = []
         for n in allowed:
@@ -426,7 +437,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
             if (r := site.slots.get(kind_of(sp))) is not None:
                 r.release(key)
         candidate = candidates.get(key)
-        workers, rejected = static_options(sp, routes, base_of=base_of)
+        workers, rejected = static_options(sp, routes, base_of=base_of, capacity=proven)
         allowed, decision = targets(task, workers, rejected, origin=candidate.site if candidate is not None else None,
                                     move=only.get(key), held=held.get(key, ()))
         if decision is not None:

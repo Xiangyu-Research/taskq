@@ -218,7 +218,7 @@ def _target(t, to, restart):
     if sp is None:
         return f"{t['key']}: its spec cannot be read ({t.get('bad')})"
     try:
-        workers, rejected = refill.static_options(sp)
+        workers, rejected = refill.static_options(sp, capacity={to: refill.capacity(to, HS.site(to))})
         held = () if restart else refill.holders({}, HS.site_records(), M.paused).get(t["key"], ())
         allowed, _ = refill.targets(dict(t, spec=sp, skipped_by=sorted(taskq.skipped(t["key"]))), workers, rejected,
                                     move=dict(to=to), held=held)

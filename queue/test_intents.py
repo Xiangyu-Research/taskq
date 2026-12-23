@@ -106,6 +106,16 @@ ok("move to a machine that is not an executor: refused", cli("move", k, "--to", 
 import spec as S  # noqa: E402
 _big = S.sendable(sample.step(dict(key="c/1", cmd="true", env="base", out="c/1", done="DONE", res=dict(mem="100G"))))
 ok("move refuses if every worker has too little memory", "mem needs 102400 MB memory, only 61440" in (I._target(dict(key="c/1", spec=_big), "site-slurm2", False) or ""))
+_vram = S.sendable(sample.step(dict(key="c/2", cmd="true", env="base", out="c/2", done="DONE", res=dict(gpu_mem=48))))
+from unittest.mock import patch  # noqa: E402
+import hubstate  # noqa: E402
+with patch.object(hubstate, "site", lambda n: None):
+    ok("move to a host without proven card memory: allowed", I._target(dict(key="c/2", spec=_vram), "site-res", True) is None)
+with patch.object(hubstate, "site",
+                  lambda n: dict(resources=dict(gpus=[dict(index=0, total=24576), dict(index=1, total=24576)]))):
+    why = I._target(dict(key="c/2", spec=_vram), "site-res", True) or ""
+    ok("move to a host whose proven 24 GB cards are too small for 48 GB: refused with the shortfall",
+       why.startswith("c/2 cannot go to site-res:") and "gpu_mem" in why and "24" in why, why)
 b = io.StringIO()
 with contextlib.redirect_stdout(b):
     rc = cli("move", k, "--to", "Slurm")

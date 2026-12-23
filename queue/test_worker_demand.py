@@ -11,10 +11,9 @@ sys.path.insert(0, HERE)
 from testdata import fixture  # noqa: E402
 
 fixture.use()
-import relay  # noqa: E402
+import refill  # noqa: E402
 import mtab as M  # noqa: E402
 import proto  # noqa: E402
-import refill  # noqa: E402
 import resident as RS  # noqa: E402
 import slurm as SL  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
@@ -64,8 +63,11 @@ ok("G: a card without a total proves nothing", RS.capacity(RES, dict(resources=d
 site = refill.Site(RES, {"gpu": 2}, capacity=cap)
 why = site.check(big["taskq"]["tasks"][0], ["gpu1", "gpu0"], set(), None, None, None)
 ok("G: dispatch refuses the same task on that executor for its limits", why and why.reason["code"] == "limits", why)
-with patch.object(relay.EX, "of", lambda n: SL):
-    ok("G Slurm: one node's model is no proof, no capacity", relay.capacity(SLU, big) == {})
+ok("G Slurm: one node's model is no proof, no capacity", refill.capacity(SLU, dict(big, **cards)) == {})
+sp = big["taskq"]["tasks"][0]["spec"]
+workers, rejected = refill.static_options(sp, {}, capacity={RES: cap})
+ok("G: the pass's eligibility answer with proven capacity rejects that executor and keeps the others",
+   RES in rejected and rejected[RES].reason["code"] == "limits" and SLU in workers and RES in refill.static_options(sp, {})[0], rejected)
 
 ws = rs_of(row("c/0", env="missing"))
 subs, why, _ = res_plan(ws)
@@ -91,6 +93,13 @@ with patch.dict(M.MACHINES[SLU]["jobs"]["gpu"]):
     subs, why, alerts = slurm_plan(dict(one, worker_usage=[]))
     ok("L: tasks wait, no worker reports and none starts automatically: said and raised", "started by hand" in why and alerts, why)
     ok("L: nothing waiting and no worker: said, not raised", not slurm_plan(dict(rs_of(), worker_usage=[]))[2])
+    subs, why, alerts = SL.plan(SLU, dict(one, worker_usage=[]), counts(""), drains={SLU: dict(why="maintenance", until=None)},
+                                demand=refill.demand(SLU, one))
+    ok("L: a drained executor says it is drained, with no hand-start statement and no problem",
+       not subs and why.startswith("drained") and "by hand" not in why and not alerts, why)
+    refusing = dict(one, worker_usage=[], taskq=dict(tasks=one["taskq"]["tasks"], paused=True))
+    subs, why, alerts = slurm_plan(refusing)
+    ok("L: a queue refusing claims says so first, with no problem", "refuses claims" in why and not alerts, why)
 with patch.dict(M.MACHINES[RES], workers=[dict(gpu="0")]):
     ok("L resident: the same match and the usual start", [w["name"] for w in res_plan(one)[0]] == ["gpu0"])
 

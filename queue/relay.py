@@ -446,7 +446,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
             elif transfer(STAGE, key, since)[0] in (Phase.START, Phase.DONE):
                 if k is None and t.get("spec"):
                     routes, base_of = pass_routes(s)
-                    workers = refill.static_options(t["spec"], routes, base_of=base_of)[0].get(name)
+                    workers = refill.static_options(t["spec"], routes, base_of=base_of,
+                                                    capacity={name: refill.capacity(name, rs)})[0].get(name)
                     if not workers or switches.drain_rows(name, workers, now, active=pass_controls(s).active):
                         return steps
                 why = reason_text(ws_wait(t))
@@ -750,7 +751,7 @@ def site_for(name, c, s, now, entered=()):
     return refill.Site(name, slots, cached, envs, (disk_of(name, rs), rs.get("free", 0) / 1e9), conf["budget"][1],
                        busy=bool(reserved), reserved=sum(reserved.values()), refused=refused, drained=drained, ws=c["ws"],
                        writers=writers, refusing=refill.claim_refusal(rs), accepts=rs.get("accepts") or (),
-                       capacity=capacity(name, rs))
+                       capacity=refill.capacity(name, rs))
 
 
 def held_all(s, ctxs):
@@ -782,6 +783,13 @@ def slot_components(tasks, possible):
 def pass_routes(s):
     """The pass's one eligibility answer: refill.static_options' memo and the env base lookup it was computed with."""
     return s.setdefault("routes", {}), s.setdefault("base_of", cache(EV.base_of))
+
+
+def pass_capacity(s, ctxs):
+    """{executor: proven worker hardware} from this pass's reports, part of the pass's one eligibility answer."""
+    if "capacity" not in s:
+        s["capacity"] = {n: refill.capacity(n, c.get("rs")) for n, c in ctxs.items()}
+    return s["capacity"]
 
 
 def arrivals(s):
@@ -893,7 +901,7 @@ def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, bas
     work = [t for t in tasks if t.get("recipe") == proto.WS_RECIPE and t["key"] not in entering and t["key"] not in moving]
     if work:
         def possible(t):
-            workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of)
+            workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=pass_capacity(s, ctxs))
             allowed, _ = refill.targets(t, workers, rejected, move=only.get(t["key"]), held=held.get(t["key"], ()))
             slots = (sites[n].slots.get(refill.kind_of(t["spec"])) for n in allowed if n in sites)
             return any(r is not None and r.room(t["nice"]) for r in slots)
@@ -1052,7 +1060,7 @@ def stranded(s, ctxs, now=None):
             elif not retractable(t, c, n, now):
                 continue
             k = refill.kind_of(t["spec"])
-            workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of)
+            workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=pass_capacity(s, ctxs))
             rows = switches.drain_rows(n, workers[n], active=active) if n in workers else []
             if n in workers and (not rows or any(r.get("until") for r in rows)):
                 continue
@@ -1078,18 +1086,12 @@ def stranded(s, ctxs, now=None):
     return back, stuck
 
 
-def capacity(name, rs):
-    """What this executor's type proves about each worker's hardware from its report (sites/executors.py capacity)."""
-    read = getattr(EX.of(name), "capacity", None)
-    return read(name, rs) if read and rs is not None else {}
-
-
 def topup(name, rs, run=None, *, drains):
     """Ask this executor's adapter which workers to start, for the one match of its queue against its worker templates."""
     def probe(cmd):
         rc, out, err = run(name, cmd) if run else C.run_on(name, cmd, timeout=300)
         return rc, out + err
-    demand = refill.demand(name, rs, capacity=capacity(name, rs))
+    demand = refill.demand(name, rs, capacity=refill.capacity(name, rs))
     return EX.of(name).plan(name, rs, probe, drains=drains, demand=demand)
 
 
