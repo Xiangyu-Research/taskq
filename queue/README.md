@@ -673,9 +673,10 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      the same ssh name and report the same device; shared inputs count once per executor. A new task is charged its inputs and
      output; a first staging of a claimed task its inputs (its output is already reserved); a restaging only the missing
      shared inputs; a resume or retry nothing. A copy on that filesystem whose writes cannot be ruled out keeps new transfers
-     there waiting, and the reason names it and the evidence still missing: a running input transfer, a record without its
-     executor row or the reverse, a copy the executor has not accepted, an entry time that does not match the record, a
-     removal not confirmed, or (for a claim never sent) an unreadable hub job list. A claim proven never sent blocks nothing.
+     there waiting, and the reason names it and the evidence still missing: a running input transfer, an executor row without
+     its hub record, a copy the executor has not accepted, an entry time that does not match the record, a
+     removal not confirmed, or (for a claim with no executor row) an unreadable hub job list. A claim with no executor row and no running
+     transfer blocks nothing.
      Pending returns still reserve disk. Before sending data, staging checks free space again against the actual missing
      files.
 4. **Do** (`finish`). Recheck the task instance and requested change before assigning it or editing the executor queue.

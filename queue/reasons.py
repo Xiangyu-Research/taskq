@@ -44,7 +44,7 @@ _MESSAGES = {
     "publishing": "waiting for {path} ({done}/{total} steps done; pending publication or removal of the last executor copy)",
 }
 
-_EVIDENCE = dict(hub_jobs="the hub's transfer job list", record="its hub copy record", executor_row="its row on the executor",
+_EVIDENCE = dict(hub_jobs="the hub's transfer job list", record="its hub copy record",
                  acceptance="the executor accepting the copy", entry_time="a matching executor entry time",
                  removal="confirmation that its removal finished")
 

@@ -1013,8 +1013,10 @@ def test_assign():
         other["keys"][NAME][K]["remote_added"] = 1.0
         assert writers_for(other, RS(rtask(K, "free")))[0] == [("unconfirmed", K, "entry_time")]
         ok("an entry time that does not match the record (another copy) keeps the protection and names the missing evidence")
-        assert writers_for(keymap(K), RS())[0] == [("unconfirmed", K, "executor_row")] and writers_for({}, RS(rtask(K, "free")))[0] == [("unconfirmed", K, "record")]
-        ok("a record with no executor row, and a row with no record, are not proven absent")
+        assert writers_for(keymap(K), RS())[0] == [] and writers_for(keymap(K), RS(), jobs=None)[0] == [("unconfirmed", K, "hub_jobs")]
+        assert writers_for({}, RS(rtask(K, "free")))[0] == [("unconfirmed", K, "record")]
+        ok("a record with no executor row and no running transfer writes nothing (two such copies cannot block each other); a row"
+           " with no record is not proven absent")
         stage = dict(id=7, key=K, to=NAME, step=relay.STAGE.step, state="running")
         assert writers_for(keymap(K), RS(rtask(K, "free")), jobs=[stage])[0] == [("staging", K, None)]
         ok("a running input transfer blocks the disk, also for a confirmed copy")

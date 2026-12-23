@@ -678,14 +678,12 @@ def retractable(t, c, name, now):
 
 
 def writer(key, rec, a, verdict, jobs_known):
-    """The evidence missing to rule out that an assignment's copy is being written on its executor, or None when it is proven
-    never sent (no record, no executor row, no running transfer, and the Hub's job list read)."""
-    if rec is None:
-        if a is not None:
-            return "record"
-        return None if jobs_known else "hub_jobs"
+    """The evidence missing to rule out that an assignment's copy is being written on its executor, or None when nothing can
+    write it: no executor row a worker could run, no running transfer, and the Hub's job list read."""
     if a is None:
-        return "executor_row"
+        return None if jobs_known else "hub_jobs"
+    if rec is None:
+        return "record"
     return {ST.UNCONFIRMED: "acceptance", ST.OTHER: "entry_time", ST.DROPPING: "removal"}.get(verdict, "record")
 
 
