@@ -97,8 +97,26 @@ logs to the Store. Only after the Store verifies and acknowledges that stop can 
 release the assignment.
 Progress on the Store goes with the task: staging sends the writable outputs as the copy's baseline, so the next run resumes
 from them on whichever executor the task is sent to, and the task ranks as one with progress. Progress on an executor keeps the
-task there. A free task waits only while the Store cannot be read this pass (`store_unknown`), or when its results there are
-already complete (`store_done`).
+task there unless a directed move (below) takes it elsewhere. A free task waits only while the Store cannot be read this pass
+(`store_unknown`), or when its results there are already complete (`store_done`).
+
+A directed move sends a ready copy to an executor that can start it sooner (`relay.movers`, `refill.choose`). A ready copy is
+one that waits unclaimed in its executor's queue, whose input transfer runs, or whose claim was never sent; a running copy never
+moves. It is a candidate when its executor has fewer free worker slots that fit it than copies there claimed before it in that
+executor's own order (lower `nice`, then progress, then arrival), so it cannot start now. Free worker slots come from the
+executor type's `idle` (a worker that runs or would be started this pass and holds no task; a drained, failed or queued one has
+none). Another executor that the task may use takes it when it has more such free slots than copies it would have to wait
+behind there, or when nothing there would go before it while the copy has something before it where it is; idle executors
+first, then machine order. When that executor is full, its own copies yield by the displacement rule above and the move waits
+for the slot. The copy is then withdrawn (or its input transfer stopped), or, with progress, held and returned to the Store as
+above, and only after that is confirmed is the claim released; the copy's slot is filled again in the normal order. The move
+is recorded as a `direct` intent naming both executors: from then on only the target takes the task (`intents.only`, also
+checked by the take), and it goes ahead of the target's queue order (the executor add's `first`: an order below every queued
+task, kept when that stage starts in a later pass). The intent is done once the target holds the claim; it is given up when the
+target's own decision says it cannot take the task, when another executor holds it, or at its deadline, after which the task
+competes for every executor again. A task whose current claim came by a directed move is not moved again until it has run
+there, so a copy never moves back and forth. This is decided each pass from what the pass read: a worker on either executor
+can still claim local work between passes.
 
 ### Project file
 
@@ -323,7 +341,7 @@ table). This file and `../README.md` refer to them by name.
 | `HUB_LATE` | 3 min | taskq hub run --check (the container's health check) fails when the last step is older than this |
 | `JOB_KEEP` | 24 h | an ended job is pruned this long after it ended, unless it is the newest of its name and failed |
 | `EVENTS_BACK` | 24 h | taskq events without --since, -n or --key reaches back this far |
-| `INTENT_KEEP` | 24 h | rm and move give up after this long (a stop they made is undone) |
+| `INTENT_KEEP` | 24 h | rm, move and directed moves give up after this long (a stop they made is undone) |
 | `SUMMARY_WINDOW` | 24 h | taskq status (monitor/summary.py): "due in the next" / "last" window |
 | `SUMMARY_RUNS` | 30 d | finish estimate (taskq status, the overview): a step's typical run time is the median of its runs that ended done within this |
 | `SUMMARY_PACE` | 7 d | finish estimate: the pace is the running task-hours per day within this |
@@ -469,6 +487,8 @@ File queues support local removal, stop and resume. Moves and intent changes req
   that executor (`intents.only`) until it is assigned there. A task half-done elsewhere needs `--restart`. The target must pass
   the same configuration checks as a new assignment (`refill.eligible`). Moving clears its skip record for that target.
   Replacing the task under the same key does not transfer a move or its stop to the replacement.
+- A directed move (`direct`, written by the pass, see "Machine table"): no stop; only its target may take the task. A `rm` or `move`
+  replaces it, so does a newer directed move. It ends without an alert.
 
 ### Jobs
 
