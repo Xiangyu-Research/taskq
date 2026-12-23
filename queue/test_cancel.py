@@ -330,6 +330,25 @@ finish(k)
 rm(k)
 ok("an existing done sample is reused: nothing more written", len(ends(k)) == 1 and ends(k)[0][2] is not None)
 
+for finished in (False, True):
+    k = f"c/reopened-{finished}"
+    start = enqueue(k)
+    observe(k, start, "done")
+    observe(k, start + 1, "pending")
+    ok("an earlier done is superseded by a later observation", not events.ended(db, [(k, start)]))
+    if finished:
+        finish(k)
+    assert rm(k) == 0
+    word = "done" if finished else "cancelled"
+    last = events.last_submission(db, k)
+    page = HA.task(datetime.now(), k)["why"]
+    ok(f"the reopened submission ends {word} exactly once",
+       last["word"] == page["word"] == word and W.snapshot({k}, {k: start})[0][k] == [word, start]
+       and len(ends(k)) == 2 and len(rows(k)) == int(not finished)
+       and events.close(db, [(dict(key=k, added=start), word)]) == 0)
+    if finished:
+        ok("an unsampled completion has no known completion time", page["ended"] is None)
+
 k = "c/nowrite"
 enqueue(k)
 finish(k)

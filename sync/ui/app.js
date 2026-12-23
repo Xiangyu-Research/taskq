@@ -1026,8 +1026,8 @@
   function scheduling(why, t) {
     const claim = why.claim || {}, p = why.placement, failure = why.fail_tail;
     const rows = [["调度中心队列",why.queued ? why.state==="claimed" ? "已分配" : (t?.word ? taskText1(t) : said(why.word || why.state)) : "未入队"]];
-    if (why.ended) rows.push(["上次提交",({cancelled:"已取消",done:"已完成后移出队列"}[why.word] || "已移出队列，没有结束记录")
-      + " · 提交于 " + full(why.added) + " · 结束于 " + full(why.ended)]);
+    if (why.queued === false && why.added) rows.push(["上次提交",({cancelled:"已取消",done:"已完成后移出队列"}[why.word] || "已移出队列，没有结束记录")
+      + " · 提交于 " + full(why.added) + (why.ended ? " · 结束于 " + full(why.ended) : "")]);
     const machines = list => list.map(label).join(", ");
     if (why.queued) rows.push(["配置匹配的机器",machines(why.places || []) || placementReason(why.places_reason)]);
     if (claim.assigned || claim.host) rows.push(["领取机器",machineLink(claim.assigned || claim.host)]);

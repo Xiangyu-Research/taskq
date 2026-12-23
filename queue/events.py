@@ -545,15 +545,21 @@ def queued_after(db, wanted):
         (k, t, proto.EV_SUBMITTED, proto.EV_ADVANCED)).fetchone()}
 
 
+def _last_end(db, key, added):
+    """Only the last valid observation can close a submission. Its done marker may have disappeared since an earlier pass."""
+    row = db.execute(f"SELECT t, data FROM progress WHERE key=? AND added=? AND {SAMPLE} ORDER BY t DESC LIMIT 1",
+                     (key, added)).fetchone()
+    if row:
+        obs = observation(row[1])
+        if (word := word_of(obs)) in proto.ENDED:
+            # When removal supplies the missing done observation we know the result, but not when it finished.
+            return word, None if word == proto.S_DONE and obs.get("closed") is True else row[0]
+    return None, None
+
+
 def ended(db, identities):
     """[(key, added)] -> {(key, added): the word (done or cancelled) its history ended with}, for those that ended."""
-    out = {}
-    for key, added in identities:
-        row = db.execute(f"SELECT {WORD} FROM progress WHERE key=? AND added=? AND {WORD} IN (?,?) ORDER BY t DESC LIMIT 1",
-                         (key, added, *proto.ENDED)).fetchone()
-        if row:
-            out[key, added] = row[0]
-    return out
+    return {identity: word for identity in identities if (word := _last_end(db, *identity)[0])}
 
 
 def last_submission(db, key):
@@ -564,9 +570,8 @@ def last_submission(db, key):
                         (key, proto.EV_SUBMITTED, proto.EV_ADVANCED, key)).fetchone()
     if added is None:
         return None
-    row = db.execute(f"SELECT t, {WORD} FROM progress WHERE key=? AND added=? AND {WORD} IN (?,?) ORDER BY t DESC LIMIT 1",
-                     (key, added, *proto.ENDED)).fetchone()
-    return dict(added=added, t=row[0] if row else None, word=row[1] if row else None)
+    word, t = _last_end(db, key, added)
+    return dict(added=added, t=t, word=word)
 
 
 def cancellations(db, limit, starts):
