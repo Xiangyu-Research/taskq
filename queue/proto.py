@@ -812,6 +812,7 @@ ENV.update(
     TUNNEL_STALL=("test", "seconds without progress before a tunnel transfer stops (default 3600)"),
     TUNNEL_POLL=("test", "maximum seconds between checks of the remote transfer process (default 60)"),
     TUNNEL_RETRY=("test", "seconds between a tunnel transfer's retries (default 10)"),
+    TUNNEL_ABORT=("test", "seconds a failed tunnel transfer waits for its remote side to stop before leaving it (default 120)"),
     TUNNEL_TEST_BADMD5=("test", "a tunnel transfer reports this file's checksum wrong"),
     TUNNEL_TEST_DROP=("test", "a tunnel transfer drops these files (comma separated) in its first round"),
     TUNNEL_TEST_REQUIRE_UA=("test", "the file server refuses requests without the tunnel's User-Agent"),

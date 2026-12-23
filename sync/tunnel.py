@@ -39,9 +39,9 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from itertools import chain, islice
-from collections import deque
+from collections import deque, namedtuple
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,6 +58,7 @@ POLL = float(os.environ.get("TUNNEL_POLL", 60))
 RETRY = float(os.environ.get("TUNNEL_RETRY", 10))
 LOCK = os.environ.get("TUNNEL_LOCK")
 IDLE = float(os.environ.get("TUNNEL_IDLE", 300))
+ABORT = float(os.environ.get("TUNNEL_ABORT", 120))
 EXITING = 3  # seconds our server that is exiting (idle) may still hold bind without answering; "other" only if it lasts
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{16,}")
 UA = {"User-Agent": "xfer/1"}
@@ -67,7 +68,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 31  # 31: measure body time at the file server, hub API 10
+SERVER_VERSION = 32  # 32: keep a newer target at install (copy -u), hub API 10
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -87,7 +88,28 @@ def log(msg):
 
 
 XFER_STREAM = None  # site_ops streams events to the Hub. Direct taskq copy uses only the readable log.
-XFER_COUNTS = {}  # channel -> inventory counts of this process's transfers, cumulative like a backup's
+WRITTEN, SKIPPED, FAILED = "written", "skipped", "failed"
+KEPT = "="
+
+
+class Kept(Exception):
+    """The installed copy turned newer than the source while this one was on its way."""
+
+
+class Rule(namedtuple("Rule", "same update link", defaults=(MTIME_RES, False, False))):
+    """When an existing target counts as this file: same size and mtime (to `same` ns; None: always write), newer (update),
+    and whether it may be a hard link (link: also the target may be one)."""
+
+    def keeps(self, row, had):
+        if not isinstance(had, list):
+            return False
+        if self.update and had[1] > row[1]:
+            return True
+        return (self.same is not None and had[0] == row[0] and had[1] // self.same == row[1] // self.same
+                and (self.link or len(had) < 3 or had[2] == 1))
+
+
+COPY, LINK, REQUIRED = Rule(), Rule(link=True), Rule(same=None)
 
 
 def transfer_event(**fields):
@@ -107,7 +129,7 @@ class Progress:
         self.channel, self.receiving = channel, receiving
         self.stream_started, self.traffic = time.time(), 0
         self.number, self.total, self.confirmed = 0, total, 0
-        self.counted = 0
+        self.counted, self.over = 0, False
         self.start = self.previous = time.monotonic()
         self.active_seconds = 0
         self.window = deque([(0, 0)])
@@ -115,6 +137,9 @@ class Progress:
 
     def sample(self, traffic, phase="copying", active_seconds=None):
         import proto
+        if self.over:
+            return
+        self.over = phase in ("finished", "failed")
         now = time.monotonic()
         if traffic > self.traffic:
             self.active_seconds = active_seconds if active_seconds is not None else now - self.start
@@ -203,6 +228,13 @@ def read_chunks(read, size):
 PART_SUFFIX = ".tunnelpart"
 
 
+def admit(names, rel):
+    """One more name for a listing that already holds names: valid and not listed before, or ValueError."""
+    transfer_names((rel,))
+    if rel in names:
+        raise ValueError("transfer inventory repeats a filename")
+
+
 def transfer_names(rels):
     """Validate the whole file listing before any transfer or filesystem mutation."""
     seen = set()
@@ -256,15 +288,26 @@ def file_at(fd, leaf):
     return os.stat(leaf, dir_fd=fd, follow_symlinks=False)
 
 
-def matches_at(fd, leaf, size, mtime, resolution):
-    if resolution is None:
-        return False  # mirror already selected entries by identity, not only size and mtime
+def target_at(fd, leaf):
+    """The installed regular file as [size, mtime, links], or None."""
     try:
         st = file_at(fd, leaf)
-        return (stat.S_ISREG(st.st_mode) and st.st_size == size
-                and st.st_mtime_ns // (resolution or 1) == mtime // (resolution or 1))
     except FileNotFoundError:
-        return False
+        return None
+    return [st.st_size, st.st_mtime_ns, st.st_nlink] if stat.S_ISREG(st.st_mode) else None
+
+
+def newer_at(fd, leaf, mtime):
+    had = target_at(fd, leaf)
+    return had is not None and had[1] > mtime
+
+
+def target_row(root, rel):
+    try:
+        with owned_parent(root, rel) as (fd, leaf):
+            return target_at(fd, leaf)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
 
 
 def digest_at(fd, leaf, sha=None):
@@ -277,18 +320,19 @@ def digest_at(fd, leaf, sha=None):
     return h.hexdigest()
 
 
-def verify_part(fd, part, leaf, size, digest, mode, mtime, evidence=None):
+def verify_part(fd, part, leaf, size, digest, mode, mtime, evidence=None, newer=None):
     """Read the private part once for both checksums, then stamp the installed file."""
     st = file_at(fd, part)
     sha = hashlib.sha256() if evidence is not None else None
     if not stat.S_ISREG(st.st_mode) or st.st_size != size or digest_at(fd, part, sha) != digest:
         raise OSError("received size or MD5 differs from the source")
-    stamp = place_at(fd, part, leaf, mode, mtime, checked=st if sha else None)
+    stamp = place_at(fd, part, leaf, mode, mtime, checked=st if sha else None, newer=newer)
     if stamp:
         evidence.extend(stamp + [sha.hexdigest()])
 
 
-def place_at(fd, staging, leaf, mode=None, mtime=None, *, checked=None):
+def place_at(fd, staging, leaf, mode=None, mtime=None, *, checked=None, newer=None):
+    """newer: an mtime; a regular target newer than it stays (Kept)."""
     staged = os.open(staging, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
         if not stat.S_ISREG(os.fstat(staged).st_mode):
@@ -302,6 +346,8 @@ def place_at(fd, staging, leaf, mode=None, mtime=None, *, checked=None):
             os.fchmod(staged, mode & MODE_BITS)
             os.utime(staged, ns=(mtime, mtime))
         os.fsync(staged)
+        if newer is not None and newer_at(fd, leaf, newer):
+            raise Kept(leaf)
         os.replace(staging, leaf, src_dir_fd=fd, dst_dir_fd=fd)
         if protected:
             return mounted.protected_version(staged)
@@ -429,12 +475,15 @@ def source_matches(st, row):
             and (len(row) < 4 or st.st_ctime_ns == row[3]))
 
 
-def receive_file(root, rel, size, mtime, mode, inp, owner, *, corrupt=False, evidence=None):
-    """Consume one frame member even when its destination is unwritable."""
+def receive_file(root, rel, size, mtime, mode, inp, owner, *, corrupt=False, evidence=None, update=False):
+    """Consume one frame member even when its destination is unwritable. → MD5, or KEPT where update keeps a newer target."""
     part = part_path(os.path.basename(rel), owner)
     left = size + 16
+    newer = mtime if update else None
     try:
         with owned_parent(root, rel, create=True) as (fd, leaf):
+            if update and newer_at(fd, leaf, mtime):
+                raise Kept(leaf)
             staging = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
             try:
                 with os.fdopen(staging, "wb") as out:
@@ -445,13 +494,15 @@ def receive_file(root, rel, size, mtime, mode, inp, owner, *, corrupt=False, evi
                 left -= 16
                 if left or corrupt:
                     raise IOError("MD5 is not that of the bytes sent")
-                verify_part(fd, part, leaf, size, digest.hex(), mode, mtime, evidence)
+                verify_part(fd, part, leaf, size, digest.hex(), mode, mtime, evidence, newer)
                 return digest.hex()
             finally:
                 clear_at(fd, part)
-    except OSError:
+    except (OSError, Kept) as e:
         for _, data in read_chunks(inp.read, left):
             pass
+        if isinstance(e, Kept):
+            return KEPT
         raise
 
 
@@ -474,7 +525,7 @@ class Served:
         self.pending, self.flushed = 0, time.time()
         self.body_start = self.body_end = None
 
-        self.verify_results = d.get("verify_results", False)
+        self.verify_results, self.update = d.get("verify_results", False), d.get("update", False)
         self.committed, self.parts = {}, set()
         if self.dst:
             if os.path.exists(self.db):
@@ -762,11 +813,12 @@ def handler(reg, key, box=None, web=None):
                         continue
                     try:
                         evidence = [] if S.verify_results else None
-                        digest = receive_file(S.dst, r, size, mtime, int(mode), payload, S.owner, evidence=evidence)
+                        digest = receive_file(S.dst, r, size, mtime, int(mode), payload, S.owner, evidence=evidence,
+                                              update=S.update)
                     except OSError:
                         continue
                     S.touch(size)
-                    S.commit(r, [digest, mode], evidence)
+                    S.commit(r, KEPT if digest == KEPT else [digest, mode], evidence)
             S.touch(0, flush=True)
             self.reply(200)
 
@@ -823,12 +875,18 @@ def handler(reg, key, box=None, web=None):
                 receipt = [digest, mode]
                 if rel in S.committed:
                     # Lost POST reply. Check the destination again, without publishing twice.
-                    ok = (S.committed[rel] == receipt and matches_at(directory, leaf, size, mtime, 1)
-                          and stat.S_IMODE(file_at(directory, leaf).st_mode) == mode and digest_at(directory, leaf) == digest)
+                    ok = S.committed[rel] == KEPT or (S.committed[rel] == receipt and (target_at(directory, leaf) or [])[:2] == [size, mtime]
+                                                      and stat.S_IMODE(file_at(directory, leaf).st_mode) == mode
+                                                      and digest_at(directory, leaf) == digest)
                     return self.reply(200 if ok else 409)
                 evidence = [] if S.verify_results else None
                 try:
-                    verify_part(directory, part, leaf, size, digest, mode, mtime, evidence)
+                    verify_part(directory, part, leaf, size, digest, mode, mtime, evidence, mtime if S.update else None)
+                except Kept:
+                    clear_at(directory, part)
+                    S.commit(rel, KEPT, None)
+                    S.parts.discard(rel)
+                    return self.reply(200)
                 except OSError:
                     clear_at(directory, part)
                     raise
@@ -1009,7 +1067,7 @@ def ensure_server(bind, d, key, start=None):
 class Session:
     """One transfer's session on the shared file server (transfer-process side)."""
 
-    def __init__(self, files, src=None, dst=None, verified=None):
+    def __init__(self, files, src=None, dst=None, verified=None, update=False):
         self.verified = verified
         self.token = secrets.token_urlsafe(24)
         transfer_names(files)
@@ -1032,7 +1090,8 @@ class Session:
                 db.executemany("INSERT INTO work(rel,meta) VALUES(?,?)", ((r, json.dumps(row)) for r, row in files.items()))
             self.acks, self.end = deque(), threading.Event()
             json.dump(dict(src=src if isinstance(src, dict) else src and os.path.abspath(src),
-                           dst=dst and os.path.abspath(dst), chunk=CHUNK, verify_results=verified is not None), self.owner)
+                           dst=dst and os.path.abspath(dst), chunk=CHUNK, verify_results=verified is not None,
+                           update=update), self.owner)
             self.owner.flush()
             os.close(os.open(self.base + ".out", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             os.replace(tmp, self.base + ".json")
@@ -1085,18 +1144,26 @@ class Session:
                     elif k == "H" and self.verified is not None:
                         self.verified[a] = c
                     elif k == "D":
-                        self.done[a] = True
+                        self.done[a] = c
                     self.off += len(line)
         except FileNotFoundError:
             return
 
     def close(self):
-        for ext in (".json", ".out", ".db", ".db-journal"):
-            try:
-                os.unlink(self.base + ext)
-            except FileNotFoundError:
-                pass
-        self.owner.close()
+        """Remove every session file, each tried even when another fails, and close the owner; raise the first failure."""
+        error = None
+        try:
+            for ext in (".json", ".out", ".db", ".db-journal"):
+                try:
+                    os.unlink(self.base + ext)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    error = error or e
+        finally:
+            self.owner.close()
+        if error:
+            raise error
 
 
 def local(name):
@@ -1138,18 +1205,26 @@ def lock_path(name=None, *, sending=True, background=False):
 @contextmanager
 def take_lock(name, background=False, *, sending=True):
     """Only transfers of the same kind and direction queue behind each other."""
+    kind = "backup" if background else "tunnel transfer"
+    with queue_lock(lock_path(name, sending=sending, background=background), name, sending,
+                    f"another {kind} {'to' if sending else 'from'} {name} is running, waiting for it"):
+        yield
+
+
+def queue_lock(path, name, sending, message=None):
+    """Take the flock at path; while it is held elsewhere, the channel shows a transfer wait."""
     waited = []
 
     def waiting():
         waited.append(True)
         transfer_event(channel=name, receiving=not sending, phase="waiting", waiting="transfer", last=time.time())
-        kind = "backup" if background else "tunnel transfer"
-        log(f"another {kind} {'to' if sending else 'from'} {name} is running, waiting for it")
+        if message:
+            log(message)
 
-    with core().flock(lock_path(name, sending=sending, background=background), waiting=waiting):
-        if waited:
-            transfer_event(channel=name, waited="transfer", last=time.time())
-        yield
+    f = core().flock(path, waiting=waiting)
+    if waited:
+        transfer_event(channel=name, waited="transfer", last=time.time())
+    return f
 
 
 CONTROL_MARK = "@@TQ_TUNNEL "
@@ -1309,6 +1384,8 @@ def run_remote(name, mode, plan, serve):
                 log(f"remote {where}")
             if state in ("done", "dead", "failed"):
                 break
+            if getattr(serve, "aborted", None) and time.monotonic() > serve.aborted:
+                raise RuntimeError(f"{name} still runs a transfer this side abandoned")
             serve.ensure()
             if time.time() - seen > STALL:
                 raise RuntimeError(f"cannot reach {name} for {STALL // 60} minutes")
@@ -1352,24 +1429,26 @@ def copy_body(inp, out, progress):
     return digest.hexdigest()
 
 
-def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None, verified=None):
-    """Copy verified source bytes into an opened target parent, never through a parent alias."""
+def local_copy(src, dst, files, rule=COPY, progress=None, verified=None):
+    """Copy verified source bytes into an opened target parent, never through a parent alias. → {rel: outcome}"""
     transfer_names(files)
-    bad = []
+    outcomes = {}
     for r, row in files.items():
         size, mtime = row[:2]
         a = source_file(src, r)
+        newer = mtime if rule.update else None
         try:
             st = os.stat(a)
             if not source_matches(st, row):
                 raise IOError("changed since it was listed")
             with owned_parent(dst, r, create=True) as (fd, leaf):
-                if matches_at(fd, leaf, size, mtime, resolution) and (link or file_at(fd, leaf).st_nlink == 1):
+                if rule.keeps(row, target_at(fd, leaf)):
+                    outcomes[r] = SKIPPED
                     continue
                 part = part_path(leaf, RUN + secrets.token_hex(4))
                 try:
                     linked = False
-                    if link and os.fstat(fd).st_dev == st.st_dev:
+                    if rule.link and os.fstat(fd).st_dev == st.st_dev:
                         try:
                             os.link(os.path.realpath(a), part, follow_symlinks=False, dst_dir_fd=fd)
                             linked = True
@@ -1379,7 +1458,7 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None,
                         got = file_at(fd, part)
                         if (got.st_dev, got.st_ino, got.st_size) != (st.st_dev, st.st_ino, size):
                             raise IOError("the hard link is not the source file")
-                        place_at(fd, part, leaf)
+                        place_at(fd, part, leaf, newer=newer)
                     else:
                         with open(a, "rb") as inp:
                             with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -1389,23 +1468,22 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES, progress=None,
                                 if not os.path.samestat(st, current) or st.st_ctime_ns != current.st_ctime_ns:
                                     raise IOError("changed during copy")
                         evidence = [] if verified is not None else None
-                        verify_part(fd, part, leaf, size, expected, st.st_mode, mtime, evidence)
+                        verify_part(fd, part, leaf, size, expected, st.st_mode, mtime, evidence, newer)
                         if evidence:
                             verified[r] = evidence
-                        if progress:
-                            progress.confirmed += size
+                    outcomes[r] = WRITTEN
+                except Kept:
+                    outcomes[r] = SKIPPED
                 finally:
                     clear_at(fd, part)
         except OSError as e:
             log(f"failed {r}: {e}")
-            bad.append(r)
-    return bad
+            outcomes[r] = FAILED
+    return outcomes
 
 
-def transfer_summary(files, bad, moved, duration):
-    bad = set(bad)
-    good = sum(v[0] for r, v in files.items() if r not in bad)
-    return (f"done: {len(files) - len(bad)} files match ({good / 1e9:.2f} GB), {len(bad)} missing or mismatched; "
+def transfer_summary(matched, matched_bytes, failed, moved, duration):
+    return (f"done: {matched} files match ({matched_bytes / 1e9:.2f} GB), {failed} missing or mismatched; "
             f"{moved / 1e9:.2f} GB sent, {duration / 60:.0f} min, average {moved / 1e6 / max(duration, 1e-6):.1f} MB/s"
             f" (bytes sent: {moved})")
 
@@ -1490,50 +1568,58 @@ def pipeline(discover, check, consume, *, idle=None):
             stop.set()
 
 
-def transfer(name, src, dst, files, *, sending, resolution, link=False, background=False, versions=None, select=None,
-             inventory=None, compare=None, verified=None):
-    """Validate the namespace up front. Discover, check and deliver each file independently."""
-    if not files and not select and not inventory:
-        return []
+Result = namedtuple("Result", "written bytes skipped failed todo")
+
+
+def transfer(name, src, dst, items, *, sending, rule=COPY, versions=None, compare=None, verified=None, report="check",
+             dry_run=False):
+    """One leg between this machine and name. items: {rel: row or None (stat the source)} or such (rel, row) pairs, all
+    checked before anything is written, or a function that emits
+    (rel, row) as it discovers them. Targets are checked by rule (or compare: True keeps it) under the transfer lock, and
+    again where a newer one must stay. report: the inventory events (check, scan for a listing, None). → Result; dry_run:
+    nothing copied, todo = {rel: size} that would be."""
+    if not callable(items):
+        listed = {}
+        for r, row in items.items() if isinstance(items, dict) else items:
+            admit(listed, r)
+            listed[r] = row
+        items = listed
+    if not items:
+        return Result(0, 0, 0, [], {})
+    if not sending and not dry_run:
+        os.makedirs(dst, exist_ok=True)
     here = local(name)
     if not here and not sending:
         upload_chunk(CHUNK)
-    direction, root = ("to", dst) if sending else ("from", src)
-    bad, selected = [], {}
-    stream = Stream(name, src, dst, sending, background=background, verified=verified) if not here else None
-    progress = None
-    counts = dict(scanned=0, checked=0, reused=0, found=0)
-    if not inventory:
-        counts = XFER_COUNTS.setdefault(name, counts)
-    counts["batch"] = time.time()
-    last_report, listed = 0, False
+    counts = dict(scanned=0, checked=0, reused=0, found=0, batch=time.time())
+    kept = dict(files=0, bytes=0)
+    todo = {}
+    checking = compare is not None or rule.same is not None or rule.update
+    state = dict(reported=0, listed=False)
 
-    def report(force=False):
-        nonlocal last_report
-        # Store publication reports its full inventory separately. Its selected
-        # downloads can be empty after prefetch and must not reset that scan.
-        if select:
-            return
+    def event(force=False):
         now = time.monotonic()
-        if force or now - last_report >= 1:
-            last_report = now
-            if inventory:
+        if report and (force or now - state["reported"] >= 1):
+            state["reported"] = now
+            if report == "scan":
                 transfer_event(channel=name, phase="scanning", op="scan", receiving=True, last=time.time(), **counts)
             else:
                 transfer_event(channel=name, phase="checking", op="check", last=time.time(),
-                               check_total=counts["scanned"] if listed else None, **counts)
+                               check_total=counts["scanned"] if state["listed"] else None, **counts)
 
     def discover(emit, stop):
+        seen = set()
+
         def found(item):
+            if callable(items):
+                admit(seen, item[0])
+                seen.add(item[0])
             counts["scanned"] += 1
             emit(item)
-        if inventory:
-            inventory(found)
+        if callable(items):
+            items(found)
             return
-        if select:
-            select(lambda r: found((r, files[r])))
-            return
-        for r, row in files.items():
+        for r, row in items.items():
             if row is None:
                 path = source_file(src, r)
                 st = os.stat(path)
@@ -1549,106 +1635,76 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, backgrou
     def check(rows, stop, emit):
         if compare:
             for r, row in rows:
-                same = compare(r, row)
                 counts["checked"] += 1
-                if not same:
-                    emit((r, row[:2]))
-        elif sending:
+                emit((r, row[:2], bool(compare(r, row))))
+        elif sending and not here:
             for r, row, had in compare_files(name, dst, rows, stop, False):
                 counts["checked"] += 1
-                emit((r, row, equivalent(row, had, resolution)))
+                emit((r, row, rule.keeps(row, had)))
         else:
+            root = home_path(dst) if sending else dst
             for r, row in rows:
                 counts["checked"] += 1
-                try:
-                    with owned_parent(dst, r) as (fd, leaf):
-                        if matches_at(fd, leaf, *row, resolution):
-                            continue
-                except FileNotFoundError:
-                    pass
-                emit((r, row))
-
-    def advance(wait=False):
-        if stream:
-            bad.extend(rel for rel, ok in stream.drain(wait) if not ok)
-        report()
-
-    skipped = 0
-    inspect_target = compare is not None or (not here and resolution is not None and not select)
+                emit((r, row, rule.keeps(row, target_row(root, r))))
 
     def consume(r, row, same=False):
-        nonlocal progress, skipped
-        if not inspect_target:
+        if not checking:
             counts["checked"] += 1
-        if not same:
-            counts["found"] += row[0]
-        report()
-        selected[r] = row
         if same:
-            skipped += row[0]
-            return
-        if progress is None:
-            if here:
-                progress = Progress(name, not sending, None)
-            else:
-                amount = f"{len(files)} files" if sending else "selected files"
-                log(f"tunnel transfer of {amount} {direction} {name}:{root}")
-        if here:
-            bad.extend(local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, {r: row},
-                                  link=link, resolution=resolution, progress=progress, verified=verified))
+            kept["files"] += 1
+            kept["bytes"] += row[0]
         else:
-            while len(stream.pending) >= OUTSTANDING:
-                advance(True)
-            stream.put(r, row)
-            progress = stream.serve.progress
+            counts["found"] += row[0]
+            if dry_run:
+                todo[r] = row[0]
+            else:
+                if not stream.started and not here:
+                    log(f"tunnel transfer of {'selected' if callable(items) else len(items)} files "
+                        f"{'to' if sending else 'from'} {name}:{dst if sending else src}")
+                stream.put(r, row)
+        event()
+
+    def idle():
+        stream.drain()
+        event()
 
     import transfer_job
-    with transfer_job.scope(name, sending=sending, background=background), take_lock(name, background, sending=sending):
-        if background and here:
-            # A shared-filesystem mirror has already scanned and checked this file.
-            transfer_event(channel=name, body="shared", last=time.time())
-            return local_copy(src, home_path(dst), files, resolution=resolution)
-        try:
-            # Local copies check through the opened destination fd. Writable
-            # inputs always replace. Publication selects against its live tree.
-            pipeline(discover, check if inspect_target else None, consume, idle=advance)
-            listed = True
-            report(force=True)
-            if not progress:
-                transfer_event(channel=name, body="none", last=time.time())
-                if selected:
-                    log(transfer_summary(selected, bad, 0, 0))
-                return []
-            total = sum(row[0] for row in selected.values())
-            progress.total = total - skipped
-            while stream and stream.pending:
-                advance(True)
-        finally:
-            if stream:
-                stream.close()
-        traffic = stream.serve.moved if stream else progress.traffic
-        progress.sample(traffic, "failed" if bad else "finished")
-        if not traffic and not bad and progress.total == 0:
-            transfer_event(channel=name, body="empty", last=time.time())
-        log(transfer_summary(selected, bad, traffic, progress.active_seconds))
-        return bad
+    with ExitStack() as stack:
+        stack.enter_context(transfer_job.scope(name, sending=sending))
+        if not dry_run:
+            stack.enter_context(take_lock(name, sending=sending))
+        stream = stack.enter_context(Stream(name, src, dst, sending, rule=rule, verified=verified, shared=here))
+        pipeline(discover, check if checking else None, consume, idle=idle)
+        state["listed"] = True
+        event(force=True)
+        stream.listed()
+        stream.close()
+    if dry_run:
+        return Result(0, sum(todo.values()), kept["files"], [], todo)
+    if not stream.traffic and not stream.failed:
+        body = "none" if not stream.written else "empty" if not stream.bytes else "shared" if here else None
+        if body:
+            transfer_event(channel=name, body=body, last=time.time())
+    skipped = kept["files"] + stream.skipped
+    if stream.started or skipped:
+        log(transfer_summary(stream.written + skipped, stream.bytes + kept["bytes"], len(stream.failed), stream.traffic,
+                             stream.active_seconds or 0))
+    return Result(stream.written, stream.bytes, skipped, stream.failed, {})
 
 
-def push(name, src, dst, rels, *, link=True, resolution=MTIME_RES, versions=None):
-    """Push named regular files, following source aliases."""
-    rels = tuple(rels)
-    transfer_names(rels)
-    return transfer(name, src, dst, dict.fromkeys(rels), sending=True, resolution=resolution if link else None,
-                    link=link, versions=versions)
+def push(name, src, dst, rels, *, link=True, versions=None):
+    """Push named regular files, following source aliases. link=False: a writable copy, always written."""
+    return transfer(name, src, dst, [(r, None) for r in rels], sending=True, rule=LINK if link else REQUIRED,
+                    versions=versions).failed
 
 
-def pull(name, src, dst, items, resolution=MTIME_RES, *, select=None, verified=None):
-    """Pull listed files. Publication can select files while inspecting the Store."""
-    items = tuple(items)
-    transfer_names(row[0] for row in items)
-    files = {r: (int(n), int(m)) for r, n, m in items}
-    os.makedirs(dst, exist_ok=True)
-    return transfer(name, src, dst, files, sending=False, resolution=resolution, select=select, verified=verified)
+def pull(name, src, dst, items, *, have=None, verified=None):
+    """Pull listed (rel, size, mtime) files, skipping those already here with that size and mtime; or a function that emits
+    (rel, row) as it finds them, each written unless have(rel, row) says this side already has it. → the files that failed"""
+    if callable(items):
+        return transfer(name, src, dst, items, sending=False, rule=REQUIRED, compare=have, verified=verified,
+                        report="scan" if have else None).failed
+    return transfer(name, src, dst, [(r, (int(n), int(m))) for r, n, m in items], sending=False, verified=verified).failed
 
 
 def walk_files(top):
@@ -1971,45 +2027,92 @@ def relink(target, rel, dst, moved):
 
 
 class Stream:
-    """A growing manifest with one worker per peer. Only outstanding files are addressable."""
-    def __init__(self, name, src, dst, sending, *, background=True, verified=None):
-        self.verified = verified
-        self.background, self.serial = background, 0
+    """One leg's files in flight, owned here: put() hands each over (a copy on a shared filesystem, else a growing manifest
+    with one worker on the peer) and settles it exactly once, after any retry: a missing or mismatched file goes again, and
+    in a background send (a backup's live tree) a file whose source changed goes again with its new signature (a source gone
+    keeps the target: skipped). It counts what it settled (written, bytes, skipped, failed) and calls done(rel, row, outcome)
+    when given. close() waits for all, abort() (and an exception inside `with`) revokes the session and stops the worker."""
+    def __init__(self, name, src, dst, sending, done=None, rule=COPY, *, background=False, verified=None, shared=False):
         self.name, self.src, self.dst, self.sending = name, src, dst, sending
-        self.pending, self.used = {}, 0
-        self.serve = None
+        self.done, self.rule, self.background, self.verified, self.shared = done, rule, background, verified, shared
+        self.pending, self.used, self.serial, self.queued = {}, 0, 0, 0
+        self.written = self.bytes = self.skipped = 0
+        self.failed = []
+        self.serve = self.progress = None
+        self.ended = self.draining = False
+
+    def __enter__(self):
+        return self
+
+    @property
+    def started(self):
+        return self.progress is not None
+
+    @property
+    def traffic(self):
+        return self.serve.moved if self.serve else self.progress.traffic if self.progress else 0
+
+    @property
+    def active_seconds(self):
+        return getattr(self.serve, "active_seconds", None) if self.serve else self.progress.active_seconds if self.progress else 0
+
+    def listed(self):
+        """Everything is put: the stream's total is the bytes put, or on a shared disk (copied as they are put) the bytes copied."""
+        if self.progress:
+            self.progress.total = self.progress.confirmed if self.shared else self.queued
 
     def start(self):
-        background = self.background
+        if self.shared:
+            self.progress = Progress(self.name, not self.sending, None)
+            return
         s = self.serve = Session({}, src=self.src if self.sending else None, dst=None if self.sending else self.dst,
-                                 verified=self.verified)
-        s.progress = Progress(self.name, not self.sending, None)
+                                 verified=self.verified, update=self.rule.update)
+        s.aborted = None
+        self.progress = s.progress = Progress(self.name, not self.sending, None)
         try:
             # Small task inputs on shared filesystems spend most of their time
             # waiting for each durable rename. Spread them across more writers.
-            foreground_push = self.sending and not background
+            foreground_push = self.sending and not self.background
             workers = int(os.environ.get("TUNNEL_NPAR", 16 if foreground_push else 8))
             plan = dict(base=s.open(), token=s.token, root=self.dst if self.sending else self.src,
                         npar=workers, members=16 if foreground_push else MEMBERS,
-                        chunk=CHUNK, background=background)
-            if background:
+                        chunk=CHUNK, background=self.background, update=self.rule.update)
+            if self.background:
                 log(f"continuous tunnel transfer {'to' if self.sending else 'from'} {self.name}:{plan['root']}")
             self.db = work_db(s.base + ".db")
             # This is a live session, discarded when the owner exits. Make every
             # file visible immediately without a disk barrier for its metadata.
             self.db.execute("PRAGMA journal_mode=MEMORY")
             self.db.execute("PRAGMA synchronous=OFF")
-            self.pool = ThreadPoolExecutor(1)
-            self.worker = self.pool.submit(contextvars.copy_context().run, run_remote, self.name,
-                                           "_fetch" if self.sending else "_send", plan, s)
+            self.worker = Future()
+            run = contextvars.copy_context().run
+
+            def work():
+                try:
+                    self.worker.set_result(run(run_remote, self.name, "_fetch" if self.sending else "_send", plan, s))
+                except BaseException as e:
+                    self.worker.set_exception(e)
+            threading.Thread(target=work, daemon=True).start()
         except BaseException:
             s.close()
             self.serve = None
             raise
 
     def put(self, rel, row, retries=0):
-        if not self.serve:
+        if self.ended:
+            raise RuntimeError(f"transfer {'to' if self.sending else 'from'} {self.name} already ended")
+        if not self.progress:
             self.start()
+        if not retries:
+            self.queued += row[0]
+        if self.shared:
+            src, dst = (self.src, home_path(self.dst)) if self.sending else (home_path(self.src), self.dst)
+            before = self.progress.traffic
+            outcome = local_copy(src, dst, {rel: row}, self.rule, self.progress, self.verified)[rel]
+            self.finish(rel, row, retries, outcome, self.progress.traffic - before)
+            return
+        while not self.draining and len(self.pending) >= OUTSTANDING:
+            self.drain(True)
         if not self.pending:
             self.serve.last, self.serve.idle = time.time(), False
         self.serial += 1
@@ -2018,75 +2121,172 @@ class Stream:
         self.pending[rel] = row, retries, self.serial
         self.used += row[0]
 
-    def drain(self, wait=False):
-        """Only the producer retires work, after matching both sides' receipts."""
+    def finish(self, rel, row, retries, outcome, body=None):
+        """Settle one attempt, or put it again; body: the bytes this attempt copied, when not every written byte was (a
+        shared disk links some). → True when it goes again over the network."""
+        again = None
+        if self.sending and self.background:
+            current = self.source_row(rel)
+            if current is None:
+                log(f"backup source gone, keeping any existing copy: {rel}")
+                outcome = SKIPPED
+            elif current != tuple(row):
+                if retries >= ROUNDS:
+                    raise RuntimeError(f"backup source changed during transfer: {rel}")
+                log(f"backup source changed, retry {retries + 1}/{ROUNDS}: {rel}")
+                self.queued += current[0] - row[0]
+                if self.progress.total is not None and not self.shared:
+                    self.progress.total = self.queued
+                again = current
+        if again is None and outcome == FAILED and not self.shared and retries < ROUNDS and (
+                not self.sending or self.background or os.path.isfile(source_file(self.src, rel))):
+            again = row
+        if again is not None:
+            self.progress.number = max(self.progress.number, retries + 1)
+            self.put(rel, again, retries + 1)
+            return again is row
+        if outcome == WRITTEN:
+            self.written += 1
+            self.bytes += row[0]
+            self.progress.confirmed += row[0] if body is None else body
+        elif outcome == SKIPPED:
+            self.skipped += 1
+        else:
+            self.failed.append(rel)
+        if self.done:
+            self.done(rel, row, outcome)
+        return False
+
+    def source_row(self, rel):
+        """The live source as a row (size, mtime, mode, ctime), never through a parent alias; None when it is gone. A source
+        that is no longer a regular file, or no longer reached through plain directories, raises: its new content is not sent."""
+        try:
+            with owned_parent(self.src, rel) as (fd, leaf):
+                st = file_at(fd, leaf)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise RuntimeError(f"backup source changed during transfer: {rel} ({e.strerror})") from e
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"backup source changed during transfer: {rel} is no longer a regular file")
+        return st.st_size, st.st_mtime_ns, st.st_mode & 0o777, st.st_ctime_ns
+
+    def outcome(self, rel, digest):
+        """Only the side that installs proves the file: the peer's receipt when sending, this side's when receiving."""
         s = self.serve
+        if self.sending:
+            receipt = s.sent.pop(rel, None)
+            if receipt is not None and digest == receipt:
+                return WRITTEN
+            proof = digest
+        else:
+            proof = s.done.pop(rel, None)
+            if isinstance(proof, list):
+                return WRITTEN
+        return SKIPPED if proof == KEPT and self.rule.update else FAILED
+
+    def drain(self, wait=False):
+        """Settle every acknowledged file; wait: until at least one is."""
+        s = self.serve
+        if not s:
+            return
         while self.pending and not s.acks and wait:
             if self.worker.done():
                 self.worker.result()
                 raise RuntimeError(f"{self.name} stopped before confirming all files")
             time.sleep(.05)
-        released, results, retrying = [], [], []
-        while s and s.acks:
+        released, settled = [], []
+        while s.acks:
             i, r, digest = s.acks.popleft()
             if r not in self.pending or self.pending[r][2] != i:
                 continue
             row, retries, _ = self.pending.pop(r)
             self.used -= row[0]
             released.append((i,))
-            if not self.sending and not s.done.get(r):
+            outcome = self.outcome(r, digest)
+            if outcome != WRITTEN and not self.sending:
                 clear_owned_part(self.dst, r, s.token)
-            if self.sending:
-                expected = s.sent.pop(r, None)
-                ok = expected is not None and digest == expected
-            else:
-                ok = bool(s.done.pop(r, False))
-            if ok:
-                s.progress.confirmed += row[0]
-            if not ok and retries < ROUNDS and self.retryable(r, row):
-                retrying.append((r, row, retries + 1))
-            else:
-                results.append((r, ok))
+            settled.append((r, row, retries, outcome))
         if released:
             with self.db:
                 self.db.executemany("DELETE FROM work WHERE id=?", released)
-            if retrying:
-                number = max(item[2] for item in retrying)
-                s.progress.number = max(s.progress.number, number)
-                log(f"retry {len(retrying)} missing (round {number})")
-                for item in retrying:
-                    self.put(*item)
-        if s and not self.pending:
-            s.idle = True
-        return results
-
-    def retryable(self, rel, row):
-        if not self.sending:
-            return True
-        path = source_file(self.src, rel)
-        if not self.background:
-            return os.path.isfile(path)
-        # Let the mirror refresh a stale signature instead of repeatedly
-        # failing the entire HTTP batch with the old version.
+        self.draining = True
         try:
-            return source_matches(os.lstat(path), row)
-        except FileNotFoundError:
-            return False
+            again = sum(self.finish(*item) for item in settled)
+        finally:
+            self.draining = False
+        if again:
+            log(f"retry {again} missing (round {self.progress.number})")
+        if not self.pending:
+            s.idle = True
 
-    def close(self):
-        if self.serve:
-            try:
+    def close(self, failed=False):
+        """Wait for every file put here; the stream then reports finished, or failed when any file (or the caller) failed."""
+        if self.ended:
+            return
+        try:
+            while self.pending:
+                self.drain(True)
+            if self.serve:
                 with self.db:
                     self.db.execute("INSERT INTO work VALUES(?,NULL,'null')", (self.serial + 1,))
                 self.serve.end.set()
                 self.worker.result()
-            finally:
-                self.db.close()
-                self.pool.shutdown()
-                self.serve.close()
+                self.serve.poll()
+        except BaseException as e:
+            self.abort(e)
+            raise
+        self.end("failed" if failed or self.failed else "finished")
+
+    def abort(self, cause=None):
+        """Revoke the session (the peer's requests are refused, so its worker exits) and wait a bounded time for it. A cleanup
+        failure is noted on cause, the failure that stopped the stream, instead of replacing it."""
+        if self.ended:
+            return
+        if self.serve:
+            self.serve.aborted = time.monotonic() + ABORT
+            self.serve.end.set()
+        try:
+            self.end("failed", wait=True)
+        except Exception as e:
+            if cause is None:
+                raise
+            log(f"cleanup after a failed transfer with {self.name}: {e}")
+            with suppress(AttributeError):
+                cause.add_note(f"cleanup also failed: {e!r}")
+
+    def __exit__(self, kind, value, tb):
+        if kind is None:
+            self.close()
+        else:
+            self.abort(value)
+
+    def end(self, phase, wait=False):
+        """The one ending: free the session, its private parts and work table (each tried), then report phase once, failed
+        when cleanup failed; raise the first cleanup failure."""
+        self.ended = True
+        errors = []
+
+        def attempt(step, *args):
+            try:
+                step(*args)
+            except Exception as e:
+                errors.append(e)
+        try:
+            if self.serve:
+                attempt(self.db.close)
+                attempt(self.serve.close)
+                if wait:
+                    with suppress(BaseException):
+                        self.worker.exception(ABORT)
                 if not self.sending:
                     for r in self.pending:
-                        clear_owned_part(self.dst, r, self.serve.token)
+                        attempt(clear_owned_part, self.dst, r, self.serve.token)
+        finally:
+            if self.progress:
+                self.progress.sample(self.traffic, "failed" if errors else phase, self.active_seconds)
+        if errors:
+            raise errors[0]
 
 
 class Inventory:
@@ -2191,9 +2391,76 @@ def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False, c
             raise RuntimeError(f"backup of {src}: {e}") from e
 
 
-def equivalent(row, had, resolution):
-    resolution = resolution or 1
-    return isinstance(had, list) and had[0] == row[0] and had[1] // resolution == row[1] // resolution
+def backup_sources(_, paths):
+    """Validate all sources before copying."""
+    import os
+    for path in paths:
+        if os.path.realpath(path) == "/" or not os.path.isdir(path):
+            raise ValueError(f"{path} must be a directory other than /")
+        with os.scandir(path):
+            pass
+    return True
+
+
+def backup_destinations(top, paths):
+    """Reject unsafe parents and report trees that require a full check. Runs at destination."""
+    import os
+    if os.path.realpath(top) == "/":
+        raise ValueError("the backup directory must not be /")
+    missing = []
+    for path in paths:
+        dest = top
+        for part in path.split("/"):
+            dest = os.path.join(dest, part)
+            if os.path.islink(dest) or os.path.lexists(dest) and not os.path.isdir(dest):
+                raise ValueError(f"unsafe backup directory {dest}")
+        if not os.path.isdir(dest):
+            missing.append(path)
+    return missing
+
+
+def backup(target, into, groups, host, cache, full=False):
+    """Mirror every source tree (groups: {machine: {path: rel under into}}) to target under into, as one stream: links
+    between trees of one machine follow them, each tree keeps its index in cache (by source, tree, target and place) unless
+    cache lies inside a source tree. → per-tree results; RuntimeError naming every tree that failed."""
+    cacheable = not any(core().inside(cache, path) for path in groups.get(host, {}))
+    for name, paths in groups.items():
+        if name == host:
+            backup_sources("/", paths)
+        elif remote(name, backup_sources, "/", list(paths), force_remote=True) is not True:
+            raise RuntimeError(f"cannot verify source {name}")
+    missing = remote(target, backup_destinations, into, [p for paths in groups.values() for p in paths.values()],
+                     force_remote=bool(machines().machine(target)["agent"]))
+    if not isinstance(missing, list):
+        raise RuntimeError(f"cannot verify destination {target}")
+    out, errs = [], []
+    counts, remaining = {}, sum(map(len, groups.values()))
+    for name, paths in groups.items():
+        moved = {p: os.path.join(into, rel) for p, rel in paths.items()}
+        for here, there in moved.items():
+            remaining -= 1
+            label = f"{name}:{here}"
+            print(f"backup of {label} to {target}:{there}", file=sys.stderr, flush=True)
+            digest = hashlib.sha256(json.dumps([name, here, target, there]).encode()).hexdigest()
+            index = os.path.join(cache, digest + ".sqlite") if cacheable else None
+            try:
+                r = mirror(target, here, there, moved, source=None if name == host else name,
+                           index=index, full=full or paths[here] in missing, counts=counts, final=not remaining)
+            except (OSError, ValueError, RuntimeError) as e:
+                errs.append(f"{label}: {e}")
+                continue
+            bad = r.pop("bad")
+            out.append(dict(r, path=label))
+            print(f"{label}: {r['files']} files ({r['bytes'] / 1e9:.2f} GB) and {r['links']} links copied, {r['same']} files already there"
+                  + (f", {len(bad)} not copied" if bad else ""), file=sys.stderr, flush=True)
+            if bad:
+                errs.append(f"{label}: {len(bad)} not copied ({', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''})")
+    if errs:
+        raise RuntimeError("; ".join(errs))
+    if not any(r["bytes"] for r in out):
+        body = "empty" if any(r["files"] for r in out) else "links" if any(r["links"] for r in out) else "none"
+        transfer_event(channel=target, body=body, last=time.time())
+    return out
 
 
 def compare_files(name, dst, rows, stop, shared):
@@ -2220,63 +2487,38 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
         if cache:
             cache.confirm(r, row)
 
-    def finish(r, ok):
-        row = inflight.pop(r)
-        path = os.path.join(here, r)
+    def finish(r, row, outcome):
+        v = inflight.pop(r)
+        counts["found"] += row[0] - v[0]
         if source:
-            os.unlink(path)
-        else:
-            try:
-                st = os.lstat(path)
-                changed = not source_matches(st, (row[0], row[1], row[3], row[2]))
-                if changed:
-                    # Never adopt a replacement reached through a parent symlink.
-                    with owned_parent(here, r) as (fd, leaf):
-                        st = file_at(fd, leaf)
-            except FileNotFoundError:
-                log(f"backup source gone, keeping any existing copy: {r}")
-                return
-            if changed:
-                attempt = changes.get(r, 0) + 1
-                if attempt > ROUNDS or not stat.S_ISREG(st.st_mode):
-                    raise RuntimeError(f"backup source changed during transfer: {r}")
-                changes[r] = attempt
-                log(f"backup source changed, retry {attempt}/{ROUNDS}: {r}")
-                inflight[r] = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode & 0o777]
-                counts["found"] += st.st_size - row[0]
-                send(r)
-                return
-        out["files"] += 1
-        out["bytes"] += row[0]
-        if ok:
-            confirm(r, row)
-        else:
+            os.unlink(os.path.join(here, r))
+        if outcome == WRITTEN:
+            out["files"] += 1
+            out["bytes"] += row[0]
+            confirm(r, v if source else [row[0], row[1], row[3], row[2]])
+        elif outcome == FAILED:
             out["bad"].append(r)
 
     def send(r):
         size, mtime, ctime, mode = inflight[r]
-        path = os.path.join(here, r)
         if source:
-            ctime = os.lstat(path).st_ctime_ns
-        planned = (size, mtime, mode, ctime)
-        if shared:
-            finish(r, not local_copy(here, home_path(dst), {r: planned}, resolution=None))
-        else:
-            writer.put(r, planned)
+            ctime = os.lstat(os.path.join(here, r)).st_ctime_ns
+        writer.put(r, (size, mtime, mode, ctime))
+
+    def staged(r, row, outcome):
+        if outcome != WRITTEN:
+            _, found = remote(source, scan, src, [r], True, force_remote=True)
+            if r not in found:
+                inflight.pop(r)
+                return
+            raise RuntimeError(f"{source}: failed to stage {r}")
+        send(r)
 
     def advance(wait=False):
         nonlocal last_commit
         if reader:
-            for r, ok in reader.drain(wait and not writer.pending):
-                if not ok:
-                    _, found = remote(source, scan, src, [r], True, force_remote=True)
-                    if r not in found:
-                        inflight.pop(r)
-                        continue
-                    raise RuntimeError(f"{source}: failed to stage {r}")
-                send(r)
-        for r, ok in writer.drain(wait and bool(writer.pending)):
-            finish(r, ok)
+            reader.drain(wait and not writer.pending)
+        writer.drain(wait and bool(writer.pending))
         report()
         if cache and time.monotonic() - last_commit >= 1:
             cache.flush()
@@ -2345,6 +2587,7 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
         out["bad"].extend(bad)
         for r, target in links.items():
             if r not in bad:
+                out["links"] += 1
                 confirm(r, target)
         links.clear()
 
@@ -2354,16 +2597,13 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
             out["same"] += int(not isinstance(v, str))
         elif isinstance(v, str):
             if had != v:
-                out["links"] += 1
                 links[r] = v
                 if len(links) >= MEMBERS:
                     flush_links()
                 return
-        elif state != "changed" and equivalent(v, had, MTIME_RES):
+        elif state != "changed" and LINK.keeps(v, had):
             out["same"] += 1
         else:
-            while len(inflight) >= OUTSTANDING:
-                advance(True)
             if reader:
                 while v[0] + reader.used > shutil.disk_usage(staging).free:
                     if not inflight:
@@ -2380,19 +2620,9 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
 
     shared = not agent and local(name)
     inflight = {}
-    changes = {}
     with tempfile.TemporaryDirectory(dir=staging) if source else nullcontext(src) as here, ExitStack() as stack:
-        reader = Stream(source, src, here, False) if source else None
-        writer, ended = Stream(name, here, dst, True), []
-
-        def close():
-            if writer.serve:
-                writer.serve.progress.sample(writer.serve.moved, "finished" if ended else "failed",
-                                             getattr(writer.serve, "active_seconds", None))
-        stack.callback(close)
-        stack.callback(writer.close)
-        if reader:
-            stack.callback(reader.close)
+        writer = stack.enter_context(Stream(name, here, dst, True, finish, REQUIRED, background=True, shared=shared))
+        reader = stack.enter_context(Stream(source, src, here, False, staged, REQUIRED, background=True)) if source else None
         report(force=True)
         try:
             pipeline(discover, check, consume, idle=advance)
@@ -2402,13 +2632,13 @@ def _mirror(name, src, dst, moved, source, cache, counts=None, final=True):
                 cache.flush()
         listed = final
         report(force=True)
-        if final and not source and writer.serve:
-            writer.serve.progress.total = out["bytes"] + sum(row[0] for row in inflight.values())
-        while inflight:
-            advance(True)
+        if final and not source:
+            writer.listed()
+        if reader:
+            reader.close()
+        writer.close(failed=bool(out["bad"]))
         if cache:
             cache.flush()
-        ended.append(True)
     if shared and out["bytes"]:
         transfer_event(channel=name, body="shared", last=time.time())
     return out
@@ -2595,7 +2825,8 @@ def remote_copy(plan, fetching):
         def receive(response):
             for rel, size, mtime, mode, *_ in rows:
                 try:
-                    receipts[rel] = receive_file(root, rel, size, mtime, mode, response, RUN, corrupt=rel == bad)
+                    receipts[rel] = receive_file(root, rel, size, mtime, mode, response, RUN, corrupt=rel == bad,
+                                                 update=plan.get("update", False))
                 except OSError as e:
                     print(f"failed {rel}: {e}", flush=True)
             if response.read(1):
@@ -2734,22 +2965,16 @@ def copy_files(a, ap, name, rs, spath, dpath):
         sroot, pre = spath or ".", ""
     src = {(pre + r).rstrip("/"): v for r, v in found.items()}
     src = {r: v for r, v in src.items() if not picked(r, a.exclude) and (not a.only or picked(r, a.only))}
-    _, have = (scan(dpath or ".", list(src), regular=True) if rs
-               else listing(name, dpath, list(src), regular=True))
-    todo = sorted(r for r, v in src.items() if not (tuple(have.get(r, ())) == tuple(v) or a.update and r in have and have[r][1] > v[1]))
-    gb = sum(src[r][0] for r in todo) / 1e9
+    items = {r: tuple(v[:2]) for r, v in src.items()} if rs else dict.fromkeys(src)
+    res = transfer(name, sroot, dpath, items, sending=not rs, rule=Rule(same=1, update=a.update, link=not rs),
+                   dry_run=a.dry_run)
     if a.dry_run:
-        for r in todo:
+        for r in sorted(res.todo):
             print(r)
-        print(f"would copy {len(todo)} files ({gb:.2f} GB), skip {len(src) - len(todo)}")
+        print(f"would copy {len(res.todo)} files ({res.bytes / 1e9:.2f} GB), skip {res.skipped}")
         return 0
-    bad = []
-    if todo:
-        bad = pull(name, sroot, dpath, [(r, *src[r]) for r in todo], resolution=1) if rs else push(name, sroot, dpath, todo, resolution=1)
-    failed = set(bad)
-    done_gb = sum(src[r][0] for r in todo if r not in failed) / 1e9
-    print(f"copied {len(todo) - len(bad)} files ({done_gb:.2f} GB), skipped {len(src) - len(todo)}, {len(bad)} missing or mismatched")
-    return 1 if bad else 0
+    print(f"copied {res.written} files ({res.bytes / 1e9:.2f} GB), skipped {res.skipped}, {len(res.failed)} missing or mismatched")
+    return 1 if res.failed else 0
 
 
 def main(argv):
@@ -2761,7 +2986,7 @@ def main(argv):
         import transfer_job
         try:
             return transfer_job.retry_timeouts(copy_main)(a)
-        except RuntimeError as e:
+        except (RuntimeError, ValueError) as e:
             print(f"{os.path.basename(sys.argv[0])} copy: {e}", file=sys.stderr)
             return 1
     if cmd in ("-h", "--help") or (cmd in ("push", "pull", "check") and set(a) & {"-h", "--help"}):

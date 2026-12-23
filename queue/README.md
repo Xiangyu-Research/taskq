@@ -819,6 +819,10 @@ machine (such as a store that is also an executor, or an executor with `ssh=None
 share a filesystem (checking inode and size), anything else is copied and its MD5 compared with the source's. `taskq copy` copies a
 file or a tree by relative path to or from a machine the same way (one side `<machine or ssh name>:<path>`; `-n` lists, `-u` keeps
 copies at the target that are newer, `--exclude` / `--only` match path components); the transfer peer lists the other side.
+`-u` checks the target when the file is listed and again just before the received copy replaces it, so a newer copy is kept and
+counted as skipped. Nothing excludes other writers between that last check and the replace: what another copy or program
+writes there in between is overwritten, and what it writes after the replace is outside the copy. Transfers to
+the same peer and direction queue on one lock, so a waiting copy sees what the one before it wrote.
 `taskq copy` uses nanosecond mtimes for both its preview and the copy. Scratch caches allow whole-second precision.
 The public address must be https (plain http only to localhost; `taskq check` reports it). Each transfer is a session whose random
 token travels in a request header, never in the URL, and allows only the files in its list; received files never get setuid, setgid

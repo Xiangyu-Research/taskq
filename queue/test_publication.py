@@ -34,11 +34,10 @@ def request(partial=None):
     return dict(listing, frm="source", token="t", partial=partial)
 
 
-def pull(frm, src, inbox, items, *, select, verified):
+def pull(frm, src, inbox, items, *, verified):
     chosen = []
-    select(chosen.append)
-    assert set(chosen) <= {r for r, *_ in items}
-    for rel in chosen:
+    items(chosen.append)
+    for rel, _ in chosen:
         p = Path(inbox) / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(Path(src) / rel, p)
@@ -50,9 +49,11 @@ def publish(req, transfer=pull):
         return M.publish(req, str(data), spec, SimpleNamespace(pull=transfer), O)
 
 
-def checked_pull(frm, src, inbox, items, *, select, verified):
-    pull(frm, src, inbox, items, select=select, verified=verified)
-    for r, *_ in items:
+def checked_pull(frm, src, inbox, items, *, verified):
+    chosen = []
+    items(chosen.append)
+    pull(frm, src, inbox, lambda emit: [emit(row) for row in chosen], verified=verified)
+    for r, _ in chosen:
         p = Path(inbox) / r
         if p.is_file():
             verified[r] = M.version(p.stat()) + [hashlib.sha256(p.read_bytes()).hexdigest()]

@@ -582,7 +582,6 @@ def list_results(name, request, real, stack):
             for r, n, mt, digest in rows:
                 if r == os.path.join(out, request["marker"]):
                     continue
-                tunnel.transfer_names([r])
                 if (r in offered or type(n) is not int or n < 0 or type(mt) is not int
                         or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
                     raise ValueError("invalid streamed result")
@@ -610,8 +609,7 @@ def list_results(name, request, real, stack):
 
     remote = RM.root(name) + "/" + proto.ROOT["data"]
     received = {}
-    bad = tunnel.transfer(name, remote, inbox, {}, sending=False, resolution=None, inventory=inventory, compare=compare,
-                          verified=received)
+    bad = tunnel.pull(name, remote, inbox, inventory, have=compare, verified=received)
     if bad:
         raise RelayError(f"{len(bad)} result files failed in transit")
     final = {r: v for r, *v in result["items"]}

@@ -214,11 +214,10 @@ with tempfile.TemporaryDirectory() as d:
     finally:
         os.chdir(base)
 
-sizes = {"fixture/finished": [2_000_000_000, 1], "fixture/failed": [3_000_000_000, 2]}
-summary = tunnel.transfer_summary(sizes, ["fixture/failed"], 4_000_000_000, 20)
+summary = tunnel.transfer_summary(1, 2_000_000_000, 1, 4_000_000_000, 20)
 fixture.ok("transfer statistics distinguish successfully matched size from the real bytes sent including retries",
            "1 files match (2.00 GB)" in summary and "4.00 GB sent" in summary and "average 200.0 MB/s" in summary)
-skipped = tunnel.transfer_summary(sizes, [], 0, 1)
+skipped = tunnel.transfer_summary(2, 5_000_000_000, 0, 0, 1)
 fixture.ok("a fully skipped transfer has zero measured body traffic",
            "2 files match (5.00 GB)" in skipped and "0.00 GB sent" in skipped and "average 0.0 MB/s" in skipped)
 with patch.object(tunnel, "transfer_event") as emit:

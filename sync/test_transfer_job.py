@@ -87,7 +87,7 @@ def test_timeouts():
         fixture.ok("a timed-out fetch reacquires the foreground slot and rechecks the same assignment", True)
 
         args = dict(to=site, into="/archive", paths=["hub:" + str(root)])
-        with patch.object(site_ops, "copy_trees", side_effect=[site_ops.Bad("lost channel"), []]):
+        with patch.object(T, "backup", side_effect=[RuntimeError("lost channel"), []]):
             assert site_ops.op_backup(args) == []
         assert len(submitted) == 4 and all(slurm.transfer_args(normal) in cmd for _, cmd in submitted[2:])
         del entry["backup_transfer_job"]
@@ -275,7 +275,9 @@ print({J.proto.JSON_MARK!r} + frame)
                 paths, staged = site_ops.fetch(T, site, str(home / "q/data"), str(inbox), want,
                                                lambda emit: (emit(rel), emit(late)), prefetch=str(meta / tmp),
                                                received=evidence["received"])
-                assert pull.call_args.args[3] == [(late, *want[late][:2])]
+                emitted = []
+                pull.call_args.args[3](emitted.append)
+                assert emitted == [(late, tuple(want[late][:2]))]
                 assert Path(paths[late]).read_bytes() == b"late"
             fixture.ok("only missing results use the channel after a partial prefetch", True)
             early = Path(paths[rel])
@@ -304,11 +306,11 @@ print({J.proto.JSON_MARK!r} + frame)
         out = root / "out"
 
         def select(emit):
-            emit("file")
+            emit(("file", tuple(files["file"][:2])))
             wait_file(out / "file")
-            emit("other")
+            emit(("other", tuple(files["other"][:2])))
 
-        assert not T.pull(site, str(dst), str(out), [(r, *v) for r, v in files.items()], select=select)
+        assert not T.pull(site, str(dst), str(out), select)
         assert (out / "other").read_bytes() == b"more"
         fixture.ok("push and pull deliver the first file while discovery is blocked", True)
         (dst / "file").unlink()

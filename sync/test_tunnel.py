@@ -266,8 +266,8 @@ open(_p, "w").write("abc")
 os.utime(_p, ns=(1700000000000000000, 1700000000000000000))
 with tunnel.owned_parent(T, "res_probe") as (fd, leaf):
     ok("skip only the same size and whole-second mtime, with the same resolution as proto",
-       tunnel.MTIME_RES == proto.MTIME_RES and tunnel.matches_at(fd, leaf, 3, 1700000000123456789, tunnel.MTIME_RES)
-       and not tunnel.matches_at(fd, leaf, 3, 1700000001000000000, tunnel.MTIME_RES))
+       tunnel.MTIME_RES == proto.MTIME_RES and tunnel.COPY.keeps((3, 1700000000123456789), tunnel.target_at(fd, leaf))
+       and not tunnel.COPY.keeps((3, 1700000001000000000), tunnel.target_at(fd, leaf)))
 import mounted  # noqa: E402
 received = {}
 sv = tunnel.Session({"a/x.bin": (5, 1_700_000_000_000_000_000)}, dst=os.path.join(T, "srv"), verified=received)
@@ -307,7 +307,7 @@ ok("lost commit response: identical replay is accepted, conflicting replay and f
    and code("PUT", "/a/x.bin?off=0", b"yyyyy", tok) == 409)
 pos = sv.off
 sv.poll()
-ok("only one successful receipt", sv.off == pos and sv.done == {"a/x.bin": True})
+ok("only one successful receipt", sv.off == pos and sv.done == {"a/x.bin": [hashlib.md5(b"xxxxx").hexdigest(), 0o755]})
 ok("chunked upload records local file identity and SHA-256 even after a lost reply",
    received == {"a/x.bin": mounted.version(os.stat(os.path.join(T, "srv", "a/x.bin"))) + [hashlib.sha256(b"xxxxx").hexdigest()]})
 nonce = "n" * 24
@@ -485,7 +485,7 @@ r, res = mirror()
 ok("mirror after changes here: the changed file and symlink go over; a file deleted here and one only there both stay there",
    res is not None and same(bsrc, bdst, ["top.json"]) and os.path.isfile(os.path.join(bdst, "b/y.txt"))
    and open(os.path.join(bdst, "only_there.txt")).read() == "keep" and os.readlink(os.path.join(bdst, "l_out")) == "../WS/w.txt"
-   and (res["files"], res["links"]) == (1, 2), (r.stdout + r.stderr, res))
+   and (res["files"], res["links"]) == (1, 1), (r.stdout + r.stderr, res))
 ok("mirror: a dir there where a symlink is here stays, and is reported", res is not None and res["bad"] == ["l_new"]
    and os.path.isdir(os.path.join(bdst, "l_new")) and not os.path.islink(os.path.join(bdst, "l_new")), res)
 shutil.rmtree(os.path.join(bdst, "l_new"))
@@ -649,8 +649,8 @@ def record_links(name, fn, root, *args, **kwargs):
 with patch.dict(os.environ, HOME=HOME, TASKQ_SSH=FAKE), patch.dict(tunnel.machines().MACHINES, {HOST: dict(ssh=HOST, hostname=HOST)}), \
         patch.object(tunnel, "remote", record_links):
     result = tunnel.mirror(HOST, link_src, link_dst, index=link_idx)
-    ok("remote link commands are bounded and flush the last partial batch",
-       result["bad"] == ["blocked"] and link_batches == [tunnel.MEMBERS, 1] and not link_idx.exists())
+    ok("remote link commands are bounded and flush the last partial batch; the link that failed is bad, not counted",
+       result["bad"] == ["blocked"] and result["links"] == tunnel.MEMBERS and link_batches == [tunnel.MEMBERS, 1] and not link_idx.exists())
     (link_dst / "blocked").rmdir()
     result = tunnel.mirror(HOST, link_src, link_dst, index=link_idx)
     ok("a resumed mixed tree sends only the unconfirmed link",
@@ -699,7 +699,7 @@ ok("one modified file alone is checked and replaced, even if mtime was restored"
    [call.args[1] for call in listing.call_args_list] == ["a"] and changed["files"] == 1 and (dest / "a").read_bytes() == b"newer")
 previous = snap.read_bytes()
 (source_tree / "a").write_bytes(b"again")
-with patch.object(tunnel, "local_copy", return_value=["a"]):
+with patch.object(tunnel, "local_copy", return_value={"a": tunnel.FAILED}):
     ok("unacknowledged data never enters the inventory", backup()["bad"] == ["a"] and snap.read_bytes() == previous)
 resumed = backup()
 ok("an interrupted incremental backup checks the failed file and reuses unchanged entries",
@@ -762,7 +762,7 @@ with patch.object(tunnel, "local_copy", side_effect=mutate) as changing:
 # A disappearing temporary file must not turn into endless retries or remove its older backup.
 def vanished(*args, **kwargs):
     (source_tree / "a").unlink()
-    return ["a"]
+    return {"a": tunnel.FAILED}
 
 
 with patch.object(tunnel, "local_copy", vanished):
@@ -1127,7 +1127,6 @@ ok("local push where a hard link fails (another disk): copied, MD5 of the copy c
 lnl = os.path.join(T, "lnolink")
 assert not tunnel.push("hub", lsrc, lnl, list(FILES))
 assert os.path.samefile(os.path.join(lsrc, "a/x.bin"), os.path.join(lnl, "a/x.bin"))
-tunnel.XFER_COUNTS.clear()
 with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as events:
     bad = tunnel.push("hub", lsrc, lnl, list(FILES), link=False)
 inventory = [json.loads(line[len(proto.XFER_MARK):]) for line in events.getvalue().splitlines()]
@@ -1142,6 +1141,7 @@ lpull = os.path.join(T, "lpull")
 bad = tunnel.pull("hub", lsrc, lpull, LITEMS)
 ok("local pull: all match, mtime set (copied, not hard-linked)", not bad and same(lsrc, lpull, FILES)
    and os.stat(os.path.join(lpull, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino)
+os.unlink(os.path.join(lpull, "top.pth"))
 bad = tunnel.pull("hub", lsrc, lpull, [("top.pth", FILES["top.pth"], MT + 1)])
 ok("local pull: a source file no longer as listed (another mtime) is not copied", bad == ["top.pth"])
 

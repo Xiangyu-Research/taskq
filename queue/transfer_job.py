@@ -120,16 +120,8 @@ def foreground(name, sending):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path + ".waiting", "a") as waiting:
         fcntl.flock(waiting, fcntl.LOCK_SH)
-        waited = []
-        def report_wait():
-            import jobs
-            waited.append(True)
-            jobs.transfer_update(dict(channel=name, receiving=not sending, phase="waiting", waiting="transfer", last=time.time()))
-        direction = C.flock(path + (".push" if sending else ".pull"), waiting=report_wait)
+        direction = sync().tunnel().queue_lock(path + (".push" if sending else ".pull"), name, sending)
     with direction, open(path, "a+") as slot:
-        if waited:
-            import jobs
-            jobs.transfer_update(dict(channel=name, waited="transfer", last=time.time()))
         yield slot
 
 

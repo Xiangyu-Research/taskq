@@ -233,28 +233,41 @@ from types import SimpleNamespace  # noqa: E402
 
 class LocalStream:
     """Replace just the HTTP peer. Exercise the real producer, staging and disk checks."""
-    def __init__(self, name, src, dst, sending):
-        self.src, self.dst, self.sending = src, dst, sending
-        self.used, self.pending, self.serve = 0, {}, None
+    def __init__(self, name, src, dst, sending, done, rule=tunnel.COPY, **kw):
+        self.src, self.dst, self.sending, self.done, self.rule = src, dst, sending, done, rule
+        self.used, self.pending = 0, {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def listed(self):
+        pass
 
     def put(self, rel, row):
         self.used += row[0]
         self.pending[rel] = row
 
+    def copy(self, files):
+        return tunnel.local_copy(self.src, self.dst, {r: row[:3] for r, row in files.items()}, self.rule)
+
     def drain(self, wait=False):
-        if not self.pending:
-            return []
-        files = {r: row[:3] for r, row in self.pending.items()}
-        bad = tunnel.local_copy(self.src, self.dst, files, resolution=None)
+        files = dict(self.pending)
         self.pending.clear()
         self.used = 0
-        return [(r, r not in bad) for r in files]
+        if files:
+            outcomes = self.copy(files)
+            for r, row in files.items():
+                self.done(r, row, outcomes[r])
 
-    def close(self):
-        pass
+    def close(self, failed=False):
+        while self.pending:
+            self.drain(True)
 
 
-def simulate_relay_space(caps, files):
+def simulate_relay_space(caps, files, writer_fails=False):
     source_site = "site-res"
     pulled = []
     caps = iter(caps)
@@ -274,12 +287,13 @@ def simulate_relay_space(caps, files):
             if not self.sending and self.pending:
                 pulled.append(tuple(self.pending))
                 assert self.used <= cap
-                for r in self.pending:
+            super().drain(wait)
+
+        def copy(self, files):
+            if not self.sending:
+                for r in files:
                     (Path(self.dst) / r).touch()
-            done = [(r, True) for r in self.pending]
-            self.pending.clear()
-            self.used = 0
-            return done
+            return dict.fromkeys(files, tunnel.FAILED if self.sending and writer_fails else tunnel.WRITTEN)
 
     with patch.object(tunnel, "peer_files", side_effect=inventory), patch.object(tunnel, "Stream", SpaceStream), \
             patch.object(tunnel.shutil, "disk_usage", side_effect=usage):
@@ -298,6 +312,9 @@ except RuntimeError as e:
     ok("a single file larger than the staging disk is identified without a transfer", "a (200000000 bytes)" in str(e))
 else:
     raise AssertionError("an oversize file was silently accepted")
+result, copied = simulate_relay_space([300 * mb], dataset, writer_fails=True)
+ok("a relay whose staging succeeds but whose final write fails counts nothing copied and reports every file bad",
+   (result["files"], result["bytes"], sorted(result["bad"])) == (0, 0, ["a", "b", "c"]) and copied == [("a",), ("b",), ("c",)], result)
 result, copied = simulate_relay_space([0], {"zero": [0, 1, 2, 0o600]})
 ok("a zero-length file needs no staging bytes", result["files"] == 1 and copied == [("zero",)])
 
@@ -312,7 +329,7 @@ items = [f"site-res:{left}", f"site-res:{right}", f"hub:{left}", f"hub:{right}"]
 
 
 def remote(name, fn, top, *args, force_remote=False, **kw):
-    if fn == site_ops.backup_destinations:
+    if fn == tunnel.backup_destinations:
         import hashlib
         lock = account / "backup-index" / (hashlib.sha256(name.encode()).hexdigest() + ".lock")
         assert site_ops.C.flock(str(lock), wait=False) is None, "destination preflight must hold the destination lock"

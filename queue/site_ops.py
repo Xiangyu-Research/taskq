@@ -5,8 +5,8 @@ only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
                                 on failure: non-zero exit, error on stderr. Operations: status, states, progress, queue, prepare_copy,
-                                list, drop, gc, env_mark, env_states, export, pull, baseline, collect, facts,
-                                backup, push
+                                list, drop, gc, env_mark, env_states, inventory, send, publish, baseline, collect,
+                                facts, backup (orchestrated by tunnel.backup)
 """
 import hashlib
 import json
@@ -802,7 +802,7 @@ def fetch(T, frm, src, inbox, want, select, *, prefetch=None, received=None):
                 except FileNotFoundError:
                     pass
             paths[r] = os.path.join(inbox, r)
-            emit(r)
+            emit((r, tuple(want[r][:2])))
         select(include)
 
     # A completed prefetch needs no second pipeline or tunnel lock. Only
@@ -812,12 +812,11 @@ def fetch(T, frm, src, inbox, want, select, *, prefetch=None, received=None):
         discover(pending.append)
 
     def late(emit):
-        for r in pending:
-            emit(r)
+        for row in pending:
+            emit(row)
 
     if pending or not prefetch:
-        items = [(r, *want[r][:2]) for r in (pending if prefetch else want)]
-        bad = T.pull(frm, src, inbox, items, select=late if prefetch else discover, verified=downloaded)
+        bad = T.pull(frm, src, inbox, late if prefetch else discover, verified=downloaded)
         if bad:
             raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
     received_session(frm)
@@ -866,34 +865,6 @@ def op_facts(A):
     return S.facts([dict(it, spec=S.at_store(it["spec"])) for it in A["items"]], store_dir(A))
 
 
-def backup_sources(_, paths):
-    """Validate all sources before copying."""
-    import os
-    for path in paths:
-        if os.path.realpath(path) == "/" or not os.path.isdir(path):
-            raise ValueError(f"{path} must be a directory other than /")
-        with os.scandir(path):
-            pass
-    return True
-
-
-def backup_destinations(top, paths):
-    """Reject unsafe parents and report trees that require a full check. Runs at destination."""
-    import os
-    if os.path.realpath(top) == "/":
-        raise ValueError("the backup directory must not be /")
-    missing = []
-    for path in paths:
-        dest = top
-        for part in path.split("/"):
-            dest = os.path.join(dest, part)
-            if os.path.islink(dest) or os.path.lexists(dest) and not os.path.isdir(dest):
-                raise ValueError(f"unsafe backup directory {dest}")
-        if not os.path.isdir(dest):
-            missing.append(path)
-    return missing
-
-
 def op_backup(A):
     """Mirror each source via the store. Only links within one source machine can refer to each other."""
     import cfg
@@ -916,56 +887,16 @@ def op_backup(A):
             for n in sorted({target, *groups}):
                 if n != host:
                     stack.enter_context(transfer_job.scope(n, sending=n == target, background=True))
-            return copy_trees(target, into, groups, host, cache, A.get("full", False))
+            return mods()[2].backup(target, into, groups, host, cache, A.get("full", False))
 
     # Keep manual and scheduled runs serialized across allocation retries.
     with C.flock(os.path.join(cache, hashlib.sha256(target.encode()).hexdigest() + ".lock")):
-        return mirror()
-
-
-def copy_trees(target, into, groups, host, cache, full):
-    T = mods()[2]
-    cacheable = not any(C.inside(cache, path) for path in groups.get(host, {}))
-    try:
-        for name, paths in groups.items():
-            if name == host:
-                backup_sources("/", paths)
-            elif T.remote(name, backup_sources, "/", list(paths), force_remote=True) is not True:
-                raise Bad(f"cannot verify source {name}")
-        missing = T.remote(target, backup_destinations, into, [p for paths in groups.values() for p in paths.values()],
-                           force_remote=bool(T.machines().machine(target)["agent"]))
-        if not isinstance(missing, list):
-            raise Bad(f"cannot verify destination {target}")
-    except (OSError, ValueError, RuntimeError) as e:
-        raise Bad(str(e)) from None
-    out, errs = [], []
-    counts, remaining = {}, sum(map(len, groups.values()))
-    for name, paths in groups.items():
-        moved = {p: os.path.join(into, rel) for p, rel in paths.items()}
-        for here, there in moved.items():
-            remaining -= 1
-            label = f"{name}:{here}"
-            print(f"backup of {label} to {target}:{there}", file=sys.stderr, flush=True)
-            digest = hashlib.sha256(json.dumps([name, here, target, there]).encode()).hexdigest()
-            index = os.path.join(cache, digest + ".sqlite") if cacheable else None
-            try:
-                r = T.mirror(target, here, there, moved, source=None if name == host else name,
-                             index=index, full=full or paths[here] in missing, counts=counts, final=not remaining)
-            except (OSError, ValueError, RuntimeError) as e:
-                errs.append(f"{label}: {e}")
-                continue
-            bad = r.pop("bad")
-            out.append(dict(r, path=label))
-            print(f"{label}: {r['files']} files ({r['bytes'] / 1e9:.2f} GB) and {r['links']} links copied, {r['same']} files already there"
-                  + (f", {len(bad)} not copied" if bad else ""), file=sys.stderr, flush=True)
-            if bad:
-                errs.append(f"{label}: {len(bad)} not copied ({', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''})")
-    if errs:
-        raise Bad("; ".join(errs))
-    if not any(r["bytes"] for r in out):
-        body = "empty" if any(r["files"] for r in out) else "links" if any(r["links"] for r in out) else "none"
-        T.transfer_event(channel=target, body=body, last=time.time())
-    return out
+        try:
+            return mirror()
+        except (OSError, ValueError, RuntimeError) as e:
+            if isinstance(e, transfer_job.AllocationTimeout):
+                raise
+            raise Bad(str(e)) from None
 
 
 OPS = {k[3:]: v for k, v in globals().items() if k.startswith("op_")}

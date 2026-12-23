@@ -97,7 +97,7 @@ def target_type():
         allowed_source = T.scan(str(dst), ["report"])[1]
         assert listed == {} and allowed_source["report"] == [3, mtime]
         files = {"report": (3, mtime, 0o600)}
-        assert T.local_copy(str(src), str(dst), files, link=False) == []
+        assert T.local_copy(str(src), str(dst), files, T.REQUIRED) == {"report": T.WRITTEN}
         assert (dst / "report").read_text() == "new" and not (dst / "report").is_symlink()
         assert alias.read_text() == "old"
         fixture.passed("a normal target leaf link is not skipped; copying replaces it and leaves the referenced file unchanged")
@@ -109,11 +109,11 @@ def target_type():
         (dst / "group").symlink_to(ordinary)
         n = src / "group" / "note"
         files = {"group/note": (n.stat().st_size, n.stat().st_mtime_ns, 0o600)}
-        assert T.local_copy(str(src), str(dst), files, link=False) == ["group/note"]
+        assert T.local_copy(str(src), str(dst), files, T.REQUIRED) == {"group/note": T.FAILED}
         assert not (ordinary / "note").exists()
         (dst / "group").unlink()
         (dst / "group").mkdir()
-        assert not T.local_copy(str(src), str(dst), files, link=False)
+        assert T.local_copy(str(src), str(dst), files, T.REQUIRED) == {"group/note": T.WRITTEN}
         assert (dst / "group" / "note").read_text() == "fixture note"
         fixture.passed("a real target subdirectory remains writable; a directory alias is neither followed nor changed")
 
@@ -223,13 +223,16 @@ def main():
                 raise AssertionError("duplicate frames must not authorize cleanup")
             fixture.passed("ambiguous framing does not produce a verified control result")
             with tempfile.TemporaryDirectory() as d:
-                stream = T.Stream("fixture", d, d, True)
+                settled = []
+                stream = T.Stream("fixture", d, d, True, lambda *a: settled.append(a))
                 stream.serve = SimpleNamespace(acks=T.deque([[5, "unlisted", "="], [1, "r", "="], [2, "r", "="]]),
                                                 sent={}, done={})
+                stream.progress = SimpleNamespace(confirmed=0)
                 stream.pending["r"] = ((0, 0), T.ROUNDS, 2)
                 stream.db = sqlite3.connect(":memory:")
                 stream.db.execute("CREATE TABLE work(id)")
-                assert stream.drain() == [("r", False)]
+                stream.drain()
+                assert settled == [("r", (0, 0), T.FAILED)]
                 stream.db.close()
             fixture.passed("unknown and stale acknowledgements are ignored and forced copies cannot skip")
 
