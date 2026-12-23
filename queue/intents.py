@@ -1,6 +1,7 @@
 """Operations that take more than one pass, kept in the hub database's intent table and advanced by every pass
-(health.py calls run before sending, and again after it for rm): taskq rm of a task in use, and move. Each change of state writes an
-event (source intent, kind proto.EV_INTENT).
+(health.py calls run before sending, and again after it for rm): taskq rm of a task in use, move, and the scheduler's own
+directed moves (relay.assign: a ready copy withdrawn from one executor and sent only to another that can start it sooner). Each
+change of state writes an event (source intent, kind proto.EV_INTENT).
 
     taskq rm <key>... [-n]                  unclaimed: removed now; in use: stopped now, removed once released
     taskq move <key> --to <executor> [--restart]
@@ -54,7 +55,9 @@ def _active(db, selected):
     for it in rows(db, key=next(iter(selected)) if len(selected) == 1 else None):
         if it["key"] not in selected:
             continue
-        if current(it, selected):
+        if it["kind"] == "direct":
+            save(db, it, "dropped", "replaced by a command for this task")
+        elif current(it, selected):
             active[it["key"]] = it
         else:
             save(db, it, "dropped", "task or stop changed meanwhile")
@@ -62,16 +65,48 @@ def _active(db, selected):
 
 
 def only(db=None, *, resuming=False, hub=None):
-    """Active move intents -> {key: dict(to=executor, restart=bool)} (refill.choose sends those keys only there; restart: ignore
-    progress elsewhere)."""
+    """Active move and directed move intents -> {key: dict(to=executor, restart=bool, direct=bool)} (refill.choose sends those keys
+    only there; restart: ignore progress elsewhere; direct: the scheduler's own move)."""
     if not taskq.ST().db:
         return {}
     key = next(iter(hub)) if hub and len(hub) == 1 else None
-    moves = rows(db, key=key, kind="move")
+    moves = [it for it in rows(db, key=key) if it["kind"] in ("move", "direct")]
     if hub is None:
         hub = _hub({it["key"] for it in moves}) if moves else {}
-    return {it["key"]: dict(to=it["args"]["to"], restart=bool(it["args"].get("restart"))) for it in moves
-            if current(it, hub, resuming=resuming)}
+    return {it["key"]: dict(to=it["args"]["to"], restart=bool(it["args"].get("restart")), direct=it["kind"] == "direct")
+            for it in moves if current(it, hub, resuming=resuming)}
+
+
+def direct(task, frm, to, note):
+    """Record a directed move after its copy on frm was withdrawn or held: sent only to to from now on. No stop is written."""
+    db = taskq.ST().conn()
+    with D.tx(db):
+        if _active(db, {task["key"]: task}):
+            return False
+        now = time.time()
+        args = dict(added=task["added"], site=frm, frm=frm, to=to, left=task.get("claim_token"))
+        cur = db.execute("INSERT INTO intent(kind, key, args, state, t, deadline, note, by) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                         ("direct", task["key"], json.dumps(args), ACTIVE, now, now + proto.INTENT_KEEP, note, taskq.here()))
+        _log(db, dict(id=cur.lastrowid, kind="direct", key=task["key"], args=args, state=ACTIVE, note=note))
+    return True
+
+
+def undirect(notes):
+    """Give up directed moves whose target cannot take the task ({key: why}): it competes for every executor again."""
+    db = taskq.ST().conn()
+    with D.tx(db):
+        for it in rows(db, kind="direct"):
+            if it["key"] in notes:
+                save(db, it, "dropped", notes[it["key"]])
+
+
+def arrivals(hub, db=None):
+    """Keys whose current assignment came from a directed move (its done intent names that claim)."""
+    if not taskq.ST().db:
+        return set()
+    return {it["key"] for it in rows(db, everything=True, kind="direct")
+            if it["state"] == "done" and (t := hub.get(it["key"])) and proto.same_submission(t, it["args"].get("added"))
+            and t.get("claim_token") and it["args"].get("claim") == t.get("claim_token")}
 
 
 def _log(db, it, level=None):
@@ -302,12 +337,21 @@ def _step(db, it, now, dry):
             fresh = db.execute("SELECT args FROM intent WHERE id=? AND state=?", (it["id"], ACTIVE)).fetchone()
             if not fresh or json.loads(fresh[0]) != a:
                 return None, False, None
-        if it["kind"] not in ("rm", "move"):
+        if it["kind"] not in ("rm", "move", "direct"):
             raise ValueError(f"unknown intent {it['kind']}")
         if not current(it, _hub([k])):
             return finish("dropped", "task or stop changed meanwhile")
         removing = it["kind"] == "rm"
         ci = _claim(k)
+        if it["kind"] == "direct":
+            if ci.get("assigned") == a["to"]:
+                a["claim"] = ci.get("token")
+                return finish("done", f"sent to {a['to']}")
+            if ci and ci.get("assigned") != a["frm"] or ci.get("token") not in (None, a.get("left")):
+                return finish("dropped", f"taken by {_where(ci)} instead")
+            if it["deadline"] and now > it["deadline"]:
+                return finish("expired", f"not taken by {a['to']} within {(now - it['t']) / 3600:.0f} h; competes for every executor again")
+            return None, False, None
         if it["deadline"] and now > it["deadline"]:
             h = f"{(now - it['t']) / 3600:.0f} h"
             if not removing and not ci and taskq.ST().no_claim(k) and taskq.stopped_info(k) is None:
