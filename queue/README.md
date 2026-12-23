@@ -348,7 +348,7 @@ table). This file and `../README.md` refer to them by name.
 | `HUB_LATE` | 3 min | taskq hub run --check (the container's health check) fails when the last step is older than this |
 | `JOB_KEEP` | 24 h | an ended job is pruned this long after it ended, unless it is the newest of its name and failed |
 | `EVENTS_BACK` | 24 h | taskq events without --since, -n or --key reaches back this far |
-| `INTENT_KEEP` | 24 h | rm, move and directed moves give up after this long (a stop they made is undone) |
+| `INTENT_KEEP` | 24 h | rm and move give up after this long (a stop they made is undone); a directed move, this long after its task reached the Hub |
 | `SUMMARY_WINDOW` | 24 h | taskq status (monitor/summary.py): "due in the next" / "last" window |
 | `SUMMARY_RUNS` | 30 d | finish estimate (taskq status, the overview): a step's typical run time is the median of its runs that ended done within this |
 | `SUMMARY_PACE` | 7 d | finish estimate: the pace is the running task-hours per day within this |
