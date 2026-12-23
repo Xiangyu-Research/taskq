@@ -108,7 +108,7 @@ for what, at in (("an expired conflict", time.time() - 2 * P.SITE_FRESH), ("a co
        second in picked and by_dir["dep"] in picked, (picked, decisions))
 
 R.write_status(res, empty, G.load_state("keys"))
-assert not Q.take(slurm, second, "test", expected=Q.take_plan(task(second)), commit=True)[0]
+assert not Q.take(slurm, second, "test", expected=Q.take_plan(task(second)))[0]
 plans = {}
 for dry in (True, False):
     for order in ((res, slurm), (slurm, res)):

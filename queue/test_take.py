@@ -19,9 +19,16 @@ def select(key):
 
 
 def rejected(key, expected, target=site):
-    why = taskq.take(target, key, None, expected=expected, commit=False)[0]
     rc = taskq.take(target, key, "old", expected=expected)[0]
-    return bool(why and rc and taskq.ST().no_claim(key))
+    return bool(rc and taskq.ST().no_claim(key))
+
+
+def accepted(target, key, expected):
+    """A real assignment, handed back at once so later checks start unclaimed again."""
+    rc = taskq.take(target, key, "probe", expected=expected)[0]
+    claimed = taskq.claim_info(key) or {}
+    released = not rc and not taskq.release_assignment(target, key, "probe")
+    return not rc and claimed.get("assigned") == target and released and taskq.ST().no_claim(key)
 
 
 def drop(key):
@@ -30,7 +37,7 @@ def drop(key):
 
 key = sample.enqueue("guard/selection")
 original = select(key)
-ok("selection preflight does not publish a claim", not taskq.take(site, key, None, expected=original, commit=False)[0] and taskq.ST().no_claim(key))
+ok("the planned selection assigns while it is current", accepted(site, key, original))
 assert not intents.main(["move", key, "--to", other, "--restart"])
 ok("a new move invalidates the planned selection", rejected(key, original))
 old = sample.enqueue("guard/ready", nice=20)
@@ -58,7 +65,7 @@ current = select(key)
 ok("an unexpected frozen plan identifier is refused", rejected(key, dict(current, plan_id="other")))
 taskq.ST().add_line("skips", key, f"2026-01-01 00:00:00\t{site}\tinsufficient resources")
 ok("a newly skipped site cannot take the task", rejected(key, current))
-ok("an unrelated skip does not invalidate a healthy destination", not taskq.take(other, key, None, expected=current, commit=False)[0])
+ok("an unrelated skip does not invalidate a healthy destination", accepted(other, key, current))
 other_key = sample.enqueue("guard/location", place=[other])
 ok("static restrictions apply to scheduled and direct assignment",
    rejected(other_key, select(other_key)) and taskq.run(["take", "--worker", site, other_key])[0] and taskq.ST().no_claim(other_key))

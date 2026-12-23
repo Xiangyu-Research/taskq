@@ -101,8 +101,9 @@ def queue_off(db=None):
     return _active(db=db).get(("queue", ""))
 
 
-def assignment_block(db, machine, spec):
-    """Recheck queue, pause and applicable drains together in the assigning transaction."""
+def assignment_block(db, machine, spec, fit=None):
+    """Recheck queue, pause and applicable drains together in the assigning transaction. fit: the caller's
+    refill.eligible(machine, spec), computed once for both checks."""
     active = _active(db=db)
     if r := active.get(("queue", "")):
         return f"hub queue is off ({why(r)})"
@@ -114,7 +115,7 @@ def assignment_block(db, machine, spec):
         import refill
         if not isinstance(spec, dict):
             return "cannot determine eligible workers"
-        workers, reason = refill.eligible(machine, spec)
+        workers, reason = fit or refill.eligible(machine, spec)
         if reason:
             return f"{machine}: {reason}"
         if blocked := drain_rows(machine, workers, active=active):

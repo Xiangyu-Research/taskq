@@ -980,7 +980,7 @@ def _finish_lease(key, worker, why):
 
 
 def release_assignment(site, key, token):
-    """Release only this Hub assignment. A stale or missing token cannot authorize a swap."""
+    """Release only this Hub assignment. A stale or missing token cannot release it."""
     try:
         with Lock():
             lease = claim_info(key)
@@ -1194,12 +1194,12 @@ def _retry_workers(targets):
     return bad
 
 
-def assignment_block(name, spec):
+def assignment_block(name, spec, fit=None):
     if _DB is None:
         return None
     import switches
     try:
-        return switches.assignment_block(_DB.conn(), name, spec)
+        return switches.assignment_block(_DB.conn(), name, spec, fit)
     except (OSError, sqlite3.Error, ValueError):
         return "current placement controls could not be read"
 
@@ -1224,8 +1224,8 @@ def cmd_take(a):
     return rc
 
 
-def take(site, key, token, *, expected=None, commit=True):
-    """Check the same conditions for swap preflight and actual assignment under the Hub lock."""
+def take(site, key, token, *, expected=None):
+    """Recheck the planned selection, controls and eligible workers under the Hub lock, then assign."""
     scheduled = expected is not None
     if scheduled and (expected.get("added") is None or expected.get("key") != key):
         return NOTHING, "missing planned submission"
@@ -1256,17 +1256,18 @@ def take(site, key, token, *, expected=None, commit=True):
                 return NOTHING, f"{key}: move requires {expected['move']['to']}"
             if site in skipped(key):
                 return NOTHING, f"{key}: skipped by {site}"
-            if why := assignment_block(site, t["spec"]):
-                return PAUSED, f"{key}: not assigning: {why}"
-            if scheduled or _DB and site in cfg.mtab().MACHINES:
+            checked = scheduled or _DB and site in cfg.mtab().MACHINES
+            fit = None
+            if checked and cfg.mtab().is_exec(site):
                 import refill
-                if not cfg.mtab().is_exec(site):
+                fit = refill.eligible(site, t["spec"])
+            if why := assignment_block(site, t["spec"], fit):
+                return PAUSED, f"{key}: not assigning: {why}"
+            if checked:
+                if fit is None:
                     return NOTHING, f"{site} is not an executor"
-                _, why = refill.eligible(site, t["spec"])
-                if why:
-                    return NOTHING, f"{key}: {site}: {why}"
-            if not commit:
-                return 0, key
+                if fit[1]:
+                    return NOTHING, f"{key}: {site}: {fit[1]}"
             with _commit(key, ci):
                 if ci or st == "stale":
                     ST().claim_clear(key)
