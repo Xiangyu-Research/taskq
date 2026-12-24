@@ -84,8 +84,8 @@ fi
 if want idle; then
 fresh_queue 't/i base'
 mkdir -p "$T/bini"
-printf '#!/bin/bash\n[[ -e %q ]] && exit 9\ncase "$*" in\n    *compute-apps*) [[ -e %q ]] && echo "GPU-a, 99999999, 900" ;;\n    *query-gpu=index,uuid,memory.used,memory.total*) echo "1, GPU-a, 0, 4096" ;;\nesac\nexit 0\n' \
-  "$T/smifail" "$T/busy" > "$T/bini/nvidia-smi"; chmod +x "$T/bini/nvidia-smi"
+printf '#!/bin/bash\n[[ -e %q ]] && exit 9\ncase "$*" in\n    *compute-apps*) [[ -e %q ]] && echo "GPU-a, 99999999, 2000" ;;\n    *query-gpu=index,uuid,memory.used,memory.total*) if [[ -e %q ]]; then echo "1, GPU-a, 2000, 4096"; else echo "1, GPU-a, 0, 4096"; fi ;;\nesac\nexit 0\n' \
+  "$T/smifail" "$T/busy" "$T/busy" > "$T/bini/nvidia-smi"; chmod +x "$T/bini/nvidia-smi"
 touch "$T/busy"
 (WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 \
   PATH=$T/bini:$PATH exec bash "$HERE/worker_start.sh") > "$T/widle.out" 2>&1 &

@@ -171,7 +171,7 @@ class Worker:
         self.tag_each = False
         self.term_rc, self.term_why = 0, "its job was stopped"
         self.pad_base = gpu_pad.pad_base() if self.device == "gpu" else None
-        self.gpu_wait, self.gpu_samples, self.gpu_mem = None, (), None
+        self.gpu_wait, self.gpu_quiet, self.gpu_samples, self.gpu_mem = None, None, (), None
         self.usage_due, self.usage_ticks, self.usage_at = 0, {}, None
         for name, default in proto.WORK_LIMITS.items():
             setattr(self, name, num("TASKQ_" + name, default))

@@ -153,6 +153,7 @@ os.environ.update(
     TMPDIR=os.path.join(T, "tmp_hub"),  # temp files left by stopped workers go with T
     # test switches for worker (consume.py) and run_task.sh: shorter waits
     TASKQ_POLL="1", TASKQ_IDLE_POLL="1", TASKQ_PATIENCE="0", TASKQ_IDLE_EXIT="6", TASKQ_STOP_POLL="1", TASKQ_STOP_WAIT="5",
+    TASKQ_GPU_QUIET="0",
     E2E_ORDER=ORDER, PYTHONPATH=HOOK)
 for v in ("TASKQ_DIR", "TASKQ_DATA", "TASKQ_ROOT", "TASKQ_MACHINE", "TASKQ_STATE", "TUNNEL_LOCK", "TUNNEL_URL", "TUNNEL_BIND"):
     os.environ.pop(v, None)

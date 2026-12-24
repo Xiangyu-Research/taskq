@@ -804,7 +804,8 @@ ENV = dict(
 WORK_LIMITS = dict(ADD_AFTER=900, UTIL_MAX=90, MIN_LEFT=MIN_LEFT, ERR_MAX=600,
                    IDLE_MAX=2400, IDLE_POLL=60, IDLE_EXIT=1800, EARLY_FAIL=600, FAIL_WINDOW=3600,
                    STALL_MAX=1800, GIVEUP=180, BEAT=BEAT, STOP_POLL=STOP_POLL,
-                   STOP_WAIT=STOP_WAIT, TERM_WAIT=15, POLL=30)
+                   STOP_WAIT=STOP_WAIT, TERM_WAIT=15, POLL=30,
+                   GPU_QUIET=900, GPU_OTHERS_MB=1024, GPU_OTHERS_UTIL=10)
 for _k in (*WORK_LIMITS, "PATIENCE"):
     ENV["TASKQ_" + _k] = ("test", "override a worker threshold")
 # consumer bundle switch: the old process writes its tasks as JSON into TASKQ_HANDOFF and execs the new bundle's worker_start.sh, which takes over

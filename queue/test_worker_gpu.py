@@ -22,7 +22,8 @@ cards = [a, b]
 sel = ["-i", "0,1"]
 pid = str(os.getpid())
 worker = SimpleNamespace(nvsel=sel, gpu_wait=None, say=Mock(), runs={}, gpu_samples=(),
-                         changed=0, ADD_AFTER=900, UTIL_MAX=90, pad_base=None)
+                         changed=0, ADD_AFTER=900, UTIL_MAX=90, pad_base=None,
+                         gpu_quiet=None, idle_since=1, GPU_QUIET=0, GPU_OTHERS_MB=1024, GPU_OTHERS_UTIL=10)
 
 
 def admit(rows, apps=()):
@@ -39,10 +40,43 @@ for row in (None, [], [a], [a, a], [a, ["1", "GPU-aaa", "5", "64"]], [a, ["2", "
 ok("failed, missing, duplicate, mismatched or malformed cards block resident claims and throttle repeated logs", worker.say.call_count == 1)
 ok("another user's memory on the second card blocks the allocation", admit(cards) == "GPU busy")
 mine = ["GPU-bbb", pid, "2000"]
-ok("capacity recovers on the next probe and 500 MiB unaccounted for is allowed", admit(cards, [mine]) is None
+ok("capacity recovers on the next probe and 1024 MiB of others is allowed", admit(cards, [["GPU-bbb", pid, "1476"]]) is None
    and worker.gpu_wait is None and worker.gpu_gb == 16)
-ok("501 MiB unaccounted for on one GPU blocks", admit(cards, [["GPU-bbb", pid, "1999"]]) == "GPU busy")
-ok("a process we cannot identify blocks", admit(cards, [["GPU-aaa", "99999999", "0"]]) == "GPU busy")
+ok("1025 MiB of others on one GPU blocks", admit(cards, [["GPU-bbb", pid, "1475"]]) == "GPU busy")
+ok("memory of a process we cannot identify counts as someone else's",
+   admit(cards, [mine, ["GPU-aaa", "99999999", "5"]]) is None and admit(cards, [["GPU-bbb", "99999999", "2000"]]) == "GPU busy")
+one, desktop = ["-i", "0"], ["0", "GPU-aaa", "734", "81920"]
+worker.nvsel, worker.GPU_QUIET = one, 900
+
+
+def at(t, util, card=desktop, apps=()):
+    worker.gpu_samples = (*worker.gpu_samples[-9:], (t - 1, {"GPU-aaa": util}))
+    with patch.object(gpu_idle.time, "time", return_value=t):
+        return admit([card], apps)
+
+
+apps = [["GPU-aaa", "1", "513"]]
+t0 = 1000000
+ok("another account's small idle process does not block, but the card must stay idle for GPU_QUIET",
+   all(at(t0 + n, 1, apps=apps) for n in range(0, 900, 60)) and at(t0 + 900, 1, apps=apps) is None)
+t0 += 10000
+worker.gpu_quiet = None
+assert all(at(t0 + n, 0) for n in range(0, 600, 60)) and at(t0 + 600, 80) == "GPU busy"
+ok("high utilization with little memory starts the wait again", all(at(t0 + n, 0) for n in range(660, 1560, 60)) and at(t0 + 1560, 0) is None)
+t0 += 10000
+worker.gpu_quiet = None
+assert all(at(t0 + n, 0) for n in range(0, 600, 60)) and at(t0 + 600, 0, ["0", "GPU-aaa", "3000", "81920"]) == "GPU busy"
+ok("someone's memory starts the wait again", all(at(t0 + n, 0) for n in range(660, 1560, 60)) and at(t0 + 1560, 0) is None)
+worker.gpu_quiet = None
+at(t0 + 5000, 0)
+with patch.object(gpu_idle.time, "time", return_value=t0 + 6000):
+    ok("without fresh samples the card is not known idle", admit([desktop]) is not None)
+t0 += 10000
+worker.gpu_quiet, worker.idle_since = None, 0
+ok("no wait right after our own training, whose samples do not count", at(t0, 99) is None)
+worker.idle_since = t0
+ok("nor when nothing was claimable then", at(t0 + 60, 0) is None)
+worker.nvsel, worker.GPU_QUIET, worker.gpu_quiet, worker.gpu_samples, worker.idle_since = sel, 0, None, (), 1
 for bad in (None, [["GPU-aaa", "", "20"]], [mine, mine], [["GPU-ccc", pid, "0"]], [["", "5"]]):
     assert "cannot be checked" in admit(cards, bad)
 worker.nvsel = ["-i", "GPU-a"]
