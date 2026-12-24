@@ -19,7 +19,7 @@ w.qdir = fixture.tmpdir()
 w.W, w.host, w.ncpu, w.mem_alloc, w.end = "4242", "n1", 2, 4096, int(time.time()) + 3600
 w.gpu_samples, w.gpu_mem = ((int(time.time()), {"u0": 80, "u1": 60}),), [3000, 16000]
 w.usage_due, w.usage_ticks, w.usage_at = 0, {}, None
-w.refused, w.idle_since = None, 0
+w.refused, w.idle_since, w.scanned, w.gate, w.pending_exits = None, 0, None, None, {}
 busy = subprocess.Popen([sys.executable, "-c", "while True: pass"], start_new_session=True)
 try:
     r = C.Run(busy.pid, "runs/a/train", token="t")
@@ -59,9 +59,30 @@ with open(w.usage_file()) as f:
     lingering = json.load(f)
 
 
-fixture.pending(6, "case G: a session left after its wrapper exited holds its slot in the busy count and the usage report",
-                (w.busy(), lingering["tasks"]), (0, []), (1, ["runs/b/linger"]))
-w.runs, w.slots, w.usage_due = saved_runs, saved_slots, 0
+w.handoff_error, w.setup_error, w.device = None, None, "cpu"
+with patch.object(C.drain, "admit", lambda _w: None):
+    full = w.can_add()
+fixture.ok("case G: a session left after its wrapper exited holds its one slot: the report lists it as held and cleaning, never"
+           " idle, and no further claim is admitted",
+           w.occupancy() == (["runs/b/linger"], ["runs/b/linger"], []) and lingering["tasks"] == ["runs/b/linger"]
+           and lingering["cleaning"] == ["runs/b/linger"] and lingering["idle_since"] is None and not full[0]
+           and "1 still cleaning up" in full[1], (w.occupancy(), lingering, full))
+stuck = C.Run(123457, "runs/c/train", token="fixture")
+w.runs, w.slots, w.usage_due = {left.pid: left, stuck.pid: stuck, 123458: C.Run(123458, "runs/d/train", token="fixture")}, 3, 0
+w.pending_exits = {"runs/e/done": ("tok", 1e18, "release", ())}
+with patch.object(w, "cpu_ticks", lambda: ({}, 0)), patch.object(C.drain, "admit", lambda _w: None):
+    w.report_usage()
+    full = w.can_add()
+with open(w.usage_file()) as f:
+    several = json.load(f)
+fixture.ok("several runs, one of them stuck after its wrapper: all three hold slots, only the stuck one is cleaning, and a result"
+           " still being delivered holds no slot but stays excluded",
+           several["tasks"] == ["runs/b/linger", "runs/c/train", "runs/d/train"] and several["cleaning"] == ["runs/b/linger"]
+           and w.occupancy().settling == ["runs/e/done"] and not full[0] and "all 3 slots held" in full[1], (several, full))
+w.slots = 4
+with patch.object(C.drain, "admit", lambda _w: None):
+    fixture.ok("a settling result does not take a device slot", w.can_add() == (True, None))
+w.runs, w.slots, w.usage_due, w.pending_exits = saved_runs, saved_slots, 0, {}
 
 with patch.object(taskq, "TQ", w.qdir):
     fixture.ok("the status operation returns fresh reports", [x["worker"] for x in SO.worker_usage()] == ["4242"])
@@ -113,6 +134,12 @@ with patch.object(C, "say", said.append):
         fixture.ok("an unreadable refusal line changes nothing", w.refused == dict(code="env", n=1))
     w.note_refused(X["next_ok"], "")
     fixture.ok("a claim clears the refusal", w.refused == {})
-    w.refused = dict(code="env", n=1)
+    w.refused, w.scanned = dict(code="env", n=1), 1000
     w.note_refused(X["paused"], "boom")
-    fixture.ok("a queue error keeps the last refusal", w.refused == dict(code="env", n=1))
+    fixture.ok("a queue error makes the refusal unknown and keeps the last scan time", w.refused is None and w.scanned == 1000)
+    w.note_refused(X["nothing"], C.proto.NEXT_REFUSED + json.dumps({"env": 2}))
+    fixture.ok("recovery after a queue error: the next scan's refusal and time are reported again",
+               w.refused == dict(code="env", n=2) and w.scanned > 1000)
+    w.refused = dict(code="env", n=2)
+    w.note_refused(X["paused"], "")
+    fixture.ok("a claim not attempted (a queue command still running) leaves the scan result as it was", w.refused == dict(code="env", n=2))

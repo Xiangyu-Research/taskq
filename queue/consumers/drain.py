@@ -45,9 +45,10 @@ def tick(w):
         return  # Keep current work running until the effective control is known.
     if not e:
         return
-    busy = bool(w.runs)
+    occ = w.occupancy()
+    busy = bool(occ.held)
     if e.get("value") == "soft":
-        if not busy and e.get("by") != proto.DRAIN_BY:
+        if not busy and not occ.settling and e.get("by") != proto.DRAIN_BY:
             w.shutdown(f"{why(e)}; nothing running, exiting", 0)
     elif busy:
         w.shutdown(f"{why(e)}; stopping training and releasing tasks", 0)

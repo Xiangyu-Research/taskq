@@ -5,6 +5,7 @@ Slurm and resident workers share the drain, GPU admission and pad policies in qu
     python3 consume.py              (worker_start.sh → here)
     python3 consume.py --selftest   run in a new bundle before switching: exit 0 when imports, script syntax and the handoff format are fine
 """
+from collections import namedtuple
 from contextlib import contextmanager
 import hashlib
 import json
@@ -245,6 +246,9 @@ def launcher_level(path):
         return 0
 
 
+Occupancy = namedtuple("Occupancy", "held cleaning settling")
+
+
 class Run:
     """One claim: its lease and token from the claim reply on, then the run_task.sh and the training it started. It settles once."""
 
@@ -288,7 +292,7 @@ class Worker:
         self.pad_base = gpu_pad.pad_base() if self.device == "gpu" else None
         self.gpu_wait, self.gpu_quiet, self.gpu_samples, self.gpu_mem = None, None, (), None
         self.usage_due, self.usage_ticks, self.usage_at = 0, {}, None
-        self.refused = None
+        self.refused, self.scanned, self.gate, self.said_gate, self.said_cleaning = None, None, None, None, []
         for name, default in proto.WORK_LIMITS.items():
             setattr(self, name, num("TASKQ_" + name, default))
         self.PATIENCE = num("TASKQ_PATIENCE", 0 if self.device == "cpu" else 1200)
@@ -298,9 +302,7 @@ class Worker:
         self.pending_exits, self.exit_retry_at = {}, 0
         self.changed = self.t0
         self.own = 0
-        self.why_not = ""
         self.err = ""
-        self.blocked = ""
         self.stopping = False
         self.retry_after, self.hold_until, self.held = {}, {}, None
         self.mon_stop = threading.Event()
@@ -386,11 +388,11 @@ class Worker:
     def say(self, msg):
         say(msg)
 
-    def busy(self):
-        return sum(not r.detached for r in self.runs.values())
-
-    def following(self):
-        return [r for r in self.runs.values() if r.detached]
+    def occupancy(self):
+        """The one reading of what this worker holds. Every Run keeps its slot until its session is verified clear, a session left
+        after its wrapper is cleaning, and results still being delivered (settling) hold no slot but keep their key excluded."""
+        runs = self.runs.values()
+        return Occupancy(sorted(r.key for r in runs), sorted(r.key for r in runs if r.detached), sorted(self.pending_exits))
 
     def left(self):
         return 999999 if not self.end else self.end - time.time()
@@ -623,12 +625,16 @@ class Worker:
             pass
 
     def note_refused(self, rc, err):
-        """Keep the last claim scan's most common refusal for the usage report; say it when it changes."""
+        """The claim scan's result for the usage report: its most common refusal (said when it changes) and its time; unknown when
+        the queue could not be scanned."""
         if rc == X["next_ok"]:
-            self.refused = {}
+            self.refused, self.scanned = {}, int(time.time())
             return
         if rc != X["nothing"]:
+            if rc != X["wait"] and err:
+                self.refused = None
             return
+        self.scanned = int(time.time())
         line = next((ln for ln in reversed((err or "").splitlines()) if ln.startswith(proto.NEXT_REFUSED)), None)
         try:
             counts = json.loads(line[len(proto.NEXT_REFUSED):]) if line else {}
@@ -678,13 +684,13 @@ class Worker:
             used = sum(t - self.usage_ticks.get(p, 0) for p, t in ticks.items() if t >= self.usage_ticks.get(p, 0))
             cpu = round(100 * used / os.sysconf("SC_CLK_TCK") / max(now - self.usage_at, 1) / max(self.ncpu, 1), 1)
         self.usage_ticks, self.usage_at = ticks or {}, now
-        recent = self.gpu_samples[-1][1] if self.gpu_samples else {}
+        recent, occ = self.gpu_samples[-1][1] if self.gpu_samples else {}, self.occupancy()
         report = dict(worker=self.W, host=self.host, gpus=os.environ.get("CUDA_VISIBLE_DEVICES") or None,
-                      tasks=sorted(r.key for r in self.runs.values() if not r.detached), sampled=int(now), ends=self.end or None,
+                      tasks=occ.held, cleaning=occ.cleaning, gate=self.gate, scanned=self.scanned, sampled=int(now), ends=self.end or None,
                       gpu_util=round(sum(recent.values()) / len(recent)) if recent else None,
                       gpu_used=self.gpu_mem[0] if self.gpu_mem else None, gpu_total=self.gpu_mem[1] if self.gpu_mem else None,
                       cpu=cpu, cpus=self.ncpu, mem_used=None if rss is None else rss // 2**20, mem_limit=C.memory_limit_mb(self.mem_alloc) or None,
-                      refused=self.refused, idle_since=None if self.runs else self.idle_since or None,
+                      refused=self.refused, idle_since=None if occ.held else self.idle_since or None,
                       stopping_since=min((r.stop_requested_at for r in self.runs.values() if r.stop_mono is not None and r.stop_requested_at),
                                          default=None))
         path = self.usage_file()
@@ -856,23 +862,22 @@ class Worker:
 
     # ---------- starting training ----------
     def can_add(self):
-        """→ (whether another task can be claimed, what blocks it); with training running the reason goes to why_not."""
-        n = len(self.runs)
+        """→ (whether another task can be claimed, what blocks it)."""
+        occ = self.occupancy()
+        n = len(occ.held)
         if getattr(self, "handoff_error", None):
             why = self.handoff_error
         elif any(r.lease_unknown for r in self.runs.values()):
             why = "waiting for confirmation of an existing lease"
         elif n >= self.slots:
-            why = f"already {n} running"
+            why = f"all {self.slots} slot{'s' if self.slots > 1 else ''} held" + (f" ({len(occ.cleaning)} still cleaning up)" if occ.cleaning else "")
         else:
             try:
                 why = self.setup_error or drain.admit(self)
                 if not why and self.device == "gpu":
                     why = gpu_share.admit(self, resident=self.backend is resident)
             except Exception as e:  # noqa: BLE001
-                self.why_not = f"cannot check worker eligibility ({e})"
-                return False, self.why_not
-        self.why_not = why if why and n else ""
+                return False, f"cannot check worker eligibility ({e})"
         return not why, why
 
     def make_room(self):
@@ -1017,7 +1022,7 @@ class Worker:
         runs = [r for r in self.all_runs() if r.pid is not None]
         tasks = [dict({k: getattr(r, names.get(k, k)) for k in proto.HANDOFF_TASK}, why=r.lost or r.why) for r in runs]
         return dict(v=proto.HANDOFF, n=len(tasks), t0=self.t0, changed=self.changed, excl=self.excl, later=self.later,
-                    fail_at=self.fail_at, idle_since=0 if self.busy() else self.idle_since, tasks=tasks,
+                    fail_at=self.fail_at, idle_since=0 if self.runs else self.idle_since, tasks=tasks,
                     lease_seen={str(r.pid): r.lease_seen for r in runs},
                     lease_unknown={str(r.pid): r.token for r in runs if r.lease_unknown},
                     pending_missing={}, pending_stopped={})
@@ -1292,7 +1297,6 @@ class Worker:
         first = True
         err_since = 0
         self.idle_since = self.idle_since or int(time.time())
-        last_why = ""
         while True:
             now = time.time()
             if time.monotonic() >= self.next_beat:
@@ -1317,53 +1321,63 @@ class Worker:
                     threading.Thread(target=self.monitor, daemon=True).start()
             head = self.bundle_cur()
             changed = self.code_changed(head)
-            if changed and (not self.busy() or len(self.runs) < self.slots):
+            occ = self.occupancy()
+            if changed and (len(occ.held) == len(occ.cleaning) or len(occ.held) < self.slots):
                 self.switch(head)
                 changed = self.code_changed(head)
-            why = None
-            self.why_not = ""
+            why, gate = None, None
             self.own_fails()
             # A veto (e.g. pad timeout) can outlast another task's cooldown.
             # Never retry without making progress on filling this round's slots.
-            for _ in range(self.slots - len(self.runs)):
-                if changed or self.left() <= self.MIN_LEFT or self.own >= self.MAX_OWN_FAIL:
-                    break
-                ok, block = self.can_add()
-                if not ok:
-                    if not self.busy():
-                        why, self.blocked = "admit", block
+            while True:
+                if changed:
+                    gate = self.held if self.held and head in self.hold_until else "waiting to switch to new code"
+                elif self.left() <= self.MIN_LEFT:
+                    gate = f"less than {int(self.MIN_LEFT // 60)} minutes left"
+                elif self.own >= self.MAX_OWN_FAIL:
+                    gate = "too many failures on this job"
+                else:
+                    ok, gate = self.can_add()
+                    why = None if ok else "admit"
+                if gate:
                     break
                 jt = f"{self.W}-{time.strftime('%Y%m%d%H%M%S')}" if self.tag_each else self.W
                 with self.defer_shutdown():
                     rc, r, err = self.claim(jt)
                     self.note_refused(rc, err)
                     if rc == X["next_ok"]:
-                        err_since = 0
+                        err_since, why = 0, None
                         if r is None or not self.start(r):
                             break
                         continue
                 if rc in (X["nothing"], X["wait"], X["paused"]):
                     why = {X["nothing"]: "nothing", X["wait"]: "wait", X["paused"]: "paused"}[rc]
+                    gate = {X["wait"]: "a task ahead just stopped", X["paused"]: "the queue refuses claims"}.get(rc)
                     break
                 self.err = (err.strip().split("\n") or [""])[-1]
                 if not err_since:
                     err_since = now
                     say(f"queue error (taskq.py exit code {rc}: {self.err}); retrying every round")
-                why = "error"
+                why, gate = "error", "cannot read the task queue"
                 break
             if why != "error":
                 err_since = 0
-            if self.why_not and self.why_not != last_why:
-                say(f"not adding more training: {self.why_not}")
-            last_why = self.why_not
-            if self.busy():
+            self.gate = gate
+            occ = self.occupancy()
+            if occ.held and gate and gate != self.said_gate:
+                say(f"not adding more training: {gate}")
+            self.said_gate = gate if occ.held else None
+            if occ.cleaning != self.said_cleaning and occ.cleaning:
+                say(f"unstoppable training still running ({' '.join(occ.cleaning)}); waiting for it to stop (still heartbeating), not exiting yet")
+            self.said_cleaning = occ.cleaning
+            if occ.held:
                 self.idle_since = 0
                 self.nap()
             else:
                 self.idle_since = self.idle_since or int(now)
                 d = self.idle_wait(why, time.time(), err_since)  # claiming can block; do not wait again on an expired idle timer
-                if d is None and (self.runs or self.pending_exits):
-                    d = self.STOP_POLL if self.pending_exits else self.POLL
+                if d is None and occ.settling:
+                    d = self.STOP_POLL
                 if d is None:
                     break
                 self.nap(d)

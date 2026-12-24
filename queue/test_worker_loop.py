@@ -105,3 +105,26 @@ with (patch.object(C.time, "monotonic", return_value=131), patch.object(w, "reco
     child.terminate.assert_called_once()
     release.assert_not_called()
     fixture.passed("a stop interrupts slow next without an unqualified release for a partial reply")
+
+w.runs.clear()
+w.termination_pending, w.MAX_OWN_FAIL, w.own, w.refused, w.scanned, w.gate = False, float("inf"), 0, None, None, None
+passes = []
+
+
+def idle(why, *_):
+    passes.append((why, w.gate, w.refused, w.scanned, w.claim.call_count))
+    return 0 if len(passes) < 3 else None
+
+
+refusal = C.proto.NEXT_REFUSED + '{"env": 2}'
+with (patch.object(C.signal, "signal"), patch.object(C.drain, "tick"), patch.object(w, "report_usage"),
+      patch.object(C.drain, "admit", side_effect=[None, "drained (maintenance)", None]),
+      patch.object(w, "claim", side_effect=[(C.X["nothing"], None, refusal), (9, None, "queue broke")]),
+      patch.object(w, "idle_wait", side_effect=idle), patch.object(w, "nap"), patch.object(C, "say")):
+    assert w.loop() == 0
+(w1, g1, r1, s1, c1), (w2, g2, r2, s2, c2), (w3, g3, r3, s3, c3) = passes
+assert (w1, g1, r1, c1) == ("nothing", None, dict(code="env", n=2), 1) and s1, passes
+assert (w2, g2, r2, s2, c2) == ("admit", "drained (maintenance)", dict(code="env", n=2), s1, 1), passes
+assert (w3, g3, r3, s3, c3) == ("error", "cannot read the task queue", None, s1, 2), passes
+fixture.passed("each pass reports its own gate: a scan that found nothing shows its refusal and time, a drain on the next pass"
+               " shows the drain (the earlier scan kept as a scan), and a queue error makes the scan unknown")

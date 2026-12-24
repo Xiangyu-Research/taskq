@@ -151,14 +151,16 @@ QUEUE = dict(
     usage="usage",            # usage/<safe worker>.json: what each running worker uses (WORKER_USAGE), removed when it ends
 )
 # a worker's usage/<safe worker>.json, rewritten every WORKER_USAGE_EVERY seconds. worker: its name (a Slurm job id, or the
-# resident worker's id); gpus: its CUDA_VISIBLE_DEVICES or null; tasks: the keys it runs; sampled: when written; ends: when its
+# resident worker's id); gpus: its CUDA_VISIBLE_DEVICES or null; tasks: the keys holding its slots (starting, running, stopping
+# or cleaning); cleaning: those of them whose session outlived its wrapper; sampled: when written; ends: when its
 # job ends (null: unknown or never); gpu_util: mean % over its GPUs at the last sample; gpu_used / gpu_total, mem_used / mem_limit:
 # MiB; cpu: % of its cpus used by it and its tasks since the previous report; refused: its last claim scan's most common
-# refusal, {code (MISFIT), n: tasks}, {} when that scan refused none (null in an older worker's report: unknown); idle_since:
+# refusal, {code (MISFIT), n: tasks}, {} when that scan refused none (null: unknown, the queue could not be scanned or an older
+# worker); scanned: when that scan ran; gate: what kept this pass from scanning or claiming (null: it scanned); idle_since:
 # when it last ran out of tasks (null while it runs one); stopping_since: when the oldest stop of a run whose session is not yet
 # verified clear was requested (null: none, or an older worker)
 WORKER_USAGE = ("worker", "host", "gpus", "tasks", "sampled", "ends", "gpu_util", "gpu_used", "gpu_total", "cpu", "cpus",
-                "mem_used", "mem_limit", "refused", "idle_since", "stopping_since")
+                "mem_used", "mem_limit", "refused", "idle_since", "stopping_since", "cleaning", "gate", "scanned")
 # why a worker template cannot claim a task of its device, in the words "<n> staged tasks <words> <worker>": the Hub's match
 # (refill.demand) and the worker's claim scan (taskq next) use the same codes
 MISFIT = dict(limits="need more memory than one slot of", unproven="need memory not yet proven on", env="need an environment missing on",
@@ -1281,9 +1283,9 @@ API_MACHINE = ("name", "label", "paused", "pause", "drains", "read", "stale", "c
 # that reported or holds tasks; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it
 # runs; elapsed / left: seconds run / until its time limit; reason: why it waits; start_eta: predicted start of a pending job
 # (taskq site eta), null when unknown; usage from WORKER_USAGE, the scheduler and recent GPU logs, null when unavailable
-# (refused null: its report predates that field, unknown, not none)
+# (refused, cleaning, gate, scanned null: unknown or its report predates the field)
 API_WORKER_STATS = ("job", "state", "node", "elapsed", "left", "reason", "start_eta", "gpu", "tasks", "gpu_util", "gpu_used",
-                    "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled", "refused", "idle_since")
+                    "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled", "refused", "idle_since", "cleaning", "gate", "scanned")
 API_HELD = ("key", "why", "since", "stage_title")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
 # workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)

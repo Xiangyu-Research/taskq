@@ -182,7 +182,7 @@ def worker_stats(name, snapshot, now):
             ends = read + left if type(left) in (int, float) else None
         return dict(gpu=r.get("gpus") or gpu, tasks=sorted(held.get(job, ())) or [k for k in r.get("tasks") or () if isinstance(k, str)],
                     left=max(0, int(ends - t)) if ends is not None else None,
-                    **{k: r.get(k) for k in ("gpu_util", "gpu_used", "gpu_total", "sampled", "refused", "idle_since")},
+                    **{k: r.get(k) for k in ("gpu_util", "gpu_used", "gpu_total", "sampled", "refused", "idle_since", "cleaning", "gate", "scanned")},
                     **{k: r.get(k) if r.get(k) is not None else u.get(k) for k in ("cpu", "cpus", "mem_used", "mem_limit")})
 
     if squeue is None:

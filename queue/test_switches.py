@@ -353,7 +353,8 @@ spec_ = importlib.util.spec_from_file_location("drain_plugin", os.path.join(HERE
 DP = importlib.util.module_from_spec(spec_)
 spec_.loader.exec_module(DP)
 calls = []
-w = types.SimpleNamespace(W=g0["id"], qdir=os.path.join(root, "queue"), runs={}, zomb={}, shutdown=lambda m, rc: calls.append((m, rc)))
+w = types.SimpleNamespace(W=g0["id"], qdir=os.path.join(root, "queue"), runs={}, settling=[], shutdown=lambda m, rc: calls.append((m, rc)))
+w.occupancy = lambda: types.SimpleNamespace(held=list(w.runs), cleaning=[], settling=w.settling)
 ok("plugin: no file → claims", DP.admit(w) is None)
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
     json.dump(doc, f)
@@ -366,7 +367,10 @@ with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
     json.dump({"drain": {"*": dict(value="soft", until=None, why="")}}, f)
 DP.tick(w)
 ok("plugin soft: running → keeps going", calls == [] and DP.admit(w) == "drained")
-w.runs = {}
+w.runs, w.settling = {}, ["a/done"]
+DP.tick(w)
+ok("plugin soft: nothing running but a result still being delivered → waits for it", calls == [], calls)
+w.settling = []
 DP.tick(w)
 ok("plugin soft: idle → exit 0", calls and calls[-1][1] == 0)
 calls.clear()
@@ -382,6 +386,7 @@ from consumers import slurm as slurm_worker  # noqa: E402
 j = types.SimpleNamespace(qdir=w.qdir, ncpu=1, device="gpu", runs={1: object()},
                           table_worker=lambda match: next(r for r in RM.M.workers("site-slurm") if match(r)),
                           shutdown=lambda m, rc: calls.append((m, rc)))
+j.occupancy = lambda: types.SimpleNamespace(held=list(j.runs), cleaning=[], settling=[])
 with patch.dict(os.environ, {"SLURM_JOB_ID": "1234"}):
     slurm_worker.setup(j)
 SW.put("drain", "site-slurm/gpu", "on", why_="maintenance")

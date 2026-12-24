@@ -16,14 +16,12 @@ def setup(w):
 def idle(w, why, now, since, err_since):
     if w.idle_mark != since:
         w.idle_mark, w.said_idle = since, None
-    lingering = w.following()
-    msg = "zomb" if lingering else why
-    if msg not in ("zomb", "admit") and now - since >= w.IDLE_EXIT:
+    msg = why
+    if msg != "admit" and now - since >= w.IDLE_EXIT:
         w.say(f"nothing running for {int((now - since) // 60)} minutes; exiting (the next pass starts it again when there are tasks ready)")
         return None
     if msg != w.said_idle:
-        text = {"zomb": f"unstoppable training still running ({' '.join(r.key for r in lingering)}); waiting for it to stop (still heartbeating), not exiting yet",
-                "nothing": f"no claimable tasks; checking again every {w.IDLE_POLL} seconds",
+        text = {"nothing": f"no claimable tasks; checking again every {w.IDLE_POLL} seconds",
                 "error": f"no claimable tasks; checking again every {w.IDLE_POLL} seconds",
                 "paused": "the queue refuses claims (its disk is unreadable or its state is not in this code's format); waiting",
                 "wait": f"a task ahead just stopped; waiting for it (at most {w.PATIENCE // 60} minutes after start)"}.get(msg)
