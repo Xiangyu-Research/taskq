@@ -140,6 +140,9 @@ else:
                       transfer=TRANSFER, budget=(0, 0)),
         NAME: SITE,
     }
+    if LAYOUT == "twosite":  # sites/test_two_site.py: two GPUs here and a second resident executor with the same resources
+        SITE["workers"] = [dict(gpu="0"), dict(gpu="1")]
+        MACHINES["site-two"] = dict(SITE, label="two", ssh="fake-two", root=os.path.join(T, "r2"), workers=[dict(gpu="0")])
 UNBUILT = {n for n, m in MACHINES.items() if (m.get("envs") or {}).get("toy") == "spec"}  # their env problem is expected until toy is built there
 ENV_PROBLEMS = {}
 with open(os.path.join(CONF, "machines.py"), "w") as f:
