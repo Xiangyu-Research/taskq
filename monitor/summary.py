@@ -184,7 +184,7 @@ def upstream(t, keys, words, now):
     return out
 
 
-def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, capacity=None, occupied=None, paused=()):
+def forecast(tasks, queue, speeds, moves, durations, *, capacity, groups=None, now=0, occupied=None, paused=()):
     """Schedule queued work on the targets the last pass allowed and on credible worker slots only. capacity: {executor:
     {worker: [offsets from now at which a worker job of that template can take work]}}; an executor missing from it has no
     credible capacity (unknown), an empty list is known zero. A running task is estimated to its own end; its slot serves the
@@ -199,7 +199,6 @@ def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, capa
         if k in tasks and tasks[k].get("added") == added:
             timing[groups[k], site, action].append(seconds)
     typical = {key: statistics.median(v) for key, v in timing.items()}
-    capacity = default_capacity() if capacity is None else capacity
     workers = {n: M.workers(n) for n in M.executors()}
     slots = {(n, w): sorted(max(0, o) for o in offsets for _ in range(next(x["slots"] for x in workers[n] if x["name"] == w)))
              for n, by in capacity.items() if n in workers for w, offsets in by.items() if any(x["name"] == w for x in workers[n])}
@@ -292,11 +291,6 @@ def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, capa
     return max(pace, max(finished.values(), default=0)), len(finished), work
 
 
-def default_capacity():
-    """Configured worker slots of resident executors, available now; other executor types prove none without a report."""
-    return {n: {w["name"]: [0] for w in M.workers(n)} for n in M.executors() if M.resident(n)}
-
-
 def estimates(tasks, queue, now, runs):
     """Attach estimates to copies and return the same durations for the queue simulation."""
     t0 = now.timestamp()
@@ -347,7 +341,7 @@ def display_rows(d, now):
     return estimates(rows, d["queue"]["tasks"], now, runs)[0]
 
 
-def finish(tasks, runs, now, queue, moves, *, capacity=None, timing=None, paused=()):
+def finish(tasks, runs, now, queue, moves, *, capacity, timing=None, paused=()):
     """Use the same remaining work as the task rows, plus slot and transfer scheduling."""
     t0 = now.timestamp()
     groups, speeds, durations = timing or estimates(tasks, queue, now, runs=runs)[1]
@@ -362,7 +356,6 @@ def finish(tasks, runs, now, queue, moves, *, capacity=None, timing=None, paused
         busy += max(0.0, min(end, t0) - max(r["start"], t0 - P.SUMMARY_PACE))
     stuck = sum(t["word"] in BLOCKED for t in tasks.values())
     left = sum(t["word"] != TS.DONE for t in tasks.values()) - stuck
-    capacity = default_capacity() if capacity is None else capacity
     replicas = {n: min(sum(o <= 0 for o in offsets) for offsets in by.values()) for n, by in capacity.items()
                 if by and M.MACHINES[n].get("scheduler") == "slurm"}
     occupied = allocated_slots(runs, tasks, t0, replicas)

@@ -26,6 +26,7 @@ NOW = datetime(2026, 10, 16, 12, 0)
 
 
 ok = fixture.ok
+OPEN = {n: {w["name"]: [0] for w in SU.M.workers(n)} for n in SU.M.executors() if SU.M.resident(n)}
 
 
 def ts(dt):
@@ -320,7 +321,7 @@ _rn = [run("a1", -10 * DAY, -10 * DAY + 10 * H), run("a2", -9 * DAY, -9 * DAY + 
        run("b1", -2 * DAY, -2 * DAY + 4 * H), run("f", -2 * DAY, -2 * DAY + 50 * H, done=False), run("a1", -40 * DAY, -DAY, cut=True),
        run("r", -6 * H, None), run("gone", -DAY, None), run("o", -8 * DAY, None, cut=True)]
 _queue = [dict(key=k, spec=dict(device="gpu")) for k in _tk]
-ONE_JOB = {**SU.default_capacity(), "site-slurm": {w["name"]: [0] for w in SU.M.workers("site-slurm")}}
+ONE_JOB = {**OPEN, "site-slurm": {w["name"]: [0] for w in SU.M.workers("site-slurm")}}
 F = SU.finish(_tk, _rn, NOW, _queue, [], capacity=ONE_JOB)
 from random import Random  # noqa: E402
 rng = Random(101)
@@ -339,20 +340,20 @@ ok("transfer calendar: random gaps, touching windows and zero-duration transfers
 # Independent slots can overlap, but transfers share the machine link.
 sim = {"a": task("a", TS.PENDING), "b": task("a", TS.PENDING)}
 rows = [dict(key=k, spec=dict(device="gpu")) for k in sim]
-delay, known, work = SU.forecast(sim, rows, {}, [("a","site-res",TS.BACK,60,None)], {"a":100,"b":100})
+delay, known, work = SU.forecast(sim, rows, {}, [("a","site-res",TS.BACK,60,None)], {"a":100,"b":100}, capacity=OPEN)
 ok("forecast: concurrent slots, serialized returns", (delay, known, work) == (220, 2, 200), (delay, known, work))
 child = {"end": dict(task("b", TS.PENDING), placement=dict(op="wait", kind="env", targets=[]))}
 active = {"end": dict(child["end"], word=TS.RUNNING, where="site-res")}
 removed = [dict(key="end", spec=dict(device="gpu", env="removed"))]
 ok("forecast: a running job still occupies its slot after its environment was removed",
-   SU.forecast(active, removed, {}, [], {"end":40}) == (40, 1, 40)
-   and SU.forecast(child, removed, {}, [], {"end":40}) == (0, 0, 0))
+   SU.forecast(active, removed, {}, [], {"end":40}, capacity=OPEN) == (40, 1, 40)
+   and SU.forecast(child, removed, {}, [], {"end":40}, capacity=OPEN) == (0, 0, 0))
 ok("forecast work uses the duration of the selected machine",
-   SU.forecast(sim, rows, {("a", "site-res"): 50}, [], {"a":100, "b":100}) == (50, 2, 100))
+   SU.forecast(sim, rows, {("a", "site-res"): 50}, [], {"a":100, "b":100}, capacity=OPEN) == (50, 2, 100))
 reused = {"a": dict(sim["a"], added=20)}
-result = SU.finish(reused, [dict(run("a", -DAY, -H), added=10)], NOW, rows[:1], [])
+result = SU.finish(reused, [dict(run("a", -DAY, -H), added=10)], NOW, rows[:1], [], capacity=OPEN)
 ok("completion from another submission cannot supply a duration for this key", result["eta"] is None and result["unknown"] == 1)
-result = SU.finish({"a": dict(reused["a"], word=TS.RUNNING)}, [dict(run("a", -H, None), added=10)], NOW, rows[:1], [])
+result = SU.finish({"a": dict(reused["a"], word=TS.RUNNING)}, [dict(run("a", -H, None), added=10)], NOW, rows[:1], [], capacity=OPEN)
 ok("unfinished runs from another submission do not add to today's pace", result["pace"] == 0)
 # The UI can regroup workspaces after a mass cancellation. Stable stage and device keys survive this.
 def queued_step(key, leaf, device="gpu", **extra):
@@ -367,34 +368,34 @@ grouped = [queued_step("long","fit-1"),queued_step("short","check-1"),queued_ste
            queued_step("pending","fit-2")]
 for group in ("jobs/", "suite/other/"):
     mixed["pending"]["step"] = group
-    estimate = SU.finish(mixed, samples, NOW, grouped, [])
+    estimate = SU.finish(mixed, samples, NOW, grouped, [], capacity=OPEN)
     ok("forecast: the same step keeps its own duration when the display group changes " + group,
        estimate["work"] == 8*H and estimate["tasks"] == 1,estimate)
 restored = dict(mixed, pending=task("jobs/", TS.STOPPED))
 ok("forecast: a stopped submission is excluded until restored",
-   SU.finish(restored, samples, NOW, grouped, [])["stuck"] == 1)
+   SU.finish(restored, samples, NOW, grouped, [], capacity=OPEN)["stuck"] == 1)
 ok("finish state: the hub says whether the rest is estimated, blocked or done (estimated in part: the full finish check below)",
-   [(f["state"], f["partial"]) for f in (SU.finish(mixed, samples, NOW, grouped, []), SU.finish(restored, samples, NOW, grouped, []),
-                                         SU.finish({}, [], NOW, [], []))]
+   [(f["state"], f["partial"]) for f in (SU.finish(mixed, samples, NOW, grouped, [], capacity=OPEN), SU.finish(restored, samples, NOW, grouped, [], capacity=OPEN),
+                                         SU.finish({}, [], NOW, [], [], capacity=OPEN))]
    == [("unknown", False), ("stuck", False), ("done", False)])
 historical = dict(samples[0], family=SU.workload.family(grouped[0]["spec"],"old"))
-estimate = SU.finish({"pending":mixed["pending"]}, [historical], NOW, grouped[-1:], [])
+estimate = SU.finish({"pending":mixed["pending"]}, [historical], NOW, grouped[-1:], [], capacity=OPEN)
 ok("forecast: a retired workspace can still supply a measured duration", estimate["work"] == 8*H)
 interrupted = [run("long",-DAY,-DAY+3*H,done=False),run("long",-6*H,-H)]
 ok("forecast: add resumed running intervals without the stopped time",
-   SU.finish(mixed,interrupted,NOW,grouped,[])["work"] == 8*H)
+   SU.finish(mixed,interrupted,NOW,grouped,[], capacity=OPEN)["work"] == 8*H)
 ok("forecast: a failed attempt does not become part of the successful duration",
-   SU.finish(mixed,[dict(interrupted[0],failed=True),interrupted[1]],NOW,grouped,[])["work"] == 5*H)
+   SU.finish(mixed,[dict(interrupted[0],failed=True),interrupted[1]],NOW,grouped,[], capacity=OPEN)["work"] == 5*H)
 ok("forecast: time outside the worker window does not consume work",
    SU.slot_end(("10:00","14:00"), t0, 0, 3*H) == 23*H)
 live = {"pending": dict(task("jobs/", TS.RUNNING, frac=.25), where="site-res", since=t0-H, last=t0-5*H)}
 pending = [queued_step("pending","fit-2")]
 live["pending"].update(eta=t0+300)
 ok("measured rate takes precedence over historical estimates",
-   SU.finish(live, [historical], NOW, pending, [])["work"] == 300)
+   SU.finish(live, [historical], NOW, pending, [], capacity=OPEN)["work"] == 300)
 live["pending"].update(eta=None, frac=1)
 ok("a completed phase does not restart an estimated duration",
-   SU.finish(live, [historical], NOW, pending, [])["unknown"] == 1)
+   SU.finish(live, [historical], NOW, pending, [], capacity=OPEN)["unknown"] == 1)
 slurm_rows = [dict(key=k,spec=dict(device="gpu")) for k in sim]
 ok("forecast: parallel worker jobs expand the pool, queued jobs do not",
    SU.forecast(sim, slurm_rows, {}, [], {"a":100,"b":100},capacity={"site-slurm":{w["name"]: [0, 0, 500] for w in SU.M.workers("site-slurm")}}) == (100,2,200))
@@ -406,37 +407,37 @@ fine = dict(op="wait", kind="full", targets=["site-res"], time=0)
 d_case = {"skip": dict(task("s", TS.PENDING), placement=dict(skipped, targets=allowed, time=0)), "fine": dict(task("s", TS.PENDING), placement=fine)}
 ok("forecast D: a task every target skipped needs someone and is not counted as finishable; one with targets is",
    skipped["kind"] == "skipped" and not allowed
-   and SU.forecast(d_case, [skip_row, dict(skip_row, key="fine")], {}, [], {"skip": 600, "fine": 600}) == (600, 1, 600))
+   and SU.forecast(d_case, [skip_row, dict(skip_row, key="fine")], {}, [], {"skip": 600, "fine": 600}, capacity=OPEN) == (600, 1, 600))
 parent, child = WSK.step_key("/w/parent", 1), WSK.step_key("/w/child", 1)
 after = dict(op="wait", kind="workspace", targets=["site-res"], time=0,
              why=dict(code="dependencies", items=[dict(code="waiting", path="/w/parent", done=0, total=1)]))
 e_case = {parent: dict(task("p", TS.RUNNING), where="site-res"), child: dict(task("c", TS.DEPENDENCIES), placement=after)}
 e_rows = [dict(key=k, spec=dict(device="gpu", env="base")) for k in (parent, child)]
-e_got = SU.forecast(e_case, e_rows, {}, [], {parent: 600, child: 600})
+e_got = SU.forecast(e_case, e_rows, {}, [], {parent: 600, child: 600}, capacity=OPEN)
 ok("forecast E: a step waiting for another starts after its upstream finishes, two free slots notwithstanding",
    e_got == (1200, 2, 1200), e_got)
 unqueued = dict(after, why=dict(code="dependencies", items=[dict(code="unqueued", path="/w/gone", done=0, total=1)]))
 failed_up = dict(after, why=dict(code="dependencies", items=[dict(code="failed_step", path="/w/parent", step=1, key=parent, done=0, total=1)]))
 ok("forecast E: an upstream with no queued step or a failed one gives no finish; the rest is still covered",
-   all(SU.forecast({**e_case, child: dict(e_case[child], placement=p)}, e_rows, {}, [], {parent: 600, child: 600}) == (600, 1, 600)
+   all(SU.forecast({**e_case, child: dict(e_case[child], placement=p)}, e_rows, {}, [], {parent: 600, child: 600}, capacity=OPEN) == (600, 1, 600)
        for p in (unqueued, failed_up)))
 publishing = dict(after, why=dict(code="dependencies", items=[dict(code="publishing", path="/w/parent", done=1, total=1)]))
 p_case = {parent: dict(task("p", TS.BACK), where="site-res", added=1.0), child: dict(task("c", TS.DEPENDENCIES), placement=publishing)}
-p_got = SU.forecast(p_case, e_rows, {}, [(parent, "site-res", TS.BACK, 1800, 1.0)], {child: 600})
+p_got = SU.forecast(p_case, e_rows, {}, [(parent, "site-res", TS.BACK, 1800, 1.0)], {child: 600}, capacity=OPEN)
 ok("forecast E: a step waiting for its upstream's results starts once they are back (30 min), not before",
    p_got == (2400, 2, 600), p_got)
 done_case = {parent: dict(task("p", TS.DONE)), child: e_case[child]}
 ok("forecast E: once every upstream step is done a step still marked waiting is free to start",
-   SU.forecast(done_case, e_rows, {}, [], {child: 600}) == (600, 1, 600))
+   SU.forecast(done_case, e_rows, {}, [], {child: 600}, capacity=OPEN) == (600, 1, 600))
 old_plan = {**e_case, child: dict(e_case[child], placement=dict(after, time=-TS.P.PLAN_FRESH))}
 ok("forecast: a decision older than PLAN_FRESH gives no targets or dependencies (only the running upstream is covered)",
-   SU.forecast(old_plan, e_rows, {}, [], {parent: 600, child: 600}) == (600, 1, 600)
-   and SU.forecast({child: dict(e_case[child], placement=dict(after, time=None))}, e_rows[1:], {}, [], {child: 600}) == (0, 0, 0))
+   SU.forecast(old_plan, e_rows, {}, [], {parent: 600, child: 600}, capacity=OPEN) == (600, 1, 600)
+   and SU.forecast({child: dict(e_case[child], placement=dict(after, time=None))}, e_rows[1:], {}, [], {child: 600}, capacity=OPEN) == (0, 0, 0))
 k_row = dict(key="slurm", spec=dict(device="gpu", env="base"))
 k_case = {"slurm": dict(task("k", TS.PENDING), placement=dict(op="wait", kind="full", targets=["site-slurm"], time=0))}
 templates = [w["name"] for w in SU.M.workers("site-slurm")]
 ok("forecast K: a Slurm executor with no report, or known zero workers, gives no finish; a predicted worker start does",
-   SU.forecast(k_case, [k_row], {}, [], {"slurm": 600}) == (0, 0, 0)
+   SU.forecast(k_case, [k_row], {}, [], {"slurm": 600}, capacity=OPEN) == (0, 0, 0)
    and SU.forecast(k_case, [k_row], {}, [], {"slurm": 600}, capacity={"site-slurm": {w: [] for w in templates}}) == (0, 0, 0)
    and SU.forecast(k_case, [k_row], {}, [], {"slurm": 600}, capacity={"site-slurm": {w: [3000] for w in templates}}) == (3600, 1, 600))
 _m = [dict(name="site-res", stale=False, paused=None, scheduler="resident", running=[], squeue=None),
@@ -496,8 +497,8 @@ ok("finish: a step's typical run is the median of its runs that ended done and w
    F == dict(eta=t0 + 15 * H, work=round(_work), pace=round(_busy / 7), over=7 * DAY, tasks=5,
              unknown=3, stuck=3, state="unknown", partial=True), (F, _work, _busy))
 ok("finish: no matching durations -> no estimate; nothing left -> none counted",
-   SU.finish({"n": _tk["n"]}, _rn, NOW, [{"key":"n"}], [])["eta"] is None
-   and SU.finish(dict(a1=_tk["a1"], f=_tk["f"]), _rn, NOW, [_queue[0], {"key":"f"}], []) == dict(eta=None, work=0, pace=round((64 * H + 6 * DAY) / 7), over=7 * DAY,
+   SU.finish({"n": _tk["n"]}, _rn, NOW, [{"key":"n"}], [], capacity=OPEN)["eta"] is None
+   and SU.finish(dict(a1=_tk["a1"], f=_tk["f"]), _rn, NOW, [_queue[0], {"key":"f"}], [], capacity=OPEN) == dict(eta=None, work=0, pace=round((64 * H + 6 * DAY) / 7), over=7 * DAY,
                                                                      tasks=0, unknown=0, stuck=1, state="stuck", partial=False))
 _S = HA.summary(NOW, dict(d, runs=[run(RUN, -DAY, -DAY + 10 * H), run(FREE, -DAY, None)]))
 ok("summary: the finish estimate with its eta in seconds, and a line under the last hours",

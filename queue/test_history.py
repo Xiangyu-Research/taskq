@@ -122,7 +122,7 @@ ok("an invalid family or gpu share only drops those statistics",
    "family" not in fam["h/fam"] and "gpu_share" not in fam["h/fam"] and fam["h/fam2"]["gpu_share"] == 0.5, fam)
 try:
     workload.timings({}, [], runs)
-    summary.finish({}, runs, datetime.now(), [], moves)
+    summary.finish({}, runs, datetime.now(), [], moves, capacity={})
     workload.cumulative(db, datetime.now())
     survived = True
 except (ValueError, TypeError) as e:
