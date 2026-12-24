@@ -1023,7 +1023,7 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
 def reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks, inputs):
     """Each automatic directed move keeps its place on its target, most urgent first, until it is taken there (Site.hold): a task
     back at the Hub keeps a free ready slot; one still on its way back keeps a free slot, or else the less urgent copy it was
-    promised (Ready.promise), so no other source or candidate gets it; either keeps its disk quote on the target (disks, inputs:
+    promised (Ready.promise) when its trial there passes, so no other source or candidate gets it; either keeps its disk quote on the target (disks, inputs:
     this pass's budget.disks and input cache, shared with refill.choose), charged once a pass. tasks: this pass's candidates in
     priority order, so a task back at the Hub that cannot go now reserves nothing. A directed move whose target can no longer take it (paused or pausing,
     drained for it, not eligible, no longer taking first) is dropped and the task competes for every executor again; a user's
@@ -1049,7 +1049,7 @@ def reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks, inputs):
                 back, disk = t["key"] in free, disks[site.root[0]]
                 offer = site.trial(t, workers[to], set(), disk, refill.inventory(t["spec"], inputs), base_of, displace=not back)
                 if isinstance(offer, refill.Why):
-                    offer = (None if back or slots.free else slots.victim(t["nice"])), None, None
+                    offer = None, None, None
                 site.hold(t, offer, disk)
             continue
         del moves[t["key"]]

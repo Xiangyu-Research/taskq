@@ -3196,6 +3196,37 @@ def test_promise_across_passes():
     ok("case 5 across passes: a directed move's promised copy stays its own until it is back, then it displaces it")
 
 
+def test_promise_refused():
+    """A directed move on its way keeps the target's less urgent copy only while its trial there passes: when the target refuses
+    it for a reason that copy's release would not cure (its queue refusing claims), no copy is promised."""
+    import intents
+    Y = "site-slurm"
+    k1, k3 = "D1_x/tr/0", "D3_z/tr/0"
+    job = lambda j: [j, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
+    r1, r3 = dict(rtask(k1, "free"), nice=2, order=2), dict(rtask(k3, "free"), nice=9, order=9)
+    rows = [mtask(k1, nice=2, added=1.0), mtask(k3, assigned=Y, nice=9, added=3.0)]
+    db = relay.taskq.ST().conn()
+    held, hold = [], relay.refill.Site.hold
+
+    def spy(self, task, offer, disk):
+        held.append((offer[0] or {}).get("key"))
+        return hold(self, task, offer, disk)
+    for refusing in (False, True):
+        with HDB.tx(db):
+            db.execute("DELETE FROM intent")
+        assert intents.direct(rows[0], NAME, Y, "test")
+        y = RS(r3, squeue=[job("101")])
+        y["taskq"]["paused"] = refusing
+        held.clear()
+        with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=1), \
+                patch.object(relay.refill.Site, "hold", spy):
+            assign(S0(rows), {NAME: dict(rs=RS(r1, squeue=[]), st=keymap(k1)), Y: dict(rs=y, st=keymap(k3, name=Y))}, {}, {})
+        assert held == ([None] if refusing else [k3]), (refusing, held)
+    with HDB.tx(db):
+        db.execute("DELETE FROM intent")
+    ok("a directed move promised a copy on its target only while its trial there passes; a refusing target reserves none")
+
+
 def test_pass_cost():
     """A large queue of workspace steps costs one plan read and at most one done-marker scan per step, one input inventory per
     task that reaches placement, one keys state read and no remote call or Hub queue read in a dry plan and assign."""
@@ -4422,6 +4453,7 @@ if __name__ == "__main__":
     test_mount_order()
     test_one_yield_one_source()
     test_promise_across_passes()
+    test_promise_refused()
     test_promise_disk_across_passes()
     test_direct_deadline_on_way()
     test_pass_cost()
