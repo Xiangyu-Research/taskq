@@ -90,7 +90,7 @@ ok("advance does not queue the successor and says why after a delay", did == [] 
    and why[P.alert_id("ws", "held", ws.key_of(str(root), 2))]["after"] > 0 and [x["key"] for x in Q.read_tasks()] == [key], why)
 s2 = R.index_queue(dict(s, taskq={Q.queue_host(): Q.local_status()}, st=G.load_state("keys"), src={R.M.hub(): dict(tasks={})}))
 ok("dispatch lists no candidate", R.candidates(s2, {site: dict(rt=R.remote_rows(dict(taskq=dict(tasks=[live]))))}, {},
-                                              time.time(), {}, {}, {}, {}, {}, None) == [])
+                                              time.time(), {}, {}) == [])
 successor = dict(key=ws.key_of(str(root.relative_to(Path(os.environ["DEMO_DATA_DIR"]))), 2), recipe=P.WS_RECIPE)
 blocked = ws.blocking_keys([t], [], G.load_state("keys"))
 ok("an already queued successor stays held by the same guard",

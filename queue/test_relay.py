@@ -2914,58 +2914,218 @@ def test_ws_waits():
        "yet over there is handed back with it; once the other is done it is staged")
 
 
+def ws_plans(root, docs):
+    """Freeze each workspace of docs {name: toml text} on its own (separate submissions) and store its plan → {name: path}."""
+    import pipeline
+    import ws as WS
+    paths = {n: os.path.join(T, root, n) for n in docs}
+    for n, text in docs.items():
+        write_bytes(os.path.join(paths[n], proto.WS_FILE), text.encode())
+    for n in docs:
+        for path, plan in pipeline.freeze_batch({paths[n]: pipeline.load(paths[n], STORE)}, WS.saved).items():
+            HDB.set_meta(HDB.connect(create=True), WS.plan_key(path), plan)
+    return paths
+
+
+GPU_STEP = '[[step]]\ncommand = "true"\nenv = "base"\n[step.resources]\ngpu = true\n'
+
+
 def test_dependency_before_capacity():
-    """Case 1: a frozen step whose upstream is not queued waits for it the same way with free room, a full executor or a
-    reserved slot of its own, and takes no place in the finish forecast."""
+    """Case 1: a frozen step whose upstream is not queued waits for it the same way with free room, a full executor, a reserved
+    slot of its own, progress on the Store or the executors in another order; it takes no place in the finish forecast, no
+    ready slot, no reservation and displaces nothing. Once the upstream is done it is sent once."""
     sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
     from datetime import datetime
-    import pipeline
     import summary as SU
     import taskstate as TSt
     import ws as WS
-    X, K = NAME, "D1_x/tr/0"
-    a, b = os.path.join(T, "dep_cap", "a"), os.path.join(T, "dep_cap", "b")
-    for wdir, prefix in ((a, 'after = ["../b"]\n'), (b, "")):
-        write_bytes(os.path.join(wdir, proto.WS_FILE), (prefix + '[[step]]\ncommand = "true"\nenv = "base"\n[step.resources]\ngpu = true\n').encode())
-    for path, plan in pipeline.freeze_batch({p: pipeline.load(p, STORE) for p in (a, b)}, WS.saved).items():
-        HDB.set_meta(HDB.connect(create=True), WS.plan_key(path), plan)
-    ka = WS.key_of(os.path.realpath(a), 1)
+    X, Y, K, L = NAME, "site-slurm", "D1_x/tr/0", "D2_l/tr/0"
+    paths = ws_plans("dep_cap", {"b": GPU_STEP})
+    paths.update(ws_plans("dep_cap", {"a": 'after = ["../b"]\n' + GPU_STEP}))
+    ka = WS.key_of(os.path.realpath(paths["a"]), 1)
     now = time.time()
-    row = mtask(ka, "free", None, recipe=proto.WS_RECIPE, spec=WS.saved(a)["steps"][0], added=now - 1)
-    seen = {}
+    row = mtask(ka, "free", None, recipe=proto.WS_RECIPE, spec=WS.saved(paths["a"])["steps"][0], added=now - 1)
+    low = mtask(L, "free", None, nice=9)
+    seen, outs = {}, {}
     with sites_as({}), patch("mounted.export", return_value=(1000, {})):
-        for mode in ("space", "full", "pinned"):
-            s, ctx, placed = S0([row]), {X: dict(rs=RS(), st={})}, {}
+        for mode in ("space", "full", "pinned", "progress", "order"):
+            s, ctx, placed = S0([row, low]), {X: dict(rs=RS(), st={})}, {}
             if mode == "pinned":
                 s["moves"] = {ka: dict(to=X, restart=False, direct=True)}
             if mode == "full":
                 s, ctx = S0([row, mtask(K, nice=1)]), {X: dict(rs=RS(rtask(K, "free")), st=keymap(K))}
-            with mpatch(X, ready=1), mpatch("site-slurm", ready=1), mpatch("site-res", ready=1):
-                assign(s, ctx, {}, placed)
+            if mode == "progress":
+                s["src"][X]["tasks"][ka] = dict(ran=True)
+            if mode == "order":
+                ctx = {Y: dict(rs=RS(squeue=[]), st={}), X: dict(rs=RS(), st={})}
+            with mpatch(X, ready=1), mpatch(Y, ready=1), mpatch("site-res", ready=1):
+                out, _ = assign(s, ctx, {}, placed)
             obs = TSt.compute([row], {}, datetime.fromtimestamp(now), placement=dict(placed, t=now))
             fc = SU.forecast(obs, [row], {}, [], {ka: 600}, capacity={X: {"gpu": [0]}}, now=now)
             seen[mode] = (placed["tasks"][ka]["kind"], obs[ka]["word"], fc[:2])
-    assert seen["space"] == ("workspace", TSt.DEPENDENCIES, (0, 0)), seen
+            outs[mode] = {n: [(a["op"], a["key"]) for a in v] for n, v in out.items()}
+    want = ("workspace", TSt.DEPENDENCIES, (0, 0))
+    assert all(v == want for v in seen.values()), seen
+    assert outs["pinned"][X] == [("take", L)] and outs["space"][X] == [("take", L)], outs
+    assert outs["full"] == {X: []}, outs
+    ok("case 1: a missing upstream waits the same with room, full, its own reserved slot, progress or another executor order;"
+       " out of the forecast, its reserved slot goes to the next task and it displaces nothing")
+    up = mtask(WS.key_of(os.path.realpath(paths["b"]), 1), "failed", None, recipe=proto.WS_RECIPE)
+    placed = {}
+    with sites_as({}), patch("mounted.export", return_value=(1000, {})), mpatch(X, ready=1):
+        assign(S0([row, up]), {X: dict(rs=RS(), st={})}, {}, placed)
+    assert placed["tasks"][ka]["kind"] == "workspace" and placed["tasks"][ka]["why"]["items"][0]["code"] == "failed_step", placed["tasks"][ka]
+    placed = {}
+    with sites_as({}), patch("mounted.export", return_value=(1000, {})), mpatch(X, ready=1):
+        out, _ = assign(dict(S0([row]), moves={ka: dict(to=X, restart=False, direct=False)}), {X: dict(rs=RS(), st={})}, {}, placed)
+    assert placed["tasks"][ka]["kind"] == "workspace" and out == {X: []}, placed["tasks"][ka]
+    ok("a failed upstream and a manual move wait for the dependency the same way")
+    write_bytes(os.path.join(paths["b"], proto.WS_DONE, "1"), b"")
+    with sites_as({}), patch("mounted.export", return_value=(1000, {})), mpatch(X, ready=1):
+        out, _ = assign(S0([row]), {X: dict(rs=RS(), st={})})
+    assert [(a["op"], a["key"]) for a in out[X]] == [("take", ka)], out
+    ok("once the upstream is done the step is sent, once")
 
-    fixture.pending(3, "case 1: a missing upstream waits the same with room, full or its own reserved slot, out of the forecast",
-                    seen, {"space": ("workspace", TSt.DEPENDENCIES, (0, 0)), "full": ("mixed", TSt.PENDING, (600, 1)),
-                                 "pinned": ("take", TSt.PENDING, (600, 1))}, lambda g: g["full"] == g["pinned"] == g["space"])
+
+def test_mount_order():
+    """Workspace steps of separate submissions writing one Store source: exclusive use goes by priority over all executors,
+    to a step that is placed or waits only for a ready slot; a step that cannot go anywhere takes nothing from the others."""
+    import ws as WS
+    X, Y = NAME, "site-slurm"
+    src = os.path.join(STORE, "shared_mount")
+    os.makedirs(src, exist_ok=True)
+    mount = f'[[mounts]]\nsource = "{src}"\ntarget = "m"\nmode = "rw"\n'
+    paths = ws_plans("mount_order", {"h": mount + GPU_STEP, "l": mount + GPU_STEP,
+                                     "x": mount + GPU_STEP.replace('env = "base"', 'env = "no_such_env"')})
+    kh, kl, kx = (WS.key_of(os.path.realpath(paths[n]), 1) for n in "hlx")
+    step = lambda k, n, nice: mtask(k, "free", None, nice=nice, recipe=proto.WS_RECIPE, spec=WS.saved(paths[n])["steps"][0])  # noqa: E731
+
+    def run(rows, ctx):
+        placed = {}
+        with sites_as({}), patch("mounted.export", return_value=(1000, {})), mpatch(X, ready=1), mpatch(Y, ready=1):
+            out, _ = assign(S0(rows), ctx, {}, placed)
+        return {n: [(a["op"], a["key"]) for a in v] for n, v in out.items() if v}, placed["tasks"]
+    both = [step(kh, "h", 1), step(kl, "l", 5)]
+    one = run(both, {X: dict(rs=RS(), st={}), Y: dict(rs=RS(squeue=[]), st={})})
+    two = run(both, {Y: dict(rs=RS(squeue=[]), st={}), X: dict(rs=RS(), st={})})
+    assert one[0] == two[0] and len(one[0]) == 1 and one[0][next(iter(one[0]))] == [("take", kh)], (one, two)
+    assert one[1][kl]["kind"] == "workspace" and one[1][kl]["why"] == dict(code="mount", owner=kh, path=src), one[1][kl]
+    assert two[1][kl] == one[1][kl], two[1][kl]
+    ok("two steps writing one source: the more urgent one is sent, the other waits for it, whatever the executor order")
+    K = "D1_k/tr/0"
+    full = run(both[:1] + [step(kl, "l", 5), mtask(K, assigned=X, nice=0)],
+               {X: dict(rs=RS(rtask(K, "free")), st=keymap(K))})
+    assert full[1][kh]["op"] == "wait" and full[1][kl]["why"] == dict(code="mount", owner=kh, path=src), full[1]
+    ok("a more urgent writer waiting only for a ready slot keeps the source; the less urgent one does not jump ahead")
+    stuck = run([step(kx, "x", 1), step(kl, "l", 5)], {X: dict(rs=RS(), st={})})
+    assert stuck[0] == {X: [("take", kl)]} and stuck[1][kx]["kind"] not in ("workspace", "take"), stuck
+    ok("a writer that cannot go to any executor takes no exclusive use: the next one is sent")
 
 
 def test_one_yield_one_source():
-    """Case 5: one replaceable copy on a full target is one opportunity: at most one task is directed out for it."""
+    """Case 5: one replaceable copy on a full target is one opportunity: at most one task is directed out for it, the target's
+    next candidate does not get it either, and nothing is withdrawn from the target before the source is back. One more real
+    opportunity lets a second one go."""
     Y = "site-slurm"
-    k1, k2, k3 = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0"
+    k1, k2, k3, k4, k5 = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0", "D4_n/tr/0", "D5_v/tr/0"
     job = lambda j: [j, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
     waiting = [mtask(k1, nice=2), mtask(k2, nice=3, order=2), mtask(k3, assigned=Y, nice=9)]
-    r1, r2, r3 = [dict(rtask(k, "free"), nice=n, order=n) for k, n in ((k1, 2), (k2, 3), (k3, 9))]
-    ctx = {NAME: dict(rs=RS(r1, r2, squeue=[]), st=keymap(k1, k2)), Y: dict(rs=RS(r3, squeue=[job("101")]), st=keymap(k3, name=Y))}
-    with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=1):
-        out, _ = assign(S0(waiting), ctx)
-    directed = [a["key"] for a in out[NAME] if a.get("direct") == Y]
-    assert directed, out
+    r1, r2, r3, r5 = [dict(rtask(k, "free"), nice=n, order=n) for k, n in ((k1, 2), (k2, 3), (k3, 9), (k5, 9))]
 
-    fixture.pending(3, "case 5: one replaceable slot on a full target directs at most one task out", directed, [k1, k2], lambda g: len(g) == 1)
+    def run(rows, y_rows, ready=1):
+        ctx = {NAME: dict(rs=RS(r1, r2, squeue=[]), st=keymap(k1, k2)),
+               Y: dict(rs=RS(*y_rows, squeue=[job("101")]), st=keymap(*(r["key"] for r in y_rows), name=Y))}
+        placed = {}
+        with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=ready):
+            out, _ = assign(S0(rows), ctx, {}, placed)
+        return [a["key"] for a in out[NAME] if a.get("direct") == Y], [(a["op"], a["key"]) for a in out[Y]], placed["tasks"]
+    directed, at_y, _ = run(waiting, [r3])
+    assert directed == [k1] and at_y == [], (directed, at_y)
+    directed, at_y, shown = run(waiting + [mtask(k4, "free", None, nice=4)], [r3])
+    assert directed == [k1] and at_y == [] and shown[k4]["op"] == "wait" and shown[k4]["kind"] != "displacing", (directed, at_y, shown[k4])
+    ok("case 5: one replaceable copy on a full target directs one task out; the target's next candidate does not get it, and the"
+       " target gives up nothing before the source is back")
+    directed, at_y, _ = run(waiting + [mtask(k5, assigned=Y, nice=9, order=9)], [r3, r5], ready=2)
+    assert sorted(directed) == [k1, k2] and at_y == [], (directed, at_y)
+    ok("two replaceable copies on the target let two tasks go")
+
+
+def test_direct_revoked():
+    """An automatic directed move whose target no longer fits (drained, paused, no longer taking first) is dropped and the task
+    competes for every executor again; a user's move keeps its target and waits with the reason."""
+    import intents
+    A, Y = "D1_x/tr/0", "site-slurm"
+    job = lambda j: [j, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
+    row = mtask(A, "free", None, nice=2, added=1234.5)
+
+    def run(kind, y=None, controls=None):
+        db = relay.taskq.ST().conn()
+        with HDB.tx(db):
+            db.execute("DELETE FROM intent")
+        if kind == "direct":
+            assert intents.direct(row, NAME, Y, "test")
+        else:
+            with HDB.tx(db):
+                intents.new(db, "move", row, {}, "test", to=Y, restart=False)
+        s = relay.index_queue(S0([row]))
+        if controls:
+            s["controls"] = controls
+        s["st"] = ST.load_state("keys")
+        ctxs = {NAME: context(NAME, dict(rs=RS(), st={}))}
+        if y is not None:
+            ctxs[Y] = context(Y, dict(rs=y, st={}))
+        s["blocking"] = relay.pass_blocking(s, {n: dict(c, observed=time.time()) for n, c in ctxs.items()}, time.time())
+        placed = {}
+        with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=1):
+            out = relay.assign(s, ctxs, {}, placed)[0]
+        left = [it["state"] for it in intents.rows(db, everything=True, key=A)]
+        return {n: [(a["op"], a["key"]) for a in v] for n, v in out.items() if v}, placed["tasks"][A], left
+    drained = relay.switches.Controls([dict(value="soft", until=None, why="t", t=0, name="drain", target=Y)])
+    for why, y, controls in (("drained", RS(squeue=[job("1")]), drained), ("no first", RS(squeue=[job("1")], accepts=[]), None)):
+        out, d, left = run("direct", y, controls)
+        assert out == {NAME: [("take", A)]} and left == ["dropped"], (why, out, d, left)
+    with paused_as(Y):
+        out, d, left = run("direct")
+    assert out == {NAME: [("take", A)]} and left == ["dropped"], (out, d, left)
+    ok("an automatic directed move to a drained, paused or no longer first-taking target is dropped; the task goes elsewhere")
+    out, d, left = run("move", RS(squeue=[job("1")]), drained)
+    assert out == {} and d["op"] == "wait" and left == ["active"], (out, d, left)
+    ok("a user's move to a drained target keeps it and waits with the reason")
+
+
+def test_yield_identity():
+    """A withdrawal carries the identities of the copy it withdraws and of the task it is for; execute rechecks both and drops a
+    decision whose task left, was resubmitted, claimed or reniced meanwhile. A withdrawal over a lowered limit has no task."""
+    U, L = "D1_u/tr/0", "D9_l/tr/0"
+    Y = "site-slurm"
+    rows = [mtask(U, "free", None, nice=1, added=10.0), mtask(L, assigned=Y, nice=9, added=20.0)]
+    ctx = {Y: dict(rs=RS(dict(rtask(L, "free"), nice=9)), st=keymap(L, name=Y))}
+    with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=1), \
+            patch.object(relay.refill, "static_options", lambda sp, *a, **kw: ({Y: [w["name"] for w in M.workers(Y)]}, {})):
+        out, _ = assign(S0(rows), ctx)
+    act = next(a for a in out[Y] if a["key"] == L)
+    assert act["op"] == "withdraw" and act["by"] == relay.taskq.take_plan(rows[0]) and act["token"] == "tok", act
+    released = []
+
+    def run(action, live):
+        released.clear()
+        with patched(relay.RT, check_claim=lambda *a: None), \
+                patched(relay.taskq, assignment_release_block=lambda k: None, claim_info=lambda k: live.get(("claim", k)),
+                        find_task=lambda k: live.get(k), release_assignment=lambda n, k, t, note=None: released.append(k)):
+            return [str(m) for m in relay.execute(Y, [dict(action, unstaged=True)], S0(rows))]
+    live = {U: rows[0], L: rows[1]}
+    msgs = run(act, live)
+    assert released == [L], msgs
+    for change, live_ in (("removed", {L: rows[1]}), ("resubmitted", {U: dict(rows[0], added=11.0), L: rows[1]}),
+                          ("reniced", {U: dict(rows[0], nice=9), L: rows[1]}),
+                          ("claimed", {U: rows[0], L: rows[1], ("claim", U): dict(assigned=NAME, token="x")}),
+                          ("victim reniced", {U: rows[0], L: dict(rows[1], nice=1)})):
+        msgs = run(act, live_)
+        assert released == [] and any("kept " + L in m for m in msgs), (change, msgs)
+    ok("a withdrawal for a task that left, was resubmitted, reniced or claimed meanwhile, or whose copy became as urgent, is dropped")
+    msgs = run(dict(act, by=None), {L: rows[1]})
+    assert released == [L], msgs
+    ok("a withdrawal over a lowered ready limit needs no task it is for")
 
 
 def test_outputs_used():
@@ -3917,7 +4077,7 @@ if __name__ == "__main__":
     test_ws_waits()
     test_forecast_from_pass()
     test_dependency_before_capacity()
-    test_one_yield_one_source()
+    test_mount_order()
     test_outputs_used()
     test_env_remote()
     test_env_problem()

@@ -159,53 +159,92 @@ class MountIndex:
                     yield other, source
 
 
-def wait_reasons(keys, tasks, relay, failed=()):
-    """Workspace steps (task keys) -> {key: why it is not sent} for those whose workspace waits for another (waits_of, left).
+class Facts:
+    """One pass's frozen workspace facts: the dirs and Store sources held by staged or claimed steps, plans and done markers, read
+    once. waits(key) is why a step cannot go whatever else this pass decides; exclusive() hands out this pass's new ownership.
     tasks: the hub queue's tasks; relay: keys with a relay record; failed: keys failed on an executor."""
-    from functools import cache
-    read = cache(saved)
-    by, memo, out, failed = {}, {}, {}, set(failed)
-    versions = {t["key"]: (t.get("spec") or {}).get("plan_id") for t in tasks}
-    # Removing an old done marker can make two steps runnable. Only one copy may own sent.json.
-    active = staged_dirs(relay)
-    sources = MountIndex()
-    specs = {t["key"]: t.get("spec") or t for t in tasks}
-    for t in tasks:
-        x = parse_key(t["key"])
-        if x:
-            by.setdefault(x[0], []).append(t)
-            if t.get("state") in (P.S_CLAIMED, P.S_BUSY) and t.get("recipe") == P.WS_RECIPE:
-                active.setdefault(directory(x[0]), t["key"])
-    for key in active.values():
-        if key in specs:
-            sources.add(key, specs[key])
-        elif (plan := read(parse_key(key)[0])):
-            sources.add(key, plan["steps"][0])
-    for key in keys:
+
+    def __init__(self, tasks, relay, failed=()):
+        from functools import cache
+        self.read, self.relay, self.failed = cache(saved), relay, set(failed)
+        self.by, self.memo, self.frozen = {}, {}, {}
+        self.versions = {t["key"]: (t.get("spec") or {}).get("plan_id") for t in tasks}
+        self.specs = {t["key"]: t.get("spec") or t for t in tasks}
+        # Removing an old done marker can make two steps runnable. Only one copy may own sent.json.
+        self.active = staged_dirs(relay)
+        for t in tasks:
+            x = parse_key(t["key"])
+            if x:
+                self.by.setdefault(x[0], []).append(t)
+                if t.get("state") in (P.S_CLAIMED, P.S_BUSY) and t.get("recipe") == P.WS_RECIPE:
+                    self.active.setdefault(directory(x[0]), t["key"])
+        self.sources = MountIndex()
+        for key in self.active.values():
+            if key in self.specs:
+                self.sources.add(key, self.specs[key])
+            elif (plan := self.read(parse_key(key)[0])):
+                self.sources.add(key, plan["steps"][0])
+
+    def spec(self, key):
+        return self.specs.get(key) or (self.read(parse_key(key)[0]) or {}).get("steps", [{}])[0]
+
+    def waits(self, key):
+        if key not in self.frozen:
+            self.frozen[key] = self._waits(key)
+        return self.frozen[key]
+
+    def _waits(self, key):
         path = parse_key(key)[0]
         root = directory(path)
-        if root in active and active[root] != key:
-            out[key] = dict(code="workspace", owner=active[root], path=root)
-            continue
+        if root in self.active and self.active[root] != key:
+            return dict(code="workspace", owner=self.active[root], path=root)
         try:
             why = []
-            for d, n in waits_of(path, read, versions.get(key)):
-                if (d, n) not in memo:
-                    memo[d, n] = left(d, n, by.get(d, []), relay, failed)
-                if memo[d, n]:
-                    why.append(memo[d, n])
+            for d, n in waits_of(path, self.read, self.versions.get(key)):
+                if (d, n) not in self.memo:
+                    self.memo[d, n] = left(d, n, self.by.get(d, []), self.relay, self.failed)
+                if self.memo[d, n]:
+                    why.append(self.memo[d, n])
+            if why:
+                return dict(code="dependencies", items=why)
+            if conflict := next(self.sources.conflicts(key, self.spec(key)), None):
+                return dict(code="mount", owner=conflict[0], path=conflict[1])
         except (OSError, WsError, KeyError, TypeError, IndexError, AttributeError) as e:
-            out[key] = dict(code="held", detail=str(e))
-            continue
-        if why:
-            out[key] = dict(code="dependencies", items=why)
+            return dict(code="held", detail=str(e))
+        return None
+
+    def exclusive(self):
+        return Exclusive(self)
+
+
+class Exclusive:
+    """Workspace dirs and Store sources granted in one decision order, on top of a pass's Facts."""
+
+    def __init__(self, facts):
+        self.facts, self.dirs, self.sources = facts, {}, MountIndex()
+
+    def conflict(self, key):
+        root = directory(parse_key(key)[0])
+        if self.dirs.get(root, key) != key:
+            return dict(code="workspace", owner=self.dirs[root], path=root)
+        if conflict := next(self.sources.conflicts(key, self.facts.spec(key)), None):
+            return dict(code="mount", owner=conflict[0], path=conflict[1])
+        return None
+
+    def grant(self, key):
+        self.dirs.setdefault(directory(parse_key(key)[0]), key)
+        self.sources.add(key, self.facts.spec(key))
+
+
+def wait_reasons(keys, tasks, relay, failed=()):
+    """Workspace steps (task keys) -> {key: why it is not sent}, ownership granted in the order given (Facts)."""
+    facts = Facts(tasks, relay, failed)
+    granted, out = facts.exclusive(), {}
+    for key in keys:
+        if why := facts.waits(key) or granted.conflict(key):
+            out[key] = why
         else:
-            sp = specs.get(key) or (read(path) or {}).get("steps", [{}])[0]
-            if conflict := next(sources.conflicts(key, sp), None):
-                out[key] = dict(code="mount", owner=conflict[0], path=conflict[1])
-                continue
-            sources.add(key, sp)
-            active[root] = key
+            granted.grant(key)
     return out
 
 

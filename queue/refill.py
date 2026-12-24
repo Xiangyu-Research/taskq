@@ -360,7 +360,11 @@ def targets(task, workers, rejected, *, origin=None, move=None, held=()):
     return allowed, None
 
 
-def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, base_of=None, movers=None, starts=None):
+ROOM = {"full", "displacing", "envbuild", "unavailable"}
+
+
+def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, base_of=None, movers=None, starts=None,
+           exclusive=None):
     """One decision per participant, in the order given (the caller sorts once by priority): new tasks take, existing copies
     (candidates: {key: relay_flow.Candidate}) are admitted at their origin with their own action. The caller excludes
     restarted copies from held. routes, base_of: the pass's static_options memo and env base lookup.
@@ -369,7 +373,8 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     claim never sent): each takes a slot on another executor that can start it sooner (directed move, op "direct"; on a full one
     it displaces a less urgent copy only once it is back at the Hub and placed there), and a copy
     that has none gets no decision (a never-sent one is then placed like any candidate). starts(name, task, progress) -> (free worker slots there that fit it, copies there
-    claimed before it if it arrived first in that queue)."""
+    claimed before it if it arrived first in that queue). exclusive: the pass's ws.Exclusive; a workspace step free at the Hub
+    gets its dir and Store sources when placed or waiting for room on an executor (ROOM), and one that conflicts waits."""
     import budget
     import mounted
     import ws
@@ -433,11 +438,14 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
             return place(task)
         return direct(task, mover) or (place(task) if key in candidates else None)
 
+    def unreserve(task):
+        for site in sites.values():
+            if (r := site.slots.get(kind_of(task["spec"]))) is not None:
+                r.release(task["key"])
+
     def place(task):
         key, sp = task["key"], task["spec"]
-        for site in sites.values():
-            if (r := site.slots.get(kind_of(sp))) is not None:
-                r.release(key)
+        unreserve(task)
         candidate = candidates.get(key)
         workers, rejected = static_options(sp, routes, base_of=base_of, capacity=proven)
         allowed, decision = targets(task, workers, rejected, origin=candidate.site if candidate is not None else None,
@@ -469,6 +477,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
                 reasons.append((n, Why("envbuild", result["why"])))
                 return wait("envbuild", reasons=reasons, site=n, envs=result["envs"])
             return result
+        room.add(task["key"])
         for i, (n, why) in enumerate(reasons):
             if why.kind == "full":
                 site = sites[n]
@@ -479,13 +488,23 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
                     return wait("displacing", result.reason, reasons)
         # An offline candidate can still take the task later. Never infer a permanent disk shortage from a partial view.
         reasons.extend((n, Why("unavailable", dict(code="unavailable"))) for n in allowed if n not in sites)
+        if not any(r.kind in ROOM for _, r in reasons):
+            room.discard(task["key"])
         return failures(reasons)
 
-    decisions = {}
+    decisions, room = {}, set()
     for task in tasks:
+        key = task["key"]
         try:
+            guarded = exclusive is not None and task.get("recipe") == proto.WS_RECIPE and key not in candidates and key not in movers
+            if guarded and (why := exclusive.conflict(key)):
+                unreserve(task)
+                decisions[key] = dict(op="wait", kind="workspace", why=why)
+                continue
             if (decision := one(task)) is not None:
-                decisions[task["key"]] = decision
+                decisions[key] = decision
+                if guarded and (decision["op"] in ("take", "envbuild") or key in room):
+                    exclusive.grant(key)
         except Exception as e:  # noqa: BLE001  a bad spec must not stop the rest of the queue
             decisions[task["key"]] = dict(op="error", why=dict(code="error", detail=f"{type(e).__name__}: {e}"[:300]))
     return decisions

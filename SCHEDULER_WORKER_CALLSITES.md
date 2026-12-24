@@ -41,7 +41,7 @@ worker's single stop path (a stop racing a claim, a worker killed mid-return).
 
 | old entry | single kept entry | callers migrated | verification | batch |
 |---|---|---|---|---|
-| `relay.slot_components` deciding whether `ws_waits` runs (`relay.candidates`) | one eligibility pass before capacity | `relay.candidates`, `relay.assign` | case 1 | 3 |
+| `relay.slot_components` deciding whether `ws_waits` runs (`relay.candidates`), `relay.ws_waits`, the per-task rebuild in `relay.plan`'s `ws_wait`, `relay.reserve_pinned` reserving before eligibility: deleted | `ws.Facts` built once per pass with `pass_blocking` (`relay.ws_facts`): holders, plans and done markers read once, `waits(key)` the frozen reason; exclusive use granted only in `refill.choose`'s priority order (`ws.Exclusive`) to a step that is placed or waits for room (`refill.ROOM`); `reserve_pinned` reserves only for this pass's candidates | `relay.plan`, `relay.candidates`, `relay.assign`, `refill.choose`, `ws.wait_reasons` (now a loop over `Facts`/`Exclusive`, for `relay_transfer` and the tests) | case 1, `test_mount_order` | 3A, done |
 | `relay.reserve_pinned`, `relay.movers`, `refill.choose.direct` each calling `Site.fit` / `Site.check` | one read-only trial plus one commit | `relay.assign` | case 5 | 3 |
 | `relay.Ready` (built once in `relay.prepare_pass`) | kept; fed by the single eligibility pass | `relay.prepare_pass` | `test_relay.py` | 3 |
 | `taskq.owns` (a same-named local worker without a token counted as owner; later a copy of the assignment rule): deleted | `proto.owns_lease`, exact holder (assigned site, else worker) and token only; `proto.owns_assignment` is that rule plus "is an assignment" | `taskq._release`, `taskq.cmd_beat`, `taskq.cmd_missing`, `taskq.cmd_launch_check`, `taskq._edit_leases` (refuses an empty token, exit 3), `taskq.take`, `relay`, `relay_transfer` | cases D, E; the lease block in `test_taskq.py` (file queue) and `test_hubq.py` (file queue and SQLite: old, missing, empty, wrong and another worker's token; one token over several keys for `beat --strict` and `release --skip`) | 2, done |
@@ -60,7 +60,7 @@ A pending check (`fixture.pending(batch, what, got, old, fixed)`) compares the o
 
 | case | test | evidence | turned on by |
 |---|---|---|---|
-| 1 dependency checked before capacity | `queue/test_relay.py:test_dependency_before_capacity` | simulated site, real frozen plans, forecast | 3 |
+| 1 dependency checked before capacity | `queue/test_relay.py:test_dependency_before_capacity` (room, full, own reservation, progress, executor order, failed upstream, manual move), `test_mount_order` | simulated sites, real frozen plans, forecast | 3A (plain assertions) |
 | 2 pause gives one submission two writers; pausing → paused | `queue/test_relay.py:test_pause_one_writer`, `test_stranded`, `test_paused`; `queue/test_switches.py` (request states, late confirmation, executor drain); `queue/test_taskq.py` (`next` under the pause drain) | real file queue on the hub, simulated sites (`prepare` and `finish` stubbed): Hub level only | 1A, 1B, 1C (plain assertions) |
 | 2 cross-layer (section 3: hub, executor queue, worker and transfer together) | not written yet | real file queues on both sites | 7 |
 | 3 status resources read without the Web proxy | `queue/test_relay.py:test_capacity_without_display` | simulated site report through the real `site_ops.cards` | 2 (plain assertion) |

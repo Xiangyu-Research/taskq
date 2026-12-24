@@ -344,7 +344,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
     def ws_wait(t):
         if t.get("recipe") != proto.WS_RECIPE:
             return None
-        return ws.wait_reasons([t["key"]], mtq.get("tasks") or [], blocking["keys"], blocking["failed"]).get(t["key"])
+        return ws_facts(s, blocking).waits(t["key"])
 
     def complaint(op, job, key, kept="claim kept"):
         stuck[alert_id(op.alert, key)] = transfer_failure(op, job, name, L, key, kept)
@@ -618,14 +618,12 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
     return acts, stuck
 
 
-def ws_waits(tasks, mtq, failed, blocked):
-    """Workspace steps among tasks that wait for another workspace (frozen pipeline after: ws.wait_reasons) → {key: why}.
-    failed, blocked: the pass's pass_blocking."""
-    keys = [t["key"] for t in tasks if t.get("recipe") == proto.WS_RECIPE]
-    if not keys:
-        return {}
-    queue = (mtq or {}).get("tasks") or []
-    return ws.wait_reasons(keys, queue, blocked, failed)
+def ws_facts(s, blocking):
+    """The pass's one ws.Facts, kept with its pass_blocking."""
+    if "ws" not in blocking:
+        tasks = ((s.get("taskq") or {}).get(taskq.queue_host()) or {}).get("tasks") or []
+        blocking["ws"] = ws.Facts(tasks, blocking["keys"], blocking["failed"])
+    return blocking["ws"]
 
 
 def failed_keys(remotes):
@@ -768,27 +766,6 @@ def held_all(s, ctxs):
     return refill.holders({n: c["view"] for n, c in ctxs.items() if c.get("rs") is not None}, stored_sites(s))
 
 
-def slot_components(tasks, possible):
-    """Workspace steps whose ownership checks can affect one another (same workspace dir or overlapping mount sources) form
-    one component; only components holding a step with a possible ready slot need the checks this pass."""
-    parent = {}
-
-    def find(x):
-        while parent.setdefault(x, x) != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for t in tasks:
-        path = ws.parse_key(t["key"])[0]
-        tops = [("dir", ws.directory(path))] + [("mount", m["source"].lstrip("/").split("/")[0])
-                                                for m in ws.MountIndex.mounts(t["spec"])]
-        for x in tops:
-            parent[find(x)] = find(("task", t["key"]))
-    live = {find(("task", t["key"])) for t in tasks if possible(t)}
-    return {t["key"] for t in tasks if find(("task", t["key"])) in live}
-
-
 def pass_routes(s):
     """The pass's one eligibility answer: refill.static_options' memo and the env base lookup it was computed with."""
     return s.setdefault("routes", {}), s.setdefault("base_of", cache(EV.base_of))
@@ -875,9 +852,9 @@ def movers(s, ctxs, sites, entering, moves, stuck):
     return out, starts
 
 
-def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, base_of, moving=()):
-    """New tasks, competing copies and copies that may move (moving) in one priority order; workspace and mount ownership is
-    acquired in that order, for the workspace steps that could get a ready slot."""
+def candidates(s, ctxs, held, now, decisions, entering, moving=()):
+    """New tasks, competing copies and copies that may move (moving) in one priority order, without the workspace steps that
+    cannot go this pass whatever capacity there is (ws.Facts.waits); exclusive use is granted in that order by refill.choose."""
     st = s["st"]
     waiting = {k for n, recs in (st.get("keys") or {}).items() for k, rec in recs.items()
                if rec.get("dropped") or rec.get("drop_pending") or n in s.get("unread", ())}
@@ -907,22 +884,14 @@ def candidates(s, ctxs, held, now, decisions, sites, entering, only, routes, bas
             decisions[key] = dict(op="error", why=dict(code="error", detail=f"{type(e).__name__}: {e}"[:300]))
     tasks.extend(s["by_key"][key] for key in entering.keys() | set(moving))
     tasks.sort(key=lambda t: refill.priority(t, held.keys() | stored))
-    work = [t for t in tasks if t.get("recipe") == proto.WS_RECIPE and t["key"] not in entering and t["key"] not in moving]
-    if work:
-        def possible(t):
-            allowed = route(s, ctxs, t, held, only, routes, base_of)
-            slots = (sites[n].slots.get(refill.kind_of(t["spec"])) for n in allowed if n in sites)
-            return any(r is not None and r.room(t["nice"]) for r in slots)
-
-        try:
-            scanned = slot_components(work, possible)
-        except Exception:  # noqa: BLE001  a bad spec is judged by choose
-            scanned = {t["key"] for t in work}
-        waits = ws_waits([t for t in work if t["key"] in scanned], s["taskq"][taskq.queue_host()], s["blocking"]["failed"], s["blocking"]["keys"])
-        for key, why in waits.items():
-            decisions[key] = dict(op="wait", kind="workspace", why=why)
-        tasks = [t for t in tasks if t["key"] not in waits]
-    return tasks
+    out = []
+    for t in tasks:
+        if (t.get("recipe") == proto.WS_RECIPE and t["key"] not in entering and t["key"] not in moving
+                and (why := ws_facts(s, s["blocking"]).waits(t["key"]))):
+            decisions[t["key"]] = dict(op="wait", kind="workspace", why=why)
+        else:
+            out.append(t)
+    return out
 
 
 def route(s, ctxs, t, held, only, routes, base_of):
@@ -959,11 +928,12 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
             continue
         sites[n] = site_for(n, c, s, now, {k for k, a in competing.items() if a.site == n})
     entering = {k: a for k, a in competing.items() if a.site in sites and k in s["by_key"]}
-    reserve_pinned(s, sites, moves)
     mobile, starts = movers(s, ctxs, sites, entering, moves, stuck)
-    tasks = candidates(s, ctxs, held, now, decisions, sites, entering, moves, routes, base_of, mobile)
+    tasks = candidates(s, ctxs, held, now, decisions, entering, mobile)
+    reserve_pinned(sites, moves, tasks)
     decisions.update(refill.choose(tasks, sites, held, only=moves, candidates=entering, routes=routes, base_of=base_of,
-                                   movers=mobile, starts=starts))
+                                   movers=mobile, starts=starts,
+                                   exclusive=ws_facts(s, s["blocking"]).exclusive() if any(t.get("recipe") == proto.WS_RECIPE for t in tasks) else None))
     if placed is not None:
         placed["tasks"] = decisions
     out, builds, reasons = {n: [] for n in sites}, {}, {}
@@ -1036,13 +1006,14 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     return out, why
 
 
-def reserve_pinned(s, sites, moves):
-    """A task back at the Hub on a directed move keeps a free ready slot on its target, in priority order, until it is taken."""
-    pinned = [t for k, p in moves.items() if p.get("direct") and p["to"] in sites and (t := s["by_key"].get(k))
-              and t["state"] == proto.S_FREE and t.get("spec") and not t.get("bad")]
-    for t in sorted(pinned, key=lambda t: refill.priority(t, set())):
-        if (slots := sites[moves[t["key"]]["to"]].slots.get(refill.kind_of(t["spec"]))) is not None:
-            slots.reserve(t["key"])
+def reserve_pinned(sites, moves, tasks):
+    """A task back at the Hub on a directed move keeps a free ready slot on its target, in priority order, until it is taken.
+    tasks: this pass's candidates in priority order, so a task that cannot go now reserves nothing."""
+    for t in tasks:
+        p = moves.get(t["key"]) or {}
+        if p.get("direct") and p["to"] in sites and t["state"] == proto.S_FREE:
+            if (slots := sites[p["to"]].slots.get(refill.kind_of(t["spec"]))) is not None:
+                slots.reserve(t["key"])
 
 
 def stranded(s, ctxs, now=None):

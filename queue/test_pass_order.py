@@ -85,8 +85,9 @@ def run_pass(reports, dry=True):
         for c in ctxs.values():
             c["editing"] = set()
         sites = {n: R.site_for(n, c, s, now) for n, c in ctxs.items() if c.get("rs") is not None}
-        tasks = R.candidates(s, ctxs, {}, now, decisions, sites, {}, {}, {}, R.EV.base_of)
-    decisions["taken"] = {k for k, d in R.refill.choose(tasks, sites).items() if d["op"] == "take"}
+        tasks = R.candidates(s, ctxs, {}, now, decisions, {})
+    chosen = R.refill.choose(tasks, sites, exclusive=R.ws_facts(s, s["blocking"]).exclusive())
+    decisions["taken"] = {k for k, d in chosen.items() if d["op"] == "take"}
     return s, ctxs, [t["key"] for t in tasks], decisions
 
 

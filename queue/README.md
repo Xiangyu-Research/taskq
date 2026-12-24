@@ -119,7 +119,8 @@ and returned to the Store as above, and only after that is confirmed is the clai
 in the normal order (the next pass, as for displacement). The move is recorded as a `direct` intent naming both executors: from
 then on only the target takes the task (`intents.only`, also checked by the take), and it goes ahead of the target's queue order
 (the executor add's `first`: an order below every queued task, kept when that stage starts in a later pass). While the task is
-back at the Hub, a free ready slot on the target is kept for it across passes (`refill.Ready.reserve`), ahead of new work. The
+back at the Hub, a free ready slot on the target is kept for it across passes (`refill.Ready.reserve`), ahead of new work,
+while it can go this pass (a step waiting for its upstream reserves nothing). The
 intent is done once the target holds the claim; it ends when another executor holds the claim, by a user command on the task, or
 once the task has waited at the Hub for `INTENT_KEEP` from the pass that first saw it there; then the task competes for every
 executor again. A task whose current claim came by a directed move is not moved again until it has run
@@ -729,10 +730,14 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      `STAGE_HOLD`, it is the problem `site:<machine>:stagelock` naming the task (or the cleanup), until it lets go.
 3. **Assign** (`assign`, `refill.choose`). The participants are the free tasks and the copies competing to run again where
    they are (a resume, a retry, a first staging of a claimed task: `relay_flow.Candidate`), sorted once by lower nice, then
-   existing progress, then arrival order. Previous copies, store results and workspace ownership are checked first; the
-   workspace checks run only for steps that share a workspace or mount source with a step that could get a slot. Each
-   participant gets one decision for this pass (`take`, `admit` for a competing copy, `envbuild`, `wait` or `error`), and only
-   a chosen one is charged a slot and disk space. A bad spec affects only its own task.
+   existing progress, then arrival order. Previous copies, store results and workspace facts are checked first, before any
+   capacity: one reading per pass (`ws.Facts`) of the workspaces and Store sources that staged or claimed steps hold, the frozen
+   plans and the done markers, so a step whose upstream is not done or whose workspace or source is held waits with that
+   reason whatever room there is, and takes no slot, reservation or displacement. Exclusive use of a workspace or a written
+   source is then granted in the priority order over all executors (`ws.Exclusive`), only to a step that is placed or waits for
+   room (a full queue, a displacement, an env build, an executor not read); a step that cannot go anywhere takes nothing from the
+   next. Each participant gets one decision for this pass (`take`, `admit` for a competing copy, `envbuild`, `wait` or `error`),
+   and only a chosen one is charged a slot and disk space. A bad spec affects only its own task.
    `taskq show KEY --json` returns the same `why` object as the detailed Hub task page.
    Its `placement` belongs to that submission. The optional `placement.why` gives an overall reason,
    and `placement.by_site` pairs machine keys with reasons. Each reason has a `code` and its parameters; `full` carries the
