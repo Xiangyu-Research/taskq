@@ -49,15 +49,16 @@ if [[ $_pref == --probe ]]; then
     python3 "$HERE/consume.py" --selftest >&2 || exit 1
     # Import the same queue CLI, configuration and Python library versions used by the new worker.
     exec python3 - "$HERE" <<'PY2'
-import json, os, sys
+import json, os, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import taskq
-import consume
 fd, hand = os.environ.pop("TASKQ_PREFLIGHT_FD", None), os.environ.pop("TASKQ_HANDOFF_FD", None)
 out = {"python": sys.executable, "env": dict(os.environ)}
 if hand is not None:
     with os.fdopen(int(hand)) as f:
-        out["handoff"] = consume.dry_read(f.read(), os.getppid())
+        r = subprocess.run([sys.executable, os.path.join(sys.argv[1], "consume.py"), "--dry-read", str(os.getppid())],
+                           stdin=f, capture_output=True, text=True, timeout=10)
+    out["handoff"] = json.loads(r.stdout) if r.returncode == 0 else {"error": "the dry read failed"}
 if fd is not None:
     with os.fdopen(int(fd), "w") as private:
         json.dump(out, private)

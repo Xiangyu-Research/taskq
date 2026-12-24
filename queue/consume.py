@@ -1407,6 +1407,9 @@ def main(argv):
         except Exception as e:  # noqa: BLE001
             print(f"selftest failed: {type(e).__name__}: {e}")
             return 1
+    if argv[:1] == ["--dry-read"] and len(argv) == 2:
+        print(json.dumps(dry_read(sys.stdin.read(), int(argv[1]))))
+        return 0
     return Worker().run()
 
 
