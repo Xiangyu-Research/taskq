@@ -552,7 +552,7 @@ def slurm_topup():
         run = Fake([("sacctmgr", (rc, counts))])
         rs = dict(taskq=dict(tasks=[ready] if tasks is None else tasks, paused=paused))
         with patch.dict(job, qos=limits):
-            subs, why, alerts = SL.plan(name, rs, run, drains={}, demand=refill.demand(name, rs))
+            subs, why, alerts = SL.plan(name, rs, run, demand=refill.demand(name, rs, drains={}))
         assert bool(run.calls) == bool(counts or rc), run.calls
         return subs, why, alerts
 
@@ -607,40 +607,55 @@ def slurm_topup():
 
 def idle_slots():
     t = lambda key, state, worker=None: dict(key=key, state=state, worker=worker)  # noqa: E731
+    now = time.time()
+
+    def idle(rs, drains=None, name="site-res"):
+        return refill.idle(name, rs, drains or {}, now)
     rs = dict(jobs=[dict(name="site-res-gpu1", state="running"), dict(name="site-res-cpu", state="failed", id="8", rc=1)],
               taskq=dict(tasks=[t("a", proto.S_BUSY, "site-res-gpu1"), t("b", proto.S_FREE)]))
-    assert RS.idle("site-res", rs, drains={}) == dict(gpu1=[], gpu0=[None], cpu=[None])
-    assert RS.idle("site-res", rs, drains={"site-res/gpu0": dict(why="w", until=None)}) == dict(gpu1=[], gpu0=[], cpu=[None])
-    assert RS.idle("site-res", dict(rs, jobs=None), drains={}) == {}
-    assert RS.idle("site-res", dict(rs, taskq=dict(rs["taskq"], paused=True)), drains={}) == {}
+    assert idle(rs) == dict(gpu1=[], gpu0=[None], cpu=[None])
+    assert idle(rs, {"site-res/gpu0": dict(why="w", until=None)}) == dict(gpu1=[], gpu0=[], cpu=[None])
+    assert idle(dict(rs, jobs=None)) == {} and idle(dict(rs, taskq=None)) == {}
+    assert idle(dict(rs, taskq=dict(rs["taskq"], paused=True))) == {}
     failed = dict(rs, jobs=rs["jobs"] + [dict(name="site-res-gpu0", state="failed", id="9", rc=1)])
     with patch.object(events, "retries", lambda *a: [time.time()]):
-        assert RS.idle("site-res", failed, drains={})["gpu0"] == []
+        assert idle(failed)["gpu0"] == []
     with patch.object(events, "retries", lambda *a: [0] * len(proto.WORKER_WAITS)):
-        assert RS.idle("site-res", failed, drains={})["gpu0"] == []
+        assert idle(failed)["gpu0"] == []
     with patch.object(events, "retries", lambda *a: [time.time() - 1e6]):
-        assert RS.idle("site-res", failed, drains={})["gpu0"] == [None]
-    ok("resident.idle: a worker that runs or that plan would start, holding no task, has its slots free (no allocation end); a"
-       " busy or drained one, or a failed one waiting for its restart or out of restarts, has none; unreadable jobs or a queue refusing claims:"
-       " nothing known")
+        assert idle(failed)["gpu0"] == [None]
+    ok("refill.idle on a resident executor: a worker that runs or that plan would start, holding no task, has its slots free"
+       " (no allocation end); a busy or drained one, or a failed one waiting for its restart or out of restarts, has none;"
+       " unreadable jobs or queue, or a queue refusing claims: nothing known")
     live = dict(jobs=[dict(name="site-res-gpu1", state="running")], taskq=dict(tasks=[]))
-
-    fixture.pending(4, "case 7: resident.idle gives a drained worker whose process still runs no free slot",
-                    RS.idle("site-res", live, drains={"site-res/gpu1": dict(why="offline", until=None)})["gpu1"], [None], [])
+    assert idle(live, {"site-res/gpu1": dict(why="offline", until=None)})["gpu1"] == []
+    assert idle(live, {"site-res": dict(why="paused", until=None, by=proto.PAUSE_BY)}) == dict(gpu1=[], gpu0=[], cpu=[])
+    assert idle(live, {"site-res/gpu1": dict(why="later", until=now + 300)})["gpu1"] == []
+    ok("case 7: a drained or paused worker whose process still runs has no free slot, nor one drained until a known time")
+    timed = {"site-res/gpu0": dict(why="w", until=now + 300), "site-res": dict(why="m", until=now + 900, value="soft")}
+    assert refill.openings("site-res", timed, now) == dict(gpu1=now + 900, gpu0=now + 900, cpu=now + 900)
+    assert refill.openings("site-res", {"site-res/gpu0": dict(why="w", until=now + 300)}, now) == dict(gpu1=now, gpu0=now + 300, cpu=now)
+    window = {"site-res/gpu0": dict(why="window", until=now + 300, by=proto.WINDOW_BY), "site-res": dict(why="m", until=now + 100)}
+    assert refill.openings("site-res", window, now) == dict(gpu1=now + 100, gpu0=now + 300, cpu=now + 100)
+    assert refill.openings("site-res", window, now, windows=False)["gpu0"] == now + 100
+    paused = dict(window, **{"site-res": dict(why="paused", until=None, by=proto.PAUSE_BY)})
+    assert set(refill.openings("site-res", paused, now).values()) == {None}
+    ok("refill.openings: a worker opens at the latest end of the drains on it or its machine, a window's own drain left out on"
+       " request; a pause never opens by the clock")
     job = lambda jid, state="RUNNING", name="late-plover", el="1:00", q="long": [jid, name, state, el, q, "node"]  # noqa: E731
     rs = dict(squeue=[job("1"), job("2"), job("3", "PENDING"), job("4", name="other")],
               taskq=dict(tasks=[t("a", proto.S_BUSY, "1"), t("b", proto.S_FREE)]))
     with patch.dict(M.MACHINES["site-slurm"]["jobs"]["gpu"], qos={"long": "10:00:00", "open": "UNLIMITED"}):
-        [end] = SL.idle("site-slurm", rs, drains={})["gpu"]
+        [end] = idle(rs, name="site-slurm")["gpu"]
         assert abs(end - (time.time() - 60 + 36000)) < 5, end
-        assert SL.idle("site-slurm", dict(rs, squeue=[job("1")]), drains={}) == dict(gpu=[])
-        assert SL.idle("site-slurm", rs, drains={"site-slurm": dict(why="w", until=None)}) == dict(gpu=[])
-        assert SL.idle("site-slurm", dict(rs, squeue=None), drains={}) == {}
-        assert SL.idle("site-slurm", dict(rs, squeue=[job("2", q="open")]), drains={}) == dict(gpu=[None])
-        assert SL.idle("site-slurm", dict(rs, squeue=[job("2", q="gone")]), drains={}) == dict(gpu=[0])
-        near = SL.idle("site-slurm", dict(rs, squeue=[job("2", el="9:30:00")]), drains={})["gpu"][0]
+        assert idle(dict(rs, squeue=[job("1")]), name="site-slurm") == dict(gpu=[])
+        assert idle(rs, {"site-slurm": dict(why="w", until=None)}, name="site-slurm") == dict(gpu=[])
+        assert idle(dict(rs, squeue=None), name="site-slurm") == {}
+        assert idle(dict(rs, squeue=[job("2", q="open")]), name="site-slurm") == dict(gpu=[None])
+        assert idle(dict(rs, squeue=[job("2", q="gone")]), name="site-slurm") == dict(gpu=[0])
+        near = idle(dict(rs, squeue=[job("2", el="9:30:00")]), name="site-slurm")["gpu"][0]
         assert taskq.allocation_fits(end, proto.MIN_LEFT) and not taskq.allocation_fits(near, proto.MIN_LEFT)
-    ok("slurm.idle: free slots of our running worker jobs, each with its allocation end from the QOS limit (unlimited: none,"
+    ok("refill.idle on a Slurm executor: free slots of our running worker jobs, each with its allocation end from the QOS limit (unlimited: none,"
        " unknown: 0); one near its time limit is no free slot for a task its worker would refuse (taskq.allocation_fits); a"
        " queued job, another's job or a drained executor gives none")
 

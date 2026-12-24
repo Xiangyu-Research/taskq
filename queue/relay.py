@@ -792,11 +792,11 @@ def movers(s, ctxs, sites, entering, moves, stuck):
     runs, or it was never sent; a running copy never moves, nor one on an executor whose workers cannot be read. One that came
     by a directed move stays until it has run there."""
     arrived = arrivals(s)
-    idle = {}
+    idle, controls = {}, pass_controls(s)
     for n in sites:
         c = ctxs[n]
         try:
-            idle[n] = EX.of(n).idle(n, c["rs"], drains=pass_controls(s).drains())
+            idle[n] = refill.idle(n, c["rs"], controls.drains(), controls.now)
         except Exception as e:  # noqa: BLE001  one executor's report stays with it
             idle[n] = {}
             stuck[alert_id("relay", "idle", n)] = f"{M.label(n)}: free workers unreadable: {type(e).__name__}: {e}"[:300]
@@ -1126,8 +1126,8 @@ def topup(name, rs, run=None, *, drains):
     def probe(cmd):
         rc, out, err = run(name, cmd) if run else C.run_on(name, cmd, timeout=300)
         return rc, out + err
-    demand = refill.demand(name, rs, capacity=refill.capacity(name, rs))
-    return EX.of(name).plan(name, rs, probe, drains=drains, demand=demand)
+    demand = refill.demand(name, rs, drains=drains, capacity=refill.capacity(name, rs))
+    return EX.of(name).plan(name, rs, probe, demand=demand)
 
 
 def newer_tail(name, remote, hub):

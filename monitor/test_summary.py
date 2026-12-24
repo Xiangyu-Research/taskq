@@ -381,17 +381,32 @@ ok("forecast K: a Slurm executor with no report, or known zero workers, gives no
 _m = [dict(name="site-res", stale=False, paused=None, scheduler="resident", running=[], squeue=None),
       dict(name="site-slurm", stale=True, paused=None, scheduler="slurm", running=[], squeue=None)]
 _w = [w["name"] for w in SU.M.workers("site-res")]
-_ctl = [dict(name="drain", target="site-res/" + _w[0], until=t0 + 100, by="x"),
-        dict(name="drain", target="site-res/" + _w[1], until=None, by="x"),
-        dict(name="drain", target="site-res/" + _w[2], until=t0 + 100, by=TS.P.WINDOW_BY)]
-_cap = SU.credible_capacity(_m, {}, _ctl, t0)
+
+
+def _sw(name, target, until=None, by="x", value="on"):
+    return dict(name=name, target=target, value=value, t=t0 - 10, until=until, why="", by=by)
+
+
+_jobs = {"site-res": dict(time=t0, worker_jobs=[])}
+_ctl = [_sw("drain", "site-res/" + _w[0], t0 + 100), _sw("drain", "site-res/" + _w[1]),
+        _sw("drain", "site-res/" + _w[2], t0 + 100, TS.P.WINDOW_BY)]
+_cap = SU.credible_capacity(_m, _jobs, _ctl, t0)
 ok("credible capacity: a drain with an end opens its worker then, one without removes it, a window's own drain is left to the "
    "schedule, a stale executor proves nothing", _cap == {"site-res": {_w[0]: [100], **{w: [0] for w in _w[2:]}}}
-   and SU.credible_capacity(_m, {}, None, t0) == {}, _cap)
-_pcap = SU.credible_capacity(_m[:1], {}, [dict(name="pause", target="site-res", until=t0 + 300, by="x"), _ctl[0]], t0)
-ok("credible capacity: an executor pause with an end opens every worker from the later end",
-   _pcap == {"site-res": {w: [300] for w in _w}} and SU.credible_capacity(_m[:1], {}, [dict(name="pause", target="site-res", until=None, by="x")], t0)
-   == {"site-res": {}}, _pcap)
+   and SU.credible_capacity(_m, _jobs, None, t0) == {}, _cap)
+ok("credible capacity: a resident executor whose worker jobs were not read proves nothing",
+   SU.credible_capacity(_m[:1], {"site-res": dict(time=t0, worker_jobs=None)}, [], t0) == {})
+_gone = {"site-res": dict(time=t0, worker_jobs=[dict(id="9", name=f"site-res-{_w[1]}", state="failed", rc=1)])}
+with patch.object(SU.events, "retries", lambda *a: [0] * len(SU.P.WORKER_WAITS)):
+    _fcap = SU.credible_capacity(_m[:1], _gone, [], t0)
+ok("credible capacity: a resident worker out of restarts has no slot, the others one each (the same jobs as plan and idle)",
+   _fcap == {"site-res": {w: ([] if w == _w[1] else [0]) for w in _w}}, _fcap)
+for _st in ("on", "stopped", "kept"):
+    _pcap = SU.credible_capacity(_m[:1], _jobs, [_sw("pause", "site-res", t0 + 300, value=_st), _ctl[0]], t0)
+    ok(f"credible capacity: a pause ({_st}) never opens by the clock, even with an end", _pcap == {"site-res": {}}, _pcap)
+_tcap = SU.credible_capacity(_m[:1], _jobs, [_sw("drain", "site-res", t0 + 300, value="soft"), _ctl[0]], t0)
+ok("credible capacity: a timed machine drain over a shorter worker drain opens every worker at the later end",
+   _tcap == {"site-res": {w: [300] for w in _w}}, _tcap)
 _slurm = [dict(name="site-slurm", stale=False, paused=None, scheduler="slurm", running=[],
                squeue=[["11", "x", "RUNNING", "1:00", "q", "n1"], ["12", "x", "PENDING", "0:00", "q", "Priority"]])]
 _kinds = {w["kind"]: w["name"] for w in SU.M.workers("site-slurm")}
@@ -617,7 +632,19 @@ alone = {"a": dict(key="a", word=TS.RUNNING, worker=gpu1["id"], where="site-res"
 
 rows = [dict(key=k, state="claimed", assigned="site-slurm2", nice=5, order=1, since=1000.0, spec=dict(env="base", device="gpu"))
         for k in "ab"]
-fixture.pending(4, "case 6: with no worker able to take work, only the running task is estimated (no slot is borrowed from it)",
-                SU.forecast(alone, rows, {}, [], {"a": 600, "b": 600}, capacity={"site-res": {}}, now=now)[:2], (1200, 2), (600, 1))
+ok("case 6: with no worker able to take work, only the running task is estimated (no slot is borrowed from it)",
+   SU.forecast(alone, rows, {}, [], {"a": 600, "b": 600}, capacity={"site-res": {}}, now=now)[:2] == (600, 1))
+open_one = {"site-res": {gpu1["name"]: [0]}}
+ok("a running task's slot that capacity shows open serves the next task after it",
+   SU.forecast(alone, rows, {}, [], {"a": 600, "b": 600}, capacity=open_one, now=now)[:2] == (1200, 2))
+ok("a running task on a paused (or pausing, or unknown) executor gets no finish there",
+   SU.forecast(alone, rows, {}, [], {"a": 600, "b": 600}, capacity={"site-res": {}}, now=now, paused={"site-res"})[:2] == (0, 0))
+partial = {"site-res": {w["name"]: [0] for w in SU.M.workers("site-res") if w["name"] != gpu1["name"]}}
+ok("partial drain: with gpu1 drained the running task is estimated alone and the waiting one goes to the open GPU worker",
+   SU.forecast(alone, rows, {}, [], {"a": 600, "b": 600}, capacity=partial, now=now)[:2] == (600, 2))
+timed = {"site-res": {gpu1["name"]: [900]}}
+ok("timed opening: a worker drained until a known time takes the waiting task then, after the running one ends on it",
+   SU.forecast(alone, rows, {}, [], {"a": 600, "b": 600}, capacity=timed, now=now)[:2] == (1500, 2)
+   and SU.forecast(alone, rows, {}, [], {"a": 1200, "b": 600}, capacity=timed, now=now)[:2] == (1800, 2))
 
 fixture.finish()

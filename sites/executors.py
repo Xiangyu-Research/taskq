@@ -10,17 +10,16 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
   read_status(A)               -> raw scheduler state (JSON-able) or None; runs on the executor inside site_ops status (A: its args)
   parse_status(name, raw)      -> {field: value} merged into the remote status (relay.parse_sched; raw is never None); a
                                resident type gives jobs: its workers' runs as queue/jobs.py dicts, named by worker id
-  plan(name, rs, run, *, drains, demand)
-                               -> (subs, why none, {problem id: alert}): workers to start this pass (relay.topup).
-                               drains maps site and worker targets to active controls, including planned drains for a dry run;
-                               demand is the one match of the executor's authorized rows against its worker templates
-                               (refill.Demand), which every type reads instead of matching tasks itself.
-  idle(name, rs, *, drains)
-                               -> {worker name: [allocation end per task slot free now]}: a slot is free when its worker runs,
-                               or plan would start it this pass, and holds no task in it; a drained, failed or queued worker has
-                               none; the end is what the worker's taskq next gets as TASKQ_ALLOC_END (None no limit, 0 unknown),
-                               so relay's directed moves count a slot only for a task that worker would take
-                               (taskq.allocation_fits); {} when its state cannot be read
+  plan(name, rs, run, *, demand)
+                               -> (subs, why none, {problem id: alert}): workers to start this pass (relay.topup). demand is
+                               the one match of the executor's authorized rows against its worker templates (refill.Demand),
+                               with the workers a drain or pause closes (demand.closed, from the pass's controls including
+                               planned drains for a dry run), which every type reads instead of matching tasks or drains itself.
+  worker_jobs(name, rs)        -> {worker name: [(job id, allocation end)] per job of that worker that can take work: one that
+                               runs, or that plan would start this pass}, None when its jobs cannot be read; job id is what
+                               the tasks it claims name as worker, the end what its taskq next gets as TASKQ_ALLOC_END (None no
+                               limit, 0 unknown). refill.idle (free slots now, for relay's directed moves) and
+                               summary.credible_capacity combine it with the pass's controls (refill.openings) and the tasks held
   describe(sub)                -> one sub in words (taskq plan)
   start(name, subs, run)       -> (messages, {problem id: alert}): start subs (relay.submit); run returns exit code, stdout and stderr separately
   job_ends(name, rs, known, run, now)

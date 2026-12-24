@@ -207,7 +207,7 @@ SW.drop("drain", "site-res")
 SW.drop("drain", "site-res/gpu1")
 import resident  # noqa: E402
 rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dict(device="gpu"))]))
-subs, why, _ = resident.plan("site-res", rs, None, drains=SW.Controls.read().drains(), demand=refill.demand("site-res", rs))
+subs, why, _ = resident.plan("site-res", rs, None, demand=refill.demand("site-res", rs, drains=SW.Controls.read().drains()))
 ok("resident.plan: only the undrained GPU worker is started", [w["id"] for w in subs] == [ws["gpu1"]["id"]] and "drained" in why, (subs, why))
 import relay  # noqa: E402
 RM = relay.RM

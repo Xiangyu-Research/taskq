@@ -102,7 +102,7 @@ def worker_demand():
             calls.append(cmd)
             return 0, "QOS|long|10|0"
 
-        subs, _, alerts = EX.of(name).plan(name, rs, run, drains=drains or {}, demand=refill.demand(name, rs))
+        subs, _, alerts = EX.of(name).plan(name, rs, run, demand=refill.demand(name, rs, drains=drains or {}))
         assert not alerts
         if name == "site-slurm2":
             assert len(calls) == int(bool(subs))
@@ -193,7 +193,7 @@ def read_status():
             broken.write("{")
         assert RS.read_status({}) is None
         rs = RS.parse_status("site-res", None)
-        assert not RS.plan("site-res", rs, None, drains={}, demand=refill.demand("site-res", rs))[0]
+        assert not RS.plan("site-res", rs, None, demand=refill.demand("site-res", rs, drains={}))[0]
     ok("unreadable resident jobs cannot be treated as empty or trigger worker starts")
     fb = os.path.join(d, "bin")
     os.makedirs(fb)

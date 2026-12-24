@@ -2374,7 +2374,7 @@ def test_decision_safety():
             out, _ = assign(S0([mtask(K)]), {NAME: resume}, {}, placed)
             assert not out[NAME] and placed["tasks"][K]["kind"] == "refusing", (out, placed)
         free = dict(rtask(K2, "free"), spec=dict(cand["spec"]))
-        d = relay.refill.demand(NAME, RS(free, paused=True))
+        d = relay.refill.demand(NAME, RS(free, paused=True), drains={})
         assert d.refusing and not d.waiting and not d.active, d
     ok("an executor whose queue refuses claims (format refusal, unreadable rows) gets no take and no resume; another healthy"
        " executor still takes the task")
@@ -2925,8 +2925,9 @@ def test_forecast_from_pass():
                            now=now, capacity=capacity)
     assert fc([kd], {n: {w["name"]: [0] for w in M.workers(n)} for n in M.executors()}) == (0, 0, 0)
     ok("forecast D end to end: a task every executor skipped records no targets and is not finishable")
-    assert fc([kb, ka], zero) == (1200, 2, 1200), fc([kb, ka], zero)
-    ok("forecast E end to end: the waiting step starts after the running one it depends on")
+    opened = {NAME: {g: [0] for g in gpu}}
+    assert fc([kb, ka], zero) == (600, 1, 600) and fc([kb, ka], opened) == (1200, 2, 1200), (fc([kb, ka], zero), fc([kb, ka], opened))
+    ok("forecast E end to end: the waiting step starts after the running one it depends on, on a slot known to be open")
     assert fc([kk], zero) == (0, 0, 0) and fc([kk], predicted) == (3600, 1, 600), (fc([kk], zero), fc([kk], predicted))
     ok("forecast K end to end: known zero Slurm workers give no finish; a predicted worker start does")
 
@@ -4162,7 +4163,7 @@ def test_directed_move():
         out, _ = run(hub + lower, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (RS(rtask(L, "free")), keymap(L, name=Y))})
         assert out == {NAME: [], Y: []}, out
         real_of, stuck = relay.EX.of, {}
-        broken = lambda n: type("T", (), dict(idle=staticmethod(lambda *a, **kw: 1 / 0)))() if n == Y else real_of(n)  # noqa: E731
+        broken = lambda n: type("T", (), dict(worker_jobs=staticmethod(lambda *a, **kw: 1 / 0)))() if n == Y else real_of(n)  # noqa: E731
         with patched(relay.EX, of=broken):
             out, _ = assign(S0(hub), {NAME: dict(rs=busy_x(rtask(A, "free")), st=keymap(A, B)), Y: dict(rs=idle_y(), st={})}, stuck, {})
         assert out == {NAME: [], Y: []} and "ZeroDivisionError" in stuck[proto.alert_id("relay", "idle", Y)], (out, stuck)

@@ -4,7 +4,6 @@ queue/worker.sbatch starts worker_start.sh under the root's code/current when th
 cpus, memory (the table's jobs gpu entry), QOS and time limit (its qos), logs, TASKQ_ROOT and TASKQ_MACHINE on the command
 line. run: fn(command) → (exit code, output)."""
 import calendar
-import collections
 from contextlib import contextmanager
 import json
 import os
@@ -269,14 +268,13 @@ def squeue(text):
     return [ln.split("|") for ln in text.splitlines() if ln.strip()]
 
 
-def plan(name, rs, run, *, drains, demand):
+def plan(name, rs, run, *, demand):
     """Fill each usable GPU QOS for claimable work or ongoing training (demand, refill.Demand), retaining queue time for
     successors. Without a qos it submits nothing and says whether any worker started elsewhere reports here."""
-    import refill
     qos = qos_of(name)
     workers = M.workers(name, "gpu")
     worker = workers[0] if workers else None
-    if worker and (drain := refill.worker_drains(name, drains).get(worker["name"])):
+    if worker and (drain := demand.closed.get(worker["name"])):
         return [], f"drained ({drain})", {}
     if not rs.get("taskq"):
         return [], "cannot read the task queue", {}
@@ -322,27 +320,20 @@ def plan(name, rs, run, *, drains, demand):
     return subs, "" if subs else "all QOS full", {}
 
 
-def idle(name, rs, *, drains):
-    """{worker name: [allocation end per free task slot]} for our running worker jobs: the job's start (now - elapsed) plus its
-    QOS time limit from the table, None when unlimited, 0 when unknown (the worker's TASKQ_ALLOC_END)."""
-    import refill
+def worker_jobs(name, rs):
+    """{gpu worker name: [(job id, allocation end)] per running worker job}: the job's start (now - elapsed) plus its QOS time
+    limit from the table, None when unlimited, 0 when unknown (the worker's TASKQ_ALLOC_END)."""
     rows, workers = rs.get("squeue"), M.workers(name, "gpu")
-    if rows is None or not workers or not rs.get("taskq") or refill.claim_refusal(rs):
-        return {}
-    w = workers[0]
-    if w["name"] in refill.worker_drains(name, drains):
-        return {w["name"]: []}
-    held = collections.Counter(str(t["worker"]) for t in rs["taskq"].get("tasks", ())
-                               if t.get("worker") and t["state"] in (proto.S_CLAIMED, proto.S_BUSY))
+    if rows is None or not workers:
+        return None
     qos, now, out = qos_of(name), time.time(), []
     for r in rows:
         if len(r) > 4 and worker_job(r[1]) and r[2] == "RUNNING":
             v = qos.get(r[4])
             t = v if isinstance(v, str) or v is None else v[0]
             limit, elapsed = dur(t), dur(r[3])
-            end = None if t == "UNLIMITED" or limit == 0 else (now - elapsed + limit if limit and elapsed is not None else 0)
-            out += [end] * max(0, w["slots"] - held[r[0]])
-    return {w["name"]: out}
+            out.append((r[0], None if t == "UNLIMITED" or limit == 0 else (now - elapsed + limit if limit and elapsed is not None else 0)))
+    return {workers[0]["name"]: out}
 
 
 END_FIELDS = "JobID,State,ExitCode,Submit,End,Elapsed,Reason"

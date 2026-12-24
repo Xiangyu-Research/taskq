@@ -128,7 +128,7 @@ async function test(browser) {
         placement:{op:"wait",kind:"store",why:{code:"store_unknown"},by_site:[]}}}});
     if (url.searchParams.get("key")==="limits")
       return r.fulfill({headers:{Age:"0"},json:{...base,task:{key:"limits",word:"pending"},why:{queued:true,state:"free",places:[],
-        placement:{op:"wait",kind:"worker",by_site:[["one",{code:"limits",workers:{"a: full; b":[["cpus",16,8],["mem",128,64]]}}]]}}}});
+        placement:{op:"wait",kind:"worker",by_site:[["one",{code:"limits",workers:{"a: full; b":[["gpu_mem",16,8],["mem",128,64]]}}]]}}}});
     if (url.searchParams.get("key")==="waiting")
       return r.fulfill({headers:{Age:"0"},json:{...base,task:{key:"waiting",word:"pending"},why:{queued:true,state:"free",places:["one","two"],
         placement:{op:"wait",kind:"mixed",why:null,
@@ -224,7 +224,7 @@ async function test(browser) {
   assert.equal(await p.locator(".overview .section-title a, .overview .disclosure").count(),0);
   assert.equal(await p.locator(".overview h1").count(),0);
   assert.equal(await p.locator(".history,.job-log").count(),0);
-  assert.deepEqual(await p.locator(".metric").allTextContents(),["运行2","等待2","传输0","受阻0","预计剩余时间3 分钟（部分）"]);
+  assert.deepEqual(await p.locator(".metric").allTextContents(),["运行2","等待2","传输0","受阻0","可估算部分预计完成3 分钟"]);
   assert.match(await p.locator(".metric").filter({hasText:/^等待/}).getAttribute("href"),/word=all&main=waiting$/);
   assert.match(await p.locator(".metric").filter({hasText:/^受阻/}).getAttribute("href"),/word=missing%2Cbad/);
   assert.equal(await p.locator(".metrics").evaluate(e => getComputedStyle(e).borderBottomWidth),"0px");
@@ -388,7 +388,7 @@ async function test(browser) {
   assert.deepEqual(await dialog.locator(".explanation").allTextContents(), ["暂无可用机器。","First · 槽位已满","Second · 本轮无法连接或已关闭"]);
   await closeDialog();
   await p.evaluate(() => { location.hash = "task?key=limits"; });
-  await p.waitForSelector('dialog .explanation:text("a: full; b 需要 16 个 CPU，仅有 8")');
+  await p.waitForSelector('dialog .explanation:text("a: full; b 需要 16 GB 显存，仅有 8")');
   assert.match(await text("dialog .explanation"), /a: full; b 需要 128 MB 内存，仅有 64/);
   await closeDialog();
   await p.evaluate(() => { location.hash = "task?key=store"; });

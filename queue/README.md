@@ -111,9 +111,10 @@ task there unless a directed move (below) takes it elsewhere. A free task waits 
 A directed move sends a ready copy to an executor that can start it sooner (`relay.movers`, `refill.choose`). A ready copy is
 one that waits unclaimed in its executor's queue, whose input transfer runs, or whose claim was never sent; a running copy never
 moves. It is a candidate when its executor has fewer free worker slots that fit it than copies there claimed before it in that
-executor's own order (lower `nice`, then progress, then arrival), so it cannot start now. Free worker slots come from the
-executor type's `idle`: a worker that runs, or that its `plan` would start this pass (a resident worker: not drained, and not
-a failed one still waiting for its restart or out of restarts), and holds no task; a queued job has none. Each slot carries the
+executor's own order (lower `nice`, then progress, then arrival), so it cannot start now. Free worker slots come from
+`refill.idle`: each job the executor type's `worker_jobs` gives (a worker that runs, or that its `plan` would start this pass;
+a resident worker: not a failed one still waiting for its restart or out of restarts; a queued job has none), less the tasks it
+holds, on a worker no drain or pause closes now (`refill.openings`): a drained worker whose process still runs has none. Each slot carries the
 allocation end its worker passes to `taskq next` (a Slurm job: its start plus its QOS limit), and counts for a task only when
 that worker would take it (`taskq.allocation_fits`, the worker's own rule). A GPU taken by another account is seen only by the
 worker when it claims, so the hub counts such a slot as free. Another executor that the task may use, and whose bundle reports in its status that it acts on `first` (`accepts`,
@@ -654,7 +655,7 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 | `check(name, m)` | `taskq check` | problems with the fields this type needs |
 | `workers(name, m)` | `mtab.workers` | worker list |
 | `read_status(A)`, `parse_status(name, raw)` | `site_ops status`, `relay.remote_status` | read scheduler state inside the executor bundle and parse it on the hub (`jobs`, `squeue`) |
-| `plan(name, rs, run, *, drains, demand)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | choose workers given the queue, drain controls and worker demand, describe the plan and start workers |
+| `plan(name, rs, run, *, demand)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | choose workers given the queue and worker demand (with its drained workers), describe the plan and start workers |
 | `cards()`, `capacity(name, rs)` (optional) | `site_ops status`, `refill.capacity` | card totals read at every status; fixed hardware per worker (`gpu_mem`) they prove; never free memory or one node of many |
 | `job_ends(name, rs, known, run, now)` | `relay.job_fate` | report worker jobs that ended and the tasks they held |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
@@ -672,7 +673,8 @@ task whose requirement it cannot prove (`unproven`) or that is larger, then clai
 executor the task cannot run on. `plan` starts workers only for a worker with matching tasks; when
 tasks wait that no worker matches, its reason names the most common mismatch (`proto.MISFIT`) and the count. The same codes come
 back from workers: `taskq next` prints the refusals of a pass that claimed nothing (`proto.NEXT_REFUSED`), and the worker writes the
-top one into its usage report, shown in the console's machine details.
+top one into its usage report, shown in the console's machine details. When a worker's fresh report keeps refusing as `unproven` (idle at least a report interval), the next match skips tasks that
+need proof for that worker, so `plan` starts no more workers for them there and its reason names the `unproven` count.
 
 #### Workers in Slurm jobs
 
@@ -1381,12 +1383,16 @@ The machine table and utilization history average only GPUs running tasks, count
 physical inventory and mark each device's eligibility. Slurm aggregates cover running allocations.
 
 The finish forecast (`summary.forecast`) uses historical stage runtimes, observed transfer durations, and for each pending task
-the executors the last pass allowed it (`placement.targets`), so skips, maintenance and pinned owners come from the
+the executors the last pass allowed it (`placement.targets`) and the reasons it gave, so skips, maintenance and pinned owners come from the
 scheduler's own answer; a decision older than `PLAN_FRESH` gives neither. Capacity is credible only from when each worker takes work
-again (`telemetry.worker_opening`: now, the end of a timed pause or drain, never for one without an end; working hours are
-applied by the schedule itself): a resident
-worker now, a Slurm template its observed workers of that device now and, for gpu, taskq's pending worker jobs from their
-predicted start (`sites/slurm_eta.py`); a stale executor contributes none. A step starts after its upstream steps' estimated
+again (`refill.openings`, the same projection the pass's free slots and worker starts use: now, the latest end of the timed drains
+on it or its machine, never for a drain without an end or for a pause in any state, whose wind-down the clock cannot vouch for;
+working hours are applied by the schedule itself): a resident worker whose job runs or that its executor would start
+(`worker_jobs`, from the recorded worker jobs; unread jobs prove nothing), a Slurm template its observed workers of that device
+now and, for gpu, taskq's pending worker jobs from their predicted start (`sites/slurm_eta.py`); a stale executor contributes
+none. A running task is estimated to its own end; its slot serves a later task only when that worker is credibly open, so a
+drained or out-of-hours worker's running task frees nothing for the queue, and a running task on a paused, pausing or unknown
+executor gets no finish there. A step starts after its upstream steps' estimated
 finish, results returned included; once they are done it is free to start. Tasks that need someone (skipped, error, no
 room), have no allowed executor, an upstream without evidence (failed, held, not queued) or no credible capacity are
 uncovered: the forecast then gives the finish of the estimable part and counts the rest as unknown. It reads only local

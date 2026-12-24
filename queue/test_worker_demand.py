@@ -36,15 +36,15 @@ def counts(text):
 
 
 def res_plan(rs, capacity=None):
-    return RS.plan(RES, rs, counts(""), drains={}, demand=refill.demand(RES, rs, capacity=capacity))
+    return RS.plan(RES, rs, counts(""), demand=refill.demand(RES, rs, capacity=capacity, drains={}))
 
 
 def slurm_plan(rs, text="QOS|long|10|0"):
-    return SL.plan(SLU, rs, counts(text), drains={}, demand=refill.demand(SLU, rs))
+    return SL.plan(SLU, rs, counts(text), demand=refill.demand(SLU, rs, drains={}))
 
 
 one = rs_of(row("a/0"))
-d = refill.demand(RES, one)
+d = refill.demand(RES, one, drains={})
 ok("one task keeps one identity and matches every worker of its device", d.waiting == dict(gpu1=["a/0"], gpu0=["a/0"]) and not d.refused, d)
 subs, why, _ = res_plan(one)
 ok("F resident: one waiting task puts both GPU workers in the plan", sorted(w["name"] for w in subs) == ["gpu0", "gpu1"], (subs, why))
@@ -52,7 +52,7 @@ ok("F Slurm: one waiting task fills the QOS up to its limit minus the reserve", 
 
 big = rs_of(row("b/0", res=dict(gpu_mem=48)))
 ok("G: without proven card memory a 48 GB task stays a candidate on both resident workers and Slurm",
-   sorted(refill.demand(RES, big).waiting) == ["gpu0", "gpu1"] and slurm_plan(big)[0])
+   sorted(refill.demand(RES, big, drains={}).waiting) == ["gpu0", "gpu1"] and slurm_plan(big)[0])
 cards = dict(cards=[dict(index=0, total=24576), dict(index=1, total=24576)])
 cap = RS.capacity(RES, dict(big, **cards))
 ok("resident capacity reads fixed card memory from the report", cap == dict(gpu1=dict(gpu_mem=24), gpu0=dict(gpu_mem=24)), cap)
@@ -80,12 +80,12 @@ running = rs_of(dict(row("d/0"), state=proto.S_CLAIMED, worker="7"))
 ok("queueing ahead: a running task gives successor demand, so Slurm queues jobs", slurm_plan(running)[0])
 ok("queueing ahead: a resident worker is not started for a task already running", not res_plan(running)[0])
 
-subs, why, alerts = SL.plan(SLU, one, lambda cmd: (255, "boom"), drains={}, demand=refill.demand(SLU, one))
+subs, why, alerts = SL.plan(SLU, one, lambda cmd: (255, "boom"), demand=refill.demand(SLU, one, drains={}))
 ok("a failed count probe submits nothing and raises the problem", not subs and "cannot read" in why and alerts, why)
 
 with patch.dict(M.MACHINES[SLU]["jobs"]["gpu"]):
     del M.MACHINES[SLU]["jobs"]["gpu"]["qos"]
-    ok("L: without qos the Slurm worker template still matches", refill.demand(SLU, one).waiting == dict(gpu=["a/0"]))
+    ok("L: without qos the Slurm worker template still matches", refill.demand(SLU, one, drains={}).waiting == dict(gpu=["a/0"]))
     subs, why, alerts = slurm_plan(one)
     ok("L: without any worker report read the source is unknown, no problem", not subs and "unknown" in why and not alerts, why)
     subs, why, alerts = slurm_plan(dict(one, worker_usage=[dict(worker="1")]))
@@ -93,8 +93,7 @@ with patch.dict(M.MACHINES[SLU]["jobs"]["gpu"]):
     subs, why, alerts = slurm_plan(dict(one, worker_usage=[]))
     ok("L: tasks wait, no worker reports and none starts automatically: said and raised", "started by hand" in why and alerts, why)
     ok("L: nothing waiting and no worker: said, not raised", not slurm_plan(dict(rs_of(), worker_usage=[]))[2])
-    subs, why, alerts = SL.plan(SLU, dict(one, worker_usage=[]), counts(""), drains={SLU: dict(why="maintenance", until=None)},
-                                demand=refill.demand(SLU, one))
+    subs, why, alerts = SL.plan(SLU, dict(one, worker_usage=[]), counts(""), demand=refill.demand(SLU, one, drains={SLU: dict(why="maintenance", until=None)}))
     ok("L: a drained executor says it is drained, with no hand-start statement and no problem",
        not subs and why.startswith("drained") and "by hand" not in why and not alerts, why)
     refusing = dict(one, worker_usage=[], taskq=dict(tasks=one["taskq"]["tasks"], paused=True))
@@ -104,8 +103,47 @@ with patch.dict(M.MACHINES[RES], workers=[dict(gpu="0")]):
     ok("L resident: the same match and the usual start", [w["name"] for w in res_plan(one)[0]] == ["gpu0"])
 
 paused = rs_of(row("a/0"), taskq=dict(tasks=[row("a/0")], paused=True))
-d = refill.demand(SLU, paused)
+d = refill.demand(SLU, paused, drains={})
 ok("a queue refusing claims gives no demand, and plan says so", d.refusing and not d.waiting and "refuses claims" in slurm_plan(paused)[1])
+
+T = 10000
+needs = rs_of(row("m/0", res=dict(mem="64G")), row("p/0"), now=T)
+
+
+def refusing_report(worker, sampled=T, since=T - 600, code="unproven", **kw):
+    return dict(worker=worker, sampled=sampled, idle_since=since, refused=dict(code=code, n=1), **kw)
+
+
+stuck = dict(needs, worker_usage=[refusing_report("site-res-gpu0")])
+d = refill.demand(RES, stuck, drains={})
+ok("unproven feedback: a worker that keeps refusing as unproven gets no demand for tasks needing proof; others still match",
+   d.waiting == dict(gpu1=["m/0", "p/0"], gpu0=["p/0"]) and d.refused == dict(gpu0=dict(unproven=1)), d)
+slurm_stuck = dict(needs, worker_usage=[refusing_report("4711", gpus=["0"])])
+only = rs_of(row("m/0", res=dict(mem="64G")), now=T)
+subs, why, _ = slurm_plan(dict(only, worker_usage=slurm_stuck["worker_usage"]))
+ok("unproven feedback: Slurm submits no worker job for that task shape and plan names the reason",
+   not subs and "1 staged task need memory not yet proven on site-slurm-gpu" in why, why)
+for label, report in (("an old report", refusing_report("4711", sampled=T - proto.WORKER_USAGE_FRESH - 1, gpus=["0"])),
+                      ("one fresh refusal", refusing_report("4711", since=T - 1, gpus=["0"])),
+                      ("another refusal", refusing_report("4711", code="env", gpus=["0"]))):
+    ok(f"unproven feedback: {label} does not stop worker starts", slurm_plan(dict(only, worker_usage=[report]))[0], label)
+ok("unproven feedback: without the executor's clock nothing is inferred",
+   refill.demand(SLU, dict(only, now=None, worker_usage=slurm_stuck["worker_usage"]), drains={}).waiting == dict(gpu=["m/0"]))
+
+drains = {f"{RES}/gpu1": dict(why="offline", until=None, value="on")}
+d = refill.demand(RES, one, drains=drains)
+subs, why, _ = RS.plan(RES, one, counts(""), demand=d)
+ok("partial drain: demand closes the drained worker, plan starts the other and says why",
+   d.closed == dict(gpu1="offline") and "gpu1" not in d.waiting and [w["name"] for w in subs] == ["gpu0"]
+   and "site-res-gpu1 is drained (offline)" in why, (d, why))
+live = dict(one, jobs=[dict(name="site-res-gpu1", state="running")])
+subs, why, _ = RS.plan(RES, live, counts(""), demand=refill.demand(RES, live, drains=drains))
+ok("case 7 in plan: a drained worker whose process still runs is reported drained, not running", "site-res-gpu1 is drained" in why, why)
+every = {RES: dict(why="maintenance", until=None, value="on")}
+subs, why, _ = RS.plan(RES, one, counts(""), demand=refill.demand(RES, one, drains=every))
+ok("all workers drained: nothing starts, plan says drained", not subs and why.startswith("drained (maintenance"), why)
+zero = slurm_plan(one, "QOS|long|0|0")
+ok("Slurm with zero quota: no worker job, plan says the QOS is full", not zero[0] and "full" in zero[1], zero)
 
 now = datetime.fromtimestamp(1000, timezone.utc)
 old = HA.worker_stats(RES, dict(time=1000, worker_usage=[dict(worker="site-res-gpu0", sampled=1000)]), now)

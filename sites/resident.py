@@ -1,7 +1,6 @@
 """The resident executor type (scheduler="resident" in the table; interface in executors.py): one worker per workers entry,
 each run as a job named by its worker id in <root>/proto.ROOT["jobs"] (queue/jobs.py, from the bundle in use). The status
 script reads that jobs dir (read_status); plan decides which workers to start and start_worker starts them."""
-import collections
 import os
 import shlex
 import sys
@@ -87,22 +86,23 @@ def resources():
     return result
 
 
-def plan(name, rs, run, *, drains, demand):
+def plan(name, rs, run, *, demand):
     """Workers a resident executor should start -> (workers, why none, {problem id: alert}). Each worker's newest job (rs["jobs"],
     queue/jobs.py dicts named by worker id) decides: running, leave it; failed, start it again after each wait of
     proto.WORKER_WAITS (the sub carries retry: why), and once those restarts are used up it is an alert until taskq retry worker;
-    none yet, done after its idle time, stopped, or lost to a reboot, nothing to wait for. A worker is started only when it is
-    not drained and demand (refill.Demand) gives it a staged unclaimed task."""
+    none yet, done after its idle time, stopped, or lost to a reboot, nothing to wait for. A worker is started only when no
+    drain or pause stops it (demand.closed) and demand (refill.Demand) gives it a staged unclaimed task."""
     if rs.get("jobs") is None:
         return [], "cannot read its workers' jobs", {}
-    import refill
-    drained = refill.worker_drains(name, drains)
     workers = M.workers(name)
-    if drained and len(drained) == len(workers):
-        return [], f"drained ({', '.join(dict.fromkeys(drained.values()))})", {}
+    if demand.closed and len(demand.closed) == len(workers):
+        return [], f"drained ({', '.join(dict.fromkeys(demand.closed.values()))})", {}
     subs, why, failed = [], [], {}
     for w in workers:
-        start, retry, note, problem = startable(name, rs, w, drained)
+        if drain := demand.closed.get(w["name"]):
+            why.append(f"{w['id']} is drained ({drain})")
+            continue
+        start, retry, note, problem = startable(name, rs, w)
         failed.update(problem)
         if start is not True:
             if note:
@@ -115,16 +115,14 @@ def plan(name, rs, run, *, drains, demand):
     return subs, "; ".join(why), failed
 
 
-def startable(name, rs, w, drained):
-    """plan's decision for one worker apart from the task check -> (runs or may start this pass, retry: why, why not,
-    {problem id: alert}); start is "running" when its job runs."""
+def startable(name, rs, w):
+    """plan's decision for one worker apart from drains and the task check -> (runs or may start this pass, retry: why, why
+    not, {problem id: alert}); start is "running" when its job runs."""
     import events
     L, now = M.machine(name)["label"], time.time()
     j = next((j for j in reversed(rs["jobs"]) if j["name"] == w["id"]), None)
     if j and j["state"] == "running":
         return "running", None, f"{w['id']} is running", {}
-    if drain := drained.get(w["name"]):
-        return None, None, f"{w['id']} is drained ({drain})", {}
     if not (j and j["state"] == "failed"):
         return True, None, "", {}
     last_run = f"its job {j['id']} exited {j['rc']}"
@@ -161,16 +159,11 @@ def capacity(name, rs):
     return out
 
 
-def idle(name, rs, *, drains):
-    """{worker name: [None] per free task slot} (no allocation end): its worker runs, or plan would start it (startable)."""
-    import refill
-    if rs.get("jobs") is None or refill.claim_refusal(rs):
-        return {}
-    drained = refill.worker_drains(name, drains)
-    held = collections.Counter(str(t["worker"]) for t in (rs.get("taskq") or {}).get("tasks", ())
-                               if t.get("worker") and t["state"] in (proto.S_CLAIMED, proto.S_BUSY))
-    return {w["name"]: [None] * (max(0, w["slots"] - held[w["id"]]) if startable(name, rs, w, drained)[0] else 0)
-            for w in M.workers(name)}
+def worker_jobs(name, rs):
+    """{worker name: [(worker id, None)] when its job runs or plan would start it (startable), else []}: no allocation end."""
+    if rs.get("jobs") is None:
+        return None
+    return {w["name"]: [(w["id"], None)] if startable(name, rs, w)[0] else [] for w in M.workers(name)}
 
 
 def describe(w):

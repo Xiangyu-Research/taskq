@@ -549,22 +549,87 @@ def claim_refusal(rs):
     return None
 
 
+def closures(name, drains, *, windows=True):
+    """{worker name: [the drains in force on it or its machine]} for each worker one stops claiming new work (drains:
+    switches.Controls.drains, a pause's hard drain included); windows=False leaves out a window's own drain."""
+    out = {}
+    for w in M.workers(name):
+        rows = [d for d in (drains.get(f"{name}/{w['name']}"), drains.get(name)) if d and (windows or d.get("by") != proto.WINDOW_BY)]
+        if rows:
+            out[w["name"]] = rows
+    return out
+
+
 def worker_drains(name, drains):
-    """Worker name → reason, from the pass's drains (switches.Controls.drains)."""
+    """Worker name → why it claims no new work, from the strictest drain on it (closures)."""
     import switches
-    return {w["name"]: switches.why(d) for w in M.workers(name)
-            if (d := drains.get(f"{name}/{w['name']}") or drains.get(name))}
+    return {w: switches.why(proto.strictest_drain(rows)) for w, rows in closures(name, drains).items()}
+
+
+def openings(name, drains, now, *, windows=True):
+    """{worker name: when it may claim new work again as far as controls go}: now when nothing stops it, else the latest end of
+    the drains on it, None when one has no end; a pause's drain has none, so a pause never opens by the clock."""
+    shut = closures(name, drains, windows=windows)
+    return {w["name"]: max((d.get("until") for d in shut.get(w["name"], ())), default=now)
+            if all(d.get("until") for d in shut.get(w["name"], ())) else None for w in M.workers(name)}
+
+
+def worker_jobs(name, rs):
+    """{worker name: [(job id, allocation end)] per job that can take work}, from the executor type (sites/executors.py), None
+    when its jobs cannot be read."""
+    import executors as EX
+    return EX.of(name).worker_jobs(name, rs)
+
+
+def idle(name, rs, drains, now):
+    """{worker name: [allocation end per task slot free now]}: each job of worker_jobs, less the tasks its queue shows it holding,
+    on a worker nothing stops from claiming now (openings); {} when the jobs, the queue or its claims cannot be read."""
+    jobs = worker_jobs(name, rs)
+    if jobs is None or (rs.get("taskq") or {}).get("tasks") is None or claim_refusal(rs):
+        return {}
+    opens = openings(name, drains, now)
+    held = held_slots(rs)
+    return {w["name"]: [end for job, end in jobs.get(w["name"], ()) for _ in range(max(0, w["slots"] - held[job]))]
+            if opens[w["name"]] is not None and opens[w["name"]] <= now else [] for w in M.workers(name) if w["name"] in jobs}
+
+
+def held_slots(rs):
+    """{job id: tasks it holds}, from the executor queue's claimed and busy rows."""
+    import collections
+    return collections.Counter(str(t["worker"]) for t in (rs.get("taskq") or {}).get("tasks", ())
+                               if t.get("worker") and t["state"] in (proto.S_CLAIMED, proto.S_BUSY))
+
+
+def unproven_stalls(name, rs):
+    """Worker names whose workers keep refusing tasks as unproven: a current report (proto.WORKER_USAGE_FRESH) whose latest
+    claim scans, over at least one report interval since it last ran out of tasks, refused most as unproven (consume.Worker
+    note_refused)."""
+    at, ws, out = rs.get("now"), M.workers(name), set()
+    if not at:
+        return out
+    for r in rs.get("worker_usage") or ():
+        if not isinstance(r, dict) or (r.get("refused") or {}).get("code") != "unproven":
+            continue
+        sampled, since = r.get("sampled"), r.get("idle_since")
+        if not all(type(v) in (int, float) for v in (sampled, since)) or sampled < at - proto.WORKER_USAGE_FRESH \
+                or sampled - since < proto.WORKER_USAGE_EVERY:
+            continue
+        mine = [w for w in ws if w["id"] == str(r.get("worker"))] or [w for w in ws if w["kind"] == ("gpu" if r.get("gpus") else "cpu")]
+        out.update(w["name"] for w in mine)
+    return out
 
 
 class Demand(NamedTuple):
     """The one match between an executor's authorized queue rows and its worker templates, shared by every executor type.
-    waiting / active: {worker name: [keys]} of unclaimed rows it could claim / claimed rows it runs (successor demand); a key
-    may appear under several workers. refused: {worker name: {code: count}} of unclaimed rows of its device it could not claim.
-    refusing: the queue's own claim refusal (claim_refusal)."""
+    waiting / active: {worker name: [keys]} of unclaimed rows it could claim now / claimed rows it runs (successor demand); a
+    key may appear under several workers. refused: {worker name: {code: count}} of unclaimed rows of its device it could not
+    claim. refusing: the queue's own claim refusal (claim_refusal). closed: {worker name: why} of workers a drain or pause stops
+    from claiming new work (worker_drains), which wait for nothing."""
     waiting: dict
     active: dict
     refused: dict
     refusing: dict = None
+    closed: dict = {}
 
     def why_none(self, w):
         """Why worker w has nothing to claim, in words naming the most common refusal."""
@@ -575,15 +640,18 @@ class Demand(NamedTuple):
         return f"{n} staged {'' if w['kind'] == 'gpu' else w['kind'].upper() + ' '}task{'s' if n > 1 else ''} {proto.MISFIT[code]} {w['id']}"
 
 
-def task_fit(name, sp, w, *, markers=None, now=0, active=False, capacity=None, base_of=None):
+def task_fit(name, sp, w, *, markers=None, now=0, active=False, capacity=None, base_of=None, stalled=False):
     """Whether worker template w of executor name can claim sp → None, or the refusal code (proto.MISFIT); "device" for another
-    device. A running row only needs the device and resources (its successor needs the same worker)."""
+    device. A running row only needs the device and resources (its successor needs the same worker). stalled: w's workers keep
+    refusing tasks as unproven (unproven_stalls), so a task needing figures they must prove is refused the same way."""
     if kind_of(sp) != w["kind"]:
         return "device"
     if not worker_fit(w, sp, capacity)[0]:
         return "limits"
     if active:
         return None
+    if stalled and S.compare(sp.get("res"))[1]:
+        return "unproven"
     if env_short(name, sp, base_of):
         return "env"
     if pins := sp.get("env_pins"):
@@ -594,15 +662,18 @@ def task_fit(name, sp, w, *, markers=None, now=0, active=False, capacity=None, b
     return None
 
 
-def demand(name, rs, *, capacity=None, base_of=None):
-    """Match each claimable or running row of rs's queue against each worker template of name once → Demand. capacity:
-    {worker name: proven hardware (executors.py capacity)}. Rows the Hub has not authorized are the caller's check."""
+def demand(name, rs, *, drains, capacity=None, base_of=None):
+    """Match each claimable or running row of rs's queue against each worker template of name once → Demand. drains: the
+    pass's (switches.Controls.drains); capacity: {worker name: proven hardware (executors.py capacity)}. Rows the Hub has not
+    authorized are the caller's check."""
     waiting, active, refused = {}, {}, {}
+    closed = worker_drains(name, drains)
     if refusing := claim_refusal(rs):
-        return Demand(waiting, active, refused, refusing)
+        return Demand(waiting, active, refused, refusing, closed)
     tq = rs.get("taskq") or {}
     markers, now = rs.get("envs_st") or {}, rs.get("now") or 0
     workers = M.workers(name)
+    stalled = unproven_stalls(name, rs)
     base_of = base_of or cache(EV.base_of)
     for t in tq.get("tasks", ()):
         running = t["state"] == proto.S_CLAIMED and t.get("claim_confirmed", True)
@@ -610,11 +681,13 @@ def demand(name, rs, *, capacity=None, base_of=None):
             continue
         sp = t.get("spec") or {}
         for w in workers:
+            if not running and w["name"] in closed:
+                continue
             code = task_fit(name, sp, w, markers=markers, now=now, active=running, capacity=(capacity or {}).get(w["name"]),
-                            base_of=base_of)
+                            base_of=base_of, stalled=w["name"] in stalled)
             if code is None:
                 (active if running else waiting).setdefault(w["name"], []).append(t.get("key"))
             elif code != "device" and not running:
                 c = refused.setdefault(w["name"], {})
                 c[code] = c.get(code, 0) + 1
-    return Demand(waiting, active, refused)
+    return Demand(waiting, active, refused, None, closed)
