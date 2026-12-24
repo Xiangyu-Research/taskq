@@ -124,17 +124,18 @@ decided only if one of its copies would yield by the displacement rule above; th
 (`refill.Ready.promise`, with the move's share of the disk): no other moving task and no other candidate of that executor gets
 it, and it is withdrawn only once the moving task is back at the Hub and placed there. Each pass renews the promise from the
 active directed move until then (`relay.reserve_pinned`: a free slot if the target has one, else the least urgent copy that
-would yield, and the move's disk quote on the target, the same `Site.trial` quote, charged once per pass), however many
-passes the return takes; once the task is back its own placement charges the disk instead. The withdrawal names the promised copy (`victim`) and is dropped when that
+would yield, and the move's disk quote on the target, the same `Site.trial` quote, charged once per pass: `refill.Site.hold`),
+however many passes the return takes. The withdrawal names the promised copy (`victim`) and is dropped when that
 copy's claim changed or it is no longer less urgent. The copy is withdrawn from its executor (or its input transfer stopped), or, with progress, held
 and returned to the Store as above, and only after that is confirmed is the claim released; the copy's slot there is filled again
 in the normal order (the next pass, as for displacement). The move is recorded as a `direct` intent naming both executors: from
 then on only the target takes the task (`intents.only`, also checked by the take), and it goes ahead of the target's queue order
 (the executor add's `first`: an order below every queued task, kept when that stage starts in a later pass). While the task is
-back at the Hub, a free ready slot on the target is kept for it across passes (`refill.Ready.reserve`), ahead of new work,
+back at the Hub, a free ready slot on the target is kept for it across passes (`refill.Ready.reserve`) with its disk quote, which its own placement then does not charge again, ahead of new work,
 while it can go this pass (a step waiting for its upstream reserves nothing). The
 intent is done once the target holds the claim; it ends when another executor holds the claim, by a user command on the task, or
-once the task has waited at the Hub for `INTENT_KEEP` from the pass that first saw it there, or when its target can no longer
+`INTENT_KEEP` after it was recorded, even while the task is still on its way back (the withdrawal or hold already under way
+finishes as usual; only the promise and the pin end), or when its target can no longer
 take it (pausing or paused, drained for it, not eligible, its bundle no longer acting on `first`: `relay.reserve_pinned` drops
 it with that reason); then the task competes for every executor again. A user's move keeps its target and waits with the
 reason. A task whose current claim came by a directed move is not moved again until it has run
@@ -390,7 +391,7 @@ table). This file and `../README.md` refer to them by name.
 | `HUB_LATE` | 3 min | taskq hub run --check (the container's health check) fails when the last step is older than this |
 | `JOB_KEEP` | 24 h | an ended job is pruned this long after it ended, unless it is the newest of its name and failed |
 | `EVENTS_BACK` | 24 h | taskq events without --since, -n or --key reaches back this far |
-| `INTENT_KEEP` | 24 h | rm and move give up after this long (a stop they made is undone); a directed move, this long after its task reached the Hub |
+| `INTENT_KEEP` | 24 h | rm and move give up after this long (a stop they made is undone); a directed move, this long after it was recorded |
 | `SUMMARY_WINDOW` | 24 h | taskq status (monitor/summary.py): "due in the next" / "last" window |
 | `SUMMARY_RUNS` | 30 d | finish estimate (taskq status, the overview): a step's typical run time is the median of its runs that ended done within this |
 | `SUMMARY_PACE` | 7 d | finish estimate: the pace is the running task-hours per day within this |

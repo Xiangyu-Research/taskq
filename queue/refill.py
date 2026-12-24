@@ -235,6 +235,7 @@ class Site:
         self.root, self.keep, self.busy, self.reserved, self.writers = root, keep, busy, reserved, list(writers)
         self.refused = refused or {}
         self.drained, self.ws = drained or {}, ws or {}
+        self.held = set()
 
     def env_wait(self, missing, base_of):
         """Build missing workspace environments only on a site with their managed bases ready."""
@@ -287,7 +288,7 @@ class Site:
         victim = None if slots.free else slots.victim(task["nice"])
         sends = candidate.inputs if candidate is not None else "new"
         quote = None
-        if sends:
+        if sends and task["key"] not in self.held:
             if why := disk.blocked(task["key"], *([victim["key"]] if victim else [])):
                 return Why("disk", why)
             files = inventory()
@@ -298,6 +299,19 @@ class Site:
             if quote.reason:
                 return Why(*quote.reason)
         return victim, quote, build
+
+    def hold(self, task, offer, disk):
+        """Keep this executor's place for a directed move until its task is taken here: its disk quote, charged once a pass (held:
+        its own trial then charges nothing), and the copy it was promised (Ready.promise), or else a free ready slot."""
+        victim, quote, _ = offer
+        slots = self.slots[kind_of(task["spec"])]
+        if quote is not None:
+            disk.reserve(quote, self.cached)
+            self.held.add(task["key"])
+        if victim is not None:
+            slots.promise(victim, task["key"])
+        else:
+            slots.reserve(task["key"])
 
     def commit(self, task, offer, disk, *, candidate=None):
         """Carry out a trial's offer: request its build, or charge the disk what this choice adds (a new task its inputs and
@@ -382,7 +396,7 @@ def inventory(sp, inputs=None):
 
 
 def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, base_of=None, movers=None, starts=None,
-           exclusive=None, disks=None):
+           exclusive=None, disks=None, inputs=None):
     """One decision per participant, in the order given (the caller sorts once by priority): new tasks take, existing copies
     (candidates: {key: relay_flow.Candidate}) are admitted at their origin with their own action. The caller excludes
     restarted copies from held. routes, base_of: the pass's static_options memo and env base lookup.
@@ -392,7 +406,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     it is promised one less urgent copy there (Ready.promise; relay.reserve_pinned renews it each pass until the task is back),
     no other source or candidate gets that copy, and it displaces it only once it is back at the Hub and placed there), and a copy
     that has none gets no decision (a never-sent one is then placed like any candidate). starts(name, task, progress) -> (free worker slots there that fit it, copies there
-    claimed before it if it arrived first in that queue). disks: the pass's budget.disks, shared with relay.reserve_pinned. exclusive: the pass's ws.Exclusive; a workspace step free at the Hub
+    claimed before it if it arrived first in that queue). disks, inputs: the pass's budget.disks and input cache, shared with relay.reserve_pinned. exclusive: the pass's ws.Exclusive; a workspace step free at the Hub
     gets its dir and Store sources when placed or waiting for room on an executor (ROOM), and one that conflicts waits."""
     import budget
     import mounted
@@ -400,7 +414,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     moved = set()
     disks = budget.disks(sites.values()) if disks is None else disks
     # Only immutable input scans and configuration are shared across tasks.
-    inputs = lru_cache(maxsize=32)(mounted.readonly)
+    inputs = inputs or lru_cache(maxsize=32)(mounted.readonly)
     base_of = base_of or cache(EV.base_of)
     routes = {} if routes is None else routes
     proven = {n: site.capacity for n, site in sites.items()}
@@ -432,9 +446,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
             if isinstance(offer, Why):
                 continue
             if offer[0] is not None:
-                site.slots[kind].promise(offer[0], task["key"])
-                if offer[1] is not None:
-                    disks[site.root[0]].reserve(offer[1], site.cached)
+                site.hold(task, offer, disks[site.root[0]])
             else:
                 site.commit(task, offer, disks[site.root[0]])
             if entry is not None:

@@ -185,13 +185,16 @@ ok("direct: recorded after the copy was withdrawn or held, no stop written; only
    I.direct(left, "site-slurm2", "site-slurm", "moves") and not taskq.stopped_info(kdir)
    and I.only() == {kdir: dict(to="site-slurm", restart=False, direct=True)})
 I.run()
-ok("direct: waits while the old claim is still held (progress coming back), with no deadline yet",
-   it_of(kdir, "direct")["state"] == I.ACTIVE and it_of(kdir, "direct")["deadline"] is None)
-tq("release", "--worker", "site-slurm2", kdir)
-before = time.time()
+ok("direct: waits while the old claim is still held (progress coming back), its deadline counted from when it was recorded",
+   it_of(kdir, "direct")["state"] == I.ACTIVE and it_of(kdir, "direct")["deadline"] <= time.time() + proto.INTENT_KEEP)
+backdate(it_of(kdir, "direct"), proto.INTENT_KEEP + 60)
 I.run()
-ok("... and after the release, its deadline counted from the task reaching the Hub", it_of(kdir, "direct")["state"] == I.ACTIVE
-   and it_of(kdir, "direct")["deadline"] >= before + proto.INTENT_KEEP)
+ok("... and past it while the old claim is still held: expired; the copy's own return goes on", it_of(kdir, "direct")["state"] == "expired"
+   and taskq.claim_info(kdir).get("assigned") == "site-slurm2" and I.only() == {})
+I.direct(left, "site-slurm2", "site-slurm", "moves")
+tq("release", "--worker", "site-slurm2", kdir)
+I.run()
+ok("... and after the release, still waiting for its target", it_of(kdir, "direct")["state"] == I.ACTIVE)
 ok("no arrival before the target takes it", I.arrivals({kdir: hub_row(kdir)}) == set())
 tq("take", "--worker", "site-slurm", kdir)
 I.run()

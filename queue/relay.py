@@ -904,6 +904,7 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     """One decision per participant (a new task, or a copy competing to run again), then group executable actions by site."""
     import budget
     import intents
+    import mounted
     stuck = {} if stuck is None else stuck
     s = index_queue(s)
     controls = pass_controls(s)
@@ -931,10 +932,10 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     entering = {k: a for k, a in competing.items() if a.site in sites and k in s["by_key"]}
     mobile, starts = movers(s, ctxs, sites, entering, moves, stuck)
     tasks = candidates(s, ctxs, held, now, decisions, entering, mobile)
-    disks = budget.disks(sites.values())
-    reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks)
+    disks, inputs = budget.disks(sites.values()), lru_cache(maxsize=32)(mounted.readonly)
+    reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks, inputs)
     decisions.update(refill.choose(tasks, sites, held, only=moves, candidates=entering, routes=routes, base_of=base_of,
-                                   movers=mobile, starts=starts, disks=disks,
+                                   movers=mobile, starts=starts, disks=disks, inputs=inputs,
                                    exclusive=ws_facts(s, s["blocking"]).exclusive() if any(t.get("recipe") == proto.WS_RECIPE for t in tasks) else None))
     if placed is not None:
         placed["tasks"] = decisions
@@ -1012,12 +1013,12 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     return out, why
 
 
-def reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks):
-    """Each automatic directed move keeps its place on its target, most urgent first, until it is taken there: a task back at the
-    Hub keeps a free ready slot; one still on its way back keeps a free slot, or else the less urgent copy it was promised
-    (Ready.promise), so no other source or candidate gets it, and its disk quote on the target (disks: this pass's
-    budget.disks), charged once here; once back, its own placement charges it. tasks: this pass's candidates in priority order, so a task back at
-    the Hub that cannot go now reserves nothing. A directed move whose target can no longer take it (paused or pausing,
+def reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks, inputs):
+    """Each automatic directed move keeps its place on its target, most urgent first, until it is taken there (Site.hold): a task
+    back at the Hub keeps a free ready slot; one still on its way back keeps a free slot, or else the less urgent copy it was
+    promised (Ready.promise), so no other source or candidate gets it; either keeps its disk quote on the target (disks, inputs:
+    this pass's budget.disks and input cache, shared with refill.choose), charged once a pass. tasks: this pass's candidates in
+    priority order, so a task back at the Hub that cannot go now reserves nothing. A directed move whose target can no longer take it (paused or pausing,
     drained for it, not eligible, no longer taking first) is dropped and the task competes for every executor again; a user's
     move keeps its target."""
     import intents
@@ -1038,17 +1039,11 @@ def reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks):
             why = f"{M.label(to)} no longer takes a task first"
         else:
             if to in sites and (slots := (site := sites[to]).slots.get(refill.kind_of(t["spec"]))) is not None:
-                if t["key"] in free:
-                    slots.reserve(t["key"])
-                    continue
-                disk = disks[site.root[0]]
-                offer = site.trial(t, workers[to], set(), disk, refill.inventory(t["spec"]), base_of, displace=True)
-                if not isinstance(offer, refill.Why) and offer[1] is not None:
-                    disk.reserve(offer[1], site.cached)
-                if slots.free:
-                    slots.reserve(t["key"])
-                elif (victim := slots.victim(t["nice"])) is not None:
-                    slots.promise(victim, t["key"])
+                back, disk = t["key"] in free, disks[site.root[0]]
+                offer = site.trial(t, workers[to], set(), disk, refill.inventory(t["spec"], inputs), base_of, displace=not back)
+                if isinstance(offer, refill.Why):
+                    offer = (None if back or slots.free else slots.victim(t["nice"])), None, None
+                site.hold(t, offer, disk)
             continue
         del moves[t["key"]]
         if not dry:

@@ -3191,7 +3191,7 @@ def test_promise_disk_across_passes():
     r3 = dict(rtask(k3, "free"), nice=9, order=9)
     db = relay.taskq.ST().conn()
 
-    def run(rows, direct=True, room=60e9):
+    def run(rows, direct=True, room=60e9, ready=1):
         with HDB.tx(db):
             db.execute("DELETE FROM intent")
         if direct:
@@ -3201,7 +3201,7 @@ def test_promise_disk_across_passes():
                Z: dict(rs=RS(free=room), st={})}
         placed = {}
         with sites_as({}), patch("mounted.export", return_value=(20e9, {})), mpatch(NAME, ready=0), \
-                mpatch(Y, ready=1, volume="shared", budget=(15, 15)), mpatch(Z, ready=1, volume="shared", budget=(15, 15)):
+                mpatch(Y, ready=ready, volume="shared", budget=(15, 15)), mpatch(Z, ready=1, volume="shared", budget=(15, 15)):
             out, _ = assign(S0(rows), ctx, {}, placed)
         return {n: [(a["op"], a["key"]) for a in v] for n, v in out.items() if v}, placed["tasks"]
     on_way = [mtask(k1, nice=2, added=1.0), mtask(k3, assigned=Y, nice=9, added=3.0), mtask(k4, "free", None, nice=5, added=4.0)]
@@ -3219,10 +3219,49 @@ def test_promise_disk_across_passes():
         out, d = run(rows, room=90e9)
         assert out.get(Z) == [("take", k4)], (out, d.get(k4))
     ok("once the task is back its own displacement holds the share; on the way and once back it is charged once per pass")
+    urgent = [landed[0], landed[1], mtask(k4, "free", None, nice=1, added=4.0)]
+    out, d = run(urgent, ready=2)
+    assert out.get(Y) == [("take", k1)] and Z not in out, (out, d.get(k4))
+    out, d = run(urgent, ready=2, room=90e9)
+    assert out.get(Y) == [("take", k1)] and out.get(Z) == [("take", k4)], (out, d.get(k1))
+    ok("a task back at the Hub keeps its free slot with its disk share, charged once, even against a more urgent task")
     with paused_as(Y):
         out, d = run(on_way)
     assert out.get(Z) == [("take", k4)], (out, d.get(k4))
     ok("a dropped move frees its share in the same pass")
+
+
+def test_direct_deadline_on_way():
+    """A directed move whose return outlasts INTENT_KEEP from when it was recorded expires while its task is still on its way:
+    the target's promised copy and free slot are no longer held, and another task can use them."""
+    import intents
+    Y = "site-slurm"
+    k1, k3, k4 = "D1_x/tr/0", "D3_z/tr/0", "D4_n/tr/0"
+    job = lambda j: [j, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
+    r3 = dict(rtask(k3, "free"), nice=9, order=9)
+    rows = [mtask(k1, nice=2, added=1.0), mtask(k3, assigned=Y, nice=9, added=3.0), mtask(k4, "free", None, nice=5, added=4.0)]
+    db = relay.taskq.ST().conn()
+
+    def run(ready):
+        ctx = {NAME: dict(rs=RS(squeue=[]), st={}), Y: dict(rs=RS(r3, squeue=[job("101")]), st=keymap(k3, name=Y))}
+        placed = {}
+        with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=ready), mpatch(NAME, ready=1):
+            out, _ = assign(S0(rows), ctx, {}, placed)
+        return {n: [(a["op"], a["key"]) for a in v] for n, v in out.items() if v}
+    for ready, held, freed in ((1, None, [("withdraw", k3)]), (2, [("withdraw", k3)], [("take", k4)])):
+        with HDB.tx(db):
+            db.execute("DELETE FROM intent")
+        assert intents.direct(rows[0], NAME, Y, "test")
+        assert (out := run(ready)).get(Y) == held, (ready, out)
+        with HDB.tx(db):
+            db.execute("UPDATE intent SET t = t - ?, deadline = ? WHERE kind = 'direct'", (proto.INTENT_KEEP + 60, time.time() - 60))
+        with patch("intents._hub", return_value={k1: rows[0]}), patch("intents._claim", return_value=dict(assigned=NAME, token="tok")):
+            intents.run()
+        it = db.execute("SELECT state FROM intent WHERE kind = 'direct'").fetchone()
+        assert it[0] == "expired" and intents.only(hub={k1: rows[0]}) == {}, it
+        out = run(ready)
+        assert out.get(Y) == freed, (ready, out)
+    ok("a directed move still on its way past its deadline expires; the target's copy and free slot go to other work")
 
 
 def test_direct_revoked():
@@ -4303,6 +4342,7 @@ if __name__ == "__main__":
     test_one_yield_one_source()
     test_promise_across_passes()
     test_promise_disk_across_passes()
+    test_direct_deadline_on_way()
     test_pass_cost()
     test_direct_revoked()
     test_yield_identity()

@@ -1164,7 +1164,7 @@ EV_JOB_END = "job_end"  # event kind: a worker job of an executor ended (site: t
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", "by")  # taskq intents --json rows
-INTENT_KEEP = 24 * 3600  # rm and move give up after this long (a stop they made is undone); a directed move, this long after its task reached the Hub
+INTENT_KEEP = 24 * 3600  # rm and move give up after this long (a stop they made is undone); a directed move, this long after it was recorded
 ADD_FEATURES = ("first",)  # optional fields of an add request this bundle acts on, reported in site_ops status (accepts); relay sends a directed move only to an executor that reports "first"
 RETRY_WORKER = "worker:"  # key prefix of a resident worker's retry events (then its id)
 PROGRESS_TOP = ("version", "rows")  # taskq progress --json
