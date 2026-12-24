@@ -303,7 +303,7 @@ class Worker:
         self.own = 0
         self.err = ""
         self.stopping = False
-        self.retry_after, self.hold_until, self.held = {}, {}, None
+        self.hold_until, self.held = {}, None
         self.mon_stop = threading.Event()
         self.backend = slurm if os.environ.get("SLURM_JOB_ID") else resident
         self.setup_error = None
@@ -362,7 +362,7 @@ class Worker:
         return c if os.path.isfile(os.path.join(c, "queue", "worker_start.sh")) else None
 
     def code_changed(self, head):
-        return bool(head and head != os.path.realpath(self.repo) and time.monotonic() >= self.retry_after.get(head, 0))
+        return bool(head and head != os.path.realpath(self.repo))
 
     def touch_repo(self):
         try:
@@ -864,9 +864,7 @@ class Worker:
         """→ (whether another task can be claimed, what blocks it)."""
         occ = self.occupancy()
         n = len(occ.held)
-        if getattr(self, "handoff_error", None):
-            why = self.handoff_error
-        elif any(r.lease_unknown for r in self.runs.values()):
+        if any(r.lease_unknown for r in self.runs.values()):
             why = "waiting for confirmation of an existing lease"
         elif n >= self.slots:
             why = f"all {self.slots} slot{'s' if self.slots > 1 else ''} held" + (f" ({len(occ.cleaning)} still cleaning up)" if occ.cleaning else "")
@@ -1068,6 +1066,7 @@ class Worker:
                     hand.seek(0)
                     fds.append(hand.fileno())
                     penv["TASKQ_HANDOFF_FD"] = str(hand.fileno())
+                    penv["TASKQ_HANDOFF_PID"] = str(os.getpid())
                 p = subprocess.run(["bash", launcher, "--probe"], env=penv, pass_fds=fds,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18)
                 if p.returncode != 0:
@@ -1113,15 +1112,11 @@ class Worker:
         until, held = self.hold_until.get(target, (0, None))
         if (time.monotonic() < until and held == set(self.runs)) or self.unswitchable():
             return False
-        core = self.new_core(target)
-        if not core:
-            return False
-        name = os.path.basename(target)
-        launcher = os.path.join(core, "queue", "worker_start.sh")
-        level = launcher_level(launcher)
+        name, core = os.path.basename(target), self.new_core(target)
+        launcher = os.path.join(core or target, "queue", "worker_start.sh")
+        level = launcher_level(launcher) if core else 0
         if level == 0:
-            say(f"new bundle {name} has no worker launcher this worker can check; staying on {self.commit}")
-            self.retry_after[target] = time.monotonic() + 30
+            self.hold(target, f"new bundle {name} has no worker launcher this worker can check")
             return False
         if level < 2 and self.runs:
             self.hold(target, f"new bundle {name} cannot check a handoff of running tasks")
@@ -1129,8 +1124,7 @@ class Worker:
         text = json.dumps(self.handoff(), ensure_ascii=False)
         env, verdict = self.prepare_launcher(launcher, worker_base_env(os.environ), text if level >= 2 else None)
         if env is None:
-            say(f"new bundle {name} could not validate its worker environment; staying on {self.commit}")
-            self.retry_after[target] = time.monotonic() + 30
+            self.hold(target, f"new bundle {name} could not validate its worker environment")
             return False
         if level >= 2 and (verdict or {}).get("digest") != digest(text):
             self.hold(target, f"new bundle {name} cannot take over the running tasks ({(verdict or {}).get('error') or 'no verdict'})")
@@ -1151,8 +1145,7 @@ class Worker:
             try:
                 os.execvpe("bash", ["bash", launcher, "--prepared"], env)
             except OSError as e:
-                say(f"!! cannot switch to new code ({e}); staying on {self.commit}")
-                self.retry_after[target] = time.monotonic() + 30
+                self.hold(target, f"!! cannot switch to new code {name} ({e})")
         return False
 
     # ---------- main loop ----------

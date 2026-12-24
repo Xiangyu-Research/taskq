@@ -522,13 +522,28 @@ _r2 = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "collect", 
 ok("spec.py collect: without --json, bad input -> exit 2", _r.returncode == 2 and _r2.returncode == 2)
 
 _odd = dict(key="ü/x'y", cmd="echo 'a b' \"$HOME\" `id` $(id); printf '%s\\n' \\ \n done", out="ü/x'y", vars={"TOKEN": "s3cr3t ünï"})
-_reply = S.claim_reply(_odd["key"], _odd, "f00d") + "\n"
-ok("claim reply: quotes, $, backticks, backslashes, newlines and non-ASCII come back as the same object, in three lines",
-   S.read_claim(_reply) == (_odd["key"], "f00d", _odd) and _reply.count("\n") == 3)
-_bad = {"truncated (no final newline)": _reply[:-1], "cut inside the spec": _reply[:len(_reply) // 2] + "\n",
-        "a key starting with a dash": S.claim_reply("-x/y", dict(_odd, key="-x/y"), "f00d") + "\n",
-        "no token": S.claim_reply(_odd["key"], _odd, "") + "\n", "a token with a space": S.claim_reply(_odd["key"], _odd, "a b") + "\n",
-        "an extra line": _reply + "more\n", "empty": ""}
+_reply = S.claim_reply(_odd["key"], _odd, "f00d")
+_one = _reply.endswith("\n") and _reply.count("\n") == 1 and _reply.isascii()
+try:
+    _obj = json.loads(_reply)
+except ValueError:
+    _obj = None
+ok("claim reply: one ASCII line holding one JSON object with exactly the fields of proto.CLAIM_REPLY",
+   _one and isinstance(_obj, dict) and sorted(_obj) == sorted(proto.CLAIM_REPLY), _reply[:200])
+ok("claim reply: quotes, $, backticks, backslashes, newlines and non-ASCII come back as the same object",
+   S.read_claim(_reply) == (_odd["key"], "f00d", _odd))
+
+
+def _rep(**kw):
+    return json.dumps(dict(dict(key=_odd["key"], token="f00d", spec=_odd), **kw)) + "\n"
+
+
+_bad = {"truncated (no final newline)": _reply[:-1], "cut inside the object": _reply[:len(_reply) // 2] + "\n",
+        "the old three-line shape": "\n".join((_odd["key"], "--spec " + json.dumps(json.dumps(_odd)), "f00d")) + "\n",
+        "a key starting with a dash": _rep(key="-x/y", spec=dict(_odd, key="-x/y")), "no token": _rep(token=""),
+        "a token with a space": _rep(token="a b"), "a token that is not text": _rep(token=7), "an extra line": _reply + "more\n",
+        "an unknown field": _rep(extra=1), "a missing field": json.dumps(dict(key=_odd["key"], token="f00d")) + "\n",
+        "not an object": json.dumps([_odd["key"], "f00d", _odd]) + "\n", "empty": "", "a timeout's empty output": "\n"}
 _errs = {}
 for _what, _text in _bad.items():
     try:
@@ -536,10 +551,9 @@ for _what, _text in _bad.items():
     except S.SpecError as e:
         _errs[_what] = str(e)
 ok("claim reply: a truncated or malformed reply is refused as a whole, and the error quotes nothing from it",
-   set(_errs) == set(_bad) and not any("s3cr3t" in e or "f00d" in e for e in _errs.values()), _errs)
-_k, _t, _f = S.read_claim(_odd["key"] + "\n--spec 'not json\n" + "f00d\n")
-_k2, _t2, _f2 = S.read_claim(_odd["key"] + "\n" + S.claim_reply("other/key", dict(_odd, key="other/key"), "x").split("\n")[1] + "\nf00d\n")
-ok("claim reply: an unusable task line or one naming another key keeps the key and token (to release) without a task",
-   (_k, _t, _f) == (_odd["key"], "f00d", None) and (_k2, _t2, _f2) == (_odd["key"], "f00d", None))
+   set(_errs) == set(_bad) and not any("s3cr3t" in e or "f00d" in e or "ü" in e for e in _errs.values()), sorted(set(_bad) - set(_errs)))
+ok("claim reply: an unusable spec (not an object, or naming another key) keeps the key and token (to settle) without a task",
+   S.read_claim(_rep(spec="not json")) == (_odd["key"], "f00d", None)
+   and S.read_claim(_rep(spec=dict(_odd, key="other/key"))) == (_odd["key"], "f00d", None))
 
 fixture.finish()

@@ -8,12 +8,12 @@ once still fails here.
             missing a worker sends, run for real through bin/taskq on a temp queue; the launcher path inside a bundle.
   old core  the core at OLD, unpacked with git archive into a temp dir and run with its own queue/testdata config (an old
             bundle carries the config of its commit):
-            - its worker (consume.py's own claim / start / tq / fail code) against the current taskq.py: claim, beat, release,
-              failed, missing inputs, lost claim, nothing to claim;
+            - its worker's queue calls (consume.py's own tq / fail code) against the current taskq.py: beat, release, failed,
+              missing inputs, lost claim, nothing to claim (next's stdout is read only by the worker of the same bundle);
             - its worker with its own taskq.py on a queue the current taskq.py writes (add) and reads (status --json, next);
             - tasks added by the old taskq.py, claimed and released by the current worker;
             - bundle switch (from HANDOFF_FROM): its handoff is adopted by the current consume.py, which beats and releases the
-              claim the old taskq.py made; and the reverse (the wire an older receiver still reads);
+              claim the old taskq.py made;
             - old and current status --json / collect --json on the same input: every field the old one prints, at any
               depth, is still printed; old proto field tables and worker exit codes are kept by the current proto.py.
             Skipped with a SKIP line when OLD is not in the git history (a shallow clone; CI checks out with fetch-depth 0).
@@ -252,21 +252,27 @@ def worker(*args, **kw):
 
 
 def claimed(r):
-    """taskq worker next output -> (key, run_task.sh arguments, token) when it is three lines, else None."""
+    """taskq worker next output -> (key, token), else None. Its stdout is private to the worker of the same bundle, so it is not
+    pinned here: the current one is a JSON object, an old core's (mixed_hub's previous taskq.py) three lines."""
+    if r.returncode != 0:
+        return None
+    if r.stdout.startswith("{"):
+        got = json.loads(r.stdout)
+        return got["key"], got["token"]
     lines = r.stdout.split("\n")
-    return tuple(lines[:3]) if r.returncode == 0 and len(lines) == 4 and lines[3] == "" else None
+    return (lines[0], lines[2]) if len(lines) == 4 and lines[3] == "" else None
 
 
 r = worker("next", "--worker", "pw", "--log-tag", "pw-1", "--envs", "base,alt", "--device", "cpu", "--cpus", "2", "--mem-mb", "2048",
            "--gpu-mem", "8.0", "--free-slots", "1", "--patience-until", "0", "--exclude", "pin/x", "pin/a")
 c = claimed(r)
-ok("worker next with every option a worker passes: exit 0, three lines (key, run_task.sh arguments, token); --exclude honoured",
-   c is not None and c[0] == "pin/b" and c[1].startswith("--spec ") and c[2].strip() != "")
-tb = c[2] if c else ""
+ok("worker next with every option a worker passes: exit 0, a claim with its token; --exclude honoured",
+   c is not None and c[0] == "pin/b" and c[1].strip() != "")
+tb = c[1] if c else ""
 r = worker("next", "--worker", "pw", "--envs", "base", "--device", "cpu", "--exclude")
 c = claimed(r)
 ok("worker next with an empty --exclude: claims the next task", c is not None and c[0] == "pin/a")
-ta = c[2] if c else ""
+ta = c[1] if c else ""
 r = worker("next", "--worker", "pw", "--envs", "nothing-here")
 ok(f"worker next with no task for these envs: exit {WORKER_RC['nothing']}, prints nothing",
    r.returncode == WORKER_RC["nothing"] and r.stdout == "")
@@ -301,7 +307,7 @@ ok("a worker with known memory refuses a task needing more; one that cannot read
 def claim_one():
     c = claimed(worker("next", "--worker", "pw", "--envs", "base", "--device", "cpu", "--exclude", "pin/a", "pin/b"))
     assert c, "worker next claimed nothing"
-    return c[0], c[2]
+    return c
 
 
 k1, t1 = claim_one()
@@ -388,35 +394,41 @@ def old_core_tests(OLDC):
        {k: op["EXIT"][k] for k in WORKER_RC} == WORKER_RC and (op["JSON_MARK"], op["HANDOFF"], op["BUNDLE_CORE"])
        == (MARK, HANDOFF_V, proto.BUNDLE_CORE) and ov <= VERSION)
 
-    # --- the old worker against the current taskq.py
+    # --- the old worker's queue calls (arguments and exit codes) against the current taskq.py; the claims are the current
+    # next's, as next's reply is read only by the worker of the same bundle
     q, d = new_queue("old_worker")
     add(CORE, q, d, "ow/a", "ow/b", "ow/c", "ow/d")
-    res = drive(OLDC, CORE, q, d, "ow", [["claim", "ow-1"], ["tq", "beat", "ow/a", "--strict"], ["tq", "release", "ow/a", "--lock-wait", "5"],
-                                         ["claim", "ow-2"], ["fail", "ow/a", "exit 1"], ["claim", "ow-3"],
-                                         ["tq", "missing", "ow/b", "--why", "job ow checked before start"], ["claim", "ow-4"]])
-    ok("old worker -> current taskq.py: claims (its start() reads the three lines), beats (0), releases (0) in its own argument order",
-       res[0][:2] == [0, "ow/a"] and res[0][2] and res[1] == 0 and res[2] == 0)
+
+    def take_as(name, **kw):
+        c = claimed(run([BIN, "worker", "next", "--worker", name, "--envs", "base", "--device", "cpu"], env_for(CORE, q, d, **kw), cwd=PROJ))
+        assert c, "worker next claimed nothing"
+        return c
+
+    a1 = take_as("ow")
+    res = drive(OLDC, CORE, q, d, "ow", [["token", *a1], ["tq", "beat", "ow/a", "--strict"], ["tq", "release", "ow/a", "--lock-wait", "5"]])
+    ok("old worker -> current taskq.py: beats (0) and releases (0) in its own argument order", a1[0] == "ow/a" and res[1:] == [0, 0])
+    a2 = take_as("ow")
+    res = drive(OLDC, CORE, q, d, "ow", [["token", *a2], ["fail", "ow/a", "exit 1"]])
+    b1 = take_as("ow")
+    res += drive(OLDC, CORE, q, d, "ow", [["token", *b1], ["tq", "missing", "ow/b", "--why", "job ow checked before start"]])
+    c1 = take_as("ow")
     _, st = status(CORE, q, d)
-    ok("old worker -> current taskq.py: --failed recorded, missing inputs recorded, the last claim is the old worker's",
-       res[3][:2] == [0, "ow/a"] and st["ow/a"]["failures"] == 1 and res[5][:2] == [0, "ow/b"] and res[6] == 0
-       and st["ow/b"]["input_since"] is not None and res[7][:2] == [0, "ow/c"] and st["ow/c"]["worker"] == "ow"
-       and st["ow/c"]["state"] == "claimed")
-    tok_c = res[7][2]
+    ok("old worker -> current taskq.py: --failed recorded, missing inputs recorded",
+       a2[0] == "ow/a" and st["ow/a"]["failures"] == 1 and b1[0] == "ow/b" and res[3] == 0 and st["ow/b"]["input_since"] is not None
+       and c1[0] == "ow/c" and st["ow/c"]["worker"] == "ow" and st["ow/c"]["state"] == "claimed")
     r = run([BIN, "worker", "next", "--worker", "nw", "--envs", "base", "--device", "cpu", "--exclude", "ow/a", "ow/b",
              "ow/d"], env_for(CORE, q, d, TASKQ_STALE_BEAT="0"), cwd=PROJ)
-    res = drive(OLDC, CORE, q, d, "ow", [["token", "ow/c", tok_c], ["tq", "beat", "ow/c", "--strict"]] +
+    res = drive(OLDC, CORE, q, d, "ow", [["token", *c1], ["tq", "beat", "ow/c", "--strict"]] +
                 [["exclude", k] for k in ("ow/a", "ow/b", "ow/c", "ow/d")] + [["claim", "ow-5"]])
     ok(f"old worker -> current taskq.py: its claim taken over after expiry -> beat --strict {WORKER_RC['lost']}; "
        f"nothing left to claim -> {WORKER_RC['nothing']}",
-       r.stdout.startswith("ow/c\n") and res[1] == WORKER_RC["lost"] and res[-1][0] == WORKER_RC["nothing"])
+       claimed(r) and claimed(r)[0] == "ow/c" and res[1] == WORKER_RC["lost"] and res[-1][0] == WORKER_RC["nothing"])
 
     q, d = new_queue("old_heavy")
     add(CORE, q, d, "oh/a", extra=HEAVY)
     old = drive(OLDC, CORE, q, d, "oh", [["claim", "oh-1"]])
-    new = drive(CORE, OLDC, q, d, "nh", [["claim", "nh-1"]], COMPAT_UNKNOWN="1")
-    ok("unknown worker limits: the old worker's stated limits still refuse a larger task on the current taskq.py; the current worker"
-       " with unknown limits omits them, and only the old taskq.py still lets it claim (its own bundle until it switches)", old[0][0] == WORKER_RC["nothing"] and new[0][:2] == [0, "oh/a"],
-       (old, new))
+    ok("unknown worker limits: the old worker's stated limits still refuse a larger task on the current taskq.py",
+       old[0][0] == WORKER_RC["nothing"], old)
 
     # --- the old worker with its own taskq.py on a queue the current taskq.py writes and reads
     q, d = new_queue("old_bundle")
@@ -458,20 +470,15 @@ def old_core_tests(OLDC):
 
 
 def handoff_tests(OLDC):
+    # A rollback to an older bundle never carries running tasks (the worker holds until idle: test_worker_code.sh 6m).
     q, d = new_queue("handoff")
-    add(CORE, q, d, "ho/a", "ho/b")
-    for sender, receiver, key, name in (
-        (OLDC, CORE, "ho/a", "upgrade"), (CORE, OLDC, "ho/b", "rollback"),
-    ):
-        exclude = [["exclude", "ho/a"]] if name == "rollback" else []
-        *_, launch, handoff = drive(sender, sender, q, d, "hw", [*exclude, ["claim", f"hw-{name}"], ["handoff"]])
-        adopted, beat, release = drive(receiver, receiver, q, d, "hw", [
-            ["adopt", handoff], ["tq", "beat", key, "--strict"], ["tq", "release", key],
-        ])
-        _, current = status(CORE, q, d)
-        ok(f"{name}: consume.py adopts the exact live worker token, beats and releases across versions",
-           launch[:2] == [0, key] and adopted == [[key, launch[2]]] and launch[2]
-           and beat == release == 0 and all(t["worker"] is None for t in current.values()))
+    add(CORE, q, d, "ho/a")
+    launch, handoff = drive(OLDC, OLDC, q, d, "hw", [["claim", "hw-upgrade"], ["handoff"]])
+    adopted, beat, release = drive(CORE, CORE, q, d, "hw", [["adopt", handoff], ["tq", "beat", "ho/a", "--strict"], ["tq", "release", "ho/a"]])
+    _, current = status(CORE, q, d)
+    ok("upgrade: consume.py adopts the exact live worker token, beats and releases across versions",
+       launch[:2] == [0, "ho/a"] and adopted == [["ho/a", launch[2]]] and launch[2]
+       and beat == release == 0 and all(t["worker"] is None for t in current.values()))
 
 
 def collect_tests(OLDC):
@@ -519,8 +526,8 @@ def mixed_hub(previous, scenario="previous"):
     next_args = ("next", *worker_args, "--envs", "base", "--device", "cpu")
     initial = invoke(previous, *next_args)
     claim = claimed(initial)
-    assert claim and claim[0] == keys[0] and claim[2], (initial.returncode, initial.stdout, initial.stderr)
-    lease = (*worker_args, "--token", claim[2], keys[0])
+    assert claim and claim[0] == keys[0] and claim[1], (initial.returncode, initial.stdout, initial.stderr)
+    lease = (*worker_args, "--token", claim[1], keys[0])
     _, before = status(previous, q, d, **kw)
     # Schema upgrades are transactional. A rollback restores the snapshot, including the lease.
     import migrate
@@ -569,14 +576,14 @@ else:
     steps, stuck = relay.plan(snap, machine, remote, placement, **kw)
     print("@@JSON " + json.dumps({"steps": [step["op"] for step in steps], "stuck": stuck}))
 """
-        r = run(["-c", action, os.path.join(CORE, "queue"), "publish", stage, d, keys[0], MACHINE, claim[2],
+        r = run(["-c", action, os.path.join(CORE, "queue"), "publish", stage, d, keys[0], MACHINE, claim[1],
                  json.dumps(status(CORE, q, d, **kw)[0])], env_for(CORE, q, d, **kw))
         assert r.returncode == 0, (r.stdout, r.stderr)
         marker, datafile = (os.path.join(d, path) for path in reversed(paths))
         identities = [(os.stat(path).st_ino, os.stat(path).st_mtime_ns) for path in (marker, datafile)]
         for core in (previous, CORE):
             snapshot = status(core, q, d, **(rollback_kw if core == previous else kw))[0]
-            r = run(["-c", action, os.path.join(core, "queue"), "plan", stage, d, keys[0], MACHINE, claim[2],
+            r = run(["-c", action, os.path.join(core, "queue"), "plan", stage, d, keys[0], MACHINE, claim[1],
                      json.dumps(snapshot)], env_for(core, q, d, **kw))
             plan = marked(r.stdout)
             assert r.returncode == 0 and plan, (r.stdout, r.stderr)
@@ -593,9 +600,9 @@ else:
        b.returncode == r.returncode == 0 and rollback[keys[0]]["beat"] >= before[keys[0]]["beat"]
        and not status(CORE, q, d, **kw)[1][keys[0]]["worker"], (b.stderr, r.stderr, rollback))
     claim = claimed(invoke(CORE, *next_args, "--exclude", keys[0]))
-    assert claim and claim[0] == keys[1] and claim[2]
+    assert claim and claim[0] == keys[1] and claim[1]
     ok("candidate claims the old pending task and can beat and release it",
-       all(invoke(CORE, cmd, *worker_args, "--token", claim[2], keys[1]).returncode == 0
+       all(invoke(CORE, cmd, *worker_args, "--token", claim[1], keys[1]).returncode == 0
            for cmd in ("beat", "release")))
     kw = rollback_kw
     ok("restoring the pre-upgrade snapshot preserves the original lease for the previous Hub",

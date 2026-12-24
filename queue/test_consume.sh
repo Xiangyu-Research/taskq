@@ -10,12 +10,12 @@ trap 'rm -rf "${T:?}"' EXIT
 export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res   # this machine is a resident executor (the Slurm cases set site-slurm instead)
 source "$HERE/testdata/worker_harness.sh"
 unset TASKQ_GPU_PAD_BASE   # the resident worker has no GPU pad
-bundle() {  # bundles a and b (the full core); b's worker_start.sh prints a line, then runs its real launcher (whose probe it uses)
+bundle() {  # bundles a and b (the full core); b's worker_start.sh prints a line, then runs its real launcher (whose probe it runs as a child, as a forking env shim would)
     rm -rf "$T/code"; mkdir -p "$T/code/a/scripts/taskq" "$T/code/b/scripts/taskq"
     cp -r "$CORE/." "$T/code/a/scripts/taskq/"; cp -r "$CORE/." "$T/code/b/scripts/taskq/"
     local q=$T/code/b/scripts/taskq/queue
     mv "$q/worker_start.sh" "$q/worker_start_real.sh"
-    printf '#!/bin/bash\n# taskq-worker-preflight-v2\n[[ ${1:-} == --probe ]] || echo "new bundle start"\nexec bash "$(dirname "$0")/worker_start_real.sh" "$@"\n' > "$q/worker_start.sh"
+    printf '#!/bin/bash\n# taskq-worker-preflight-v2\nif [[ ${1:-} == --probe ]]; then bash "$(dirname "$0")/worker_start_real.sh" "$@"; exit; fi\necho "new bundle start"\nexec bash "$(dirname "$0")/worker_start_real.sh" "$@"\n' > "$q/worker_start.sh"
     ln -sfn a "$T/code/current"
 }
 nclaims() { ls "$TASKQ_DIR/claims" 2> /dev/null | grep -vc '\.'; }
@@ -37,7 +37,7 @@ check "switch: done and failed exit codes received in the new process, then rele
 check "switch: the new process records the new bundle as code" 'grep -q ", code b$" $T/wh.out'
 fi
 
-# hs. new bundle fails its probe (its selftest): stay on the old bundle and keep claiming
+# hs. new bundle fails its probe (its selftest): stay on the old bundle, finish what runs and claim nothing new
 if want hs; then
 fresh_queue 't/s base' 't/s2 base'
 bundle
@@ -49,7 +49,7 @@ wpid=$!
 waitfor 30 'grep -q "started t/s (" $T/whs.out'
 ln -sfn b "$T/code/current"
 waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "selftest fails: one line, stay on the old bundle and keep claiming and training" '[[ $rc == 0 && $(grep -c "new bundle b could not validate its worker environment; staying on a" $T/whs.out) == 1 ]] && grep -q "done t/s2" $T/whs.out && ! grep -q "new bundle start" $T/whs.out'
+check "selftest fails: said once, the running task finishes on the old bundle, nothing new is claimed" '[[ $rc == 0 && $(grep -c "new bundle b could not validate its worker environment; staying on a, finishing what runs here and claiming nothing new" $T/whs.out) == 1 ]] && grep -q "done t/s$" $T/whs.out && ! grep -q "started t/s2" $T/whs.out && ! grep -q "new bundle start" $T/whs.out'
 fi
 
 # retry. after a failed release nobody claims the task, this worker included: its failure record waits for the hub, which runs it
@@ -225,7 +225,7 @@ w.data, w.get_end, w.pad_base, w.task_cpus, w.runs = "/d", None, None, 1, {}
 w.W = "fixture-worker"
 frozen = dict(key="t/x", cmd="true", out="out", done=["done"], inputs=[], res={}, vars={"TOKEN": "s3cr3t"})
 w.claim_started = 0
-w.start(w.claimed(0, consume.spec.claim_reply("t/x", frozen, "tok1") + "\n", "", "job-1")[1])
+w.start(w.claimed(0, consume.spec.claim_reply("t/x", frozen, "tok1"), "", "job-1")[1])
 w.sid_of(w.runs[4242])
 assert w.runs[4242].sid == 9001 and w.runs[4242].sid_fd is None
 cmd, data, mode, nlink, key = calls["popen"]

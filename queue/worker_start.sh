@@ -53,12 +53,16 @@ import json, os, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import taskq
 fd, hand = os.environ.pop("TASKQ_PREFLIGHT_FD", None), os.environ.pop("TASKQ_HANDOFF_FD", None)
+sender = os.environ.pop("TASKQ_HANDOFF_PID", "")
 out = {"python": sys.executable, "env": dict(os.environ)}
 if hand is not None:
-    with os.fdopen(int(hand)) as f:
-        r = subprocess.run([sys.executable, os.path.join(sys.argv[1], "consume.py"), "--dry-read", str(os.getppid())],
-                           stdin=f, capture_output=True, text=True, timeout=10)
-    out["handoff"] = json.loads(r.stdout) if r.returncode == 0 else {"error": "the dry read failed"}
+    try:
+        with os.fdopen(int(hand)) as f:
+            r = subprocess.run([sys.executable, os.path.join(sys.argv[1], "consume.py"), "--dry-read", sender],
+                               stdin=f, capture_output=True, text=True, timeout=10)
+        out["handoff"] = json.loads(r.stdout) if r.returncode == 0 else {"error": "the dry read failed"}
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        out["handoff"] = {"error": f"the dry read failed ({type(e).__name__})"}
 if fd is not None:
     with os.fdopen(int(fd), "w") as private:
         json.dump(out, private)

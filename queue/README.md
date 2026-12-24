@@ -584,9 +584,10 @@ from the spec, sets env vars and runs the command in its private workspace copy,
 The command must resume from its checkpoint after a release. A spec may hold tokens in `vars`, so it
 never goes on a command line, which any user of the node can list: the worker starts `run_task.sh --stdin` with the frozen spec
 (one JSON object) on stdin (from a file only its account can read, already unlinked), and `run_task.sh` hands it to `spec.py` on stdin.
-`taskq next` replies in three lines, the key, `--spec <the frozen spec as one shell-quoted JSON word>` and the claim token; only
-`spec.py` writes and reads that reply (`claim_reply`, `read_claim`). A reply that is cut short or malformed is refused as a whole
-and its text is not logged; with a readable key and token but an unusable spec line the run fails as an invalid frozen task.
+`taskq worker next` replies with one ASCII line, a JSON object with the fields `proto.CLAIM_REPLY` (key, claim token, frozen spec);
+it is private to the worker of the same bundle (a worker always runs its own bundle's `taskq.py`), and only `spec.py` writes and
+reads it (`claim_reply`, `read_claim`). A reply that is cut short or malformed is refused as a whole and its text is not logged;
+with a readable key and token but an unusable spec the run fails as an invalid frozen task.
 The worker log records only the task name. Training never outlives its task: the
 command runs in its own session, whatever it leaves there when it exits is stopped, and a watcher stops the training once the worker
 that started `run_task.sh` is gone (killed) or `run_task.sh` itself was killed, so a killed worker never leaves training on the GPU
@@ -648,11 +649,14 @@ time without renewing finished tasks.
 When `current` names another bundle, the worker hands its running tasks to the new bundle's worker: it stops claiming (its gate
 reads "waiting to switch to new code"), and once a slot is free or every task it holds is only cleaning up, and no result is still
 being delivered, it runs the new bundle's `worker_start.sh --probe`, which activates that bundle's worker env and dry-reads the
-handoff (`TASKQ_HANDOFF`, `proto.HANDOFF_TOP`, sent on `TASKQ_HANDOFF_FD`) with the new `consume.py`: the version, the count, every
-task's key, token, session and start time against the processes still running. Only when the new side accepts the very same
-handoff (its digest) and nothing changed since does the worker exec the new bundle with it; the new worker checks it again and adopts
-the tasks without restarting them. A target whose launcher cannot read a handoff (an older marker in `worker_start.sh`) is taken
-only when idle; a probe that fails or refuses holds the worker on its bundle, with the reason as its gate, until the next bundle.
+handoff (`TASKQ_HANDOFF`, `proto.HANDOFF_TOP`, sent on `TASKQ_HANDOFF_FD`, the sender named by `TASKQ_HANDOFF_PID`) with the new
+`consume.py`: the version, the count and every task's fields, and that each `run_task.sh` still running is the sender's child. Only
+when the new side accepts the very same handoff (its digest) and nothing changed since does the worker exec the new bundle with it;
+the new worker checks it again and adopts the tasks without restarting them, then checks each session's start time before it
+signals or counts it. A target whose launcher cannot read a handoff (an older marker in `worker_start.sh`) is taken only when idle.
+Any failed check of the new bundle (its environment, its probe, a refused or unreadable dry read, the exec) holds the worker: it
+keeps supervising and renewing what runs, claims nothing new, gives the reason as its gate (said once, again only when it changes),
+and tries again after a short wait; the hold ends when `current` names a bundle it can switch to or its own again.
 A worker started with a handoff it cannot read adopts nothing, claims nothing and exits once nothing runs.
 
 | Policy | Responsibility |

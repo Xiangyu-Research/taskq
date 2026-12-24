@@ -74,8 +74,8 @@ def main():
         assert tq(*claim).returncode == proto.EXIT["nothing"] and run().returncode == proto.EXIT["run_unreadable"]
         failed.unlink()
         acquired = tq(*claim)
-        assert acquired.returncode == 0 and acquired.stdout.splitlines()[0] == spec["key"], acquired
-        assert tq("release", "--worker", "fixture", "--token", acquired.stdout.splitlines()[2], spec["key"]).returncode == 0
+        assert acquired.returncode == 0 and json.loads(acquired.stdout)["key"] == spec["key"], acquired
+        assert tq("release", "--worker", "fixture", "--token", json.loads(acquired.stdout)["token"], spec["key"]).returncode == 0
         fixture.passed("claim and launch use the same validation and recover without rewriting the task")
         r = run()
         assert r.returncode == 0 and output.read_text() == "staged", (r.stdout, r.stderr)

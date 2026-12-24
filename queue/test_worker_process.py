@@ -101,7 +101,7 @@ def receive(text):
         new.gpu_gb, new.next_beat = None, C.time.monotonic() + 60
         can = new.can_add()[0]
         with patch.object(new, "claim") as claim, patch.object(new, "beat"), patch.object(C.signal, "signal"):
-            rc = new.loop() if not new.runs and not can else None
+            rc = new.loop() if not new.runs and (not can or new.handoff_error) else None
     return new, can, rc, claim.called, [c.args[0] for c in said.call_args_list]
 
 
@@ -126,7 +126,7 @@ try:
     for name, text in bad.items():
         new, can, rc, claimed, said = receive(text)
         fixture.ok(f"case F, {name}: nothing adopted, no claim, the worker exits nonzero and says why without the token",
-                   not new.runs and can is False and rc == 1 and not claimed and any("cannot take over" in m for m in said)
+                   not new.runs and rc == 1 and not claimed and any("cannot take over" in m for m in said)
                    and not any("secret-tok-9" in m for m in said), (name, said))
 finally:
     wrapper.kill()
@@ -139,10 +139,10 @@ code = hroot / "core" / "queue"
 probe = code / "worker_start.sh"
 code.mkdir(parents=True)
 probe.write_text("#!/bin/bash\n# taskq-worker-preflight-v2\n[[ ${1:-} == --probe ]] || exit 9\n[[ $FAKE_PROBE == broken ]] && exit 1\n"
-                 f"exec {C.sys.executable} - <<'PY'\nimport json, os, sys\nsys.path.insert(0, {str(C.HERE)!r})\nimport consume\n"
+                 f"{C.sys.executable} - <<'PY'\nimport json, os, sys\nsys.path.insert(0, {str(C.HERE)!r})\nimport consume\n"
                  "out = {'python': sys.executable, 'env': {'A': '1'}}\nhand = os.environ.get('TASKQ_HANDOFF_FD')\n"
                  "if hand:\n    text = os.fdopen(int(hand)).read()\n"
-                 "    out['handoff'] = consume.dry_read(text if os.environ['FAKE_PROBE'] == 'ok' else text.replace('tok', 'other'), os.getppid())\n"
+                 "    out['handoff'] = consume.dry_read(text if os.environ['FAKE_PROBE'] == 'ok' else text.replace('tok', 'other'), int(os.environ['TASKQ_HANDOFF_PID']))\n"
                  "    open(os.environ['FAKE_SEEN'], 'w').write(text)\n"
                  "with os.fdopen(int(os.environ['TASKQ_PREFLIGHT_FD']), 'w') as f:\n    json.dump(out, f)\nPY\n")
 seen_file = hroot / "seen.json"
@@ -153,7 +153,7 @@ def sender(mode, runs=True, marker="v2", on_probe=None, exec_fails=False):
     s = C.Worker.__new__(C.Worker)
     s.t0 = s.changed = int(C.time.time()) - 10
     s.excl, s.later, s.fail_at, s.idle_since, s.pending_exits, s.commit = [], {}, [], 0, {}, "old"
-    s.retry_after, s.hold_until, s.held = {}, {}, None
+    s.hold_until, s.held = {}, None
     s.termination_pending = s.deferring = False
     s.term_rc, s.term_why = 143, "test"
     s.runs = {}
@@ -202,8 +202,9 @@ s, switched, execs, said = sender("tamper")
 fixture.ok("a handoff the new code refuses: no exec, the old worker holds (code_changed stays, claims stop) and says it once",
            not execs and s.hold_until["target"][0] > C.time.monotonic() and len([m for m in said if "cannot take over" in m]) == 1, said)
 s, switched, execs, said = sender("broken")
-fixture.ok("a new-version precheck failure: no exec, a bounded back-off during which this worker keeps claiming",
-           not execs and C.time.monotonic() < s.retry_after["target"] < C.time.monotonic() + 31 and not s.hold_until, said)
+fixture.ok("a new-version precheck failure (its environment): no exec, the worker holds (claims nothing new) and says it once",
+           not execs and C.time.monotonic() < s.hold_until["target"][0] < C.time.monotonic() + 31
+           and len([m for m in said if "could not validate" in m]) == 1 and len(said) == 1, said)
 s, switched, execs, said = sender("ok", marker="v1")
 fixture.ok("a target that cannot dry-read a handoff never gets running tasks: the worker holds", not execs and s.hold_until, said)
 s, switched, execs, said = sender("ok", runs=False, marker="v1")
@@ -211,6 +212,8 @@ fixture.ok("a target that cannot dry-read takes over an idle worker", len(execs)
 s, switched, execs, said = sender("ok", on_probe=lambda s: setattr(s, "termination_pending", True))
 fixture.ok("a stop during the switch: no exec", not execs, said)
 s, switched, execs, said = sender("ok", exec_fails=True)
-fixture.ok("an exec failure: the old worker keeps running and retries after a bounded back-off",
-           not switched and C.time.monotonic() < s.retry_after["target"] < C.time.monotonic() + 31 and any("cannot switch" in m for m in said), said)
+fixture.ok("an exec failure: the old worker keeps running, holds (claims nothing new) and retries after a bounded wait",
+           not switched and C.time.monotonic() < s.hold_until["target"][0] < C.time.monotonic() + 31 and any("cannot switch" in m for m in said), said)
+fixture.ok("the probe runs behind a forking launcher: it names the switching worker by TASKQ_HANDOFF_PID, not by its parent",
+           sender("ok")[2], said)
 fixture.finish()

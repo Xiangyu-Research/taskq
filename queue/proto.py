@@ -159,6 +159,8 @@ QUEUE = dict(
 # worker); scanned: when that scan ran; gate: what kept this pass from scanning or claiming (null: it scanned); idle_since:
 # when it last ran out of tasks (null while it runs one); stopping_since: when the oldest stop of a run whose session is not yet
 # verified clear was requested (null: none, or an older worker)
+# taskq worker next's reply on stdout (spec.claim_reply / spec.read_claim): one JSON line, read only by the worker of the same bundle
+CLAIM_REPLY = ("key", "token", "spec")
 WORKER_USAGE = ("worker", "host", "gpus", "tasks", "sampled", "ends", "gpu_util", "gpu_used", "gpu_total", "cpu", "cpus",
                 "mem_used", "mem_limit", "refused", "idle_since", "stopping_since", "cleaning", "gate", "scanned")
 # why a worker template cannot claim a task of its device, in the words "<n> staged tasks <words> <worker>": the Hub's match
@@ -856,6 +858,7 @@ for _base in WORKER_ORIGIN_KEYS:
     ENV["TASKQ_WORKER_ORIGIN_" + _base] = ("run", "optional original worker-launch environment value, restored at handoff")
 ENV["TASKQ_PREFLIGHT_FD"] = ("run", "private descriptor for the candidate launcher to return its checked environment")
 ENV["TASKQ_HANDOFF_FD"] = ("run", "private descriptor holding the handoff the candidate launcher's probe dry-reads before a switch")
+ENV["TASKQ_HANDOFF_PID"] = ("run", "the switching worker's PID, which the candidate launcher's probe checks the handoff's runs against")
 ENV["TASKQ_CHECKED_WORKER_PY"] = ("run", "the interpreter selected by the Worker launcher preflight; consumed at exec")
 ENV["TASKQ_ALLOC_END"] = ("run", "worker allocation end in epoch seconds for next; 0 for unknown, unset for no limit")
 ENV["TASKQ_SESSION_FD"] = ("run", "private pipe from the new training session to its worker; closed before running the task")

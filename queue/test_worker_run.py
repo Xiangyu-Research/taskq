@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """One Run per claim, one stop path, one settlement: real child processes this test starts and a real file queue."""
+import json
 import os
 import signal
 import subprocess
@@ -65,9 +66,9 @@ def queue_task(key):
 def lease(key, worker=W):
     queue_task(key)
     rc, out, err = taskq.run(["next", "--worker", worker, "--envs", "base", "--device", "cpu", "--free-slots", "1"])
-    lines = out.split("\n")
-    assert rc == 0 and lines[0] == key, (rc, out, err)
-    return lines[2]
+    reply = json.loads(out) if rc == 0 else {}
+    assert reply.get("key") == key, (rc, out, err)
+    return reply["token"]
 
 
 def claimed(key):
@@ -213,7 +214,7 @@ def replay_generation(w):
     g_tok = lease("t/generation")
     taskq.run(["release", "--worker", W, "--token", g_tok, "t/generation"])
     rc, out, _ = taskq.run(["next", "--worker", "other", "--envs", "base", "--device", "cpu", "--free-slots", "1"])
-    other = out.split("\n")[2]
+    other = json.loads(out)["token"]
     w.pending_exits["t/generation"] = (g_tok, time.monotonic() + 30, "release", ("--failed", "exit code 1"))
     w.exit_retry_at = 0
     w.retry_exits()
@@ -226,7 +227,7 @@ def lost_lease(w):
     o_tok = lease("t/lost")
     o, _ = launch(w, "t/lost", o_tok, "run")
     taskq.run(["release", "--worker", W, "--token", o_tok, "t/lost"])
-    other = taskq.run(["next", "--worker", "other", "--envs", "base", "--device", "cpu", "--free-slots", "1"])[1].split("\n")[2]
+    other = json.loads(taskq.run(["next", "--worker", "other", "--envs", "base", "--device", "cpu", "--free-slots", "1"])[1])["token"]
     w.beat(time.time())
     drive(w, lambda: o not in w.runs.values(), 5)
     info = claimed("t/lost") or {}

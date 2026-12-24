@@ -130,7 +130,7 @@ for mode, ext in (("files", ""), ("db", ".db")):
     env = st["spec"]["env"]
     rc, out = tq(q, "next", "--worker", "gate-worker", "--envs", ",".join(env) if isinstance(env, list) else env)
     assert rc == 0, out
-    token = out.splitlines()[2]
+    token = json.loads(out.splitlines()[0])["token"]
 
     def gate(tok, control=None):
         with patch.object(sys, "stdin", io.StringIO(json.dumps(dict(worker="gate-worker", token=tok, control_worker_id=control)))):
@@ -502,7 +502,7 @@ os.makedirs(marker)
 ok("a local unreadable control is visible without guessing whether the task may run",
    any(t["key"] == owner and t["state"] == proto.S_BAD and "unreadable" in t["note"] for t in status(unknown_queue)["tasks"]))
 rc, out = tq(unknown_queue, "next", "--worker", "worker-2", "--envs", "base,fixture")
-ok("the next worker skips only the task with unknown controls and claims a healthy peer", rc == 0 and out.startswith(peer + "\n")
+ok("the next worker skips only the task with unknown controls and claims a healthy peer", rc == 0 and json.loads(out.splitlines()[0])["key"] == peer
    and unknown_files.claim(owner) is None, out)
 rc, out = tq(unknown_queue, "take", "--worker", "site-res", owner)
 ok("one-off take refuses rather than ignoring an unreadable control", rc == taskq.PAUSED and unknown_files.claim(owner) is None)
@@ -513,7 +513,7 @@ rc, out = tq(unknown_queue, "next", "--worker", "worker-2", "--envs", "base,fixt
 ok("with no healthy task eligible, malformed UTF-8 gives a retryable paused result", rc == taskq.PAUSED and unknown_files.claim(owner) is None, out)
 os.unlink(marker)
 rc, out = tq(unknown_queue, "next", "--worker", "worker-2", "--envs", "base,fixture")
-ok("normal reads allow the original task to be claimed after recovery", rc == 0 and out.startswith(owner + "\n"), out)
+ok("normal reads allow the original task to be claimed after recovery", rc == 0 and json.loads(out.splitlines()[0])["key"] == owner, out)
 
 
 # ---- leases: only the current token edits a lease, on both stores; one call with several keys is judged key by key ----
@@ -538,7 +538,7 @@ def store_of(where):
 
 def claim_next(where, *exclude):
     rc, out = tq(where, "next", "--worker", "W", "--envs", "base", *(["--exclude", *exclude] if exclude else []))
-    return out.splitlines()[2] if rc == 0 else None
+    return json.loads(out.splitlines()[0])["token"] if rc == 0 else None
 
 
 def age(where, key, seconds):

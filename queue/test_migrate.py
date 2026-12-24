@@ -348,7 +348,7 @@ rc, o = worker_next()
 ok(f"... on a root in a newer format: also paused, says update taskq ({o.strip()[-120:]})", rc == proto.EXIT["paused"] and "newer" in o)
 write(os.path.join(WR, proto.ROOT["format"]), f"{proto.FORMAT}\n")
 rc, o = worker_next()
-ok(f"... stamped with this code's format: claims ({rc} {o.strip()[-200:]})", rc == 0 and o.startswith("D9/V/0\n"))
+ok(f"... stamped with this code's format: claims ({rc} {o.strip()[-200:]})", rc == 0 and o.startswith('{"key":"D9/V/0",'))
 
 OH = os.path.join(T, "oldhub")  # a hub state dir from before stamps, with its database
 OHDB = os.path.join(OH, proto.DB)

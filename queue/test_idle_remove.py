@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """A planned swap or stranded handback may only withdraw the executor task it observed as idle."""
+import json
 import os
 from pathlib import Path
 import time
@@ -116,7 +117,7 @@ with patch.object(RT.RM, "op", return_value=True) as paths:
     pending = RT.ST.record(key, RT.ST.keys_of(RT.ST.load_state("keys"), site)[key])
     assert pending.dropping
     rc, text, err = taskq.run(["next", "--worker", "712", "--envs", "base"])
-    assert rc == 0 and text.startswith(key + "\n"), (rc, text, err)
+    assert rc == 0 and json.loads(text)["key"] == key, (rc, text, err)
     with patch.object(RT.RM, "edit", remote):
         assert RT.drop_remote(site, key, expected=expected, retry_of=pending)
         assert RT.drop_remote(site, key, expected=expected, retry_of=pending)

@@ -79,7 +79,7 @@ with (patch.object(C.time, "monotonic", return_value=137),
     fixture.passed("an uninterruptible release has a bounded wait and cannot block heartbeat")
 slow.poll.return_value = 0
 child = Mock()
-child.communicate.side_effect = [TimeoutExpired("next", 3), ("job/new\n--spec {}\nnew-lease\n", "")]
+child.communicate.side_effect = [TimeoutExpired("next", 3), (C.spec.claim_reply("job/new", {}, "new-lease"), "")]
 with (patch.object(C.time, "monotonic", side_effect=[139.5, 139.5, 140, 140]), patch.object(w, "record_exit") as release,
       patch.object(C.subprocess, "Popen", return_value=child)):
     assert w.claim("job")[0] != 0
@@ -94,7 +94,7 @@ def interrupt(timeout):
         assert timeout <= 1
         w.termination_pending = True
         raise TimeoutExpired("next", timeout)
-    return "job/new\n--spec {}\n", ""
+    return C.spec.claim_reply("job/new", {}, "new-lease")[:-2], ""
 
 
 child = Mock()

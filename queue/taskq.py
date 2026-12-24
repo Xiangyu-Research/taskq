@@ -812,7 +812,7 @@ def cmd_next(a):
     try:
         rc, out = _claim(a, pick)
         if rc == 0:
-            print(S.claim_reply(out["key"], out["spec"], a.token))
+            sys.stdout.write(S.claim_reply(out["key"], out["spec"], a.token))
             sys.stdout.flush()
             printed = True
         elif rc == NOTHING and (counts := collections.Counter(why[k] for k in a.refused if k in why)):

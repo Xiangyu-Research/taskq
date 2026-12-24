@@ -62,6 +62,11 @@ def runner(base, out="joined"):
     return run
 
 
+def nx(out, field="key"):
+    """A field of taskq worker next's reply (the first line of a joined output)."""
+    return json.loads(out.splitlines()[0])[field] if out.startswith("{") else None
+
+
 def status(env, rows=False):
     result = C.json_frame(runner(env, "stdout")("status", "--json")[1])
     return {t["key"]: t if rows else (t["state"], t["note"]) for t in result["tasks"]}
@@ -135,7 +140,7 @@ def claim(worker, expected, reason, *args):
     if isinstance(expected, int):
         check(reason, rc == expected and not out, (rc, out))
     else:
-        check(reason, not rc and out.startswith(expected + "\n"), (rc, out))
+        check(reason, not rc and nx(out) == expected, (rc, out))
     return out
 
 
@@ -166,8 +171,7 @@ late, log_busy = LeaseFixture(TQ, K103), LeaseFixture(TQ, key2)
 late.age(1800)
 out = claim("104", K103, "expired heartbeat and no log update: claimed again")
 check("the new claim records the new worker", late.read()["worker"] == "104")
-lines = out.splitlines()
-check("next's third line is the token, same as in the claim record", len(lines) == 3 and lines[2] == late.read()["token"])
+check("next's reply carries the token, same as in the claim record", nx(out, "token") == late.read()["token"])
 late.age(600)
 for op, explanation, unchanged in [
     ("beat", "beat does not change the record", lambda _: time.time() - late.read()["beat"] > 500),
@@ -176,7 +180,7 @@ for op, explanation, unchanged in [
 ]:
     rc, _ = tq(op, "--worker", "104", "--token", "0ld0ld", K103)
     check("old round's token: " + explanation, unchanged(rc))
-tq("beat", "--worker", "104", "--token", lines[2], K103)
+tq("beat", "--worker", "104", "--token", nx(out, "token"), K103)
 check("this round's token: beat updates", time.time() - late.read()["beat"] < 10)
 log_busy.age(1800)
 open(os.path.join(part("D121_x", "V_save", "2"), "train_log_y.txt"), "w").write("y")
@@ -296,7 +300,7 @@ tq2("release", "--worker", "res-host", UM)
 check("a tokenless release cannot clear an assignment", assigned_lease.read() == assignment)
 tq2("release", "--worker", "res-host", "--token", assignment["token"], UM)
 rc, out = tq2("next", "--worker", "501", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
-check("after release a Slurm job can claim it again", rc == 0 and out.startswith(UM))
+check("after release a Slurm job can claim it again", rc == 0 and nx(out) == UM)
 rc, out = tq2("take", "--worker", "res-host", "D116_gamma/V_save/9")
 check("take on a key not in the queue: exit code 10", rc == 10)
 d = part("D116_gamma", "V_save", "4")
@@ -306,7 +310,7 @@ open(os.path.join(d, "check", "summary.json"), "w").write("{}")
 rc, out = tq2("take", "--worker", "res-host", "D116_gamma/V_save/4")
 check("take on a done task: cannot claim", rc == 10 and "done" in out)
 rc, out = tq2("next", "--worker", "502", "--envs", ALL)
-check("kind any: claims any kind (gets V_s)", rc == 0 and out.startswith("D101_alpha/V_s/0"))
+check("kind any: claims any kind (gets V_s)", rc == 0 and nx(out) == "D101_alpha/V_s/0")
 s2 = C.json_frame(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
 row = next(t for t in s2["tasks"] if t["key"] == UM)
 rc = skip_as("res-host", SWK, "training job 5 Failed (1)")
@@ -327,7 +331,7 @@ check("worker: release exits 0 and deletes the record", rc == 0 and not os.path.
 rc, _ = tq2("release", "--worker", "501", UM, "--failed", "exit code 1", own=True)
 check("worker: release --failed records a failure", rc == 0 and os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(UM))))
 rc, out = tq2("next", "--worker", "504", "--envs", ALL, "--exclude", UM)
-check("a task skipped by res-host (skips/) is still claimed by Slurm jobs", rc == 0 and out.startswith(SWK))
+check("a task skipped by res-host (skips/) is still claimed by Slurm jobs", rc == 0 and nx(out) == SWK)
 skip_as("other-host", SWK, "does not fit")
 
 
@@ -379,7 +383,7 @@ for age, expected, detail in [(600, 10, "10 minutes ago still counts as training
                               (1300, 0, "over 20 minutes ago expires and someone else can claim it")]:
     legacy.age(age)
     rc, out = tq2("next", "--worker", "505", "--envs", ALL, "--exclude", UM)
-    check(f"worker: a claim record without ttl, heartbeat {detail}", rc == expected and (rc == 10 or out.startswith(SWK)))
+    check(f"worker: a claim record without ttl, heartbeat {detail}", rc == expected and (rc == 10 or nx(out) == SWK))
 NOQ = os.path.join(T, "no_tasks")
 os.makedirs(NOQ)
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "next", "--worker", "506", "--envs", ALL],
@@ -406,11 +410,11 @@ def receive_cpu(nice, *kv):
 # device=cpu tasks go only to CPU workers (--device cpu); without --device (GPU workers, older running workers) they are not claimed
 receive_cpu("-200", "key=toy/c", "cmd=true", "env=base", "out=toy/c", 'done=["DONE"]', "device=cpu")
 rc, out, _ = tq3("next", "--worker", "712", "--envs", "base")
-check("next: without --device (GPU worker), device=cpu tasks are not claimed even when first", rc != 0 or not out.startswith("toy/c"))
+check("next: without --device (GPU worker), device=cpu tasks are not claimed even when first", rc != 0 or nx(out) != "toy/c")
 if rc == 0:
-    tq3("release", "--worker", "712", out.splitlines()[0], own=True)
+    tq3("release", "--worker", "712", nx(out), own=True)
 rc, out, _ = tq3("next", "--worker", "713", "--envs", "base", "--device", "cpu")
-check("next --device cpu: claims only device=cpu", rc == 0 and out.startswith("toy/c\n") and '"device":"cpu"' in out)
+check("next --device cpu: claims only device=cpu", rc == 0 and nx(out) == "toy/c" and '"device":"cpu"' in out)
 rc, out, _ = tq3("next", "--worker", "714", "--envs", "base", "--device", "cpu")
 check("next --device cpu: no other CPU-only task -> 10", rc == 10)
 rc, out, _ = receive_cpu("-200", "key=toy/e", "cmd=true", 'env=["base","stats"]', "out=toy/e",
@@ -419,12 +423,12 @@ check("add: env can be a list of several envs", rc == 0 and "env base,stats" in 
 rc, out, _ = tq3("next", "--worker", "715", "--envs", "base", "--device", "cpu")
 check("next: an env in the list that is not ready -> not claimed", rc == 10)
 rc, out, _ = tq3("next", "--worker", "715", "--envs", "base,stats", "--device", "cpu")
-check("next: all envs in the list are ready -> claimed", rc == 0 and out.startswith("toy/e\n"))
+check("next: all envs in the list are ready -> claimed", rc == 0 and nx(out) == "toy/e")
 rc, out, _ = tq3("status")
 check("status: an env list shows as a,b", rc == 0 and "base,stats" in out)
 rc, out, _ = receive_cpu("-200", "key=toy/ne", "cmd=true", "env=[]", "out=toy/ne", 'done=["DONE"]', "device=cpu")
 rc, out, _ = tq3("next", "--worker", "716", "--envs", "", "--device", "cpu")
-check("next: a task without env is claimed by a worker with no env ready", rc == 0 and out.startswith("toy/ne\n"))
+check("next: a task without env is claimed by a worker with no env ready", rc == 0 and nx(out) == "toy/ne")
 
 for done in ("[]", '["DONE"]'):
     rc, out, _ = receive_cpu("-200", "key=toy/csv", "cmd=true",
@@ -434,7 +438,7 @@ rc, out, _ = tq3("show", "--json", "toy/csv")
 check("show: a new command has no task backup policy",
       rc == 0 and "archive" not in json.loads(out))
 rc, out, _ = tq3("next", "--worker", "717", "--envs", "base,stats", "--device", "cpu")
-check("next: a worker with both envs claims the command", rc == 0 and out.startswith("toy/csv\n"))
+check("next: a worker with both envs claims the command", rc == 0 and nx(out) == "toy/csv")
 
 # do not claim when the main data dir cannot be read
 TQ4, D4 = os.path.join(T, "taskq4"), os.path.join(T, "data4")
@@ -454,7 +458,7 @@ check("next: does not claim when the data dir cannot be read (exit code 12, says
 rc, out, err = tq4("take", "--worker", "res-host", ks4[2], env=dict(TASKQ_DATA=os.path.join(T, "nosuch")))
 check("take: does not claim when the data dir cannot be read", rc == 10 and "cannot read" in out and not os.path.exists(os.path.join(TQ4, "claims", taskq.safe(ks4[2]))))
 rc, out, err = tq4("next", "--worker", "801", "--envs", ALL)
-check("failed tasks do not pause the queue: the one without a failure record is claimed", rc == 0 and out.startswith(ks4[2]))
+check("failed tasks do not pause the queue: the one without a failure record is claimed", rc == 0 and nx(out) == ks4[2])
 
 # ---------------- claim made only the dir, info was never written (the claiming process was killed) ----------------
 TQ5, D5 = os.path.join(T, "taskq5"), os.path.join(T, "data5")
@@ -479,7 +483,7 @@ rc, out = tq5("status")
 check("half claim: one made 10 minutes ago counts as expired", "stale" in out or "expired" in out or "incomplete" in out)
 rc, out = tq5("next", "--worker", "901", "--envs", ALL)
 ci5 = json.load(open(os.path.join(half, "info")))
-check("half claim: claimed as usual after expiry, info written in full", rc == 0 and out.startswith(k5 + "\n") and ci5["worker"] == "901")
+check("half claim: claimed as usual after expiry, info written in full", rc == 0 and nx(out) == k5 and ci5["worker"] == "901")
 shutil.rmtree(half)
 os.makedirs(half)
 os.utime(half, (time.time() - 600,) * 2)
@@ -516,7 +520,7 @@ with open(os.path.join(TQ6, "tasks.jsonl"), "a") as f:
     f.write(json.dumps(rows2[-1]) + "\n")
 rc, out = tq6("next", "--worker", "970", "--envs", ALL, "--device", "cpu", "--exclude", "eval/x/frag_4")
 rc2, out2 = tq6("remove", "free/z")
-check("remove: a claimed task is not removed (exit code 3)", rc == 0 and out.startswith("free/z\n") and rc2 == taskq.REFUSED and "claimed" in out2
+check("remove: a claimed task is not removed (exit code 3)", rc == 0 and nx(out) == "free/z" and rc2 == taskq.REFUSED and "claimed" in out2
       and "free/z" in status(ENV6))
 rc, out = tq6("remove", "infer/x/frag_4", "eval/x/frag_4", "nosuch/key")
 s6 = status(ENV6)
@@ -581,11 +585,11 @@ rc, out = tqe("next", "--worker", "963", "--envs", ALL)
 rc1, _ = tqe("missing", "--worker", "999", "--why", "x", kt7, own=True)
 rc2, _ = tqe("missing", "--worker", "963", "--why", "job 963 checked before starting", kt7, own=True)
 sb = status(ENVE, rows=True)
-check("missing inputs: cannot record for a task it does not hold; its own -> input, released, not a failure", rc == 0 and out.startswith(kt7 + "\n") and rc1 == 1 and rc2 == 0
+check("missing inputs: cannot record for a task it does not hold; its own -> input, released, not a failure", rc == 0 and nx(out) == kt7 and rc1 == 1 and rc2 == 0
       and sb[kt7]["state"] == "input" and "missing inputs" in sb[kt7]["note"] and not sb[kt7]["worker"] and sb[kt7]["failures"] == 0
       and sb[kt7]["input_since"])
 rc, out = tqe("next", "--worker", "964", "--envs", ALL)
-check("missing inputs: not claimed again", rc == 10 or not out.startswith(kt7 + "\n"))
+check("missing inputs: not claimed again", rc == 10 or nx(out) != kt7)
 rc, out = tqe("input-ok", kt7)
 check("missing inputs: input-ok clears the marker -> claimable as usual", rc == 0 and status(ENVE, rows=True)[kt7]["state"] == "free")
 
@@ -747,14 +751,14 @@ rc, _ = tqr("take", "--worker", "A", "--token", ci["token"], kc)
 check("take: A assigning its own again succeeds", rc == 0 and json.load(open(os.path.join(TQR, "claims", taskq.safe(kc), "info")))["assigned"] == "A")
 
 rc, out = tqr("next", "--worker", "W", "--envs", ALL, "--exclude", kp)
-tok1 = out.splitlines()[-1] if rc == 0 else None
+tok1 = nx(out, "token") if rc == 0 else None
 pr = os.path.join(TQR, "claims", taskq.safe(kr), "info")
 ci = json.load(open(pr))
 ci["beat"] = time.time() - 1800
 json.dump(ci, open(pr, "w"))
 rc2, out2 = tqr("next", "--worker", "W", "--envs", ALL, "--exclude", kp)
-tok2 = out2.splitlines()[-1] if rc2 == 0 else None
-check("old token: a same-name worker re-claims an expired task and the token changes", rc == 0 and rc2 == 0 and out.startswith(kr) and tok1 != tok2)
+tok2 = nx(out2, "token") if rc2 == 0 else None
+check("old token: a same-name worker re-claims an expired task and the token changes", rc == 0 and rc2 == 0 and nx(out) == kr and tok1 != tok2)
 for _ in range(3):
     tqr("release", "--worker", "W", "--token", tok1, kr, "--failed", "old round failed")
     tqr("release", "--worker", "W", "--token", tok1, kr, "--skip", "old round did not fit")
@@ -784,10 +788,10 @@ with open(os.path.join(TQL, "tasks.jsonl"), "w") as f:
 tql = runner(dict(ENV, TASKQ_DIR=TQL))
 lease_l = LeaseFixture(TQL, kl)
 rc, out = tql("next", "--worker", "W", "--envs", ALL)
-t1 = out.splitlines()[-1] if rc == 0 else None
+t1 = nx(out, "token") if rc == 0 else None
 lease_l.age(1800)
 rc2, out2 = tql("next", "--worker", "W", "--envs", ALL)
-t2 = out2.splitlines()[-1] if rc2 == 0 else None
+t2 = nx(out2, "token") if rc2 == 0 else None
 check("same worker name, same task: two leases T1 then T2", rc == rc2 == 0 and t1 and t2 and t1 != t2 and lease_l.read()["token"] == t2)
 lease_l.age(600)
 before = tree(TQL)
@@ -927,9 +931,8 @@ check("sendable: drops fields that only mean something on the hub", not set(S.SE
 nop = dict(ENVS_, TASKQ_PLUGINS=os.path.join(T, "no_plugins"))  # no recipe or experiment table plugins there
 os.makedirs(nop["TASKQ_PLUGINS"], exist_ok=True)
 rc, out, err = tqs("next", "--worker", "s1", "--envs", "stats", env=dict(nop, TASKQ_ALLOC_END=str(int(time.time() + 30000))))
-lines = out.splitlines()
-check("next: a task with a spec gives run_task.sh --spec <JSON>, without looking up the recipe", rc == 0 and lines[0] == "sp/a" and lines[1].startswith("--spec ")
-      and json.loads(__import__("shlex").split(lines[1])[1])["key"] == "sp/a")
+check("next: a task with a spec gives the frozen spec in its reply, without looking up the recipe",
+      rc == 0 and S.read_claim(out + "\n")[0] == "sp/a" and S.read_claim(out + "\n")[2]["key"] == "sp/a")
 rc, sh, err = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "shell", "--spec", json.dumps(sp_a)], env=nop,
                              capture_output=True, text=True).returncode, None, None
 r1 = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "shell", "--spec", json.dumps(sp_b)], env=nop, capture_output=True, text=True)
@@ -976,10 +979,10 @@ def xp(sub, key):
 xa, xb = cspec("x/a"), cspec("x/b")
 tqx("add", "--nice", "0", "--frozen-stdin", stdin=json.dumps([xa, xb]))
 rc, out = tqx("next", "--worker", "w1", "--envs", "stats")
-tok = out.splitlines()[-1]
+tok = nx(out, "token")
 tqx("stop", "x/a")
 rc2, out2 = tqx("remove", "x/a")
-check("remove: stopped but a worker still holds it -> not removed (exit code 3), claim stays", rc == 0 and out.startswith("x/a\n") and rc2 == taskq.REFUSED
+check("remove: stopped but a worker still holds it -> not removed (exit code 3), claim stays", rc == 0 and nx(out) == "x/a" and rc2 == taskq.REFUSED
       and os.path.isdir(xp("claims", "x/a")) and (held_row := status(ENVX, rows=True)["x/a"])["state"] == "stopped"
       and taskq.proto.worker_holds(held_row, time.time()))
 os.makedirs(os.path.join(DATA, "x/x/a"), exist_ok=True)
@@ -1022,7 +1025,7 @@ with open(os.path.join(TQX, "tasks.jsonl"), "a") as f:
 rc, out = tqx("status")
 rc2, out2 = tqx("next", "--worker", "w2", "--envs", "stats")
 check("one bad spec in the queue: status works and shows bad; next skips it and claims another", rc == 0 and "x/f" in out and "bad" in out
-      and rc2 == 0 and out2.startswith("x/b\n"))
+      and rc2 == 0 and nx(out2) == "x/b")
 
 before = records(TQX)
 worker_lease = LeaseFixture(TQX, "x/b").read()
@@ -1153,7 +1156,7 @@ left = os.listdir(os.path.join(TQK, "claims")) if os.path.isdir(os.path.join(TQK
 r2 = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "next", "--worker", "601", "--envs", ALL], env=dict(ENV, TASKQ_DIR=TQK),
                     capture_output=True, text=True)
 check("next claimed and got SIGTERM before printing: drops the claim (another worker can claim at once), exit code still from the signal",
-      r.returncode == -15 and not r.stdout and not left and r2.returncode == 0 and r2.stdout.startswith("D103_y/V_save/0"))
+      r.returncode == -15 and not r.stdout and not left and r2.returncode == 0 and nx(r2.stdout) == "D103_y/V_save/0")
 
 # ---------------- within the same nice, a task with a checkpoint (half-done) is claimed first; nice still wins ----------------
 TQP = os.path.join(T, "taskq_progress")
@@ -1185,7 +1188,7 @@ for k in ("s/half", "s/bad"):
     slog(k)
 os.makedirs(os.path.join(TQP, "failtail"), exist_ok=True)
 write_json(os.path.join(TQP, "failtail", "s__bad"), dict(time="2026-11-07 10:00:00", job="p0", lines=[], why="exit code 1"))
-got = [tqp("next", "--worker", f"s{i}", "--envs", "stats")[1].split("\n")[0] for i in range(4)]
+got = [nx(tqp("next", "--worker", f"s{i}", "--envs", "stats")[1]) for i in range(4)]
 check("next: steps that ran and were released are claimed first within their nice; ones with only a sub-key log follow add order; failed ones are not claimed",
       got[:3] == ["s/half", "s/new", "s/half/sub"] and "s/bad" not in got, got)
 
@@ -1195,7 +1198,7 @@ rec = {t["key"]: t for t in records(TQP)}
 slog("r/old", age=3600)
 slog("r/new")
 check("add: a new task records when it was added (added)", all(abs(rec[k].get("added", 0) - time.time()) < 60 for k in ("r/old", "r/new")))
-got = [tqp("next", "--worker", f"r{i}", "--envs", "stats")[1].split("\n")[0] for i in range(2)]
+got = [nx(tqp("next", "--worker", f"r{i}", "--envs", "stats")[1]) for i in range(2)]
 check("next: a redone task (log older than added) is not moved up; one run after it was added is", got == ["r/new", "r/old"])
 who = {k: f"r{i}" for i, k in enumerate(got)}
 tqp("release", "--worker", who.get("r/new", "r0"), "r/new", own=True)
@@ -1218,9 +1221,9 @@ slog("m/miss")
 tqp("missing", "--worker", "m1", "--why", "missing x", "m/miss", own=True)
 tqp("release", "--worker", "m0", "m/plain", own=True)
 tqp("input-ok", "m/miss")
-got = [tqp("next", "--worker", f"m{i}", "--envs", "stats")[1].split("\n")[0] for i in (2, 3)]
+got = [nx(tqp("next", "--worker", f"m{i}", "--envs", "stats")[1]) for i in (2, 3)]
 check("missing: records reason missing; a missing-input release (with a log) is not half-done, so add order holds",
-      out.startswith("m/plain\n") and out2.startswith("m/miss\n") and rel("m/miss")[2:] == ["missing"] and got == ["m/plain", "m/miss"])
+      nx(out) == "m/plain" and nx(out2) == "m/miss" and rel("m/miss")[2:] == ["missing"] and got == ["m/plain", "m/miss"])
 tq_orig, taskq.TQ = taskq.TQ, TQP
 ri = taskq.released_info("r/new")
 check("released_info: (time, worker, reason)",
@@ -1276,7 +1279,7 @@ tqx("add", "--nice", "0", "--frozen-stdin", stdin=json.dumps([cspec("x/t1"), csp
 held = {}
 for _ in range(2):
     rc, out = tqx("next", "--worker", "w9", "--envs", "stats", "--log-tag", "w9-5", "--exclude", *held)
-    held[out.splitlines()[0]] = out.splitlines()[-1]
+    held[nx(out)] = nx(out, "token")
 os.makedirs(os.path.join(DATA, proto.TASK_LOGS), exist_ok=True)
 tlog = os.path.join(DATA, proto.TASK_LOGS, f"{taskq.safe('x/t1')}{proto.SAFE}w9-5_{proto.LOG_PART}1.log")
 with open(tlog, "w") as f:
@@ -1517,11 +1520,11 @@ with patch.dict(os.environ, LENV), patch.object(taskq, "TQ", LQ), patch.object(t
     check("case A: a task needing 64 GB RAM and 48 GB of card memory is not claimed with 32 GB and a 24 GB card",
           refused == taskq.NOTHING and not taskq.claim_info(LKEY))
 rc, out, err = lq_next("--gpu-mem", 80, "--mem-mb", 131072)
-t1 = out.splitlines()[2]
-assert rc == 0 and out.startswith(LKEY + "\n"), (rc, out, err)
+t1 = nx(out, "token")
+assert rc == 0 and nx(out) == LKEY, (rc, out, err)
 assert lq("release", "--worker", "123", "--token", t1, LKEY)[0] == 0
 rc, out, err = lq_next("--gpu-mem", 80, "--mem-mb", 131072)
-t2 = out.splitlines()[2]
+t2 = nx(out, "token")
 assert rc == 0 and t2 != t1, (rc, out, err)
 with patch.dict(os.environ, LENV), patch.object(taskq, "TQ", LQ), patch.object(taskq, "_DB", None):
     before = lease_files()

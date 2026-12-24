@@ -630,12 +630,12 @@
   }
 
   const empty = text => h("p", {class:"empty muted"}, text);
-  const misfit = {limits:"资源超过单份上限", env:"缺少环境", env_version:"环境版本未就绪", time:"剩余时限不足"};
+  const misfit = {limits:"资源超过单份上限", unproven:"资源无法确认", env:"缺少环境", env_version:"环境版本未就绪", time:"剩余时限不足"};
   function workerClaims(jobs, now) {
     const shown = jobs.filter(j => j.state === "RUNNING");
     return shown.length ? resourceTable(["作业","空闲","最常见的拒领"],shown.map(j => [j.job,
       (j.cleaning || []).length ? "清理中 · " + j.cleaning.join(" ") : j.idle_since ? relative(j.idle_since,now) : (j.tasks || []).length ? "—" : blank("未知"),
-      j.gate && !(j.tasks || []).length ? j.gate : j.refused == null ? "未知" : j.refused.code ? (misfit[j.refused.code] || j.refused.code) + " · " + j.refused.n + " 个任务" : "无"]))
+      j.gate && !(j.tasks || []).length ? h("span", {title:j.gate}, "暂不领取") : j.refused == null ? "未知" : j.refused.code ? (misfit[j.refused.code] || j.refused.code) + " · " + j.refused.n + " 个任务" : "无"]))
       : empty("没有运行中的作业");
   }
 

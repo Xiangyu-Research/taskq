@@ -909,25 +909,23 @@ DISK_RC = P.EXIT["done_unreadable"]  # spec.py done cannot read the disk (all ex
 
 
 def claim_reply(key, frozen, token):
-    """taskq worker next's reply, the one place it is written: the key, --spec and the frozen task as one shell-quoted JSON
-    word, the claim's token; one per line."""
-    return "\n".join((key, "--spec " + shlex.quote(json.dumps(frozen, ensure_ascii=False, separators=(",", ":"))), token))
+    """taskq worker next's reply, the one place it is written: one ASCII line, a JSON object with proto.CLAIM_REPLY."""
+    return json.dumps(dict(zip(P.CLAIM_REPLY, (key, token, frozen))), separators=(",", ":")) + "\n"
 
 
 def read_claim(text):
-    """next's reply -> (key, token, frozen task: a JSON object naming key, or None when that line is unusable); SpecError when
-    it is not one whole reply. Errors quote nothing from the reply."""
-    lines = text[:-1].split("\n") if text.endswith("\n") else []
-    if len(lines) != 3 or bad_key(lines[0]) or not re.fullmatch(r"[!-~]+", lines[2]):
-        raise SpecError("incomplete claim from next")
+    """next's reply -> (key, token, frozen task: a JSON object naming key, or None when it is not); SpecError when it is not
+    one whole reply. Errors quote nothing from the reply."""
     try:
-        words = shlex.split(lines[1])
-        frozen = json.loads(words[1]) if len(words) == 2 and words[0] == "--spec" else None
-    except (ValueError, IndexError):
-        frozen = None
-    if not isinstance(frozen, dict) or frozen.get("key") != lines[0]:
-        frozen = None
-    return lines[0], lines[2], frozen
+        got = json.loads(text) if text.endswith("\n") and text.count("\n") == 1 else None
+    except ValueError:
+        got = None
+    if not isinstance(got, dict) or sorted(got) != sorted(P.CLAIM_REPLY):
+        raise SpecError("incomplete claim from next")
+    key, token, frozen = (got[f] for f in P.CLAIM_REPLY)
+    if not isinstance(key, str) or bad_key(key) or not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token):
+        raise SpecError("incomplete claim from next")
+    return key, token, frozen if isinstance(frozen, dict) and frozen.get("key") == key else None
 
 
 def stdin_spec():

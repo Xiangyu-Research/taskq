@@ -2,7 +2,6 @@
 """Frozen task metadata, cancellation and the private start permit."""
 import json
 import os
-import shlex
 from contextlib import contextmanager
 from tempfile import TemporaryFile
 from unittest.mock import Mock, patch
@@ -18,7 +17,7 @@ def claim(**changes):
     s = dict(key="a/b", done=["complete"], inputs=[], res={}, vars={}, quiet_min="7",
              cmd="echo 'hello'\nTASK_OUT=other\nTASK_SAFE=wrong\nTASK_QUIET=²\ntrue", out="a dir/o'ut")
     s.update(changes)
-    return "a/b\n" + shlex.join(["--spec", json.dumps(s, ensure_ascii=False)]) + "\nlease\n"
+    return C.spec.claim_reply("a/b", s, "lease")
 
 
 def run(reply=None):

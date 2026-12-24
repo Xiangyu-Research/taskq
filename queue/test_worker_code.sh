@@ -90,7 +90,7 @@ check "bundle: worker and task log record the bundle name as the code version (n
 check "bundle: the worker touches the bundle it uses (cleanup deletes only ones untouched for 4 days)" '[[ -n $(find "$T/code/a" -maxdepth 0 -mtime -1) ]]'
 fi
 
-# 6s. A temporarily broken candidate must not block otherwise eligible work.
+# 6s. A broken candidate holds the worker: nothing new is claimed until current names a bundle it can use again.
 if want 6s; then
 fresh_queue 't/recover base cpu'
 rm -rf "$T/code"
@@ -98,11 +98,17 @@ copy_core "$T/code/a/scripts/taskq"
 mkdir -p "$T/code/b/scripts/taskq/queue"
 printf '#!/bin/bash\n# taskq-worker-preflight-v1\nexit 1\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
 ln -s b "$T/code/current"
-(unset TASKQ_REPO; WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=2 \
-  timeout 25 bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6s.out" 2>&1
-rc=$?
-check "candidate preflight failure: old worker still processes eligible work and backs off retries" \
-      '[[ $rc == 0 && $(grep -c "could not validate its worker environment; staying on a" "$T/w6s.out") == 1 && $(grep -c "^end .* t/recover$" "$FAKE_LOG") == 1 ]]'
+(unset TASKQ_REPO; WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=12 \
+  exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6s.out" 2>&1 &
+wpid=$!
+waitfor 20 'grep -q "could not validate its worker environment" "$T/w6s.out"'
+sleep 2
+check "candidate preflight failure: said once, nothing claimed while held" \
+      '[[ $(grep -c "could not validate its worker environment; staying on a, finishing what runs here and claiming nothing new" "$T/w6s.out") == 1 ]] && ! grep -q "t/recover" "$FAKE_LOG" && [[ -z $(ls "$TASKQ_DIR/claims" 2> /dev/null) ]]'
+ln -sfn a "$T/code/current"
+waitfor 20 'grep -q "^end .* t/recover$" "$FAKE_LOG"'
+kill -TERM $wpid 2> /dev/null; wait $wpid
+check "current back on its own bundle: the hold ends and the task runs" '[[ $(grep -c "^end .* t/recover$" "$FAKE_LOG") == 1 ]]'
 fi
 
 # 6z. bundle change with unstoppable training still running: hand it to the new bundle on exec, the new code keeps heartbeating, release once it stops
