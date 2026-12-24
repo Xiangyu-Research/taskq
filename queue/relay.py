@@ -1091,7 +1091,7 @@ def stranded(s, ctxs, now=None):
                 v = view.get(key) or {}
                 half = not unstaged and bool(refill.site_progress(v) or v.get("runs") or c["rt"][key]["state"] == proto.S_STALE)
                 back.setdefault(n, []).append(dict(op="rhold" if half else "withdraw", key=key, unstaged=unstaged, token=t.get("claim_token"),
-                                                   why=f"{L} is pausing ({pause['why']}); handed back to the hub queue"))
+                                                   why=f"{L} is pausing ({pause['why']}); {'being handed' if half else 'handed'} back to the hub queue"))
                 continue
             k = refill.kind_of(t["spec"])
             workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=pass_capacity(s, ctxs))
