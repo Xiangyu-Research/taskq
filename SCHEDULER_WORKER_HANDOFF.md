@@ -32,6 +32,7 @@
 - **第 7 批：显示只读 Hub 的结论，加双站测试。**
   - 哪个排空生效只由 `proto.applied_drain` 决定；机器状态（`summary.machine_state`）、在跑数、可接数、容量、要不要人看、每张卡的状态、预计完成的状态都由 Hub 算好，命令行和网页只显示。Worker 自己上报是否在领取以及原因。
   - 新增 `sites/test_two_site.py`：真实 Hub、Store、两台常驻执行器，覆盖暂停全流程和各类故障注入（过期报告、回执丢失、控制写失败、暂停中的 rm/move/同名提交/换包、GPU 时段排空、换进程的 Hub 轮次）。
+  - 新增 `sites/test_cutover.py`：生产版 Hub、Store 和一个正在跑任务的 Worker，不排空直接切到本分支（迁移、换包、交接），任务跑完回传，无失败。
   - README、queue/README、命令帮助和技能文档按代码重写，并写了这两份说明。
 
 ## 删掉的东西
