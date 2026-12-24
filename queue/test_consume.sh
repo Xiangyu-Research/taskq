@@ -37,7 +37,7 @@ check "switch: done and failed exit codes received in the new process, then rele
 check "switch: the new process records the new bundle as code" 'grep -q ", code b$" $T/wh.out'
 fi
 
-# hs. new bundle fails its probe (its selftest) while a task runs: stay on the old bundle, finish what runs, claim nothing new, then end
+# hs. new bundle fails its probe (its code does not import) while a task runs: stay on the old bundle, finish what runs, claim nothing new, then end
 if want hs; then
 fresh_queue 't/s base'
 bundle
@@ -50,7 +50,7 @@ ln -sfn b "$T/code/current"
 waitfor 20 'grep -q "could not validate" $T/whs.out'
 table 't/s base' 't/s2 base'
 waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "selftest fails: said once, the running task finishes on the old bundle, nothing new is claimed, then the worker ends without waiting to idle out" '[[ $rc == 0 && $(grep -c "new bundle b could not validate its worker environment; staying on a, finishing what runs here and claiming nothing new" $T/whs.out) == 1 ]] && grep -q "done t/s$" $T/whs.out && ! grep -q "started t/s2" $T/whs.out && ! grep -q "new bundle start" $T/whs.out && grep -q "new bundle unusable; ending" $T/whs.out'
+check "probe fails: said once, the running task finishes on the old bundle, nothing new is claimed, then the worker ends without waiting to idle out" '[[ $rc == 0 && $(grep -c "new bundle b could not validate its worker environment; staying on a, finishing what runs here and claiming nothing new" $T/whs.out) == 1 ]] && grep -q "done t/s$" $T/whs.out && ! grep -q "started t/s2" $T/whs.out && ! grep -q "new bundle start" $T/whs.out && grep -q "new bundle unusable; ending" $T/whs.out'
 fi
 
 # retry. after a failed release nobody claims the task, this worker included: its failure record waits for the hub, which runs it

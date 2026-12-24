@@ -86,7 +86,7 @@ with patch.dict(T.M.MACHINES["site-res"]["workers"][1], window=("21:00","09:00")
        T.enabled_workers("site-res", [], at) == only_one and len(T.enabled_workers("site-res", [], at+12*3600)) == 3)
 sample_site["tasks"] = {"x": dict(state="claimed", worker="a")}
 sample_site["squeue"] = [["a", "", "RUNNING"], ["b", "", "PENDING"]]
-sample_site["worker_usage"] = [dict(worker=job, gpu_util=util, gpu_used=100, gpu_total=1000)
+sample_site["worker_usage"] = [dict(worker=job, gpu_util=util, gpu_used=100, gpu_total=1000, sampled=at)
                                for job, util in (("a", 0), ("b", 40), ("c", 50))]
 ok("only running allocations supply cluster metrics, even with reports from previous jobs",
    T.usage("site-slurm", sample_site, [])[1] == dict(util=0, used=100, total=1000))
@@ -106,8 +106,8 @@ def send(ago, start, n, receiving):
 def read(n):
     sample_tasks = {i:dict(worker=f"site-res-gpu{i}",state="claimed") for i in range(2)}
     return {"site-res":dict(time=at-n,tasks=sample_tasks,resources=dict(cpu=20 if n else 0,gpus=[dict(util=40),dict(util=60)])),
-            "site-slurm":dict(time=at-n,worker_usage=[dict(worker="a",tasks=["x"],cpu=100,cpus=1,gpu_util=40),
-                                                    dict(worker="b",cpu=0,cpus=3,gpu_util=None)])}
+            "site-slurm":dict(time=at-n,worker_usage=[dict(worker="a",tasks=["x"],cpu=100,cpus=1,gpu_util=40,sampled=at-n),
+                                                    dict(worker="b",cpu=0,cpus=3,gpu_util=None,sampled=at-n)])}
 
 
 send(180, 200, 120, True)

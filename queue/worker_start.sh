@@ -51,7 +51,7 @@ if [[ $_pref == --probe ]]; then
     exec python3 - "$HERE" <<'PY2'
 import json, os, subprocess, sys
 sys.path.insert(0, sys.argv[1])
-import taskq
+import consume, taskq
 fd, hand = os.environ.pop("TASKQ_PREFLIGHT_FD", None), os.environ.pop("TASKQ_HANDOFF_FD", None)
 sender = os.environ.pop("TASKQ_HANDOFF_PID", "")
 out = {"python": sys.executable, "env": dict(os.environ)}
