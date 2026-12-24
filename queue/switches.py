@@ -1,13 +1,13 @@
 """Day-to-day switches in the hub database (table switch): each holds until it is cleared or expires.
 
     taskq drain <machine>[/<worker>] [--soft] [--for 4h | --until "YYYY-MM-DD HH:MM"] [--why TEXT] | --clear
-    taskq pause <machine> [--for | --until] [--why] | --clear
+    taskq pause <machine> [--for | --until] [--why] | --clear    (pausing: winds down; paused: complete, no contact)
     taskq queue off [--for | --until] [--why] | taskq queue --clear
     taskq switches [--json]
 
 Names, targets and values: proto.SWITCHES. Every change is one transaction with its event (source "switch"); an expired switch
 stops counting at once and the next pass removes it with an event. Unavailable controls block new work.
-Executors get their part (drain) from relay.push_switches. A worker outside its window
+Executors get their part (drains, and a pause as a whole-machine hard drain) from relay.push_switches. A worker outside its window
 (WORKER_FIELDS) is drained by each pass until the window starts (window_drains)."""
 import argparse
 import getpass
@@ -76,16 +76,26 @@ class Controls:
             raise OSError(self.error)
         return self.active.get((name, target))
 
-    def paused(self, machine):
+    def pause(self, machine):
+        """machine's pause: None, or dict(state=proto.PAUSE_STATE value or proto.PAUSE_UNKNOWN, why, t)."""
         if self.error:
-            return self.error
-        r = self.active.get(("pause", machine))
-        return why(r) if r else None
+            return dict(state=proto.PAUSE_UNKNOWN, why=self.error, t=None)
+        return pause_of(self.active.get(("pause", machine)))
+
+    def contact(self, machine):
+        """Why the hub makes no regular contact with machine now (its pause is complete, or controls are unknown), else None."""
+        p = self.pause(machine)
+        return p["why"] if p and p["state"] != proto.PAUSE_STATE["on"] else None
 
     def drains(self):
+        """Drains in force, a paused machine's whole-machine hard drain (pause_drain) in place of a softer one of its own."""
         if self.error:
             raise OSError(self.error)
-        return {target: r for (name, target), r in self.active.items() if name == "drain"}
+        out = {target: r for (name, target), r in self.active.items() if name == "drain"}
+        for (name, target), r in self.active.items():
+            if name == "pause":
+                out[target] = proto.strictest_drain([pause_drain(r), out.get(target)])
+        return out
 
     def drain(self, target, row):
         self.active[("drain", target)] = dict(row, name="drain", target=target)
@@ -109,18 +119,27 @@ def why(r):
 
 
 # ---------------- what callers ask ----------------
-def paused(machine, now=None):
-    try:
-        r = get("pause", machine, now)
-    except (OSError, sqlite3.Error, ValueError) as e:
-        return f"cannot confirm Hub switches: {e}"
-    return why(r) if r else None
+def pause_of(r):
+    if not r:
+        return None
+    return dict(state=proto.PAUSE_STATE[r["value"]], why=why(r), t=r["t"])
+
+
+def pause_drain(r):
+    """The hard drain a pause gives its whole machine. It has no end on the executor: only the hub lifts it, after the pause is
+    cleared or has expired and the hub reaches the machine again."""
+    return dict(value="on", until=None, why=f"paused ({why(r)})", by=proto.PAUSE_BY, t=r["t"])
+
+
+def pause(machine, now=None):
+    """machine's pause as Controls.pause gives it, read now."""
+    return Controls.read(now).pause(machine)
 
 
 def drained(machine, worker=None, now=None):
-    """Prefer the worker's control to the whole machine's for its stop mode."""
-    active = _active(now)
-    return (active.get(("drain", f"{machine}/{worker}")) if worker else None) or active.get(("drain", machine))
+    """The drain that applies to a worker (or the whole machine): the strictest of its own and its machine's, a pause's included."""
+    d = Controls.read(now).drains()
+    return proto.strictest_drain([d.get(f"{machine}/{worker}") if worker else None, d.get(machine)])
 
 
 def drain_rows(machine, workers=(), now=None, *, active=None):
@@ -144,7 +163,7 @@ def assignment_block(db, machine, spec, fit=None):
     if r := active.get(("queue", "")):
         return f"hub queue is off ({why(r)})"
     if r := active.get(("pause", machine)):
-        return f"{machine} is paused ({why(r)})"
+        return f"{machine} is {state(r)} ({why(r)})"
     if r := active.get(("drain", machine)):
         return f"{machine} is drained ({why(r)})"
     if any(name == "drain" and target.startswith(machine + "/") for name, target in active):
@@ -165,11 +184,15 @@ def site_doc(machine, worker_ids, now=None):
     d = {}
     for r in rows(now, required=True):
         m, sep, w = r["target"].partition("/")
-        if sep and not w:  # an old malformed target must never widen to all workers
+        if sep and not w or m != machine:  # an old malformed target must never widen to all workers
+            continue
+        if r["name"] == "pause":
+            r = pause_drain(r)
+        elif r["name"] != "drain" or w and w not in worker_ids:
             continue
         e = dict(value=r["value"], until=r["until"], why=r["why"], by=r.get("by") or "")
-        if r["name"] == "drain" and m == machine and (not w or w in worker_ids):
-            d.setdefault("drain", {})[worker_ids[w] if w else "*"] = e
+        k = worker_ids[w] if w else "*"
+        d.setdefault("drain", {})[k] = proto.strictest_drain([e, d.get("drain", {}).get(k)])
     return d
 
 
@@ -218,6 +241,10 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
         raise OSError(f"cannot open the hub database {D.path()}")
     try:
         with D.tx(c):
+            if name == "pause":
+                got = c.execute("SELECT value, t, until FROM switch WHERE name=? AND target=?", (name, target)).fetchone()
+                if got and proto.switch_live(name, dict(value=got[0], until=got[2]), now):
+                    r.update(value=got[0], t=got[1])  # the same request goes on; only its end and reason change
             if automatic:
                 rows = c.execute("SELECT until FROM switch WHERE name=? AND target IN (?,?)",
                                  (name, target, target.partition("/")[0])).fetchall()
@@ -230,6 +257,16 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
     finally:
         c.close()
     return r
+
+
+def settle_pause(db, machine, t, done):
+    """Mark the pause request set at t complete, in the caller's transaction (the hub queue lock): a confirmation for an earlier
+    request, one already cleared, or a later one, changes nothing → whether it was marked."""
+    if not db.execute("UPDATE switch SET value='stopped' WHERE name='pause' AND target=? AND t=? AND value='on'", (machine, t)).rowcount:
+        return False
+    events.record(db, [events._row("switch", f"pause {machine} complete: {done}", kind="paused", site=machine,
+                                   data=dict(t=t), t=time.time())])
+    return True
 
 
 def drop(name, target="", reason="cleared", who=None, now=None, *, expected=None):
@@ -358,10 +395,19 @@ def timing(p):
     p.add_argument("--why", default="", help="reason, shown wherever the switch is reported")
 
 
+def state(r):
+    """What a row means now: a pause's proto.PAUSE_STATE, any other switch's value."""
+    return proto.PAUSE_STATE[r["value"]] if r["name"] == "pause" else r["value"]
+
+
+def json_row(r):
+    return dict(r, state=state(r))
+
+
 def show(rs):
     if not rs:
         return ["no switches set"]
-    return [f"{r['name']:8} {r['target'] or '-':22} {r['value']:5} {why(r)}; set {when(r['t'])} by {r['by']}"
+    return [f"{r['name']:8} {r['target'] or '-':22} {state(r):7} {why(r)}; set {when(r['t'])} by {r['by']}"
             + ("; invalid target (ignored, clear using this exact target)" if r["target"].endswith("/") else "") for r in rs]
 
 
@@ -399,7 +445,7 @@ def main(argv):
             print(f"taskq switches: {e}", file=sys.stderr)
             return 2
         if a.json:
-            print(json.dumps(dict(version=proto.VERSION, switches=rs), ensure_ascii=False))
+            print(json.dumps(dict(version=proto.VERSION, switches=[json_row(r) for r in rs]), ensure_ascii=False))
         else:
             print("\n".join(show(rs)))
         return 0
@@ -420,12 +466,18 @@ def main(argv):
             print(f"{verb(cmd)} {target} cleared".replace("  ", " ") if r else f"{verb(cmd)} {target}: not set".replace("  ", " "))
             if r and cmd == "drain":
                 print(f"the hub pushes this to {target.partition('/')[0]} at its next pass")
+            if r and cmd == "pause":
+                print(f"the hub contacts {target} again at its next pass and lifts its drain there; returns already started finish")
             return 0 if r else 1
         value = "soft" if getattr(a, "soft", False) else proto.SWITCHES[cmd]["values"][0]
         r = put(cmd, target, value, end_time(a), a.why)
         print(show([r])[0])
         if cmd == "drain":
             print(f"the hub pushes this to {target.partition('/')[0]} at its next pass")
+        if cmd == "pause":
+            print(f"{target} is paused already: the hub does not contact it" if r["value"] == "stopped" else
+                  f"accepted, not yet paused: nothing new starts on {target}; at its next passes the hub stops its workers and brings"
+                  f" each task back to run elsewhere, then stops contacting it (taskq switches shows paused)")
         return 0
     except (ValueError, OSError, sqlite3.Error) as e:
         print(f"{p.prog}: {e}", file=sys.stderr)

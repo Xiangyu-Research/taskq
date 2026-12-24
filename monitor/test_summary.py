@@ -149,8 +149,19 @@ ok("Needs you: active problems, posted ones too; an executor with no news for ov
 ok("each item under Needs you has an id: the problem's, overdue:<key>, stale:<machine>",
    [a["id"] for a in o["attention"]] == ["site:x", "posted:board", f"overdue:{LATE}", "stale:site-slurm2"] and o["attention"][0]["since"] == 1)
 import switches as _SW  # noqa: E402
-_SW.put("pause", "site-slurm2", "on", why_="test")
-ok("a paused machine (taskq pause) is not read, so no news from it is not listed", not any(a["id"] == "stale:site-slurm2" for a in SU.build(d, NOW)["attention"]))
+_r = _SW.put("pause", "site-slurm2", "on", why_="test")
+_b = SU.build(d, NOW)
+ok("a pausing machine is still read: no news from it is listed, and its machine row says pausing",
+   any(a["id"] == "stale:site-slurm2" for a in _b["attention"])
+   and next(m for m in _b["machines"] if m["name"] == "site-slurm2")["pause"] == "pausing")
+_c = _SW.D.connect(create=True)
+with _SW.D.tx(_c):
+    _SW.settle_pause(_c, "site-slurm2", _r["t"], "fixture")
+_c.close()
+_b = SU.build(d, NOW)
+ok("a paused machine (taskq pause, complete) is not read, so no news from it is not listed; its row says paused",
+   not any(a["id"] == "stale:site-slurm2" for a in _b["attention"])
+   and next(m for m in _b["machines"] if m["name"] == "site-slurm2")["pause"] == "paused")
 _SW.drop("pause", "site-slurm2")
 for target, mode in (("site-res/gpu0", "soft"), ("site-res", "on")):
     _SW.put("drain", target, mode, why_="maintenance")

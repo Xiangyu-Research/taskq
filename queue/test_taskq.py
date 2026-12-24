@@ -139,6 +139,19 @@ def claim(worker, expected, reason, *args):
     return out
 
 
+OVR = os.path.join(T, taskq.proto.ROOT["overrides"])
+os.makedirs(os.path.dirname(OVR), exist_ok=True)
+with open(OVR, "w") as f:
+    json.dump({"drain": {"98": dict(value="soft", until=None, why="one card"),
+                         "*": dict(value="on", until=None, why="paused (move out)", by=taskq.proto.PAUSE_BY)}}, f)
+rc, out, err = runner(ENV, "split")("next", "--worker", "98", "--envs", ALL)
+check("next under the machine's pause drain: refused inside the lock, the stricter machine drain named, nothing claimed",
+      rc == taskq.PAUSED and not out and "move out" in err and not any(taskq.claim_info(t[2]) for t in tasks), (rc, out, err))
+with open(OVR, "w") as f:
+    f.write("{")
+rc, out, err = runner(ENV, "split")("next", "--worker", "98", "--envs", ALL)
+check("next with unreadable controls: refused, nothing claimed", rc == taskq.PAUSED and not out and "controls" in err, (rc, out, err))
+os.remove(OVR)
 rc, out, err = runner(ENV, "split")("next", "--worker", "99", "--envs", "none")
 check("nothing to claim: one stderr line counts the tasks it refused by reason", rc == 10 and not out
       and err.startswith(taskq.proto.NEXT_REFUSED) and set(json.loads(err[len(taskq.proto.NEXT_REFUSED):])) == {"env"}, (rc, out, err))

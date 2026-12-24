@@ -692,6 +692,11 @@ def _claim(a, pick):
         print(e, file=sys.stderr)
         return PAUSED, None
     with Lock():
+        try:
+            if d := drained(a.worker):
+                return _err(f"drained: {d.get('why') or 'taskq drain'}", PAUSED), None
+        except (OSError, ValueError, RecursionError) as e:
+            return _err(f"cannot read executor controls: {e}", PAUSED), None
         tasks = [t for t in read_tasks() if t["key"] in F]  # a task added meanwhile has no facts yet: claimed next time
         M = Seen()
         for t in sorted(tasks, key=lambda t: proto.rank(t["nice"], has_progress(t, F[t["key"]], M[t["key"]]), t["order"]) + (t["key"],)):
@@ -891,14 +896,19 @@ def launch_lock():
         signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
-def cmd_launch_check(a):
-    """Return success only when this worker's exact lease is still eligible to start."""
+def drained(worker, control=None):
+    """The executor's drain on this worker (or its whole machine) as the worker reads it; raises when it cannot be read."""
     from types import SimpleNamespace
-    # Bundled executors keep drain control inside the worker archive.
     archive = os.path.join(HERE, "worker.pyz")
     if os.path.isfile(archive) and archive not in sys.path:
         sys.path.insert(1, archive)
     from consumers import drain
+    return drain.entry(SimpleNamespace(W=worker, qdir=TQ, control_worker_id=control))
+
+
+def cmd_launch_check(a):
+    """Return success only when this worker's exact lease is still eligible to start."""
+    from types import SimpleNamespace
     try:
         data = json.load(sys.stdin)
         if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in ("worker", "token")):
@@ -918,7 +928,7 @@ def cmd_launch_check(a):
             if not owns(lease, identity) or lease.get("assigned"):
                 return _err("the original execution lease is unavailable", LOST)
             stop = store.get("stopped", a.key, strict=True)
-            if stop is not None or format_problem() or drain.entry(SimpleNamespace(W=identity.worker, qdir=TQ, control_worker_id=control)):
+            if stop is not None or format_problem() or drained(identity.worker, control):
                 return _err("the task or executor was stopped or drained during preparation", REFUSED)
             if not proto.known_local_claim(lease) or not proto.claim_alive(lease, None, time.time(), stale=STALE_BEAT, fresh=FRESH_LOG):
                 return _err("the worker lease could not be confirmed for launch", REFUSED)

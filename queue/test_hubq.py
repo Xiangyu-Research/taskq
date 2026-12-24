@@ -353,7 +353,7 @@ with patch.dict(os.environ, {"TASKQ_DB": blocked[1]}):
     switches.put("pause", "site-res", "on", why_="fixture unavailable")
     rc, why = tq(blocked, "take", "--worker", "site-res", key)
     ok("an executor pause rejects new assignments and clearing it restores normal admission",
-       rc == proto.EXIT["paused"] and "site-res is paused" in why)
+       rc == proto.EXIT["paused"] and "site-res is pausing" in why)
     switches.drop("pause", "site-res")
     with patch.object(switches, "assignment_block", side_effect=sqlite3.OperationalError("fixture read unavailable")):
         rc, why = tq(blocked, "take", "--worker", "site-res", key)

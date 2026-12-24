@@ -29,7 +29,16 @@ import jobs as JB  # noqa: E402
 
 
 def pause(machine, on=True):
-    SW.put("pause", machine, "on", why_="maintenance") if on else SW.drop("pause", machine)
+    """machine paused (the request complete: no regular contact), or not."""
+    if not on:
+        return SW.drop("pause", machine)
+    r = SW.put("pause", machine, "on", why_="maintenance")
+    c = SW.D.connect(create=True)
+    try:
+        with SW.D.tx(c):
+            SW.settle_pause(c, machine, r["t"], "fixture")
+    finally:
+        c.close()
 
 
 def auto(name, on):

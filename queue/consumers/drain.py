@@ -2,7 +2,7 @@
 ("*") is drained, claim nothing; "on": stop what is running, release it and exit 0; "soft": exit once nothing is running, except
 under an automatic drain (by proto.DRAIN_BY), where the worker's idle rule decides, so a job that starts or goes idle meanwhile waits
 for it to clear instead of giving up its place at once. An entry past its until no longer counts, so a drain ends on time even when
-the hub cannot reach the machine."""
+the hub cannot reach the machine; a pause's drain has none. When the worker's own entry and the machine's both count, "on" wins."""
 import json
 import os
 import time
@@ -22,10 +22,8 @@ def entry(w, now=None):
         raise ValueError("invalid executor controls")
     d = doc.get("drain", {})
     now = time.time() if now is None else now
-    for k in (w.W, getattr(w, "control_worker_id", None), "*"):
-        if k and k in d and proto.switch_live("drain", d[k], now):
-            return d[k]
-    return None
+    return proto.strictest_drain([d[k] for k in (w.W, getattr(w, "control_worker_id", None), "*")
+                                  if k and k in d and proto.switch_live("drain", d[k], now)])
 
 
 def why(e):

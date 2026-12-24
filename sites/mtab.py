@@ -219,12 +219,23 @@ def worker_env(w):
 # ---------------- pause ----------------
 
 def paused(name, t=None):
-    """Reason if this machine is paused right now (taskq pause); None when absent or expired."""
+    """Why the hub makes no regular contact with this machine now: its pause is complete (or the controls cannot be read);
+    None when it is not paused or still winding down (pausing)."""
     try:
         import switches
     except ImportError:
         return None
-    return switches.paused(name, t)
+    return switches.Controls.read(t).contact(name)
+
+
+def pausing(name, t=None):
+    """Why nothing new starts on this machine for a pause (pausing or paused, or the controls cannot be read), else None."""
+    try:
+        import switches
+    except ImportError:
+        return None
+    p = switches.pause(name, t)
+    return p and p["why"]
 
 
 # ---------------- this machine, paths ----------------

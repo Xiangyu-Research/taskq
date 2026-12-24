@@ -169,13 +169,31 @@ force; `proto.SWITCHES` lists the kinds:
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
-| `pause` (`taskq pause`) | machine | no connections or sends. Every task assigned there (not started, half done or running) keeps its Hub claim and is sent to no other executor while the pause lasts; `relay.stranded` and `refill.holders` treat it like any other executor not read this pass. Scheduled backups involving a paused machine wait |
+| `pause` (`taskq pause`) | machine | one request, in two states (`proto.PAUSE_STATE`; `taskq switches` and `--json` `state`). **pausing** (value `on`): nothing new starts there (takes, sends, resumes, retries, moves, new workers or jobs, environment builds, backups), its whole machine is hard-drained, and the hub keeps contacting it only to stop its workers and bring each task back; **paused** (value `stopped`): every task is back and the hub makes no regular contact. Unreadable controls count as `unknown`: nothing new starts and the machine is not contacted |
 
 Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
 (`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time, reason and who set it); a
 write that fails alerts `site:<machine>:switches` and is retried by the next pass. The end time travels with the entry, so a drain ends
 on time even while the hub cannot reach the machine. When a queue status read fails, the hub still sends active hard drains
 to reachable, unpaused executors and asks the affected resident workers to stop. A blocked stop raises an urgent alert.
+
+A pausing machine's part carries a whole-machine `*` entry `on` by `proto.PAUSE_BY` with no end time (`switches.pause_drain`): only the
+hub lifts it, after the pause is cleared or has ended and the hub reaches the machine again. Where several entries apply to one worker,
+the strictest counts (`proto.strictest_drain`: `on` before `soft`), at the hub (`site_doc`, `Controls.drains`, the stop list of
+`push_switches`) and in the worker (`consumers/drain.py`), so a worker's own soft drain never hides the machine's hard one.
+`taskq worker next` checks it inside the queue lock and `taskq internal launch-check` before each start, so a worker or Slurm job
+that started before the pause, or is handing over to new code, claims and starts nothing. Queued Slurm jobs are not cancelled:
+each reads the drain when it starts and exits.
+
+Each pass winds a pausing machine down by the one return path (below) and `relay.wind_down` reports it: "<machine> pausing:
+recovered <back>/<total>" and what it still waits for (still running, waiting to fetch, being sent, copies being removed, to
+check, the drain not confirmed yet, workers still running), as `site:<machine>:pausing` after `PAUSE_WAIT`; a machine it cannot read is "cannot verify".
+When nothing there can start or write a task, no hub job serves it, its executor confirms the pushed controls (`overrides_digest`)
+and the hub claims, read again under the hub queue lock, hold none there beyond failed or user-stopped copies (kept there, they do
+not block), the request is marked complete in the same lock (`switches.settle_pause`: only the request with that `t` still
+pausing, so a late confirmation never ends a newer request; event `paused`). Pausing a pausing or paused machine again keeps the
+request. `taskq pause --clear` or the end time removes the request: no further take-back starts; returns already begun (a held
+copy, a fetch, a removal) finish by their own conditions, since their records are the placement and hold, not the pause.
 A resident worker with a `window` (`WORKER_FIELDS`) is drained by each pass, before anything is sent, while the hub's clock is outside
 it (`switches.window_drains`): `on`, by `proto.WINDOW_BY`, until the window next starts, so its own end time lifts it; a worker or
 machine with any drain already is left alone, so a drain set by hand is never changed.
@@ -353,6 +371,7 @@ table). This file and `../README.md` refer to them by name.
 | `SUMMARY_WINDOW` | 24 h | taskq status (monitor/summary.py): "due in the next" / "last" window |
 | `SUMMARY_RUNS` | 30 d | finish estimate (taskq status, the overview): a step's typical run time is the median of its runs that ended done within this |
 | `SUMMARY_PACE` | 7 d | finish estimate: the pace is the running task-hours per day within this |
+| `PAUSE_WAIT` | 1 h | a pause still winding down after this long is a problem (site:<machine>:pausing) naming what it waits for |
 | `META_TIMEOUT` | 10 min | a staging's file lists, checks and small writes (prepare_copy, no bulk data) may take this long plus META_PER_FILE per input file, at most META_MAX; then they fail and the staging is retried (only the push of the data itself may take days; its tunnel, sync/tunnel.py, stops after an hour without progress) |
 | `META_MAX` | 2 h | the most META_TIMEOUT grows to |
 | `STAGE_HOLD` | 1 h | a staging (or cleanup) holding an executor's staging lock this long is reported (site:<machine>:stagelock) until it lets go |
@@ -662,7 +681,7 @@ jobs followed, the run of cancels and the count and finished epochs per task.
 
 There is one entry point for sending tasks: each pass calls `run_all` in `queue/relay.py`. Each pass:
 
-1. **Read** (`prepare`). Each unpaused executor reports its queue, task progress, jobs, free space, environments and
+1. **Read** (`prepare`). Each executor not paused (a pausing one is read) reports its queue, task progress, jobs, free space, environments and
    bundle through `site_ops status`. Refresh that report after pushing a bundle or freeing space by removing cold inputs
    below the first `budget` threshold. If the refresh fails, keep existing claims and skip new assignments there.
 2. **Per-machine actions** (`reconcile`, `plan`). Match each report to the same hub placement records used for scheduling.
@@ -778,8 +797,12 @@ If an executor no longer matches the spec or all matching workers are drained in
 there is no progress on the executor or store and no transfer or other edit is pending. An existing executor copy
 must pass the same idle check as a capacity withdrawal. A task with progress stays there and `site:<executor>:stranded:<key>`
 suggests how to clear the drain or use `taskq move <key> --to <executor> --restart`. A timed drain, such as a worker
-window, waits for its end. `relay.stranded` only acts on an executor read this pass, so a paused executor keeps its
-Hub assignments: its workers may still run them, and only that executor holds the claim. When an executor is read again,
+window, waits for its end. On a pausing executor `relay.stranded` hands back every assignment at once, each as soon as nothing
+there can write it: an unstarted or unpublished one by `withdraw` (an input transfer under way is stopped first), a half-done or
+interrupted copy by `rhold` (held ready, partially fetched to the store, dropped, then released), so it keeps its key, `added`,
+`nice`, order and verified store progress and runs elsewhere by the usual choice. A copy a worker still runs waits for the hard
+drain to stop it; one the user stopped stays there. `relay.stranded` only acts on an executor read this pass, so an executor
+not read keeps its Hub assignments: its workers may still run them, and only that executor holds the claim. When an executor is read again,
 the claim generation decides: a copy whose Hub claim is gone or has moved is stopped if it runs and then removed (`orphan`
 in `relay.plan`), and no new worker starts there while it could still claim such a copy (`unsafe_worker_targets`). A copy
 that finished meanwhile keeps its results until checked, as for any copy whose claim has moved.
@@ -899,7 +922,7 @@ operations is at the top of site_ops.py.
   Until the next successful copy, the store may hold the only copy of new results.
   When a container is the store, set its `backup_host` to the machine sharing that mount.
   The store validates sources and destinations before copying. Missing, nested, conflicting or unsafe roots fail the job.
-  A paused or unreachable machine delays the backup. Remote sources stream through the store.
+  A pausing, paused or unreachable machine delays the backup. Remote sources stream through the store.
   The hub runs a job per target every `BACKUP_EVERY`. A manual stop stays in job history and waits for the next interval. Unexpected failures still alert.
   Scheduled backups are incremental. Each run scans the sources and reuses matching file signatures
   from the store's SQLite index without an age limit. Interrupted runs retain confirmed entries in a pending
@@ -992,7 +1015,7 @@ file and the agent stops the command. Failed stdin transfers fail the call. If l
 lost, xssh reports failure rather than silently replaying a command of uncertain outcome. An agent not
 seen for `AGENT_STALE` is unreachable: xssh exits 255 at once, as ssh does when it cannot connect, and `-O check` answers for an
 ssh master the same way.
-The hub contacts a machine only when `relay_remote.unreachable` finds no reason against it: the machine is not paused, its agent
+The hub contacts a machine only when `relay_remote.unreachable` finds no reason against it: the machine is not paused (a pausing one is contacted), its agent
 has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_master`: opening another could fail its sign-in).
 
 - Mailbox on the hub: `tunnel_srv/agent/<machine>/` in the state dir (`key`, `seen`, `info.json`, `inbox/`, `run/`; details in

@@ -106,7 +106,8 @@ try:
 except ValueError:
     ok("refused: an end time in the past", True)
 SW.put("pause", "site-slurm", "on", until=now + 60, why_="maintenance")
-ok("pause: mtab.paused says why and until", "maintenance" in (M.paused("site-slurm") or "") and "until" in M.paused("site-slurm"))
+ok("pausing: mtab.pausing says why and until; the hub still contacts it (mtab.paused is None) to wind it down",
+   "maintenance" in (M.pausing("site-slurm") or "") and "until" in M.pausing("site-slurm") and M.paused("site-slurm") is None)
 ok("ended switch: not in force", SW.get("pause", "site-slurm", now + 120) is None)
 msgs = SW.prune(now + 120)
 ok("prune: removes what ended, with an event", len(msgs) == 1 and evs()[-1]["kind"] == "expired" and SW.fresh_rows() == [],
@@ -118,6 +119,38 @@ n = len(evs())
 with patch.object(SW, "fresh_rows", return_value=[stale]):
     ok("prune: the same switch renewed after the snapshot survives", SW.prune(now + 25) == [])
 ok("no expiry event for a renewed switch", len(evs()) == n and SW.get("pause", "site-slurm", now + 25) == replacement)
+SW.drop("pause", "site-slurm")
+
+def stop_pause(m, t=None):
+    c = SW.D.connect(create=True)
+    try:
+        with SW.D.tx(c):
+            return SW.settle_pause(c, m, SW.get("pause", m)["t"] if t is None else t, "fixture")
+    finally:
+        c.close()
+
+
+first = SW.put("pause", "site-slurm", "on", why_="first")
+ok("pause: a new request is pausing, nothing new starts and the whole machine is hard-drained with no local end",
+   SW.pause("site-slurm")["state"] == "pausing" and SW.site_doc("site-slurm", {})["drain"]["*"] == dict(
+       value="on", until=None, why="paused (first)", by=proto.PAUSE_BY), SW.site_doc("site-slurm", {}))
+again = SW.put("pause", "site-slurm", "on", why_="second")
+ok("pause again while pausing: the same request (its t kept), so earlier evidence still counts", again["t"] == first["t"], (first, again))
+ok("a confirmation for another request changes nothing", not stop_pause("site-slurm", first["t"] - 1) and SW.pause("site-slurm")["state"] == "pausing")
+ok("the confirmation for this request completes it: paused, an event, no contact", stop_pause("site-slurm") and SW.pause("site-slurm")["state"] == "paused"
+   and evs()[-1]["kind"] == "paused" and SW.Controls.read().contact("site-slurm") and M.paused("site-slurm"))
+ok("a second confirmation changes nothing", not stop_pause("site-slurm"))
+ok("pause while paused: stays paused", SW.put("pause", "site-slurm", "on")["value"] == "stopped" and SW.pause("site-slurm")["state"] == "paused")
+SW.drop("pause", "site-slurm")
+newer = SW.put("pause", "site-slurm", "on", now=time.time() + 1)
+ok("cleared and paused again: a late confirmation of the old request does not end the new one",
+   not stop_pause("site-slurm", first["t"]) and SW.pause("site-slurm")["state"] == "pausing" and newer["t"] != first["t"])
+with patch.object(SW, "rows", side_effect=OSError("fixture db")):
+    ok("controls unreadable: the pause state is unknown and the site counts as paused for new work",
+       SW.pause("site-slurm")["state"] == proto.PAUSE_UNKNOWN and M.pausing("site-slurm"))
+SW.put("drain", "site-slurm/gpu", "soft", why_="one card")
+ok("a worker's soft drain does not hide the pause's whole-machine hard drain", SW.drained("site-slurm", "gpu")["value"] == "on")
+SW.drop("drain", "site-slurm/gpu")
 SW.drop("pause", "site-slurm")
 
 # 2. other readers
@@ -157,15 +190,18 @@ import relay  # noqa: E402
 RM = relay.RM
 with patch.object(RM.M, "store", return_value="site-res"), patch.object(RM.M, "data", return_value="/fixture/data"), patch.object(RM, "op", return_value={}) as store_calls:
     SW.put("pause", "site-res", "on", why_="fixture maintenance")
+    RM.store_op("facts", {"items": []})
+    ok("a pausing remote store still receives operations: winding down needs it", store_calls.call_count == 1)
+    stop_pause("site-res")
     try:
         RM.store_op("facts", {"items": []})
     except RuntimeError as e:
-        ok("paused remote store never receives the operation, including queue facts", "fixture maintenance" in str(e) and not store_calls.called)
+        ok("paused remote store never receives the operation, including queue facts", "fixture maintenance" in str(e) and store_calls.call_count == 1)
     else:
         ok("paused remote store never receives the operation", False)
     SW.drop("pause", "site-res")
     RM.store_op("facts", {"items": []})
-    ok("once remote store maintenance ends, the same operation can proceed", store_calls.call_count == 1)
+    ok("once remote store maintenance ends, the same operation can proceed", store_calls.call_count == 2)
 
 import taskq as TQ  # noqa: E402
 from testdata import sample  # noqa: E402
@@ -188,6 +224,7 @@ with (patch.object(RM.M, "store", return_value="site-res"), patch.object(RM.M, "
       patch.object(RM, "op", return_value={"pending": {}}) as store_calls, patch.object(TQ.cfg, "data_dir", return_value=None)):
     task, specs = {"key": "pending"}, {"pending": {"key": "pending"}}
     SW.put("pause", "site-res", "on")
+    stop_pause("site-res")
     try:
         TQ.facts([task], full=set(), specs=specs)
     except TQ.DiskError:
@@ -348,6 +385,21 @@ SW.drop("drain", "site-slurm/gpu")
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
     json.dump(SW.site_doc("site-slurm", {x["name"]: x["id"] for x in RM.M.workers("site-slurm")}), f)
 ok("clearing a Slurm worker drain restores admissions", DP.admit(j) is None)
+SW.put("drain", "site-slurm/gpu", "soft", until=time.time() + 60)
+SW.put("pause", "site-slurm", "on", why_="move out")
+pdoc = SW.site_doc("site-slurm", {x["name"]: x["id"] for x in RM.M.workers("site-slurm")})
+with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
+    json.dump(pdoc, f)
+j.runs, calls[:] = {1: object()}, []
+DP.tick(j)
+ok("pausing: the worker's own soft drain does not hide the whole-machine hard drain; a running job is stopped and released",
+   pdoc["drain"]["*"]["by"] == proto.PAUSE_BY and calls and calls[-1][1] == 0 and "releasing" in calls[-1][0], (pdoc, calls))
+ok("the pause's executor drain never expires locally (only the hub lifts it)", DP.entry(j, now=time.time() + 10 ** 7)["value"] == "on")
+SW.drop("pause", "site-slurm")
+SW.drop("drain", "site-slurm/gpu")
+with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
+    json.dump(SW.site_doc("site-slurm", {x["name"]: x["id"] for x in RM.M.workers("site-slurm")}), f)
+j.runs = {}
 
 w2 = types.SimpleNamespace(W="other-worker", qdir=w.qdir)
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
@@ -379,7 +431,7 @@ ok("drain: set with an end about 2h away, left to the next pass", rc == 0 and r 
 rc, out = cli("switches", "--json")
 j = json.loads(out)
 ok("switches --json: the switch, with the fields", rc == 0 and [x["target"] for x in j["switches"]] == ["site-res/gpu1"]
-   and set(j) == set(proto.SWITCH_TOP) and set(j["switches"][0]) == set(proto.SWITCH_FIELDS), out)
+   and set(j) == set(proto.SWITCH_TOP) and set(j["switches"][0]) == set(proto.SWITCH_JSON), out)
 rc, out = cli("switches")
 ok("switches: one line per switch, with its reason", rc == 0 and "site-res/gpu1" in out and "card swap" in out, out)
 rc, out = cli("drain", "site-res/gpu1", "--clear")

@@ -90,7 +90,7 @@ def machine_head(doc, m):
         bits.append(f"jobs {m['jobs']['running']} running, {m['jobs']['queued']} queued")
     bits += [f"{word(doc, w)} {c(w)}" for w in ("ready", "sending", "back", "stopping", "unobserved") if c(w)]
     if m["paused"]:
-        bits.append(f"paused: {m['paused']}")
+        bits.append(f"{m.get('pause') or 'paused'}: {m['paused']}")
     for r in m["drains"]:
         reason = f" ({r['why']})" if r["why"] else ""
         end = f" until {when(r['until'], doc['now'])}" if r["until"] else ""

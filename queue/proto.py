@@ -313,6 +313,8 @@ STRANDED_WAIT = 6 * 3600     # after this wait without a usable worker, relay.st
                              # to the hub queue or reports a problem for a task with progress
 DRAIN_BY = "relay"           # the switch's by for an automatic drain
 WINDOW_BY = "window"         # the switch's by for a drain outside a worker's window (WORKER_FIELDS window)
+PAUSE_BY = "pause"           # the by of the whole-machine hard drain a pause gives its executor (switches.site_doc); it has no local end
+PAUSE_WAIT = 3600            # a pause still winding down after this long is a problem (site:<machine>:pausing) naming what it waits for
 JOB_CANCELS = 3              # this many worker jobs of an executor in a row cancelled by someone else before they started raise
                              # site:<machine>:jobs, until one of its worker jobs starts
 JOB_CUTS = 3                 # a task whose run was ended this many times by its worker job's end (cancelled by someone else, preemption)
@@ -380,7 +382,7 @@ TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH
            "API_CACHE", "API_LIVE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
            "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW", "SUMMARY_RUNS", "SUMMARY_PACE")
-TIMINGS += ("META_TIMEOUT", "META_MAX", "STAGE_HOLD", "STAGE_POLL", "JOB_CANCELS", "JOB_CUTS", "JOB_END_WAIT", "PLAN_FRESH")
+TIMINGS += ("PAUSE_WAIT", "META_TIMEOUT", "META_MAX", "STAGE_HOLD", "STAGE_POLL", "JOB_CANCELS", "JOB_CUTS", "JOB_END_WAIT", "PLAN_FRESH")
 COUNTS = ("DRAIN_FAILS", "JOB_CANCELS", "JOB_CUTS")  # in TIMINGS but counts, not seconds
 
 
@@ -921,10 +923,22 @@ SWITCHES = dict(
     queue=dict(scope=None, values=("off",), help="nothing is assigned or sent; running tasks keep running"),
     drain=dict(scope="worker", values=("on", "soft"), help="stop workers and release their tasks on the next pass; "
                "with --soft let running tasks finish. Drained workers take no new tasks"),
-    pause=dict(scope="machine", values=("on",), help="no connections or sends to that machine; its tasks stay assigned there"),
+    pause=dict(scope="machine", values=("on", "stopped"), help="nothing new starts there; its workers stop at once and each of its tasks"
+               " comes back (progress returned to the store) to run elsewhere; once all are back the hub stops contacting it"),
 )
-SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
+# A pause row's value: "on" while it winds down (pausing), "stopped" once the hub confirmed that request complete (paused); only the
+# hub's confirmation writes "stopped" (switches.settle_pause), a repeated taskq pause keeps the request.
+PAUSE_STATE = dict(on="pausing", stopped="paused")
+PAUSE_UNKNOWN = "unknown"
+SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")
+SWITCH_JSON = SWITCH_FIELDS + ("state",)  # taskq switches --json rows; state: PAUSE_STATE for a pause, else the value
 SWITCH_TOP = ("version", "switches")
+
+
+def strictest_drain(entries):
+    """The one drain that applies when several do (a worker's own and its machine's): "on" outranks "soft"."""
+    entries = [e for e in entries if e]
+    return next((e for e in entries if e.get("value") == "on"), entries[0] if entries else None)
 
 
 def switch_live(name, row, now):
@@ -1243,7 +1257,7 @@ API_ATTENTION = ("id", "text", "since", "more")
 # free_slots: null when unknown. Detailed observations are available only for the requested machine.
 # resources: optional executor observation (sites/resident.py or sites/slurm.py resources), free: disk bytes;
 # squeue: this account's [id, name, state, elapsed, QOS, nodes or pending reason] rows, null when unavailable
-API_MACHINE = ("name", "label", "paused", "drains", "read", "stale", "count", "slots", "free_slots", "jobs", "held", "running",
+API_MACHINE = ("name", "label", "paused", "pause", "drains", "read", "stale", "count", "slots", "free_slots", "jobs", "held", "running",
                "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle", "worker_stats", "open_slots", "gpu")
 # worker_stats (only with summary?machine=): [API_WORKER_STATS] one per Slurm job of this account (squeue) or per resident worker
 # that reported or holds tasks; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it

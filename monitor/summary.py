@@ -198,7 +198,7 @@ def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, capa
             timing[groups[k], site, action].append(seconds)
     typical = {key: statistics.median(v) for key, v in timing.items()}
     capacity = default_capacity() if capacity is None else capacity
-    workers = {n: M.workers(n) for n in M.executors() if not M.paused(n)}
+    workers = {n: M.workers(n) for n in M.executors() if not M.pausing(n)}
     slots = {(n, w): sorted(max(0, o) for o in offsets for _ in range(next(x["slots"] for x in workers[n] if x["name"] == w)))
              for n, by in capacity.items() if n in workers for w, offsets in by.items() if any(x["name"] == w for x in workers[n])}
     windows = {(n, w["name"]): w.get("window") for n, ws in workers.items() for w in ws}
@@ -421,7 +421,7 @@ def credible_capacity(machines, relay, controls, now):
 
 def build(d, now, *, tasks=None):
     """read_local() -> dict(now, checked, queue_ok, attention, machines, tasks, steps, soon, done, failed, finish). attention:
-    [dict(id, text, since, more)]; machines: [dict(name, label, paused, read, age, stale, count, slots, jobs,
+    [dict(id, text, since, more)]; machines: [dict(name, label, paused, pause, read, age, stale, count, slots, jobs,
     held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
     relay, site_errors = (d["relay"], d["site_errors"]) if "site_errors" in d else HS.site_views(d["relay"])
@@ -440,15 +440,15 @@ def build(d, now, *, tasks=None):
     except (sqlite3.Error, OSError, ValueError):
         controls = None
         attention.append(dict(id="switches", text="Cannot confirm Hub switches", since=None, more=[]))
-    pauses, drains = {}, defaultdict(list)
+    pauses, states, drains = {}, {}, defaultdict(list)
     for r in controls or ():
         if r["name"] == "pause":
-            pauses[r["target"]] = switches.why(r)
+            pauses[r["target"]], states[r["target"]] = switches.why(r), switches.state(r)
         elif r["name"] == "drain":
             drains[r["target"].partition("/")[0]].append(dict(
                 target=r["target"], why=r["why"], until=r["until"], value=r["value"], scheduled=r.get("by") == P.WINDOW_BY))
     for n, reason in sorted(site_errors.items()):
-        if n in M.MACHINES and n not in pauses:
+        if n in M.MACHINES and states.get(n) != P.PAUSE_STATE["stopped"]:
             attention.append(dict(id=f"siteview:{n}", text=f"{M.label(n)}: {reason}", since=None, more=[]))
     if q and "store_at" in q:
         at = q["store_at"]
@@ -492,18 +492,18 @@ def build(d, now, *, tasks=None):
         open_slots, free_slots = capacity(n, enabled, running, known)
         resources = r.get("resources") if isinstance(r.get("resources"), dict) else None
         gpu = None
-        if not stale and n not in pauses and controls is not None:
+        if not stale and states.get(n) != P.PAUSE_STATE["stopped"] and controls is not None:
             _, gpu, cards = telemetry.usage(n, r, enabled or [])
             if cards:
                 resources = dict(resources or {}, gpus=cards)
-        machines.append(dict(name=n, label=M.label(n), paused=pauses.get(n), drains=drains[n], read=r.get("time"), age=age if r else None,
+        machines.append(dict(name=n, label=M.label(n), paused=pauses.get(n), pause=states.get(n), drains=drains[n], read=r.get("time"), age=age if r else None,
                              stale=stale, free_slots=free_slots, open_slots=open_slots, gpu=gpu,
                              count=count, slots=slots, scheduler=M.MACHINES[n].get("scheduler"),
                              resources=resources, free=r.get("free"), squeue=squeue,
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None,
                              held=[dict(key=k, why=held_why(h, now), since=h.get("since")) for k, h in sorted(held.items())],
                              running=running))
-        if r and age >= P.SITE_FRESH and n not in pauses:  # a paused machine is not read (taskq pause)
+        if r and age >= P.SITE_FRESH and states.get(n) != P.PAUSE_STATE["stopped"]:
             attention.append(dict(id=f"stale:{n}", since=None,
                                   text=f"no news from {M.label(n)} for {views.ago(age)} (last recorded {views.when(r['time'], now.timestamp())})"))
     steps = defaultdict(Counter)

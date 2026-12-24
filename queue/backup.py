@@ -51,7 +51,7 @@ def plan(s, now=None):
         sources, errors = schema.backup_paths(M.machine(n)["backup_paths"], M.MACHINES, n)
         if errors:
             stuck[P.alert_id("backup", "start", n)] = P.alert("; ".join(errors)[:300], machine=n)
-        elif not any(M.paused(k) or (s.get("ok") or {}).get(k) is False for k in [n, *sources]):
+        elif not any(M.pausing(k) or (s.get("ok") or {}).get(k) is False for k in [n, *sources]):
             due.append(n)
     return due, stuck
 
