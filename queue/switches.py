@@ -146,12 +146,6 @@ def pause(machine, now=None):
     return Controls.read(now).pause(machine)
 
 
-def drained(machine, worker=None, now=None):
-    """The drain that applies to a worker (or the whole machine): the strictest of its own and its machine's, a pause's included."""
-    d = Controls.read(now).drains()
-    return proto.strictest_drain([d.get(f"{machine}/{worker}") if worker else None, d.get(machine)])
-
-
 def queue_off(db=None):
     return _active(db=db).get(("queue", ""))
 

@@ -276,7 +276,7 @@ def scenario_ten():
     seen, _ = contacts()
     ok("pause --clear: the hub contacts the executor again and lifts the pause's drain; the GPU's own soft drain stays",
        rc == 0 and LAB in seen and "*" not in overrides(LAB) and overrides(LAB).get(wid(LAB, "gpu1"), {}).get("value") == "soft"
-       and SW.drained(LAB, "gpu1")["value"] == "soft", (msg, overrides(LAB)))
+       and E.fixture.worker_drain(LAB, "gpu1")["value"] == "soft", (msg, overrides(LAB)))
     assert SW.main(["drain", TWO]) == 0
     M.MACHINES[LAB]["ready"] = 10
     R = submit("R", 5, 4000)
@@ -485,18 +485,18 @@ def scenario_faults():
 
 def scenario_window():
     """Resume keeps a GPU's time-window drain (and its end)."""
-    if SW.drained(LAB, "gpu0"):
+    if SW.get("drain", f"{LAB}/gpu0"):
         assert SW.main(["drain", f"{LAB}/gpu0", "--clear"]) == 0
     lt = time.localtime(time.time() + 7200)
     M.MACHINES[LAB]["workers"][0]["window"] = (f"{lt.tm_hour:02d}:00", f"{(lt.tm_hour + 1) % 24:02d}:00")
     run_pass()
-    w0 = SW.drained(LAB, "gpu0")
+    w0 = E.fixture.worker_drain(LAB, "gpu0")
     ok("outside its window the GPU is drained until the window opens", w0 and w0["value"] == "on" and w0["until"] and w0.get("by") == proto.WINDOW_BY, w0)
     assert SW.main(["pause", LAB]) == 0
     wait_pass(lambda: SW.pause(LAB)["state"] == "paused", 60, "pause with nothing running")
     assert SW.main(["pause", LAB, "--clear"]) == 0
     contacts()
-    w1, d = SW.drained(LAB, "gpu0"), overrides(LAB).get(wid(LAB, "gpu0"), {})
+    w1, d = E.fixture.worker_drain(LAB, "gpu0"), overrides(LAB).get(wid(LAB, "gpu0"), {})
     ok("after the pause is cleared the window drain and its end are unchanged, also on the lab",
        w1 and w1["until"] == w0["until"] and w1.get("by") == proto.WINDOW_BY and d.get("until") == w0["until"] and "*" not in overrides(LAB), (w0, w1, d))
     del M.MACHINES[LAB]["workers"][0]["window"]

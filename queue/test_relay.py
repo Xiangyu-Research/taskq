@@ -1949,13 +1949,13 @@ def test_windows():
     wl = M.MACHINES[R2]["workers"]
     wl[1]["window"] = (hm(now + 7200), hm(now + 10800))
     try:
-        with mpatch(R2, root=os.path.join(T, "window-executor")), patched(relay, reconcile=lambda s, n, c, *a: c, project_report=lambda *a: None, pass_blocking=lambda *a: {}, prepare=lambda s, n, dry, wanted: (seen.append((n, SW.drained(R2, "gpu0"))), ctx)[1],
+        with mpatch(R2, root=os.path.join(T, "window-executor")), patched(relay, reconcile=lambda s, n, c, *a: c, project_report=lambda *a: None, pass_blocking=lambda *a: {}, prepare=lambda s, n, dry, wanted: (seen.append((n, fixture.worker_drain(R2, "gpu0"))), ctx)[1],
                      assign=lambda s, ctxs, stuck, placed, dry: ({}, {}), finish=lambda s, n, c, more, why, dry: ([], {})):
             ev, stuck = relay.run_all(s, dry=True)
-            assert any(e.startswith(f"would drain {R2}/gpu0") for e in ev) and SW.drained(R2, "gpu0") is None and not stuck, (ev, stuck)
+            assert any(e.startswith(f"would drain {R2}/gpu0") for e in ev) and fixture.worker_drain(R2, "gpu0") is None and not stuck, (ev, stuck)
             seen.clear()
             ev, stuck = relay.run_all(s)
-            r = SW.drained(R2, "gpu0")
+            r = fixture.worker_drain(R2, "gpu0")
             assert any(e.startswith(f"drained {R2}/gpu0") for e in ev) and r and r["by"] == proto.WINDOW_BY and r["value"] == "on" \
                 and r["until"] == SW.next_at(wl[1]["window"][0], now) and 0 < r["until"] - now <= 7200, (ev, r)
             assert seen and all(d and d["by"] == proto.WINDOW_BY for _, d in seen), seen

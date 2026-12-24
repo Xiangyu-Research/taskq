@@ -37,6 +37,7 @@ import cfg  # noqa: E402
 M = cfg.mtab()
 
 ok = fixture.ok
+drained = fixture.worker_drain
 
 
 def evs():
@@ -53,15 +54,15 @@ def cli(*a):
 
 
 # 1. no database, then set / clear / expiry
-ok("no database: no switches", SW.rows() == [] and SW.drained("site-res") is None)
+ok("no database: no switches", SW.rows() == [] and SW.Controls.read().drains() == {})
 D.connect(create=True).close()
 now = time.time()
 r = SW.put("drain", "site-res", "soft", why_="testing")
-ok("set: stored and read back", SW.drained("site-res")["value"] == "soft" and SW.get("drain", "site-res")["why"] == "testing")
+ok("set: stored and read back", drained("site-res")["value"] == "soft" and SW.get("drain", "site-res")["why"] == "testing")
 e = evs()
 ok("set: one event", len(e) == 1 and e[0]["kind"] == "set" and "drain site-res soft" in e[0]["msg"], e)
 SW.put("drain", "site-res", "on")
-ok("set again: replaced, not added", len([x for x in SW.rows() if x["name"] == "drain"]) == 1 and SW.drained("site-res")["value"] == "on")
+ok("set again: replaced, not added", len([x for x in SW.rows() if x["name"] == "drain"]) == 1 and drained("site-res")["value"] == "on")
 ok("clear: removed with an event", SW.drop("drain", "site-res") and SW.get("drain", "site-res") is None and evs()[-1]["kind"] == "cleared")
 ok("clear what is not set: None, no event", SW.drop("drain", "site-res") is None and len(evs()) == 3)
 # When recording the control event fails, nothing is committed on either path.
@@ -149,9 +150,11 @@ with patch.object(SW, "rows", side_effect=OSError("fixture db")):
     ok("controls unreadable: the pause state is unknown and the site counts as paused for new work",
        SW.pause("site-slurm")["state"] == proto.PAUSE_UNKNOWN and M.pause_set("site-slurm"))
 SW.put("drain", "site-slurm/gpu", "soft", why_="one card")
-ok("a worker's soft drain does not hide the pause's whole-machine hard drain", SW.drained("site-slurm", "gpu")["value"] == "on")
+ok("a worker's soft drain does not hide the pause's whole-machine hard drain, on the worker and on the hub",
+   drained("site-slurm", "gpu")["value"] == "on"
+   and refill.worker_drains("site-slurm", SW.Controls.read().drains())["gpu"].startswith("paused"))
 SW.drop("pause", "site-slurm")
-ok("clearing the pause keeps that worker's own soft drain", SW.drained("site-slurm", "gpu")["value"] == "soft"
+ok("clearing the pause keeps that worker's own soft drain", drained("site-slurm", "gpu")["value"] == "soft"
    and SW.Controls.read().contact("site-slurm") is None)
 SW.drop("drain", "site-slurm/gpu")
 SW.put("pause", "site-slurm", "on", why_="old", now=now - 50)
@@ -564,19 +567,19 @@ def window(now, dry=False):
 
 out, preview = window(at(12), dry=True)
 ok("window_drains dry: says what it would do, sets nothing", len(out) == 1 and out[0].startswith("would drain site-res/gpu0 (outside its window 23:00-09:00)")
-   and SW.drained("site-res", "gpu0", at(12)) is None and len(evs()) == n0, out)
+   and drained("site-res", "gpu0", at(12)) is None and len(evs()) == n0, out)
 ok("window_drains inside the window: nothing", window(at(23, 30))[0] == [] and window(at(8, 59))[0] == [] and len(evs()) == n0)
 out, actual = window(at(9))
 ok("window_drains plans the same worker exclusion for real and dry runs", actual.keys() == preview.keys() and "site-res/gpu0" in actual)
-r = SW.drained("site-res", "gpu0", at(9))
+r = drained("site-res", "gpu0", at(9))
 ok("window_drains outside: drains that worker on, by WINDOW_BY, until the window starts, with one event",
-   len(out) == 1 and r and r["target"] == "site-res/gpu0" and r["value"] == "on" and r["until"] == at(23) and r["by"] == proto.WINDOW_BY
+   len(out) == 1 and r and SW.get("drain", "site-res/gpu0", at(9)) and r["value"] == "on" and r["until"] == at(23) and r["by"] == proto.WINDOW_BY
    and "23:00-09:00" in r["why"] and len(evs()) == n0 + 1 and evs()[-1]["kind"] == "set" and evs()[-1]["site"] == "site-res", (out, r))
-ok("window_drains: the other workers are left alone", SW.drained("site-res", "gpu1", at(9)) is None and SW.drained("site-res", "cpu", at(9)) is None)
+ok("window_drains: the other workers are left alone", drained("site-res", "gpu1", at(9)) is None and drained("site-res", "cpu", at(9)) is None)
 ok("window_drains again: its own drain stands, nothing new", window(at(12))[0] == [] and len(evs()) == n0 + 1
-   and SW.drained("site-res", "gpu0", at(12))["until"] == at(23))
-ok("the drain ends at the window's start on the hub", SW.drained("site-res", "gpu0", at(23)) is None
-   and SW.drained("site-res", "gpu0", at(22, 59))["value"] == "on")
+   and drained("site-res", "gpu0", at(12))["until"] == at(23))
+ok("the drain ends at the window's start on the hub", drained("site-res", "gpu0", at(23)) is None
+   and drained("site-res", "gpu0", at(22, 59))["value"] == "on")
 manual = SW.put("drain", "site-res", "on", why_="operator chose to hold it", who="fixture operator", now=at(9))
 events_before = len(evs())
 ok("automatic failure drain cannot replace a manual whole-site drain committed first",
