@@ -413,8 +413,9 @@ The hub queue and each executor queue are the same kind of queue (`queue/taskq.p
 arrival `order`, key, frozen `spec`, workspace metadata in `params`, and timestamp `added`, plus the protocol fields `recipe` and `exp`), `claims/<key>/` is a claim (heartbeat every `BEAT`, stale after `STALE_BEAT` without one), and
 there are records for failures, skips, missing inputs, releases and stops. Each running worker also rewrites `usage/<worker>.json`
 every `WORKER_USAGE_EVERY` seconds (`proto.WORKER_USAGE`: its tasks, its job's end, GPU, CPU and memory use, since when it is
-idle, and the most common reason its last `taskq next` left tasks unclaimed with their count, a code from `proto.MISFIT`; a report
-without a field shows it as unknown) and removes it when it ends; the status operation hands the fresh ones to the hub, and the console's machine details join them with the Slurm job list.
+idle, the tasks still only cleaning up (`cleaning`, each still holding its slot), why it is not claiming now (`gate`, empty when its
+last pass did ask), when it last asked (`scanned`), and the most common reason its last `taskq next` left tasks unclaimed with their
+count, a code from `proto.MISFIT`; a report without a field shows it as unknown) and removes it when it ends; the status operation hands the fresh ones to the hub, and the console's machine details join them with the Slurm job list.
 Task states are in `proto.STATES`. The hub keeps the same
 records in its database `taskq.db` instead of files (`queue/qstore.py`, tables `task`, `claim`, `mark`, `switch`, `intent`), each
 edit one transaction; executor queues stay files. Only the hub queue has a master switch (the `queue` row of `switch`); an executor's
@@ -566,7 +567,7 @@ after `jobs.STOP_WAIT` seconds (a job that ended leaving processes behind has th
 
 A bundle packs the worker and its execution policies into one executable Python zipapp, `worker.pyz`.
 It requires Python 3 and the other runtime files in the bundle. Inspect with `python3 -m zipfile -l worker.pyz`.
-The small `consume.py` launcher preserves the self-test and handoff used by installed workers.
+The small `consume.py` launcher runs it; `consume.py --dry-read <pid>` only checks a handoff (below) and starts no worker.
 
 On the hub, `taskq show KEY --log` and the web console show the latest snapshot of the active task's own output.
 Each executor probe returns up to `LIVE_TAIL_LINES` lines per task and
@@ -581,8 +582,11 @@ starts it; without one it runs on `python3` from PATH, and a GPU pad needs `work
 machine's queue, starts `queue/run_task.sh`, collects exit codes, sends heartbeats, stops and releases. `run_task.sh` activates the env
 from the spec, sets env vars and runs the command in its private workspace copy, writing output to the part log.
 The command must resume from its checkpoint after a release. A spec may hold tokens in `vars`, so it
-never goes on a command line, which any user of the node can list: the worker starts `run_task.sh --stdin` with the task's arguments
-on stdin (from a file only its account can read, already unlinked), `run_task.sh` hands them to `spec.py` on stdin.
+never goes on a command line, which any user of the node can list: the worker starts `run_task.sh --stdin` with the frozen spec
+(one JSON object) on stdin (from a file only its account can read, already unlinked), and `run_task.sh` hands it to `spec.py` on stdin.
+`taskq next` replies in three lines, the key, `--spec <the frozen spec as one shell-quoted JSON word>` and the claim token; only
+`spec.py` writes and reads that reply (`claim_reply`, `read_claim`). A reply that is cut short or malformed is refused as a whole
+and its text is not logged; with a readable key and token but an unusable spec line the run fails as an invalid frozen task.
 The worker log records only the task name. Training never outlives its task: the
 command runs in its own session, whatever it leaves there when it exits is stopped, and a watcher stops the training once the worker
 that started `run_task.sh` is gone (killed) or `run_task.sh` itself was killed, so a killed worker never leaves training on the GPU
@@ -639,7 +643,17 @@ nothing is released, and its claims expire after `STALE_BEAT` and run again. A f
 failure. `spec.py begin` writes a random nonce into the completion reservation and prints it; only the launch holding that nonce
 may complete or fail it, and a stopped runner whose session cannot be confirmed gone leaves the reservation in place.
 The worker settles each result against its original claim token. It retries uncertain writes for a limited
-time without renewing finished tasks. It defers a code switch until pending launches and settlements clear.
+time without renewing finished tasks.
+
+When `current` names another bundle, the worker hands its running tasks to the new bundle's worker: it stops claiming (its gate
+reads "waiting to switch to new code"), and once a slot is free or every task it holds is only cleaning up, and no result is still
+being delivered, it runs the new bundle's `worker_start.sh --probe`, which activates that bundle's worker env and dry-reads the
+handoff (`TASKQ_HANDOFF`, `proto.HANDOFF_TOP`, sent on `TASKQ_HANDOFF_FD`) with the new `consume.py`: the version, the count, every
+task's key, token, session and start time against the processes still running. Only when the new side accepts the very same
+handoff (its digest) and nothing changed since does the worker exec the new bundle with it; the new worker checks it again and adopts
+the tasks without restarting them. A target whose launcher cannot read a handoff (an older marker in `worker_start.sh`) is taken
+only when idle; a probe that fails or refuses holds the worker on its bundle, with the reason as its gate, until the next bundle.
+A worker started with a handoff it cannot read adopts nothing, claims nothing and exits once nothing runs.
 
 | Policy | Responsibility |
 |---|---|
@@ -695,7 +709,7 @@ reserve count against that quota. If a count is unavailable, the hub reports the
 Slurm executors run only GPU worker jobs. CPU tasks go to resident CPU workers.
 Each job is `sbatch R/code/current/.../queue/worker.sbatch R/code/current/.../worker_start.sh`, every option on the command line (a script
 file, not `--wrap`: one cluster cancels every job without a script after an hour in the queue); `current` is resolved
-when the job starts, so it uses the bundle of that moment; a worker switches to a new `current` only when claiming a new task.
+when the job starts, so it uses the bundle of that moment; a running worker switches to a new `current` as in "Workers".
 
 How worker jobs end (`relay.job_fate`, the executor type's `job_ends`): each pass follows the account's worker jobs in `squeue` (the
 names `slurm.jobname` makes) and the tasks each held while running. For those gone from it since the last pass, one `sacct` call per
