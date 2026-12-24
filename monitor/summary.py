@@ -369,7 +369,8 @@ def finish(tasks, runs, now, queue, moves, *, capacity=None, timing=None, paused
     delay, n, work = forecast(tasks, queue, speeds, moves, durations, groups=groups, now=t0, capacity=capacity, occupied=occupied,
                               paused=paused)
     return dict(eta=t0 + delay if delay else None, work=round(work),
-                pace=round(busy * 86400 / P.SUMMARY_PACE), over=P.SUMMARY_PACE, tasks=n, unknown=left - n, stuck=stuck)
+                pace=round(busy * 86400 / P.SUMMARY_PACE), over=P.SUMMARY_PACE, tasks=n, unknown=left - n, stuck=stuck,
+                state="unknown" if left else "stuck" if stuck else "done", partial=bool(n and (left - n or stuck)))
 
 
 def capacity(site, enabled, known):
@@ -403,6 +404,22 @@ def machine_state(n, *, paused, stale, queue_ok, slots, open_slots, refusing, dr
     if count[TS.UNOBSERVED] or count[TS.STOPPING] or held:
         return "unobserved"
     return "ok"
+
+
+def machine_figures(*, paused, stale, queue_ok, jobs, open_slots, slots, free_slots, refusing, running, count, held, resources):
+    """The machine row's shown figures, from the same facts as machine_state: running and ready counts, capacity, whether to check
+    it, and each GPU's state."""
+    known = queue_ok and not stale
+    if jobs is not None:
+        cap = None if stale or paused else dict(running=jobs[0], queued=jobs[1])
+    else:
+        cap = dict(open=open_slots, slots=slots, free=free_slots) if known and not paused and open_slots is not None and not refusing else None
+    if resources and isinstance(resources.get("gpus"), list):
+        resources = dict(resources, gpus=[dict(g, state="stale" if stale else "paused" if paused else None if g.get("enabled") is None
+                                               else "ok" if g["enabled"] else "drained") if isinstance(g, dict) else g
+                                          for g in resources["gpus"]])
+    return dict(running_count=len(running) if known else None, ready_count=count[TS.READY] if known else None, capacity=cap,
+                needs_check=bool(paused or stale or held), resources=resources)
 
 
 def credible_capacity(machines, relay, controls, now):
@@ -532,11 +549,13 @@ def build(d, now, *, tasks=None):
         refusing = None if stale else r.get("refusing")
         state = machine_state(n, paused=n in pauses, stale=stale, queue_ok=queue_ok, slots=slots, open_slots=open_slots,
                               refusing=refusing, drains=closing, count=count, held=held)
+        jobs = (jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None
+        figures = machine_figures(paused=n in pauses, stale=stale, queue_ok=queue_ok, jobs=jobs, open_slots=open_slots, slots=slots,
+                                  free_slots=free_slots, refusing=refusing, running=running, count=count, held=held, resources=resources)
         machines.append(dict(name=n, label=M.label(n), paused=pauses.get(n), pause=states.get(n), drains=drains[n], read=r.get("time"), age=age if r else None,
-                             stale=stale, free_slots=free_slots, open_slots=open_slots, gpu=gpu, refusing=refusing, state=state,
-                             count=count, slots=slots, scheduler=M.MACHINES[n].get("scheduler"),
-                             resources=resources, free=r.get("free"), squeue=squeue,
-                             jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None,
+                             stale=stale, free_slots=free_slots, open_slots=open_slots, gpu=None if n in pauses else gpu, refusing=refusing,
+                             state=state, count=count, slots=slots, scheduler=M.MACHINES[n].get("scheduler"),
+                             **figures, free=r.get("free"), squeue=squeue, jobs=jobs,
                              held=[dict(key=k, why=held_why(h, now), since=h.get("since")) for k, h in sorted(held.items())],
                              running=running))
         if r and age >= P.SITE_FRESH and states.get(n) not in quiet:

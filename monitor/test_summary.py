@@ -155,7 +155,8 @@ _b = SU.build(d, NOW)
 ok("a pausing machine is still read: no news from it is listed, and its machine row says pausing",
    any(a["id"] == "stale:site-slurm2" for a in _b["attention"])
    and next(m for m in _b["machines"] if m["name"] == "site-slurm2")["pause"] == "pausing"
-   and next(m for m in _b["machines"] if m["name"] == "site-slurm2")["state"] == "paused")
+   and next(m for m in _b["machines"] if m["name"] == "site-slurm2")["state"] == "paused"
+   and next(m for m in _b["machines"] if m["name"] == "site-slurm2")["gpu"] is None)
 _c = _SW.D.connect(create=True)
 with _SW.D.tx(_c):
     _SW.settle_pause(_c, "site-slurm2", _r["t"], "fixture")
@@ -188,7 +189,8 @@ try:
         ok("only enabled workers supply capacity and GPU totals, even with work on card " + card,
            (m["open_slots"], m["free_slots"], m["slots"]) == (2, free, 3)
            and m["gpu"] == dict(util=92 if card == "1" else None, used=6000, total=32768)
-           and [g["enabled"] for g in m["resources"]["gpus"]] == [False, True])
+           and [g["enabled"] for g in m["resources"]["gpus"]] == [False, True]
+           and [g["state"] for g in m["resources"]["gpus"]] == ["drained", "ok"])
 finally:
     _SW.drop("drain", "site-res/gpu0")
 
@@ -208,6 +210,17 @@ _m3, _doc3 = _row(dict(refusing=dict(code="claims_refused")))
 ok("machine row: a queue refusing claims shows the refusal instead of a free count, in the status text too",
    _m3["free_slots"] is None and _m3["refusing"] == dict(code="claims_refused")
    and "claims refused: its queue refuses claims" in V.summary(_doc3), _m3)
+_slurm2 = next(m for m in _doc3["machines"] if m["name"] == "site-slurm2")
+_held = _row(dict(held={WAIT: dict(why="spec", since=1)}))[0]
+_lost = next(m for m in HA.summary(NOW, dict(d, queue=None))["machines"] if m["name"] == "site-res")
+ok("machine columns: the hub gives the running and ready counts, the capacity and whether to check the machine; unknown is null",
+   (_m0["running_count"], _m0["ready_count"], _m0["capacity"], _m0["needs_check"]) == (1, 1, dict(open=3, slots=3, free=1), False)
+   and (_m3["capacity"], _held["needs_check"]) == (None, True)
+   and (_slurm2["running_count"], _slurm2["ready_count"], _slurm2["capacity"], _slurm2["needs_check"]) == (None, None, None, True)
+   and (_lost["running_count"], _lost["ready_count"], _lost["capacity"]) == (None, None, None), (_m0, _slurm2, _lost))
+_sl = next(m for m in _doc3["machines"] if m["name"] == "site-slurm")
+ok("machine columns: a read Slurm machine's capacity is its running and queued worker jobs",
+   _sl["capacity"] == dict(running=1, queued=1), _sl)
 ok("machine state: the refusal, a stale report, a pause, an unknown queue and an open machine each give their one word",
    (_m3["state"], _m0["state"], next(m for m in _doc3["machines"] if m["name"] == "site-slurm2")["state"],
     _row(dict(held={WAIT: dict(why="spec", since=1)}))[0]["state"],
@@ -343,6 +356,10 @@ for group in ("jobs/", "suite/other/"):
 restored = dict(mixed, pending=task("jobs/", TS.STOPPED))
 ok("forecast: a stopped submission is excluded until restored",
    SU.finish(restored, samples, NOW, grouped, [])["stuck"] == 1)
+ok("finish state: the hub says whether the rest is estimated, blocked or done (estimated in part: the full finish check below)",
+   [(f["state"], f["partial"]) for f in (SU.finish(mixed, samples, NOW, grouped, []), SU.finish(restored, samples, NOW, grouped, []),
+                                         SU.finish({}, [], NOW, [], []))]
+   == [("unknown", False), ("stuck", False), ("done", False)])
 historical = dict(samples[0], family=SU.workload.family(grouped[0]["spec"],"old"))
 estimate = SU.finish({"pending":mixed["pending"]}, [historical], NOW, grouped[-1:], [])
 ok("forecast: a retired workspace can still supply a measured duration", estimate["work"] == 8*H)
@@ -460,11 +477,11 @@ ok("finish: a step's typical run is the median of its runs that ended done and w
    "its estimate, one past it or not started its step's typical time (less what it has done); the pace counts running time within "
    "SUMMARY_PACE, a run with no end only while its task still runs; failed, missing and stopped are left out, as is a step with no run",
    F == dict(eta=t0 + 15 * H, work=round(_work), pace=round(_busy / 7), over=7 * DAY, tasks=5,
-             unknown=3, stuck=3), (F, _work, _busy))
+             unknown=3, stuck=3, state="unknown", partial=True), (F, _work, _busy))
 ok("finish: no matching durations -> no estimate; nothing left -> none counted",
    SU.finish({"n": _tk["n"]}, _rn, NOW, [{"key":"n"}], [])["eta"] is None
    and SU.finish(dict(a1=_tk["a1"], f=_tk["f"]), _rn, NOW, [_queue[0], {"key":"f"}], []) == dict(eta=None, work=0, pace=round((64 * H + 6 * DAY) / 7), over=7 * DAY,
-                                                                     tasks=0, unknown=0, stuck=1))
+                                                                     tasks=0, unknown=0, stuck=1, state="stuck", partial=False))
 _S = HA.summary(NOW, dict(d, runs=[run(RUN, -DAY, -DAY + 10 * H), run(FREE, -DAY, None)]))
 ok("summary: the finish estimate with its eta in seconds, and a line under the last hours",
    tuple(_S["finish"]) == TS.P.API_FINISH and isinstance(_S["finish"]["eta"], int)

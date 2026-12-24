@@ -200,11 +200,12 @@ function seed(f) {
   assert.equal(remaining(59*60),"59 分钟");
   assert.equal(remaining(30),"不到 1 分钟");
   const partial = {name:"one",label:"one",running:[liveTask],count:{running:1},held:[],state:"partial",
+    running_count:1,ready_count:0,capacity:{open:1,slots:2,free:0},
     slots:2,open_slots:1,free_slots:0,drains:[{target:"one/gpu0"}],gpu:{util:99,used:6144,total:32768,devices:["1"]}};
   const table = changes => f.machineTable({queue_ok:true,machines:[{...partial,...changes}]}).textContent;
   assert.match(table({}),/部分停用.*开放 1 \/ 2 · 空闲 0GPU 利用率99%显存6 \/ 32 GiB/);
   assert.match(table({gpu:{devices:[]}}),/GPU 利用率—/);
-  assert.match(table({open_slots:0,free_slots:null,gpu:null,state:"drained"}),/停止接单.*开放 0 \/ 2/);
+  assert.match(table({open_slots:0,free_slots:null,gpu:null,state:"drained",capacity:{open:0,slots:2,free:null}}),/停止接单.*开放 0 \/ 2/);
   const badgeOf = changes => f.machineTable({queue_ok:true,machines:[{...partial,...changes}]}).children[1].children[1]
     .children[1].textContent;
   for (const [state,text] of [["ok","正常"],["partial","部分停用"],["drained","停止接单"],["refusing","停止接单"],["unobserved","待确认"],
@@ -215,11 +216,16 @@ function seed(f) {
     {job:"8",state:"RUNNING",tasks:["x"],gate:null,claiming:false,claiming_why:"fixture why",refused:null}],10).textContent;
   assert.match(claims,/7.*未知.*8.*暂不领取/);
   assert.doesNotMatch(claims,/7[^8]*暂不领取/);
-  for (const state of [{paused:"maintenance"},{stale:true}]) assert.doesNotMatch(table(state),/99%|GiB|空闲/);
+  for (const state of [{paused:"maintenance",state:"paused"},{stale:true,state:"stale"}])
+    assert.doesNotMatch(table({...state,gpu:null,capacity:null,running_count:null,ready_count:null}),/99%|GiB|空闲|运行中1/);
+  assert.match(table({stale:true,paused:"x",queue_ok:false,open_slots:null,refusing:{code:"claims_refused"}}),
+    /运行中1已就绪0容量开放 1 \/ 2 · 空闲 0GPU 利用率99%/);
+  assert.match(table({running_count:null,ready_count:null,capacity:{open:2,slots:2,free:1}}),/运行中—已就绪—容量空闲 1 \/ 2/);
+  assert.match(table({capacity:{open:2,slots:2,free:null}}),/容量—/);
 
   const panels = f.machineTable({now:1,queue_ok:false,machines:[
     {name:"one",label:"fixture",running:[],slots:3,count:{},held:[]},
-    {name:"two",label:"slurm",running:[],scheduler:"slurm",jobs:{running:3,queued:8},count:{},held:[]},
+    {name:"two",label:"slurm",running:[],scheduler:"slurm",jobs:{running:3,queued:8},capacity:{running:3,queued:8},count:{},held:[]},
   ]});
   assert.match(panels.textContent,/fixture状态状态未知运行中—已就绪—容量—/);
   assert.match(panels.textContent,/运行 3 · 排队 8/);

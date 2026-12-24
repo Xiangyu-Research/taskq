@@ -30,17 +30,18 @@ const pipeline = {...flow,nodes:[
 const buildJob = {id:41,step:"env_build",name:"build",state:"done",started:now-100,ended:now-10,
   to:"one",envs:["analysis"],record:"123456789012345678901234"};
 const summary = { ...base, attention: [], running, machines: running.map(t => ({
-  name:t.where, label:base.labels[t.where], count:{running:1,ready:t.where==="one"?1:0,sending:4}, slots:1, running:[t], held:[]
+  name:t.where, label:base.labels[t.where], count:{running:1,ready:t.where==="one"?1:0,sending:4}, slots:1, running:[t], held:[],
+  running_count:1, ready_count:t.where==="one"?1:0, needs_check:false
 })), steps:[{step:"train",total:2,count:{running:2}}, {step:"score",total:205,count:{done:203,ready:1,dependencies:1}}],
   recent:[tasks[3],tasks[4]],completions:[0,0,0,0,0,0,0,0,0,1,0,2],
-  finish:{tasks:1,unknown:1,over:604800,eta:now+180}, soon:[running[1]], window:86400, done:3,failed:0,
+  finish:{tasks:1,unknown:1,over:604800,eta:now+180,state:"unknown",partial:true}, soon:[running[1]], window:86400, done:3,failed:0,
   mains:{running:2,waiting:2,done:203} };
-Object.assign(summary.machines[0],{state:"partial",slots:2,open_slots:1,free_slots:0,gpu:{util:72,used:8192,total:16384}});
+Object.assign(summary.machines[0],{state:"partial",capacity:{open:1,slots:2,free:0},slots:2,open_slots:1,free_slots:0,gpu:{util:72,used:8192,total:16384}});
 summary.machines[0].environments=[{name:"analysis",state:"ok"}];
 summary.machines[0].drains=[{target:"one/gpu0",why:"fixture maintenance",value:"soft",until:null}];
 summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,available:8*2**30,
-  gpus:[0,1].map(index => ({index,enabled:index===1,name:"Example GPU",used:8192,total:16384,util:72,temperature:63}))};
-Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
+  gpus:[0,1].map(index => ({index,enabled:index===1,state:index===1?"ok":"drained",name:"Example GPU",used:8192,total:16384,util:72,temperature:63}))};
+Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},capacity:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
   resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]},
   worker_stats:[{job:"100",state:"RUNNING",node:"node1",elapsed:7200,left:3600,reason:null,start_eta:null,gpu:null,tasks:[running[1].key],
     gpu_util:81,gpu_used:12288,gpu_total:24576,cpu:50,cpus:8,mem_used:4096,mem_limit:16384,sampled:now-30,
@@ -503,7 +504,7 @@ async function test(browser) {
   assert.match(await text("#banner"),/当前显示的是/);
   assert.ok(await p.locator(".notice").count());
   offline = false;
-  overview = {...summary, running:[], steps:[], machines:[], soon:[], finish:{tasks:0}, checked:null};
+  overview = {...summary, running:[], steps:[], machines:[], soon:[], finish:{tasks:0,state:"done",partial:false}, checked:null};
   await p.click("#banner-act");
   await p.waitForSelector("#banner",{state:"hidden"});
   assert.match(await text(".metrics"),/已完成/);

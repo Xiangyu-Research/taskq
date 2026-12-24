@@ -337,19 +337,18 @@
 
   function metrics(d, n) {
     const sum = words => words.reduce((a,w) => a + (n[w] || 0), 0), m = d.mains || {};
-    const f = d.finish, left = n.all - (n.done || 0);
+    const f = d.finish;
     const metric = (title, value, filter, hint) => h(filter ? "a" : "div", {class:"metric", title:hint, href:filter ? taskList(filter) : null},
       h("span", {class:"metric-name"}, title), h("strong", null, d.queue_ok ? value : "—"));
-    const partial = f.unknown || f.stuck;
     const hint = "已估算 " + fmt(f.tasks || 0) + " 个任务，缺少估算 " + fmt(f.unknown || 0) + " 个，受阻 " + fmt(f.stuck || 0) + " 个";
     const duration = clock(h("span"),d.now,at => f.eta > at ? span(f.eta - at) :
-      f.tasks || f.unknown ? "未知" : f.stuck ? "受阻" : left ? "未知" : "已完成");
+      ({stuck:"受阻", done:"已完成"})[f.state] || "未知");
     return h("section", {class:"panel metrics", "aria-label":"队列统计"},
       metric("运行", fmt(m.running || 0), {main:["running"]}),
       metric("等待", fmt(m.waiting || 0), {main:["waiting"]}),
       metric("传输", fmt(m.transferring || 0), {main:["transferring"]}),
       metric("受阻", fmt(sum(legend.blocked)), {word:legend.blocked}),
-      metric(partial && f.tasks ? "可估算部分预计完成" : "预计剩余时间", duration, null, hint));
+      metric(f.partial ? "可估算部分预计完成" : "预计剩余时间", duration, null, hint));
   }
 
   function alertText(text) {
@@ -373,7 +372,7 @@
 
   function attention(d, n) {
     const blocked = [...problemWords,"unobserved"].filter(w => n[w]);
-    const machineIssues = d.machines.filter(m => m.paused || m.stale || m.held.length);
+    const machineIssues = d.machines.filter(m => m.needs_check);
     const issues = d.attention.map(a => {
       const key = /^(?:idle|overdue):(.+)$/.exec(a.id)?.[1];
       const text = taskText(alertText(a.text),key && (d.running.find(t => t.key === key) || {key}));
@@ -414,14 +413,12 @@
     return badge(word,text);
   }
 
-  function capacity(m, known) {
-    if (m.scheduler === "slurm") return m.jobs && !m.stale && !m.paused ? `运行 ${m.jobs.running} · 排队 ${m.jobs.queued}` : "—";
-    if (!known || m.paused || m.open_slots === null || m.refusing) return "—";
-    const open = m.open_slots ?? m.slots;
-    if (open == null) return "—";
-    const free = m.free_slots != null ? "空闲 " + m.free_slots : null;
-    if (open !== m.slots) return [`开放 ${open} / ${m.slots}`,free].filter(Boolean).join(" · ");
-    return free ? free + " / " + open : "—";
+  function capacity(c) {
+    if (!c) return "—";
+    if (c.queued != null) return `运行 ${c.running} · 排队 ${c.queued}`;
+    const free = c.free != null ? "空闲 " + c.free : null;
+    if (c.open !== c.slots) return [`开放 ${c.open} / ${c.slots}`,free].filter(Boolean).join(" · ");
+    return free ? free + " / " + c.open : "—";
   }
 
   // A list as aligned columns: every row shares the column widths, spare room goes evenly between columns.
@@ -444,14 +441,12 @@
 
   function machineTable(d) {
     const rows = d.machines.map(m => {
-      const known = d.queue_ok && !m.stale;
-      const status = machineStatus(m);
-      const gpu = !m.paused && !m.stale && m.gpu;
+      const status = machineStatus(m), gpu = m.gpu;
       const util = percent(gpu?.util);
       return gridRow(m.label,[["机器",machineLink(m.name,m.label),"lead"],["状态",status],
-        ["运行中",known ? fmt(m.running.length) : "—"],
-        ["已就绪",known ? fmt(m.count.ready || 0) : "—"],
-        ["容量",capacity(m,known)],
+        ["运行中",m.running_count != null ? fmt(m.running_count) : "—"],
+        ["已就绪",m.ready_count != null ? fmt(m.ready_count) : "—"],
+        ["容量",capacity(m.capacity)],
         ["GPU 利用率",util],
         ["显存",gpu?.used != null && gpu.total ? gib(gpu.used) + " / " + gib(gpu.total) + " GiB" : "—"]],() => openMachine(m.name,d));
     });
@@ -604,7 +599,7 @@
   function gpuUse(m) {
     const gpus = m.resources?.gpus;
     return gpus?.length ? resourceTable(["GPU","调度","型号","显存","GPU 利用率","温度"],gpus.map(g => ["GPU " + g.index,
-      m.stale ? badge("unknown","未知") : m.paused ? pauseBadge(m) : g.enabled == null ? "—" : g.enabled ? badge("ok","开放") : badge("stopped","未开放"),g.name,
+      g.state === "paused" ? pauseBadge(m) : {stale:badge("unknown","未知"), ok:badge("ok","开放"), drained:badge("stopped","未开放")}[g.state] || "—",g.name,
       g.used != null ? [gib(g.used)," / ",gib(g.total)," GiB"] : "—",percent(g.util),
       g.temperature != null ? g.temperature + " °C" : "—"])) : empty(gpus ? "这台机器没有 GPU" : "暂无 GPU 信息");
   }

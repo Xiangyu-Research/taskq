@@ -1274,7 +1274,8 @@ API_CANCELLED = ("key", "added", "at", "latest")
 # unknown counts stopping or unobserved tasks and steps without a duration, an allowed executor or credible capacity, that need
 # someone, or whose upstream has no evidence of finishing.
 # stuck counts failed, missing-input, stopped and unreadable tasks.
-API_FINISH = ("eta", "work", "pace", "over", "tasks", "unknown", "stuck")  # over: SUMMARY_PACE
+# state: unknown (some tasks estimated or not), stuck (only blocked ones left) or done; partial: some estimated, others not
+API_FINISH = ("eta", "work", "pace", "over", "tasks", "unknown", "stuck", "state", "partial")  # over: SUMMARY_PACE
 # what needs someone: a problem (id as in taskq problems; more: ids of further problems with the same cause), an overdue task
 # (overdue:<key>) or an executor without news (stale:<machine>)
 API_ATTENTION = ("id", "text", "since", "more")
@@ -1288,10 +1289,13 @@ API_ATTENTION = ("id", "text", "since", "more")
 # unreadable_rows; null: none). Detailed observations are available only for the requested machine.
 # resources: optional executor observation (sites/resident.py or sites/slurm.py resources), free: disk bytes;
 # squeue: this account's [id, name, state, elapsed, QOS, nodes or pending reason] rows, null when unavailable
-# state: one of MACHINE_STATES, the hub's one reading of whether it takes work (monitor/summary.py machine_state)
+# state: one of MACHINE_STATES, the hub's one reading of whether it takes work (monitor/summary.py machine_state);
+# running_count, ready_count: its running and ready tasks (null: unknown); capacity: {running, queued} worker jobs at its scheduler or
+# {open, slots, free} resident slots (null: unknown); needs_check: paused, stale or holding tasks back; each resources.gpus entry's
+# state: stale, paused, ok (open), drained or null (unknown)
 API_MACHINE = ("name", "label", "paused", "pause", "drains", "read", "stale", "count", "slots", "free_slots", "jobs", "held", "running",
                "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle", "worker_stats", "open_slots", "gpu", "refusing",
-               "state")
+               "state", "running_count", "ready_count", "capacity", "needs_check")
 MACHINE_STATES = ("paused", "stale", "unknown", "refusing", "drained", "partial", "unobserved", "ok")
 # worker_stats (only with summary?machine=): [API_WORKER_STATS] one per Slurm job of this account (squeue) or per resident worker
 # that reported or holds tasks; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it
