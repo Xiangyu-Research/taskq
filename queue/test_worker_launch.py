@@ -21,6 +21,10 @@ def claim(**changes):
     return "a/b\n" + shlex.join(["--spec", json.dumps(s, ensure_ascii=False)]) + "\nlease\n"
 
 
+def run(reply=None):
+    return w.claimed(0, reply or claim(), "", "job")[1]
+
+
 w = C.Worker.__new__(C.Worker)
 w.W, w.control_worker_id, w.get_end, w.end = "job", "gpu", True, 7300
 w.task_cpus, w.data, w.claim_started = 1, fixture.tmpdir(), 123
@@ -35,7 +39,7 @@ def launch(cmd, stdin, env, pass_fds):
 
 
 with patch.object(C.subprocess, "Popen", side_effect=launch) as spawn:
-    started = w.start(claim(), "job")
+    started = w.start(run())
     r = w.runs[4242]
     os.close(r.sid_fd)
     fixture.ok("one runner launch and no shell output parsing, even for multiline commands",
@@ -53,16 +57,16 @@ with patch.object(C.subprocess, "Popen", side_effect=launch) as spawn:
     w.runs.clear()
     with patch.object(C.tempfile, "TemporaryFile", failed_close):
         fixture.ok("a close error after launch keeps the wrapper registered and its lease intact",
-                   w.start(claim(), "job") and w.runs[4242].token == "lease" and not w.fail.called)
+                   w.start(run()) and w.runs[4242].token == "lease" and not w.fail.called)
         os.close(w.runs[4242].sid_fd)
 
     spawn.reset_mock()
     fixture.ok("a mismatched frozen key fails only the original lease without quoting task data",
-               not w.start(claim(key="other", cmd="SECRET"), "job") and not spawn.called
-               and w.fail.call_args.args[0] == "a/b" and w.fail.call_args.kwargs["token"] == "lease"
-               and "SECRET" not in str(w.fail.call_args))
-    fixture.ok("a truncated next reply never launches or releases without a token",
-               not w.start(claim().rsplit("lease", 1)[0], "job") and not spawn.called and not w.record_exit.called)
+               not w.start(run(claim(key="other", cmd="SECRET"))) and not spawn.called
+               and w.fail.call_args.args[0] == "a/b" and w.fail.call_args.args[3].token == "lease"
+               and "SECRET" not in str(w.fail.call_args.args[:3]) and 4242 in w.runs and len(w.runs) == 1)
+    fixture.ok("a truncated next reply makes no Run: it never launches or releases without a token",
+               run(claim().rsplit("lease", 1)[0]) is None and len(w.runs) == 1 and not spawn.called and not w.record_exit.called)
 
     def stop_during_prepare():
         w.termination_pending = True
@@ -70,8 +74,8 @@ with patch.object(C.subprocess, "Popen", side_effect=launch) as spawn:
 
     w.make_room = Mock(side_effect=stop_during_prepare)
     fixture.ok("termination during preparation returns only the original lease and blocks later preparation",
-               not w.start(claim(), "job") and w.record_exit.call_args.args == ("release", "a/b")
-               and w.record_exit.call_args.kwargs["token"] == "lease" and not w.start(claim(), "job")
+               not w.start(run()) and w.record_exit.call_args.args == ("release", "a/b")
+               and w.record_exit.call_args.kwargs["token"] == "lease" and not w.start(run()) and w.record_exit.call_count == 2
                and w.make_room.call_count == 1 and not spawn.called)
 
 fixture.finish()

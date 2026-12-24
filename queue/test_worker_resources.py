@@ -118,13 +118,14 @@ def job(mb, slots=1):
 def claim(w, rows, *, cgroup=True, phys=512 * GB):
     """One admission and claim through the worker's own path: live card query, cgroup tree and RAM as given."""
     pages = {"SC_PHYS_PAGES": phys // 4096, "SC_PAGE_SIZE": 4096}
-    with patch.object(C, "memory_groups", (lambda: groups(cg / "proc", cg)) if cgroup else (lambda: None)), \
+    with patch.object(C, "memory_groups", (lambda *_: groups(cg / "proc", cg)) if cgroup else (lambda *_: None)), \
             patch.object(os, "sysconf", side_effect=pages.get), patch.object(C, "gpu_query", lambda *a, **k: rows):
         can, why = w.can_add()
         assert can, why
-        rc, out, err = w.claim("jt")
+        rc, run, err = w.claim("jt")
+        w.runs.clear()
     refused = json.loads(err.split(taskq.proto.NEXT_REFUSED, 1)[1].splitlines()[0]) if taskq.proto.NEXT_REFUSED in err else {}
-    return rc, out.split("\n")[0] if rc == 0 else None, refused
+    return rc, run.key if rc == 0 else None, refused
 
 
 NOTHING = taskq.proto.EXIT["nothing"]

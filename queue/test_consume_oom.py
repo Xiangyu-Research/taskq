@@ -82,11 +82,11 @@ ok("the handoff carries each run's own stall limit; without it the worker's limi
    h["tasks"][0]["quiet"] == 7200 and w.limit(r) == 7200 and w.limit(C.Run(3, "a/c", ooms=0)) == 1800)
 
 # Renewal failures may recover. Re-exec must not grant a fresh lease window.
-w.POLL, w.TERM_WAIT, w.slots = 1, 1, 3
+w.POLL, w.TERM_WAIT, w.slots, w.STOP_WAIT, w.GIVEUP = 1, 1, 3, 1, 180
 w.setup_error, w.device, w.qdir = None, "cpu", T
 w.bundle_cur = lambda: None
 stopped = []
-w.stop_tree = lambda rr: stopped.append(rr.key)
+w.stop_tree = lambda rr, sig=None: stopped.append(rr.key)
 w.tq = lambda *_a, **_kw: proto.EXIT["refused"]
 r.lease_seen = 100
 with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "monotonic", return_value=112):
@@ -104,8 +104,8 @@ with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "m
     with patch.object(C.time, "monotonic", return_value=156):
         w.beat(156)
     ok("continued uncertainty stops the task before lease expiry, without releasing it",
-       stopped == ["a/b"] and r.why == "lease-unconfirmed")
-    r.why, r.stop_requested_at = "", None
+       stopped == ["a/b"] and r.lost == "lease-unconfirmed" and r.stop_mono == 156)
+    r.lost, r.why, r.stop_requested_at, r.stop_mono, r.kill_at, r.signalled, r.ended = "", "", None, None, None, None, False
     w.tq = lambda *_a, **_kw: 0
     w.beat(112)
     ok("a confirmed renewal restores admission and advances the lease observation", w.can_add()[0] and r.lease_seen == 112)
@@ -181,11 +181,11 @@ rd, wr = os.pipe()
 os.set_blocking(rd, False)
 orphan = C.Run(123, "late")
 orphan.ended, orphan.sid_fd = True, rd
-ok("pending handshake keeps the slot after wrapper exit", w.alive(orphan))
+ok("pending handshake keeps the slot after wrapper exit", w.state(orphan) is None)
 os.write(wr, b"12345\n")
 os.close(wr)
 with patch.object(C, "session_state", return_value=True):
-    ok("a late training session is still tracked", w.alive(orphan) and orphan.sid == 12345)
+    ok("a late training session is still tracked", w.state(orphan) is True and orphan.sid == 12345)
 orphan.detached = True
 w.slots, w.runs = 1, {123: orphan}
 ok("a lingering training cannot free its worker slot", not w.can_add()[0])
@@ -200,19 +200,20 @@ with (patch.object(w, "tq", side_effect=[0, C.X["lost"]]) as call, patch.object(
     w.beat(1000)
     ok("the old process loses only its original lease; the current process keeps its own token",
        [c.kwargs["token"] for c in call.call_args_list] == ["candidate", "prior"]
-       and orphan.why == "lost" and fresh.why != "lost" and exclude.called)
+       and orphan.lost == "lost" and not fresh.lost and exclude.called)
 ok("handoff keeps separate generations while retaining the old detached flag",
    [(r["token"], r["zomb"]) for r in w.handoff()["tasks"]] == [("candidate", False), ("prior", True)])
 
 
-def claim(key, token):
+def claim(key, token, jt):
     spec = dict(key=key, cmd="true", out="out", done=["done"], res={}, inputs=[], vars={})
-    return "\n".join([key, shlex.join(["--spec", json.dumps(spec)]), token])
+    w.claim_started = C.time.monotonic()
+    return w.claimed(0, "\n".join([key, shlex.join(["--spec", json.dumps(spec)]), token]), "", jt)[1]
 
 
 w.later, w.POLL, w.termination_pending, w.get_end = {}, 10, False, None
 with patch.object(w, "make_room", return_value=False), patch.object(w, "tq", return_value=0) as release, patch.object(C.subprocess, "Popen") as launch:
-    w.start(claim("defer", "worker-token"), "one")
+    w.start(claim("defer", "worker-token", "one"))
     ok("a pad veto returns the claim and delays the next attempt without launching",
        not launch.called and release.call_args.args[:2] == ("release", "defer")
        and release.call_args.kwargs["token"] == "worker-token" and "defer" in w.later)
@@ -244,7 +245,7 @@ with (patch.object(C.C, "proc_scan", side_effect=OSError("fixture proc unavailab
       patch.object(w, "close_run") as close, patch.object(w, "detach") as detach):
     w.reap(1000)
     ok("unavailable process observation is not proof of exit; keep the slot and lease",
-       C.session_state(9913) is None and w.alive(pending_session) and not close.called and not detach.called)
+       C.session_state(9913) is None and w.state(pending_session) is None and not close.called and not detach.called)
     with patch.object(C.C, "proc_scan", return_value=iter([])):
         w.reap(1000)
         ok("a readable empty process result can settle the exiting wrapper", close.called)
@@ -255,7 +256,7 @@ w.runs, w.fail_at, w.task_cpus, w.MAX_OWN_FAIL = {}, [], 1, float("inf")
 queue_child = Mock()
 queue_child.wait.return_value = 0
 with patch.object(w, "make_room", return_value=True), patch.object(C.subprocess, "Popen", return_value=Mock(pid=42423)) as issued:
-    w.start(claim("fixture/started", "started-token"), "fixture")
+    w.start(claim("fixture/started", "started-token", "fixture"))
     live = w.runs[42423]
     os.close(live.sid_fd)
     live.sid_fd = None
@@ -265,7 +266,7 @@ with patch.object(w, "make_room", return_value=True), patch.object(C.subprocess,
                                 (C.X["run_missing"], "missing", False),
                                 (C.X["run_bad"], "release", True)):
         issued.reset_mock()
-        live.rc = rc
+        live.rc, live.settled = rc, False
         write(w.task_log(live), "not started: token=fixture-secret")
         w.settle(live, live.started + w.EARLY_FAIL + 1)
         argv = issued.call_args.args[0]
@@ -274,13 +275,13 @@ with patch.object(w, "make_room", return_value=True), patch.object(C.subprocess,
            and argv.count("--token") == 1 and argv[argv.index("--token")+1] == "-" and "started-token" not in argv
            and issued.return_value.stdin.write.call_args.args[0] == b"started-token\n"
            and ("--failed" in argv) == failed and "fixture-secret" not in " ".join(argv))
-    live.why = "lost"
+    live.lost, live.settled = "lost", False
     issued.reset_mock()
     w.settle(live, live.started + 1)
     ok("a superseded launch cannot issue any settlement", not issued.called)
 with patch.object(w, "make_room", return_value=True), patch.object(C.subprocess, "Popen", side_effect=[OSError("fixture launch failed"), queue_child]) as issued:
     prior = set(w.runs)
-    w.start(claim("fixture/not-started", "failed-launch-token"), "fixture")
+    w.start(claim("fixture/not-started", "failed-launch-token", "fixture"))
     argv = issued.call_args.args[0]
     ok("failed launch settles only its original token and does not register an execution",
        set(w.runs) == prior and issued.call_count == 2 and argv[2] == "release" and argv[-1] == "fixture/not-started"
@@ -291,28 +292,37 @@ with patch.object(w, "make_room", return_value=True), patch.object(C.subprocess,
 exited = C.Run(421, "fixture/already-failed", token="failed")
 active = C.Run(422, "fixture/stop-in-shutdown", token="stop")
 old_lease = C.Run(423, "fixture/superseded", token="old")
-exited.rc, old_lease.rc, old_lease.why = C.X["run_not_done"], C.X["run_not_done"], "lost"
+exited.rc, old_lease.rc, old_lease.lost = C.X["run_not_done"], C.X["run_not_done"], "lost"
+exited.ended = old_lease.ended = True
+active.proc = Mock(poll=Mock(return_value=None))
 w.runs = {r.pid: r for r in (exited, active, old_lease)}
-with (patch.object(w, "alive", side_effect=lambda r: r is active),
-      patch.object(w, "terminate", return_value=[]) as term, patch.object(w, "tq", return_value=0) as calls):
+signalled = []
+with (patch.object(w, "state", side_effect=lambda r: r is active and not signalled),
+      patch.object(w, "stop_tree", side_effect=lambda r, sig=None: signalled.append(r.key)) as term,
+      patch.object(w, "tq", return_value=0) as calls, patch.object(w, "beat")):
     order = Mock()
-    order.attach_mock(term, "terminate")
+    order.attach_mock(term, "stop_tree")
     order.attach_mock(calls, "tq")
     w.stop_all()
     ok("shutdown signals live work before settlement and keeps the existing failure without touching the old lease",
-       order.mock_calls[0][0] == "terminate" and calls.call_count == 2
+       order.mock_calls[0][0] == "stop_tree" and calls.call_count == 2
        and {c.kwargs["token"]: "--failed" in c.args for c in calls.call_args_list} == {"failed": True, "stop": False})
 
 older = C.Run(321, "fake/one", token="stopped-lease")
 neighbor = C.Run(654, "fake/two", token="live-lease")
 w.qdir = os.path.join(T, "stopped-fixture")
+older.proc = neighbor.proc = Mock(poll=Mock(return_value=None))
 w.runs = {321: older, 654: neighbor}
 w.pending_exits, w.exit_retry_at, w.STOP_POLL, w.STOP_WAIT = {}, 0, 1, 1
 write(os.path.join(w.qdir, proto.QUEUE["stopped"], proto.safe(older.key)), "operator stopped this run")
-with patch.object(w, "terminate", return_value=[]), patch.object(w, "tq", side_effect=[1, 1, 0]) as calls, \
-        patch.object(C.time, "monotonic") as clock:
+with patch.object(w, "stop_tree") as signal_run, patch.object(w, "state", side_effect=lambda r: r is neighbor), \
+        patch.object(w, "tq", side_effect=[1, 1, 0]) as calls, patch.object(C.time, "monotonic") as clock:
     clock.return_value = 100
-    ok("stopped work leaves active tracking without waiting on the queue lock", w.check_stops() and list(w.runs) == [654]
+    requested = w.check_stops()
+    ok("a stop only requests: the stopped run is signalled at once, nothing else waits or is written",
+       requested and older.stop_mono == 100 and signal_run.call_args.args == (older,) and not calls.called and neighbor.stop_mono is None)
+    w.reap(100)
+    ok("stopped work leaves active tracking without waiting on the queue lock", list(w.runs) == [654]
        and calls.call_args.args == ("release", older.key, "--lock-wait", "0"))
     clock.return_value = 101
     w.retry_exits()

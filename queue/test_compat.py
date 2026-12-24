@@ -102,11 +102,11 @@ for st in steps:
     if m == "claim":
         rc, out, err = w.claim(a[0])
         if rc == 0:
-            w.start(out, a[0])
+            w.start(out) if isinstance(out, C.Run) else w.start(out, a[0])
             r = list(w.runs.values())[-1]
             res.append([rc, *lease(r)])
         else:
-            res.append([rc, out, err[-300:]])
+            res.append([rc, out or "", err[-300:]])
     elif m == "tq":
         res.append(w.tq(*a, quiet=True, **opts(a[1])))
     elif m == "fail":

@@ -16,7 +16,7 @@ import consume as C  # noqa: E402
 w = C.Worker()
 w.slots, w.POLL, w.STOP_POLL, w.BEAT = 3, 30, 4, 10
 w.get_end = Mock(return_value=0)
-r = C.Run(321, "job/live", token="lease")
+r = C.Run(321, "job/live", proc=Mock(poll=Mock(return_value=None)), token="lease")
 w.runs[r.pid] = r
 w.bundle_cur = lambda: None
 clock = 100
@@ -36,7 +36,7 @@ def veto(*_):
 
 def reap(_):
     events.append("reap")
-    if events.count("reap") == 2:
+    if events.count("beat") == 2 and w.MAX_OWN_FAIL:
         w.runs.clear()
         w.MAX_OWN_FAIL = 0
 
@@ -57,7 +57,7 @@ with (patch.object(C.signal, "signal"), patch.object(C.time, "monotonic", lambda
     r.lease_seen = clock
     assert w.loop() == 0
     assert claim.call_count == 1 and events[:4] == ["beat", "reap", "stop-check", "allocation"], events
-    assert events[4:7] == ["veto", "stop-check", "beat"] and clock == 130, events
+    assert events[4:8] == ["veto", "stop-check", "reap", "beat"] and clock == 130, events
     fixture.passed("a handoff renews before slow probes and a veto yields to stop checks and renewal before any new claim")
     w.runs[r.pid] = r
     w.nap()
@@ -80,7 +80,7 @@ with (patch.object(C.time, "monotonic", return_value=137),
 slow.poll.return_value = 0
 child = Mock()
 child.communicate.side_effect = [TimeoutExpired("next", 3), ("job/new\n--spec {}\nnew-lease\n", "")]
-with (patch.object(C.time, "monotonic", side_effect=[139.5, 139.5, 140]), patch.object(w, "record_exit") as release,
+with (patch.object(C.time, "monotonic", side_effect=[139.5, 139.5, 140, 140]), patch.object(w, "record_exit") as release,
       patch.object(C.subprocess, "Popen", return_value=child)):
     assert w.claim("job")[0] != 0
     assert child.communicate.call_args_list[0].kwargs == {"timeout": .5}

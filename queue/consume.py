@@ -134,7 +134,7 @@ def worker_base_env(env):
 
 
 class Run:
-    """A run_task.sh and the training it started."""
+    """One claim: its lease and token from the claim reply on, then the run_task.sh and the training it started. It settles once."""
 
     def __init__(self, pid, key, proc=None, started=None, outdir="", safe="", jtag="", stop_requested_at=None, why="", sid=None, ooms=None, quiet=None, token=None):
         self.pid, self.key, self.proc, self.quiet, self.token = pid, key, proc, quiet, token or None
@@ -148,6 +148,9 @@ class Run:
         self.activity, self.sampled, self.idle_since = None, 0, None
         self.active_at = self.started
         self.lease_seen, self.lease_unknown = time.monotonic(), False
+        self.raw, self.unstarted, self.settled = None, None, False
+        self.stop_mono = self.kill_at = self.signalled = None
+        self.kill_sent, self.lost, self.stop_first = 0, "", False
 
 
 class Worker:
@@ -435,7 +438,7 @@ class Worker:
     # ---------- processes ----------
     def ended(self, r):
         """Whether run_task.sh exited (exit code in r.rc; None when another process reaped it during a handoff)."""
-        if r.ended:
+        if r.ended or r.pid is None:
             return True
         if r.proc is not None:
             rc = r.proc.poll()
@@ -479,16 +482,17 @@ class Worker:
                 else:
                     r.session_start = st[19]
 
-    def run_state(self, r):
+    def state(self, r):
+        """The one reading of exit evidence: True while run_task.sh runs or its session lives, False once both are verified gone,
+        None while that cannot be verified (the slot stays occupied and supervised)."""
         with self.defer_shutdown():
             ended = self.ended(r)
             self.sid_of(r)
         if not ended:
             return True
+        if r.pid is None:
+            return False
         return None if r.sid_fd is not None else session_state(r.sid)
-
-    def alive(self, r):
-        return self.run_state(r) is not False
 
     def stop_tree(self, r, sig=signal.SIGTERM):
         """Signal the training's process group and session first, then run_task.sh and anything outside the session along the process tree."""
@@ -501,7 +505,7 @@ class Worker:
             except OSError:
                 pass
             subprocess.run(["pkill", f"-{sig.name[3:]}", "-s", str(r.sid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not r.ended and r.pid > 1:
+        if not r.ended and r.pid and r.pid > 1:
             for p in tree(r.pid):
                 kill(p, sig)
 
@@ -544,7 +548,7 @@ class Worker:
         kids, sessions = {}, {r.sid for r in self.runs.values() if isinstance(r.sid, int) and r.sid > 1}
         for p, st in stats.items():
             kids.setdefault(int(st[1]), []).append(p)
-        roots = [os.getpid(), *(r.pid for r in self.runs.values())]
+        roots = [os.getpid(), *(r.pid for r in self.runs.values() if r.pid)]
         todo, mine = roots + [p for p, st in stats.items() if int(st[3]) in sessions], set()
         while todo:
             p = todo.pop()
@@ -591,41 +595,55 @@ class Worker:
             except OSError:
                 pass
 
-    def terminate(self, runs, wait, forced_wait, complain):
-        """A stopped wrapper is not proof that its training session is gone."""
-        for sig, secs in ((signal.SIGTERM, wait), (signal.SIGKILL, forced_wait)):
-            if not runs:
-                break
-            if sig == signal.SIGKILL:
-                say(complain)
-            for r in runs:
-                self.stop_tree(r, sig)
-            until = time.monotonic() + secs
-            while runs:
-                runs = [r for r in runs if self.alive(r)]
-                left = until - time.monotonic()
-                if not runs or left <= 0:
-                    break
-                time.sleep(min(1, left))
-        return runs
+    def request_stop(self, r, why, grace):
+        """Only a request: the first reason and time stay, the kill deadline can only move closer. supervise() escalates."""
+        with self.defer_shutdown():
+            ended = self.ended(r)
+        now = time.monotonic()
+        if r.stop_mono is None:
+            r.stop_mono, r.stop_first = now, not ended
+            r.stop_requested_at, r.why = r.stop_requested_at or time.time(), r.why or why
+        r.kill_at = min(r.kill_at if r.kill_at is not None else float("inf"), now + grace)
+
+    def supervise(self):
+        """Signal every newly stopping run first, then force each by its own deadline; a run past GIVEUP is followed."""
+        runs = [r for r in self.all_runs() if r.stop_mono is not None and r.pid is not None]
+        for r in runs:
+            if r.signalled is None:
+                r.signalled = "TERM"
+                self.stop_tree(r)
+        now = time.monotonic()
+        for r in runs:
+            if now < r.kill_at or self.state(r) is False:
+                continue
+            if r.signalled != "KILL":
+                r.signalled = "KILL"
+                say(f"{r.key} did not stop within {int(r.kill_at - r.stop_mono)} seconds; forcing")
+            if now - r.kill_sent >= 1:
+                r.kill_sent = now
+                self.stop_tree(r, signal.SIGKILL)
+            if not r.detached and now - r.stop_mono >= self.GIVEUP:
+                say(f"{r.key} has not stopped for {self.GIVEUP} seconds (likely stuck in I/O); holding its slot, still heartbeating, releasing once it stops")
+                self.follow(r)
 
     def stop_all(self):
-        """Signal every active task before doing queue I/O. Retain genuine pre-stop outcomes."""
-        runs = self.all_runs()
-        active = [r for r in runs if self.alive(r)]
-        now = time.time()
-        for r in active:
-            if not r.ended:
-                r.stop_requested_at = r.stop_requested_at or now
-        live = self.terminate(active, self.TERM_WAIT, 3, f"did not stop within {self.TERM_WAIT} seconds; forcing")
-        for r in runs:
-            if r in live:
-                say(f"{r.key} still running after the force kill; not releasing (someone else can take it only after the claim expires)")
-                continue
-            try:
-                self.close_run(r, now)
-            except Exception as e:  # one unreadable task must not stop shutdown for the remaining sessions
-                say(f"{r.key}: could not settle its exit during shutdown: {type(e).__name__}")
+        """Request a stop of every run, then keep supervising and renewing until each session is verified clear; settle only then."""
+        for r in self.all_runs():
+            self.request_stop(r, "shutdown", self.TERM_WAIT)
+        while self.runs:
+            if time.monotonic() >= getattr(self, "next_beat", float("-inf")):
+                self.beat(time.time())
+            self.supervise()
+            for r in self.all_runs():
+                try:
+                    if self.state(r) is False:
+                        self.close_run(r, time.time())
+                except Exception as e:  # one unreadable task must not stop shutdown for the remaining sessions
+                    self.runs = {k: v for k, v in self.runs.items() if v is not r}
+                    say(f"{r.key}: could not settle its exit during shutdown: {type(e).__name__}")
+            self.retry_exits()
+            if self.runs:
+                time.sleep(min(1, self.STOP_POLL))
         self.retry_exits(final=True)
 
     def shutdown(self, msg, rc):
@@ -664,30 +682,27 @@ class Worker:
     # ---------- stop a task (taskq.py stop) ----------
     def check_stops(self):
         stopped = os.path.join(self.qdir, proto.QUEUE["stopped"])
-        requests = [r for r in self.runs.values() if not r.detached and not r.stop_requested_at
+        requests = [r for r in self.runs.values() if r.pid is not None and not r.detached and r.stop_mono is None
                     and os.path.exists(os.path.join(stopped, proto.safe(r.key)))]
-        if not requests:
-            return False
         for r in requests:
             say(f"{r.key} stopped (taskq.py stop); stopping training and releasing")
-            r.stop_requested_at, r.why = time.time(), "stop"
-        names = " ".join(r.key for r in requests)
-        live = self.terminate(requests, self.STOP_WAIT, 1, f"{names} did not stop within {self.STOP_WAIT} seconds; forcing")
-        for r in requests:
-            if r in live:
-                say(f"{r.key} still running after the force kill; treating it as unstoppable")
-            else:
-                self.close_run(r, time.time())
-        return True
+            self.request_stop(r, "stop", self.STOP_WAIT)
+        if requests:
+            self.supervise()
+        return bool(requests)
 
     def nap(self, secs=None):
         end = time.monotonic() + (self.POLL if secs is None else secs)
         if self.runs:
             end = min(end, self.next_beat)
         while True:
-            if self.check_stops():
-                return
+            n = len(self.runs)
+            stopped = self.check_stops()
+            self.supervise()
+            self.reap(time.time())
             self.retry_exits()
+            if stopped or len(self.runs) < n:
+                return
             d = end - time.monotonic()
             if d <= 0:
                 return
@@ -751,23 +766,18 @@ class Worker:
             say(f"!! cannot confirm GPU pad release ({e})")
             return False
 
-    def start(self, out, jt):
-        """Start the exact frozen task returned by next. Only a registered run permits another claim this round."""
-        lines = out.rstrip("\n").split("\n")
-        if len(lines) != 3 or spec.bad_key(lines[0]) or not lines[2]:
-            say("!! incomplete claim from next; no safe token to release")
-            return False
-        key, raw, tok = lines
+    def start(self, r):
+        """Start the exact frozen task of a claimed Run. Every way out before a launch settles the Run through close_run."""
+        key, tok = r.key, r.token
         ready = not self.termination_pending and self.make_room()
         if not ready or self.termination_pending:
-            say(f"releasing {key} without starting it")
-            self.record_exit("release", key, token=tok)
             self.later[key] = time.time() + self.POLL
+            self.close_run(r, time.time())
             return False
         V = proto.RUN_VARS
-        env = dict(os.environ, **{V["key"]: key, V["jobtag"]: jt, V["part"]: "1", V["cpus"]: str(self.task_cpus)})
+        env = dict(os.environ, **{V["key"]: key, V["jobtag"]: r.jtag, V["part"]: "1", V["cpus"]: str(self.task_cpus)})
         try:
-            args = shlex.split(raw)
+            args = shlex.split(r.raw)
             if len(args) != 2 or args[0] != "--spec":
                 raise ValueError
             s = spec.from_sent(args[1], stored=True)
@@ -782,8 +792,10 @@ class Worker:
                 launch.update(alloc_end=int(self.end))
         except (ValueError, TypeError, KeyError):
             # Never include a parser error in the log or failure record: it may quote secrets in the spec.
-            self.fail(key, "invalid frozen task from next", 0, token=tok)
+            r.unstarted = "invalid frozen task from next"
+            self.close_run(r, time.time())
             return False
+        r.outdir, r.quiet = outdir, quiet
         proc = None
         try:
             # Both inputs are private, already unlinked files. The command and token stay off the process list.
@@ -798,31 +810,44 @@ class Worker:
                     env["TASKQ_SESSION_FD"] = str(wr)
                     env["TASKQ_LAUNCH_FD"] = str(permit.fileno())
                     proc = subprocess.Popen(["bash", RUN_TASK, "--stdin"], stdin=f, env=env, pass_fds=(wr, permit.fileno()))
+                    r.pid, r.proc, r.sid_fd, r.started = proc.pid, proc, rd, time.time()
+                    self.runs = {k: v for k, v in self.runs.items() if v is not r}
+                    self.runs[proc.pid] = r
                 except BaseException:
-                    os.close(rd)
+                    if proc is None:
+                        os.close(rd)
                     raise
                 finally:
                     os.close(wr)
         except (OSError, ValueError, TypeError) as e:
             if proc is None:
-                reason = f"cannot start run_task.sh: {type(e).__name__}: {e}"
-                say(f"!! {key}: {reason}; releasing and recording a failure")
-                self.fail(key, reason, 0, token=tok)
+                r.unstarted = f"cannot start run_task.sh: {type(e).__name__}: {e}"
+                say(f"!! {key}: {r.unstarted}; releasing and recording a failure")
+                self.close_run(r, time.time())
                 return False
             # Closing a temporary file can fail after Popen. That run still owns its slot and token.
             say(f"!! {key}: could not close launch files ({e})")
-        r = Run(proc.pid, key, proc=proc, jtag=jt, token=tok, outdir=outdir, quiet=quiet)
-        r.sid_fd = rd
-        r.lease_seen = getattr(self, "claim_started", r.lease_seen)
-        self.runs[proc.pid] = r
         self.changed = int(time.time())
         say(f"started {key} (pid {proc.pid})")
         return True
 
+    def claimed(self, rc, out, err, jt):
+        """A complete reply from next becomes a registered Run holding the lease and token before there is a process."""
+        if rc != X["next_ok"]:
+            return rc, None, err
+        lines = out.rstrip("\n").split("\n")
+        if len(lines) != 3 or spec.bad_key(lines[0]) or not lines[2]:
+            say("!! incomplete claim from next; no safe token to release")
+            return rc, None, err
+        r = Run(None, lines[0], jtag=jt, token=lines[2])
+        r.raw, r.lease_seen = lines[1], self.claim_started
+        self.runs[("claim", r.key)] = r
+        return rc, r, err
+
     def claim(self, jt):
         for child in getattr(self, "_queue_children", ()):
             if child.poll() is None:
-                return X["paused"], "", ""
+                return X["paused"], None, ""
         now = time.time()
         self.later = {k: t for k, t in self.later.items() if t > now}
         self.mem_mb = C.memory_limit_mb(self.mem_alloc)
@@ -838,13 +863,13 @@ class Worker:
         if self.runs:
             deadline = min(deadline, getattr(self, "next_beat", float("inf")))
         if deadline <= self.claim_started or self.termination_pending:
-            return X["paused"], "", ""
+            return X["paused"], None, ""
         try:
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
             while not self.termination_pending and (left := deadline - time.monotonic()) > 0:
                 try:
                     out, err = p.communicate(timeout=min(1, left))
-                    return p.returncode, out, err
+                    return self.claimed(p.returncode, out, err, jt)
                 except subprocess.TimeoutExpired:
                     continue
             # next handles TERM by dropping an unprinted claim. A complete
@@ -857,23 +882,22 @@ class Worker:
                 p.stdout.close()
                 p.stderr.close()
                 self._queue_children = {p: "next"}
-            lines = out.split("\n")
-            if len(lines) == 4 and not lines[3] and not spec.bad_key(lines[0]) and lines[2]:
-                self.record_exit("release", lines[0], token=lines[2])
+            if out.endswith("\n") and (r := self.claimed(X["next_ok"], out, "", jt)[1]):
+                self.close_run(r, time.time())
             if self.termination_pending or deadline < self.claim_started + 10:
-                return X["paused"], "", ""
-            return X["timeout"], "", "timed out waiting for next"
+                return X["paused"], None, ""
+            return X["timeout"], None, "timed out waiting for next"
         except UnicodeDecodeError:
-            return X["refused"], "", "incomplete reply from next"
+            return X["refused"], None, "incomplete reply from next"
         except OSError as e:
-            return 127, "", str(e)
+            return 127, None, str(e)
 
     # ---------- bundle switch ----------
     def handoff(self):
         # Keep the existing wire names so an upgrade can be rolled back in place.
         names = {"zomb": "detached", "stalled": "stop_requested_at"}
-        runs = self.all_runs()
-        tasks = [{k: getattr(r, names.get(k, k)) for k in proto.HANDOFF_TASK} for r in runs]
+        runs = [r for r in self.all_runs() if r.pid is not None]
+        tasks = [dict({k: getattr(r, names.get(k, k)) for k in proto.HANDOFF_TASK}, why=r.lost or r.why) for r in runs]
         return dict(v=proto.HANDOFF, t0=self.t0, changed=self.changed, excl=self.excl, later=self.later, fail_at=self.fail_at,
                     idle_since=0 if self.busy() else self.idle_since, tasks=tasks,
                     lease_seen={str(r.pid): r.lease_seen for r in runs},
@@ -911,6 +935,11 @@ class Worker:
                 r.session_start = t.get("session_start")
                 r.ended = bool(t.get("ended"))
                 r.detached = bool(t.get("zomb"))
+                if r.why in ("lost", "lease-unconfirmed"):
+                    r.lost = r.why
+                if r.stop_requested_at:
+                    r.stop_mono = time.monotonic() - max(0, time.time() - r.stop_requested_at)
+                    r.kill_at, r.stop_first = r.stop_mono + (self.STOP_WAIT if r.detached else self.GIVEUP // 3), True
                 # Old workers did not send this optional field. Refresh immediately
                 # and avoid assuming the whole lease is still available on failure.
                 seen = (d.get("lease_seen") or {}).get(str(r.pid))
@@ -960,7 +989,7 @@ class Worker:
         if self.pending_exits or any(p.poll() is None for p in getattr(self, "_queue_children", ())):
             return False
         for r in self.runs.values():
-            if r.sid_fd is not None or r.lease_unknown:
+            if r.pid is None or r.sid_fd is not None or r.lease_unknown:
                 return False  # finish launch or renewal before a potentially slow probe
             if r.ended and not (r.detached and r.why == "stop"):
                 return False
@@ -1007,47 +1036,52 @@ class Worker:
     # ---------- main loop ----------
     def reap(self, now):
         for r in self.all_runs():
-            live = self.run_state(r)
+            live = self.state(r)
             if live is False:
                 self.close_run(r, now)
-            elif live and r.detached and r.stop_requested_at and now - r.stop_requested_at >= self.STOP_WAIT:
-                self.stop_tree(r, signal.SIGKILL)
-            elif live and r.ended and not r.stop_requested_at:
+            elif live and r.ended and r.stop_mono is None:
                 self.detach(r, now)
 
     def close_run(self, r, now):
         self.settle(r, now)
-        del self.runs[r.pid]
+        self.runs = {k: v for k, v in self.runs.items() if v is not r}
 
     def detach(self, r, now):
         # The wrapper is gone but the slot still owns a live training session.
-        self.stop_tree(r)
         if r.rc is None:
             say(f"{r.key} ended during the code switch (exit code not received) but training is still running: stopping it and releasing once it stops (not a failure); this job will not claim it again")
-            r.why = "killed"
+            why = "killed"
         else:
             say(f"{r.key}'s run_task.sh was killed ({signame(r.rc) or f'exit code {r.rc}'}), not by this worker, but training is still running: stopping it, then releasing and recording a failure; this job will not claim it again")
-            r.why = "signal"
-        r.stop_requested_at = now
+            why = "signal"
+        self.request_stop(r, why, self.STOP_WAIT)
         self.follow(r)
+        self.supervise()
 
     def follow(self, r):
         r.detached = True
         self.exclude(r.key)
 
     def settle(self, r, now):
-        """A session is gone; only its still-owned lease may change."""
+        """The one settlement of a Run whose session is verified gone: only its still-owned lease may change, once."""
+        if r.settled:
+            return
+        r.settled = True
         rc, key, sig = r.rc, r.key, signame(r.rc) if r.rc is not None else None
         stopped = f"unstoppable {key} finally stopped" if r.detached else f"{key} stopped"
         reason = None
-        if r.why in ("lost", "lease-unconfirmed"):
+        if r.lost:
             say(f"{stopped} (the claim is no longer this job's; not releasing)")
             return
-        if r.detached and r.why == "signal":
+        if r.pid is None:
+            reason = r.unstarted
+            if not reason:
+                say(f"releasing {key} without starting it")
+        elif r.detached and r.why == "signal":
             sig = sig or "a signal"
             say(f"{key} finally stopped; releasing and recording a failure (its run_task.sh was killed by {sig}, not by this worker)")
             reason = f"run_task.sh killed by {sig} while training ran, not stopped by the worker"
-        elif r.detached or r.stop_requested_at:
+        elif r.stop_mono is not None and r.stop_first:
             say(f"{stopped}; releasing")
         elif rc is None:
             say(f"{key} ended during the code switch and its exit code was not received: releasing (not a failure)")
@@ -1070,28 +1104,20 @@ class Worker:
             say(f"{key} training failed (run_task.sh exit code {rc}); releasing and recording a failure")
             reason = f"exit code {rc}"
         if reason:
-            self.fail(key, reason, now - r.started, r)
+            self.fail(key, reason, 0 if r.pid is None else now - r.started, r)
         else:
             self.record_exit("release", key, token=r.token)
 
     def watch_runs(self, now):
         for r in self.all_runs():
-            if r.detached:
-                continue
-            if r.stop_requested_at:
-                if now - r.stop_requested_at >= self.GIVEUP:
-                    say(f"{r.key} has not stopped for {self.GIVEUP} seconds (likely stuck in I/O); holding its slot, still heartbeating, releasing once it stops")
-                    self.follow(r)
-                elif now - r.stop_requested_at >= self.GIVEUP // 3:
-                    self.stop_tree(r, signal.SIGKILL)
-                continue
-            self.check_activity(r, now)
+            if r.pid is not None and r.stop_mono is None and not r.detached:
+                self.check_activity(r, now)
 
     def beat(self, now):
         ttl = num("TASKQ_STALE_BEAT", proto.STALE_BEAT)
         self.next_beat = time.monotonic() + min(getattr(self, "BEAT", proto.BEAT), ttl / 4)
         reserve = min(ttl / 2, self.TERM_WAIT + self.POLL + 5)
-        runs = [r for r in self.all_runs() if r.why not in ("lost", "lease-unconfirmed")]
+        runs = [r for r in self.all_runs() if not r.lost and r.pid is not None]
         todo = sorted(runs, key=lambda r: r.lease_seen if r.lease_seen is not None else float("-inf"))
         for r in todo:
             # A bounded probe may not wait beyond a known lease's stop margin.
@@ -1115,14 +1141,14 @@ class Worker:
                 if stop_at is not None and time.monotonic() < stop_at:
                     self.next_beat = min(self.next_beat, now_mono + self.POLL, stop_at)
                     continue
-                r.why = "lease-unconfirmed"
+                r.lost = "lease-unconfirmed"
                 say(f"{r.key}: lease renewal unconfirmed before expiry; stopping without releasing")
             else:
-                r.why = "lost"
+                r.lost = "lost"
                 say(f"{r.key}: claim is no longer this job's (taken over after expiry, or gone); stopping this training and not releasing")
             self.exclude(r.key)
-            r.stop_requested_at = r.stop_requested_at or now
-            self.stop_tree(r)
+            self.request_stop(r, r.lost, self.GIVEUP // 3)
+        self.supervise()
         if self.bundle_cur():
             self.touch_repo()
 
@@ -1150,6 +1176,7 @@ class Worker:
                 self.beat(now)
             self.reap(now)
             self.check_stops()
+            self.supervise()
             if self.setup_error:
                 self.configure()
             drain.tick(self)
@@ -1185,11 +1212,11 @@ class Worker:
                     break
                 jt = f"{self.W}-{time.strftime('%Y%m%d%H%M%S')}" if self.tag_each else self.W
                 with self.defer_shutdown():
-                    rc, out, err = self.claim(jt)
+                    rc, r, err = self.claim(jt)
                     self.note_refused(rc, err)
                     if rc == X["next_ok"]:
                         err_since = 0
-                        if not self.start(out, jt):
+                        if r is None or not self.start(r):
                             break
                         continue
                 if rc in (X["nothing"], X["wait"], X["paused"]):

@@ -23,7 +23,7 @@ with patch.object(w, "shutdown") as stop:
     fixture.ok("shutdown runs once on leaving the launch section", stop.call_count == 1 and stop.call_args.args[1] == 143)
 
 w.termination_pending = False
-w.STOP_WAIT = 4
+w.STOP_WAIT, w.GIVEUP = 4, 180
 w.runs = {r.pid: r for r in (a, b, c)}
 stops = Path(w.qdir, C.proto.QUEUE["stopped"])
 stops.mkdir()
@@ -33,7 +33,7 @@ clock = [0]
 sent = []
 
 
-def send(r, sig):
+def send(r, sig=signal.SIGTERM):
     sent.append((clock[0], r.key, sig))
     if sig == signal.SIGKILL:
         r.ended = True
@@ -43,10 +43,15 @@ def sleep(secs):
     clock[0] += secs
 
 
-with (patch.object(w, "stop_tree", send), patch.object(w, "alive", lambda r: not r.ended),
-      patch.object(w, "record_exit") as release, patch.object(C.time, "sleep", sleep),
+with (patch.object(w, "stop_tree", send), patch.object(w, "ended", lambda r: r.ended),
+      patch.object(w, "state", lambda r: not r.ended), patch.object(w, "record_exit") as release,
       patch.object(C.time, "monotonic", lambda: clock[0])):
     w.check_stops()
+    fixture.ok("a stop request signals both at once and returns without waiting", sent == [(0, r.key, signal.SIGTERM) for r in (a, b)])
+    while len(w.runs) > 1 and clock[0] < 20:
+        sleep(1)
+        w.supervise()
+        w.reap(clock[0])
     fixture.ok("two unresponsive tasks consume only one stop deadline",
                sent == [(t, r.key, sig) for t, sig in ((0, signal.SIGTERM), (4, signal.SIGKILL)) for r in (a, b)])
     fixture.ok("only confirmed exits settle with their original tokens and the neighbor keeps running",
