@@ -1313,6 +1313,11 @@ with patch.object(taskq, "TQ", TQX):
     wrote = taskq.write_fail_tail("x/t2", dict(ft, machine="site-slurm2"))
 check("write_fail_tail (the hub's copy) records the machine; show prints it", wrote is True
       and json.load(open(xp("failtail", "x/t2")))["machine"] == "site-slurm2" and "on site-slurm2" in tqx("show", "x/t2")[1])
+oom = dict(ft, machine="site-slurm2")
+with patch.object(taskq.cfg, "on_executor", return_value=False):
+    check("retry_at: an automatic retry is promised only while the task is still assigned to the executor it failed on",
+          list(taskq.retry_at("x/t1", oom, "site-slurm2", {})) == ["site-slurm2"]
+          and taskq.retry_at("x/t1", oom, "site-res", {}) == {} and taskq.retry_at("x/t1", oom, None, {}) == {})
 with patch.object(taskq, "TQ", TQX):
     store, reads = taskq.ST(), Counter()
     real_get = store.get

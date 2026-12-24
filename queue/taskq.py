@@ -462,11 +462,11 @@ def retry_due(tail, done, machine=None):
     return max([fid[2]] + list(done[-1:])) + proto.RETRY_WAITS[len(done)]
 
 
-def retry_at(key, tail, history=None, *, added=None):
+def retry_at(key, tail, assigned, history=None, *, added=None):
     """{executor: when the hub runs key again there} for a failure record the relay copied from that executor, when it is retried
-    automatically; otherwise {}."""
+    automatically and key is still assigned there (assigned: its Hub assignment); otherwise {}."""
     m = (tail or {}).get("machine")
-    if not m or cfg.on_executor():
+    if not m or m != assigned or cfg.on_executor():
         return {}
     if history is None:
         import events
@@ -988,9 +988,11 @@ def _finish_lease(key, worker, why):
     ST().claim_drop(key)
 
 
-def release_assignment(site, key, token, *, keep_failure=False):
-    """Release only this Hub assignment. A stale or missing token cannot release it. keep_failure: its failure record stays (the
-    task shows failed until taskq retry)."""
+def release_assignment(site, key, token, note=None):
+    """Release only this Hub assignment. A stale or missing token cannot release it. A failure record the Hub holds stays unless a
+    taskq retry named it (the task shows failed until taskq retry). note: the proto.EV_RETURNED event, written in the same
+    transaction."""
+    import events
     try:
         with Lock():
             lease = claim_info(key)
@@ -998,10 +1000,18 @@ def release_assignment(site, key, token, *, keep_failure=False):
                 return "the original assignment is no longer current"
             if why := ST().check_keys([key]) or assignment_release_block(key):
                 return why
+            tail = fail_tail(key)
+            asked = events.retry_log({key: site}, added={key: (find_task(key) or {}).get("added")})[key]["asked"] if tail else []
             with _commit(key, lease):
-                if not keep_failure:
+                if tail is None or any(proto.failure_id(a) == proto.failure_id(tail) for a in asked):
                     ST().drop("failtail", key)
                 _finish_lease(key, site, "back")
+                if note:
+                    row = events._row("relay", note, kind=proto.EV_RETURNED, key=key, site=site)
+                    if ST().db:
+                        events.record(ST().conn(), [row])
+                    else:
+                        events.add_many([row])
     except SystemExit as e:
         return str(e)
     return None
@@ -1758,7 +1768,7 @@ def cmd_show(a):
     if ft:
         on = f" on {ft['machine']}" if ft.get("machine") else ""
         print(f"  failed {ft.get('time')}{on}, job {ft.get('job')}: {ft.get('why') or '?'}")
-        for w, at in sorted(retry_at(t["key"], ft, added=t.get("added")).items()):
+        for w, at in sorted(retry_at(t["key"], ft, (claim_info(t["key"]) or {}).get("assigned"), added=t.get("added")).items()):
             print(f"  runs again on {w} from {time.strftime('%F %T', time.localtime(at))} (automatic retry; taskq retry {t['key']} for now)")
         if ft["lines"]:
             print(f"  {proto.TASK_LOGS}/{ft.get('log')}, its last {len(ft['lines'])} lines:")
@@ -1862,7 +1872,7 @@ def status_rows(tasks, full=(), snapshot=None, seen=None):
                    task_log_age=(f["tag_age"].get(str(ci.get("log") or ci.get("worker") or ci.get("assigned"))) if f and ci else None),
                    out_age=f["out_age"] if f and st == "claimed" else None, failures=int(ft is not None),
                    skipped_by=sorted(skipped(t["key"])), progress=has_progress(t, f, m),
-                   fail_tail=ft, retry_at=retry_at(t["key"], ft, history), stall=None)
+                   fail_tail=ft, retry_at=retry_at(t["key"], ft, ci.get("assigned"), history), stall=None)
     return out
 
 

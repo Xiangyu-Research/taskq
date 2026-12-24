@@ -447,7 +447,7 @@ for k in ("fixture/kept-rm", "fixture/kept-move", "fixture/kept-retry"):
     tq("take", "--worker", "site-res", k)
     taskq.write_fail_tail(k, dict(time="2026-12-01 10:00:00", occurred=1.0, job="w1", lines=["boom"], machine="site-res"))
     ok(f"released with its failure kept ({k}): unassigned and failed in the hub queue",
-       taskq.release_assignment("site-res", k, "fixture", keep_failure=True) is None and not taskq.claim_info(k)
+       taskq.release_assignment("site-res", k, "fixture") is None and not taskq.claim_info(k)
        and taskq.fail_tail(k) and state_of(k) == proto.S_FAILED, state_of(k))
 contacted.clear()
 ok("rm of a failed task kept on the hub: removed at once, no executor contacted", cli("rm", "fixture/kept-rm") == 0

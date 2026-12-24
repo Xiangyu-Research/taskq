@@ -82,6 +82,11 @@ class Controls:
             return dict(state=proto.PAUSE_UNKNOWN, why=self.error, t=None)
         return pause_of(self.active.get(("pause", machine)))
 
+    def pausing(self, machine):
+        """machine's pause while it winds down (proto.PAUSE_ON), else None."""
+        p = self.pause(machine)
+        return p if p and p["state"] == proto.PAUSE_STATE[proto.PAUSE_ON] else None
+
     def contact(self, machine):
         """Why the hub makes no regular contact with machine now (its pause is complete, or controls are unknown), else None."""
         p = self.pause(machine)

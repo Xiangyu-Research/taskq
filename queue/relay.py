@@ -336,8 +336,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
     refused = RT.refused(st, name, tasks=mt, bundle=rs.get("bundle"))
     switch = st.get("site_code", {}).get(name, {})
     history = History(s["jobs_by_site"].get(name, ()), mt, name, switch.get("since", 0))
-    pause = pass_controls(s).pause(name)
-    winding = bool(pause) and pause["state"] == proto.PAUSE_STATE[proto.PAUSE_ON]
+    controls = pass_controls(s)
+    pause, winding = controls.pause(name), controls.pausing(name)
     failing = {k: name for k, a in rt.items() if a.get("state") == proto.S_FAILED}
     retry = events.retry_log(failing, now, added={k: (mt.get(k) or {}).get("added") for k in failing})
 
@@ -436,8 +436,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                 return steps + [act("drop", key, held_stop=a["stopped"], release="progress returned to Store")]
         if retire:
             kept = "failure kept" if ast == proto.S_FAILED and not asked else "stopped" if ast == proto.S_STOPPED else "taskq retry"
-            return steps + [act("drop", key, release=f"{L} is pausing ({pause['why']}); {kept}, handed back to the hub queue",
-                                keep_failure=ast == proto.S_FAILED and not asked)]
+            return steps + [act("drop", key, release=f"{L} is pausing ({winding['why']}); {kept}, handed back to the hub queue")]
         if tstate == "stopped" and ast != "done":
             if a and ast != "stopped":
                 return steps + [act("rstop", key)]
@@ -456,7 +455,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                     routes, base_of = pass_routes(s)
                     workers = refill.static_options(t["spec"], routes, base_of=base_of,
                                                     capacity={name: refill.capacity(name, rs)})[0].get(name)
-                    if not workers or switches.drain_rows(name, workers, now, active=pass_controls(s).active):
+                    if not workers or switches.drain_rows(name, workers, now, active=controls.active):
                         return steps
                 why = reason_text(ws_wait(t))
                 if not why and not ST.in_use_by(st, name, key):
@@ -601,16 +600,16 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
             stuck[alert_id("site", name, "orphan", real)] = alert(
                 f"{real} was accepted on {L}, but {L} no longer lists it, the hub queue holds no claim for it and nothing records its"
                 f" removal; its placement and any results on {L} are kept until it is checked there by hand", unknown=True)
-    if pass_controls(s).pause(name) or pass_controls(s).pause(M.store()):
+    if pause or controls.pause(M.store()):
         acts = [a for a in acts if not isinstance(a, Candidate)]
-    drain = pass_controls(s).get("drain", name)
+    drain = controls.get("drain", name)
     bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group"),
                                                occurred=taskq.failure_epoch(x["tail"]))
                                  for x in acts if x["op"] == "failtail"}, drain)
     if bad:
         acts.append(dict(op="drain", key=name, why=f"{len(bad)} different tasks failed here within {proto.hours(proto.DRAIN_WINDOW)}: "
                                                    + ", ".join(bad[:5]) + (", ..." if len(bad) > 5 else "")))
-        pass_controls(s).drain(name, dict(value="soft", why=acts[-1]["why"], until=None, by=proto.DRAIN_BY))
+        controls.drain(name, dict(value="soft", why=acts[-1]["why"], until=None, by=proto.DRAIN_BY))
     d = dict(why=acts[-1]["why"], by=proto.DRAIN_BY) if bad else drain or {}
     if d.get("by") == proto.DRAIN_BY:
         stuck[alert_id("site", name, "drained")] = alert(f"{L} was drained automatically ({d['why']}): running tasks finish, nothing new goes"
@@ -1065,8 +1064,7 @@ def stranded(s, ctxs, now=None):
             continue
         L = M.label(n)
         keys, view = ST.keys_of(c["st"], n), c["view"]
-        pause = controls.pause(n)
-        pause = pause if pause and pause["state"] == proto.PAUSE_STATE[proto.PAUSE_ON] else None
+        pause = controls.pausing(n)
         for t in mine:
             key = t["key"]
             if key in c["editing"] or t.get("control_error"):
@@ -1085,11 +1083,8 @@ def stranded(s, ctxs, now=None):
             elif not retractable(t, c, n, now):
                 continue
             if pause:
-                try:
-                    half = not unstaged and bool(refill.site_progress(view.get(key)) or c["rt"][key]["state"] == proto.S_STALE
-                                                 or refill.store_progress(s, key) is not False)
-                except Exception:  # noqa: BLE001
-                    half = not unstaged
+                v = view.get(key) or {}
+                half = not unstaged and bool(refill.site_progress(v) or v.get("runs") or c["rt"][key]["state"] == proto.S_STALE)
                 back.setdefault(n, []).append(dict(op="rhold" if half else "withdraw", key=key, unstaged=unstaged,
                                                    why=f"{L} is pausing ({pause['why']}); handed back to the hub queue"))
                 continue
@@ -1240,11 +1235,12 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                            kind=None if action.get("asked") else proto.EV_RETRY, key=key, site=name)
         return done
 
-    def release(key, why, keep_failure=False):
-        if err := taskq.release_assignment(name, key, tokens.get(key), keep_failure=keep_failure):
+    def release(key, why):
+        line = events.KeyedLine(f"{L} released {key}: {why}", key, proto.EV_RETURNED, recorded=True)
+        if err := taskq.release_assignment(name, key, tokens.get(key), line):
             msgs.append(f"{L} failed to release {key}: {err}")
             return False
-        msgs.append(events.KeyedLine(f"{L} released {key}: {why}", key, proto.EV_RETURNED))
+        msgs.append(line)
         return True
 
     def stop_transfer(key, jid, token):
@@ -1320,7 +1316,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 msgs.append(f"kept {key} on {L}: {err}")
                 return False
             msgs.append(events.KeyedLine(f"dropped the task and results for {key} on {L}", key))
-        return why is None or release(key, why, a.get("keep_failure", False))
+        return why is None or release(key, why)
 
     # A new stage takes the same executor lock as a withdrawal. Complete
     # all queue edits first so our own first transfer cannot block a withdrawal.
@@ -1634,9 +1630,11 @@ def run_all(s, dry=False, times=None):
         except Exception as e:  # noqa: BLE001
             events.append(f"placement reasons not recorded: {type(e).__name__}: {e}")
     lap("assign")
+    finished = []
     for name, c in ctxs.items():
         try:
             ev, st_ = finish(s, name, c, more.get(name, []), why.get(name, ""), dry)
+            finished.append(name)
         except Exception as e:  # noqa: BLE001
             ev, st_ = c.get("messages", []), c["stuck"]
             st_[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
@@ -1646,7 +1644,13 @@ def run_all(s, dry=False, times=None):
         stuck.update(st_)
         lap(f"finish:{name}")
     for name in M.MACHINES:
-        if name not in ctxs:
+        if name in finished and not dry:
+            line, pst = wind_down(s, name, ctxs[name]["rs"], ctxs[name]["st"])
+            if line:
+                events.append(line)
+                log([line], name)
+            stuck.update(pst)
+        elif name not in ctxs:
             stuck.update(wind_down(s, name, None, {}, dry)[1])
     if s.get("intent_bad"):
         import intents
@@ -2033,19 +2037,32 @@ PAUSE_WAITS = (("running", "still running"), ("fetch", "waiting to fetch"), ("se
                ("pausing", "machines still pausing that return through the Store"))
 
 
+def job_wait(name, j, store):
+    """What a running hub job makes a pausing machine wait for (a PAUSE_WAITS key), or None when it does not involve it."""
+    step = j.get("step")
+    if step == proto.BACKUP:
+        return "backup" if store or j.get("to") == name or name in j.get("sources", (name,)) else None
+    if step in proto.TASK_TRANSFER_STEPS:
+        return ("send" if step == STAGE.step else "fetch") if j.get("to") == name else "transfer" if store else None
+    if j.get("to") == name:
+        return "build" if step == proto.ENV_BUILD else "job"
+    return None
+
+
 def wind_down(s, name, rs, st, dry=False, now=None):
     """A pausing machine's progress from this pass's last read → (message, {problem id: alert}), by its roles: an executor until
     nothing there can start or write any task and it confirms the pause's drain; any machine until no hub job reads from or writes
     to it (backups by their recorded sources and target); the Store also until no other machine's transfer runs and no other pause
     still returns tasks through it. Then the pause request is marked complete under the hub queue lock (switches.settle_pause),
-    after the hub claims are read again. A pause kept from before hub schema 17 only gets its notice."""
-    pause = pass_controls(s).pause(name)
+    after the hub claims and running hub jobs are read again. A pause kept from before hub schema 17 only gets its notice."""
+    controls = pass_controls(s)
+    pause = controls.pause(name)
     L, aid = M.label(name), alert_id("site", name, "pausing")
     if pause and pause["state"] == proto.PAUSE_STATE[proto.PAUSE_KEPT]:
         return None, {aid: alert(f"{L}: its pause from before this taskq release is kept as it was ({pause['why']}): the hub does not"
                                  f" contact it and brings nothing back from it. taskq pause {name} starts a pause that brings each task"
                                  f" back; taskq pause {name} --clear lifts it", machine=name, state=pause["state"], why=pause["why"])}
-    if not pause or pause["state"] != proto.PAUSE_STATE[proto.PAUSE_ON]:
+    if not controls.pausing(name):
         return None, {}
     now = time.time() if now is None else now
     executor, store = M.is_exec(name), name == M.store()
@@ -2070,20 +2087,11 @@ def wind_down(s, name, rs, st, dry=False, now=None):
         return None, {aid: alert(f"{L} pausing: cannot verify ({type(e).__name__}: {e})", after=proto.PAUSE_WAIT, machine=name,
                                  state=proto.PAUSE_UNKNOWN)}
     for j in hub_jobs:
-        step, label = j.get("step"), j.get("key") or j["name"]
-        if step == proto.BACKUP:
-            if store or j.get("to") == name or name in j.get("sources", (name,)):
-                wait("backup", label)
-        elif step in proto.TASK_TRANSFER_STEPS:
-            if j.get("to") == name:
-                wait("send" if step == STAGE.step else "fetch", label)
-            elif store:
-                wait("transfer", label)
-        elif j.get("to") == name:
-            wait("build" if step == proto.ENV_BUILD else "job", label)
+        if w := job_wait(name, j, store):
+            wait(w, j.get("key") or j["name"])
     if store:
         for n in M.MACHINES:
-            if n != name and (p := pass_controls(s).pause(n)) and p["state"] == proto.PAUSE_STATE[proto.PAUSE_ON]:
+            if n != name and controls.pausing(n):
                 wait("pausing", M.label(n))
     for key, a in rt.items():
         t = s["by_key"].get(key) or {}
@@ -2118,6 +2126,12 @@ def wind_down(s, name, rs, st, dry=False, now=None):
     with taskq.Lock():
         if any((taskq.claim_info(t["key"]) or {}).get("assigned") == name for t in taskq.read_tasks()):
             return f"{L} pausing: a task was claimed there meanwhile; checking again next pass", {}
+        try:
+            started = any(running(j) and job_wait(name, j, store) for j in jobs.jobs(cfg.state(proto.JOBS), strict=True))
+        except Exception:  # noqa: BLE001
+            started = True
+        if started:
+            return f"{L} pausing: a hub job involving it started meanwhile; checking again next pass", {}
         conn = queue.conn() if queue.db else D.connect(create=True)
         try:
             with D.tx(conn):
@@ -2199,9 +2213,7 @@ def finish(s, name, c, more, why, dry):
         m2, st2 = [], {}
     msgs += m2
     stuck.update(st2)
-    line, pst = wind_down(s, name, rs, state if reread else c.get("st") or {}, dry)
-    msgs += [line] if line else []
-    stuck.update(pst)
+    c["rs"], c["st"] = rs, state if reread else c.get("st") or {}
     log(msgs, name)
     return msgs, stuck
 
