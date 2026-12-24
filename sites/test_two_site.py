@@ -361,7 +361,7 @@ E.RM._edits = edits
 _push = relay.push_switches
 
 
-def push_switches(name, rs, dry, now=False, run=None):
+def push_switches(name, rs, dry, now=False, run=None, at=None):
     real = run or (lambda c, i=None: C.run_on(name, c, timeout=300, input=i))
 
     def run_(c, i=None):
@@ -372,7 +372,7 @@ def push_switches(name, rs, dry, now=False, run=None):
             return 1, "", "No space left on device (test)"
         res = real(c, i)
         return (255, "", "connection lost (test)") if mode == "lost" else res
-    return _push(name, rs, dry, now, run_)
+    return _push(name, rs, dry, now, run_, at=at)
 
 
 relay.push_switches = push_switches
