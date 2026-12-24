@@ -1045,7 +1045,7 @@ def reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks, inputs):
         elif to in sites and "first" not in sites[to].accepts:
             why = f"{M.label(to)} no longer takes a task first"
         else:
-            if to in sites and (slots := (site := sites[to]).slots.get(refill.kind_of(t["spec"]))) is not None:
+            if to in sites and (site := sites[to]).slots.get(refill.kind_of(t["spec"])) is not None:
                 back, disk = t["key"] in free, disks[site.root[0]]
                 offer = site.trial(t, workers[to], set(), disk, refill.inventory(t["spec"], inputs), base_of, displace=not back)
                 if isinstance(offer, refill.Why):
