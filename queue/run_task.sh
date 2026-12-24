@@ -43,7 +43,8 @@ ts() { date '+%F %T'; }
 JOBTAG=$TASK_JOBTAG
 PART=${TASK_PART:-1}
 COMMIT=$(basename "$(readlink -f "$REPO")")
-spec_py() { python3 "$HERE/spec.py" "$1" --stdin <<< "$ARGS_JSON"; }  # spec.py shell / done with this task's arguments
+launch_id=
+spec_py() { TASKQ_LAUNCH_ID=$launch_id python3 "$HERE/spec.py" "$1" --stdin <<< "$ARGS_JSON"; }  # spec.py shell / done with this task's arguments
 early() {  # stop before training: write the reason to stderr and this task's part log
     echo "$1" >&2
     local k=${TASK_KEY:-}
@@ -145,7 +146,11 @@ on_term() {  # stop the training (whole session, forced after STOP_WAIT seconds)
     [[ -n $WPID ]] && kill "$WPID" 2> /dev/null
     if [[ $train_pid =~ ^[0-9]+$ ]] && (( train_pid > 1 )); then
         echo "$(ts) got stop signal, stopping training"
-        if stop_session "$train_pid" ${train_up:+tree} && [[ $TASK_WS == 1 ]]; then spec_py failed; fi
+        if ! stop_session "$train_pid" ${train_up:+tree}; then
+            command_ended "$TQ_EXIT_RUN_TERM" "cannot confirm training session ended"
+            exit "$TQ_EXIT_RUN_UNREADABLE"
+        fi
+        [[ $TASK_WS == 1 ]] && spec_py failed
     fi
     command_ended "$TQ_EXIT_RUN_TERM" "stopped by the worker"
     exit "$TQ_EXIT_RUN_TERM"
@@ -168,6 +173,7 @@ fi
 msg=$(spec_py begin); rc=$?
 (( rc == TQ_EXIT_RUN_MISSING )) && { not_started "$msg"; exit "$rc"; }
 (( rc == 0 )) || { not_started "cannot verify inputs or reserve the completion marker"; exit "$TQ_EXIT_RUN_UNREADABLE"; }
+launch_id=$msg
 # Activate and publish the session before applying task variables. Keep launcher
 # parameters in positional arguments so a task's TASK_CMD or ACT cannot replace them.
 ( eval "$ACT" && cd "$RUN_DIR" || exit 1

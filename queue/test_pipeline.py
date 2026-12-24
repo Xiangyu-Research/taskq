@@ -224,6 +224,21 @@ for command, rc in [("false", 1), ("mkdir -p .taskq/done && touch .taskq/done/1;
 assert (copy / "literal").read_text() == "{data} {repo}\n"
 fixture.ok("the worker runs literal commands and previously staged copies, only marking successful exits", True)
 
+
+def marker(cmd, launch=""):
+    run = subprocess.run(["python3", str(Path(__file__).with_name("spec.py")), cmd, "--stdin"], text=True, capture_output=True,
+                         input=json.dumps(["--spec", json.dumps(spec.sendable(step))]), env=dict(os.environ, TASKQ_LAUNCH_ID=launch))
+    return run.returncode, run.stdout.strip()
+
+
+(rc1, first), (rc2, second) = marker("begin"), marker("begin")
+assert rc1 == rc2 == 0 and first and second and first != second, (first, second)
+assert marker("complete", first)[0] == P.EXIT["done_unreadable"] and not done.exists()
+assert marker("failed", first)[0] == P.EXIT["done_unreadable"]
+assert marker("complete", second)[0] == P.EXIT["done_yes"] and done.is_file()
+done.unlink()
+fixture.ok("an older launch of the same step can neither complete nor fail the newer launch's reservation", True)
+
 # A dependency orders the whole mount, including aliases through ancestor paths.
 source = data / "overlap"
 def writer(name, mode="rw", suffix="", after=()):
