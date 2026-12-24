@@ -902,6 +902,7 @@ def route(s, ctxs, t, held, only, routes, base_of):
 
 def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     """One decision per participant (a new task, or a copy competing to run again), then group executable actions by site."""
+    import budget
     import intents
     stuck = {} if stuck is None else stuck
     s = index_queue(s)
@@ -930,9 +931,10 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     entering = {k: a for k, a in competing.items() if a.site in sites and k in s["by_key"]}
     mobile, starts = movers(s, ctxs, sites, entering, moves, stuck)
     tasks = candidates(s, ctxs, held, now, decisions, entering, mobile)
-    reserve_pinned(s, ctxs, sites, moves, tasks, dry)
+    disks = budget.disks(sites.values())
+    reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks)
     decisions.update(refill.choose(tasks, sites, held, only=moves, candidates=entering, routes=routes, base_of=base_of,
-                                   movers=mobile, starts=starts,
+                                   movers=mobile, starts=starts, disks=disks,
                                    exclusive=ws_facts(s, s["blocking"]).exclusive() if any(t.get("recipe") == proto.WS_RECIPE for t in tasks) else None))
     if placed is not None:
         placed["tasks"] = decisions
@@ -1010,10 +1012,11 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     return out, why
 
 
-def reserve_pinned(s, ctxs, sites, moves, tasks, dry):
+def reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks):
     """Each automatic directed move keeps its place on its target, most urgent first, until it is taken there: a task back at the
     Hub keeps a free ready slot; one still on its way back keeps a free slot, or else the less urgent copy it was promised
-    (Ready.promise), so no other source or candidate gets it. tasks: this pass's candidates in priority order, so a task back at
+    (Ready.promise), so no other source or candidate gets it, and its disk quote on the target (disks: this pass's
+    budget.disks), charged once here; once back, its own placement charges it. tasks: this pass's candidates in priority order, so a task back at
     the Hub that cannot go now reserves nothing. A directed move whose target can no longer take it (paused or pausing,
     drained for it, not eligible, no longer taking first) is dropped and the task competes for every executor again; a user's
     move keeps its target."""
@@ -1034,8 +1037,15 @@ def reserve_pinned(s, ctxs, sites, moves, tasks, dry):
         elif to in sites and "first" not in sites[to].accepts:
             why = f"{M.label(to)} no longer takes a task first"
         else:
-            if to in sites and (slots := sites[to].slots.get(refill.kind_of(t["spec"]))) is not None:
-                if slots.free or t["key"] in free:
+            if to in sites and (slots := (site := sites[to]).slots.get(refill.kind_of(t["spec"]))) is not None:
+                if t["key"] in free:
+                    slots.reserve(t["key"])
+                    continue
+                disk = disks[site.root[0]]
+                offer = site.trial(t, workers[to], set(), disk, refill.inventory(t["spec"]), base_of, displace=True)
+                if not isinstance(offer, refill.Why) and offer[1] is not None:
+                    disk.reserve(offer[1], site.cached)
+                if slots.free:
                     slots.reserve(t["key"])
                 elif (victim := slots.victim(t["nice"])) is not None:
                     slots.promise(victim, t["key"])

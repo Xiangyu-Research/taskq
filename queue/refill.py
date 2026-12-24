@@ -365,8 +365,24 @@ def targets(task, workers, rejected, *, origin=None, move=None, held=()):
 ROOM = {"full", "displacing", "envbuild", "unavailable"}
 
 
+def inventory(sp, inputs=None):
+    """A task's input inventory for Site.trial, read once when first needed: (private bytes, shared paths), or the Why."""
+    import mounted
+    import ws
+
+    @cache
+    def read():
+        if not sp.get("plan_id"):
+            return 0, {}
+        try:
+            return mounted.export(sp, ws.store_data(), inputs=inputs or mounted.readonly, measure=True)
+        except (OSError, ValueError) as e:
+            return Why("input", dict(code="inventory", detail=str(e)))
+    return read
+
+
 def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, base_of=None, movers=None, starts=None,
-           exclusive=None):
+           exclusive=None, disks=None):
     """One decision per participant, in the order given (the caller sorts once by priority): new tasks take, existing copies
     (candidates: {key: relay_flow.Candidate}) are admitted at their origin with their own action. The caller excludes
     restarted copies from held. routes, base_of: the pass's static_options memo and env base lookup.
@@ -376,14 +392,13 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     it is promised one less urgent copy there (Ready.promise; relay.reserve_pinned renews it each pass until the task is back),
     no other source or candidate gets that copy, and it displaces it only once it is back at the Hub and placed there), and a copy
     that has none gets no decision (a never-sent one is then placed like any candidate). starts(name, task, progress) -> (free worker slots there that fit it, copies there
-    claimed before it if it arrived first in that queue). exclusive: the pass's ws.Exclusive; a workspace step free at the Hub
+    claimed before it if it arrived first in that queue). disks: the pass's budget.disks, shared with relay.reserve_pinned. exclusive: the pass's ws.Exclusive; a workspace step free at the Hub
     gets its dir and Store sources when placed or waiting for room on an executor (ROOM), and one that conflicts waits."""
     import budget
     import mounted
-    import ws
     held, only, candidates, movers = held or {}, only or {}, candidates or {}, movers or {}
     moved = set()
-    disks = budget.disks(sites.values())
+    disks = budget.disks(sites.values()) if disks is None else disks
     # Only immutable input scans and configuration are shared across tasks.
     inputs = lru_cache(maxsize=32)(mounted.readonly)
     base_of = base_of or cache(EV.base_of)
@@ -391,15 +406,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     proven = {n: site.capacity for n, site in sites.items()}
 
     def inventory_of(sp):
-        @cache
-        def inventory():
-            if not sp.get("plan_id"):
-                return 0, {}
-            try:
-                return mounted.export(sp, ws.store_data(), inputs=inputs, measure=True)
-            except (OSError, ValueError) as e:
-                return Why("input", dict(code="inventory", detail=str(e)))
-        return inventory
+        return inventory(sp, inputs)
 
     def direct(task, mover):
         sp, frm, entry = task["spec"], mover["frm"], mover.get("entry")

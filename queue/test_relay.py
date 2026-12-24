@@ -3181,6 +3181,50 @@ def test_pass_cost():
     ok("a large queue costs one plan read and one done scan per step, one inventory per placed task, no remote call or queue read")
 
 
+def test_promise_disk_across_passes():
+    """Two executors on one disk: a directed move on its way back keeps its share of that disk each pass, once, so a less
+    urgent task on the other executor cannot take the space; the share ends when the task lands or the move is dropped."""
+    import intents
+    Y, Z = "site-slurm", "site-res"
+    k1, k3, k4 = "D1_x/tr/0", "D3_z/tr/0", "D4_n/tr/0"
+    job = lambda j: [j, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
+    r3 = dict(rtask(k3, "free"), nice=9, order=9)
+    db = relay.taskq.ST().conn()
+
+    def run(rows, direct=True, room=60e9):
+        with HDB.tx(db):
+            db.execute("DELETE FROM intent")
+        if direct:
+            assert intents.direct(mtask(k1, nice=2, added=1.0), NAME, Y, "test")
+        ctx = {NAME: dict(rs=RS(squeue=[]), st={}),
+               Y: dict(rs=RS(r3, squeue=[job("101")], free=room), st=keymap(k3, name=Y)),
+               Z: dict(rs=RS(free=room), st={})}
+        placed = {}
+        with sites_as({}), patch("mounted.export", return_value=(20e9, {})), mpatch(NAME, ready=0), \
+                mpatch(Y, ready=1, volume="shared", budget=(15, 15)), mpatch(Z, ready=1, volume="shared", budget=(15, 15)):
+            out, _ = assign(S0(rows), ctx, {}, placed)
+        return {n: [(a["op"], a["key"]) for a in v] for n, v in out.items() if v}, placed["tasks"]
+    on_way = [mtask(k1, nice=2, added=1.0), mtask(k3, assigned=Y, nice=9, added=3.0), mtask(k4, "free", None, nice=5, added=4.0)]
+    out, d = run(on_way, direct=False)
+    assert out.get(Z) == [("take", k4)], (out, d.get(k4))
+    for _ in range(2):
+        out, d = run(on_way)
+        assert Z not in out and Y not in out and d[k4]["op"] == "wait", (out, d.get(k4))
+    ok("two executors on one disk: a directed move on its way back keeps its disk share each pass; a less urgent task on the"
+       " other executor waits")
+    landed = [mtask(k1, "free", None, nice=2, added=1.0)] + on_way[1:]
+    out, d = run(landed)
+    assert out.get(Y) == [("withdraw", k3)] and Z not in out, (out, d.get(k4))
+    for rows in (on_way, landed):
+        out, d = run(rows, room=90e9)
+        assert out.get(Z) == [("take", k4)], (out, d.get(k4))
+    ok("once the task is back its own displacement holds the share; on the way and once back it is charged once per pass")
+    with paused_as(Y):
+        out, d = run(on_way)
+    assert out.get(Z) == [("take", k4)], (out, d.get(k4))
+    ok("a dropped move frees its share in the same pass")
+
+
 def test_direct_revoked():
     """An automatic directed move whose target no longer fits (drained, paused, no longer taking first) is dropped and the task
     competes for every executor again; a user's move keeps its target and waits with the reason."""
@@ -4258,6 +4302,7 @@ if __name__ == "__main__":
     test_mount_order()
     test_one_yield_one_source()
     test_promise_across_passes()
+    test_promise_disk_across_passes()
     test_pass_cost()
     test_direct_revoked()
     test_yield_identity()

@@ -124,7 +124,8 @@ decided only if one of its copies would yield by the displacement rule above; th
 (`refill.Ready.promise`, with the move's share of the disk): no other moving task and no other candidate of that executor gets
 it, and it is withdrawn only once the moving task is back at the Hub and placed there. Each pass renews the promise from the
 active directed move until then (`relay.reserve_pinned`: a free slot if the target has one, else the least urgent copy that
-would yield), however many passes the return takes. The withdrawal names the promised copy (`victim`) and is dropped when that
+would yield, and the move's disk quote on the target, the same `Site.trial` quote, charged once per pass), however many
+passes the return takes; once the task is back its own placement charges the disk instead. The withdrawal names the promised copy (`victim`) and is dropped when that
 copy's claim changed or it is no longer less urgent. The copy is withdrawn from its executor (or its input transfer stopped), or, with progress, held
 and returned to the Store as above, and only after that is confirmed is the claim released; the copy's slot there is filled again
 in the normal order (the next pass, as for displacement). The move is recorded as a `direct` intent naming both executors: from
