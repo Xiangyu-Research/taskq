@@ -203,6 +203,10 @@ ok("a later claim is no arrival", I.arrivals({kdir: dict(hub_row(kdir), claim_to
 I.direct(hub_row(kdir), "site-slurm", "site-slurm2", "moves")
 tq("release", "--worker", "site-slurm", kdir)
 ok("a pinned task is refused to other executors", tq("take", "--worker", "site-res", kdir)[0] != 0 and not taskq.claim_info(kdir))
+I.revoke(kdir, "target drained")
+ok("revoke: the scheduler drops its own directed move with the reason; the task is no longer pinned",
+   it_of(kdir, "direct")["state"] == "dropped" and it_of(kdir, "direct")["note"] == "target drained" and kdir not in I.only())
+I.direct(hub_row(kdir), "site-slurm", "site-slurm2", "moves")
 cli("intents", "--drop", str(it_of(kdir, "direct")["id"]))
 tq("take", "--worker", "site-res", kdir)
 I.direct(dict(hub_row(kdir), claim_token="before"), "site-slurm", "site-slurm2", "moves")

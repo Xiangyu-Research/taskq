@@ -111,6 +111,14 @@ def direct(task, frm, to, note):
     return True
 
 
+def revoke(key, note):
+    """Drop key's active directed move (the scheduler's own; a user's move is never dropped here)."""
+    db = taskq.ST().conn()
+    with D.tx(db):
+        for it in rows(db, key=key, kind="direct"):
+            save(db, it, "dropped", note)
+
+
 def arrivals(hub, db=None, bad=None):
     """Keys whose current assignment came from a directed move (its done intent names that claim); reads only claimed keys."""
     if not taskq.ST().db:

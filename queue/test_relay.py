@@ -1099,7 +1099,8 @@ def test_assign():
         for f in (dict(runs=[dict(epochs_done=300)]), dict(runs=[dict(epochs_done=1)], final=False)):  # half-done: hit the time limit and the worker released it
             site = dict(rs=RS(*free, tasks={K5: f}), st=st2)
             out, _ = assign(S0([mtask(K), mtask(K5, nice=6)] + one), {NAME: site})
-            assert out[NAME] == [dict(op="rhold", key=K5, why=f"{K2} (nice 3) takes its gpu ready slot on {M.label(NAME)}")], (f, out)
+            assert out[NAME] == [dict(op="rhold", key=K5, why=f"{K2} (nice 3) takes its gpu ready slot on {M.label(NAME)}",
+                                      by=dict(key=K2, added=None, nice=3, plan_id="plan", move=None), token="tok")], (f, out)
         assert schedule_ready(cands, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
         paused = dict(rs=RS(rtask(K, "stopped"), rtask(K5, "stopped")), st=st2,
                       acts=[relay.Candidate(NAME, None, op="rresume", key=k) for k in (K, K5)])
@@ -1116,7 +1117,8 @@ def test_assign():
             shown = {}
             out, _ = assign(S0([mtask(K3, nice=6), mtask(K2, "free", None, nice=3)], moving), {NAME: dict(rs=RS(), st={})}, placed=shown)
             assert out[NAME] == [dict(op="withdraw", key=K3, why=f"{K2} (nice 3) takes its gpu ready slot on {M.label(NAME)}",
-                                      transfer=7, unstaged=True)], (out, shown)
+                                      transfer=7, unstaged=True, by=relay.taskq.take_plan(mtask(K2, "free", None, nice=3)),
+                                      token="tok")], (out, shown)
             assert shown["tasks"][K2]["kind"] == "displacing" and f"displacing {K3} on {NAME}" in relay.placement_summary(shown["tasks"][K2])
             out, _ = assign(S0([mtask(K3, nice=3), mtask(K2, "free", None, nice=3)], moving), {NAME: dict(rs=RS(), st={})})
             assert out[NAME] == [], out
@@ -3083,7 +3085,7 @@ def test_direct_revoked():
     drained = relay.switches.Controls([dict(value="soft", until=None, why="t", t=0, name="drain", target=Y)])
     for why, y, controls in (("drained", RS(squeue=[job("1")]), drained), ("no first", RS(squeue=[job("1")], accepts=[]), None)):
         out, d, left = run("direct", y, controls)
-        assert out == {NAME: [("take", A)]} and left == ["dropped"], (why, out, d, left)
+        assert out == ({NAME: [("take", A)]} if controls else {Y: [("take", A)]}) and left == ["dropped"], (why, out, d, left)
     with paused_as(Y):
         out, d, left = run("direct")
     assert out == {NAME: [("take", A)]} and left == ["dropped"], (out, d, left)
@@ -4078,6 +4080,9 @@ if __name__ == "__main__":
     test_forecast_from_pass()
     test_dependency_before_capacity()
     test_mount_order()
+    test_one_yield_one_source()
+    test_direct_revoked()
+    test_yield_identity()
     test_outputs_used()
     test_env_remote()
     test_env_problem()

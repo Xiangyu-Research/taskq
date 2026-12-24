@@ -15,6 +15,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 os.environ["TASKQ_LAST"] = os.path.join(fixture.tmpdir(), "last")
 import refill as R  # noqa: E402
+import budget  # noqa: E402
 from reasons import summary  # noqa: E402
 
 D = fixture.tmpdir()
@@ -178,6 +179,18 @@ with patch("mounted.export", return_value=(10e9, {})):
     got, res = pick([ctq("hi/3", nice=10, plan_id="p")], [site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/2", nice=90)]},
                                                          root=(("a", 1), 20.0), keep=15)])
 ok("no displacement when the task could not fit on the disk anyway", res["hi/3"]["kind"] != "displacing", res)
+sp_ = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/3", nice=90, out=0)]})
+disk = budget.disks([sp_])[sp_.root[0]]
+before = (sp_.slots["gpu"].used, list(sp_.slots["gpu"].pool), repr(vars(disk)))
+offers = [sp_.trial(ctq("hi/4", nice=10), ["gpu0"], set(), disk, lambda: (0, {}), None, displace=True) for _ in range(2)]
+ok("a trial is read-only: the same offer twice, no slot, copy or disk charged",
+   offers[0] == offers[1] and offers[0][0]["key"] == "low/3" and before == (sp_.slots["gpu"].used, sp_.slots["gpu"].pool, repr(vars(disk))),
+   offers)
+sp_.slots["gpu"].promise(offers[0][0], "hi/4")
+again = sp_.trial(ctq("hi/5", nice=10), ["gpu0"], set(), disk, lambda: (0, {}), None, displace=True)
+ok("a promised copy is offered to one task only, and stays until that task displaces it",
+   isinstance(again, R.Why) and again.kind == "full" and not sp_.slots["gpu"].excess
+   and [x["by"] for x in sp_.slots["gpu"].promised] == ["hi/4"] and sp_.slots["gpu"].free == 0, again)
 for cap in range(5):
     for count in range(5):
         existing = [dict(key=f"old/{i}", nice=v, hold=i % 2, out=0) for i, v in enumerate([60, 25, 80, 39][:count])]

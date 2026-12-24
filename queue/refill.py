@@ -173,12 +173,13 @@ class Ready:
     tasks back at the Hub on a directed move to this executor; chosen: selected this pass.
     retractable copies (waiting ones, and inbound ones marked transfer) can be withdrawn, lowest rank first: the excess of waiting
     copies over a lowered limit, and one for each strictly more urgent task that finds the slots full (displace). A withdrawn
-    copy keeps its slot until the withdrawal is confirmed."""
+    copy keeps its slot until the withdrawal is confirmed. promised: copies a directed move out of another executor counts on
+    (promise); each is offered to one source only and stays until that task is back at the Hub and displaces it."""
 
     def __init__(self, device, limit, waiting=(), inbound=(), protected=(), retractable=()):
         self.device, self.limit = device, limit
         self.waiting, self.inbound, self.protected, self.chosen = list(waiting), list(inbound), list(protected), []
-        self.reserved = []
+        self.reserved, self.promised = [], []
         over = max(0, self.used - limit)
         ranked = sorted(retractable, key=lambda x: proto.rank(x["nice"], x["hold"], x["order"]), reverse=True)
         self.excess = [x for x in ranked if not x.get("transfer")][:over]
@@ -211,6 +212,10 @@ class Ready:
     def displace(self, victim, by):
         self.pool.remove(victim)
         self.excess.append(dict(victim, by=by))
+
+    def promise(self, victim, by):
+        self.pool.remove(victim)
+        self.promised.append(dict(victim, by=by))
 
     def full(self):
         return Why("full", dict(code="full", device=self.device, occupied=self.used, limit=self.limit,
@@ -252,9 +257,9 @@ class Site:
         why = dict(code="env_start" if todo else "env_building", envs=sorted(missing))
         return dict(op="envbuild", site=self.name, envs=todo, why=why)
 
-    def check(self, task, workers, missing, disk, inventory, base_of, *, candidate=None, displace=False):
-        """Why task cannot go here, or (victim: the copy it would displace when the slots are full and displace is set, the disk
-        quote, a build to request)."""
+    def trial(self, task, workers, missing, disk, inventory, base_of, *, candidate=None, displace=False):
+        """Read-only: why task cannot go here, or the offer (victim: the copy it would displace when the slots are full and
+        displace is set, the disk quote, a build to request) that commit carries out."""
         sp = task["spec"]
         kind = kind_of(sp)
         if not kind:
@@ -294,14 +299,11 @@ class Site:
                 return Why(*quote.reason)
         return victim, quote, build
 
-    def fit(self, task, workers, missing, disk, inventory, base_of, *, candidate=None, displace=False):
-        """Reject with a reason, request a build, or take one ready slot and charge the disk what this choice adds: a new task
-        its inputs and outputs, an existing copy only the inputs it still has to send (candidate.inputs). displace: when the slots
-        are full, withdraw a less urgent waiting copy instead (Ready.victim) and wait for its slot, charging nothing yet."""
-        result = self.check(task, workers, missing, disk, inventory, base_of, candidate=candidate, displace=displace)
-        if isinstance(result, Why):
-            return result
-        victim, quote, build = result
+    def commit(self, task, offer, disk, *, candidate=None):
+        """Carry out a trial's offer: request its build, or withdraw its victim and wait for that slot charging nothing yet, or
+        take one ready slot and charge the disk what this choice adds (a new task its inputs and outputs, an existing copy only
+        the inputs it still has to send)."""
+        victim, quote, build = offer
         slots = self.slots[kind_of(task["spec"])]
         if build:
             return build
@@ -371,7 +373,8 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     movers: {key: dict(frm, ahead, free, progress, entry)}, copies that cannot start soon where they are (frm; ahead: the
     keys of copies there claimed before it; free: worker slots there that fit it; entry: its retractable Ready entry, None for a
     claim never sent): each takes a slot on another executor that can start it sooner (directed move, op "direct"; on a full one
-    it displaces a less urgent copy only once it is back at the Hub and placed there), and a copy
+    it is promised one less urgent copy there (Ready.promise), no other source or candidate gets that copy this pass, and it
+    displaces it only once it is back at the Hub and placed there), and a copy
     that has none gets no decision (a never-sent one is then placed like any candidate). starts(name, task, progress) -> (free worker slots there that fit it, copies there
     claimed before it if it arrived first in that queue). exclusive: the pass's ws.Exclusive; a workspace step free at the Hub
     gets its dir and Store sources when placed or waiting for room on an executor (ROOM), and one that conflicts waits."""
@@ -418,12 +421,13 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
         inventory = inventory_of(sp)
         for later, n in sorted(better, key=lambda x: x[0]):
             site = sites[n]
-            if site.slots[kind].free:
-                result = site.fit(task, workers[n], set(), disks[site.root[0]], inventory, base_of)
-            else:
-                result = site.check(task, workers[n], set(), disks[site.root[0]], inventory, base_of, displace=True)
-            if isinstance(result, Why):
+            offer = site.trial(task, workers[n], set(), disks[site.root[0]], inventory, base_of, displace=True)
+            if isinstance(offer, Why):
                 continue
+            if offer[0] is not None:
+                site.slots[kind].promise(offer[0], task["key"])
+            else:
+                site.commit(task, offer, disks[site.root[0]])
             if entry is not None:
                 here.pool.remove(entry)
             moved.add(task["key"])
@@ -467,9 +471,14 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
             slots = sites[n].slots.get(kind)
             return bool(missing[n]), not (slots and slots.free)
 
-        for n in sorted(missing, key=preference):
+        def attempt(n, displace=False):
             site = sites[n]
-            result = site.fit(task, workers[n], missing[n], disks[site.root[0]], inventory, base_of, candidate=candidate)
+            offer = site.trial(task, workers[n], missing[n], disks[site.root[0]], inventory, base_of, candidate=candidate,
+                               displace=displace)
+            return offer if isinstance(offer, Why) else site.commit(task, offer, disks[site.root[0]], candidate=candidate)
+
+        for n in sorted(missing, key=preference):
+            result = attempt(n)
             if isinstance(result, Why):
                 reasons.append((n, result))
                 continue
@@ -480,9 +489,7 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
         room.add(task["key"])
         for i, (n, why) in enumerate(reasons):
             if why.kind == "full":
-                site = sites[n]
-                result = site.fit(task, workers[n], missing[n], disks[site.root[0]], inventory, base_of, candidate=candidate,
-                                  displace=True)
+                result = attempt(n, displace=True)
                 if isinstance(result, Why) and result.kind == "displacing":
                     reasons[i] = (n, result)
                     return wait("displacing", result.reason, reasons)

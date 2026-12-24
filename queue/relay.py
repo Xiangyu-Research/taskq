@@ -930,7 +930,7 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     entering = {k: a for k, a in competing.items() if a.site in sites and k in s["by_key"]}
     mobile, starts = movers(s, ctxs, sites, entering, moves, stuck)
     tasks = candidates(s, ctxs, held, now, decisions, entering, mobile)
-    reserve_pinned(sites, moves, tasks)
+    reserve_pinned(s, ctxs, sites, moves, tasks, dry)
     decisions.update(refill.choose(tasks, sites, held, only=moves, candidates=entering, routes=routes, base_of=base_of,
                                    movers=mobile, starts=starts,
                                    exclusive=ws_facts(s, s["blocking"]).exclusive() if any(t.get("recipe") == proto.WS_RECIPE for t in tasks) else None))
@@ -970,7 +970,7 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
                 act = dict(op="withdraw", key=k, why=why_, transfer=entry["transfer"], unstaged=True)
             else:
                 act = dict(op="rhold" if entry["hold"] else "withdraw", key=k, why=why_)
-            out[frm].append(dict(act, direct=d["site"]))
+            out[frm].append(dict(act, direct=d["site"], token=t.get("claim_token")))
         elif d["op"] == "envbuild" and d["envs"]:
             builds.setdefault(d["site"], set()).update(d["envs"])
         elif d["op"] == "error":
@@ -987,12 +987,14 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
         for kind, slots in site.slots.items():
             for old in slots.excess:
                 c["editing"].add(old["key"])
-                why_ = (f"{old['by']} (nice {s['by_key'][old['by']]['nice']}) takes its {kind} ready slot on {M.label(n)}"
-                        if old.get("by") else f"{kind} ready limit on {M.label(n)}")
+                by = s["by_key"][old["by"]] if old.get("by") else None
+                why_ = (f"{by['key']} (nice {by['nice']}) takes its {kind} ready slot on {M.label(n)}"
+                        if by else f"{kind} ready limit on {M.label(n)}")
+                ids = dict(by=by and taskq.take_plan(by, moves.get(by["key"])), token=s["by_key"][old["key"]].get("claim_token"))
                 if old.get("transfer") is not None:
-                    out[n].append(dict(op="withdraw", key=old["key"], why=why_, transfer=old["transfer"], unstaged=True))
+                    out[n].append(dict(op="withdraw", key=old["key"], why=why_, transfer=old["transfer"], unstaged=True, **ids))
                 else:
-                    out[n].append(dict(op="rhold" if old["hold"] else "withdraw", key=old["key"], why=why_))
+                    out[n].append(dict(op="rhold" if old["hold"] else "withdraw", key=old["key"], why=why_, **ids))
     back, problems = stranded(s, ctxs, now)
     stuck.update(problems)
     for n, site in sites.items():
@@ -1006,14 +1008,34 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     return out, why
 
 
-def reserve_pinned(sites, moves, tasks):
+def reserve_pinned(s, ctxs, sites, moves, tasks, dry):
     """A task back at the Hub on a directed move keeps a free ready slot on its target, in priority order, until it is taken.
-    tasks: this pass's candidates in priority order, so a task that cannot go now reserves nothing."""
+    tasks: this pass's candidates in priority order, so a task that cannot go now reserves nothing. A directed move whose
+    target can no longer take it (paused or pausing, drained for it, not eligible, no longer taking first) is dropped and the
+    task competes for every executor again; a user's move keeps its target."""
+    import intents
+    controls, (routes, base_of) = pass_controls(s), pass_routes(s)
     for t in tasks:
         p = moves.get(t["key"]) or {}
-        if p.get("direct") and p["to"] in sites and t["state"] == proto.S_FREE:
-            if (slots := sites[p["to"]].slots.get(refill.kind_of(t["spec"]))) is not None:
+        if not p.get("direct") or t["state"] != proto.S_FREE:
+            continue
+        to = p["to"]
+        workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=pass_capacity(s, ctxs))
+        if (pause := controls.pause(to)) and pause["state"] != proto.PAUSE_UNKNOWN:
+            why = f"{M.label(to)} is {pause['state']}"
+        elif to not in workers:
+            why = f"{M.label(to)} cannot run it ({reason_text(rejected[to].reason) if to in rejected else 'not an executor'})"
+        elif switches.drain_rows(to, workers[to], active=controls.active):
+            why = f"{M.label(to)} is drained for it"
+        elif to in sites and "first" not in sites[to].accepts:
+            why = f"{M.label(to)} no longer takes a task first"
+        else:
+            if to in sites and (slots := sites[to].slots.get(refill.kind_of(t["spec"]))) is not None:
                 slots.reserve(t["key"])
+            continue
+        del moves[t["key"]]
+        if not dry:
+            intents.revoke(t["key"], f"directed move dropped: {why}")
 
 
 def stranded(s, ctxs, now=None):
@@ -1234,6 +1256,25 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         msgs.append(events.KeyedLine(f"stopped the input transfer of {key} to {L}", key))
         return True
 
+    def superseded(a):
+        """Why a planned withdrawal no longer holds: its copy's claim changed, the task it makes room for (by) left, was
+        resubmitted, reniced or claimed, or is no longer more urgent than the copy, or a directed move's target refuses."""
+        key, by = a["key"], a.get("by")
+        victim = taskq.find_task(key) if "token" in a or by else None
+        if ("token" in a or by) and (victim is None or "token" in a and victim.get("claim_token") != a["token"]):
+            return "its claim changed since the pass planned it"
+        if by:
+            t = taskq.find_task(by["key"])
+            if t is None or taskq.take_plan(t, by.get("move")) != by:
+                return f"{by['key']} changed since the pass planned it"
+            if (taskq.claim_info(by["key"]) or {}).get("assigned"):
+                return f"{by['key']} is claimed already"
+            if victim["nice"] <= t["nice"]:
+                return f"{by['key']} is no longer more urgent"
+        if a.get("direct") and (why := taskq.assignment_block(a["direct"], (rows.get(key) or {}).get("spec"))):
+            return why
+        return None
+
     def yield_slot(a, key, why):
         """Confirm that the old copy can no longer run before using its slot."""
         token = tokens.get(key)
@@ -1296,6 +1337,9 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         k, op = a["key"], a["op"]
         try:
             if relay_op(op).yields:
+                if op in ("withdraw", "rhold") and ("by" in a or a.get("direct")) and (gone := superseded(a)):
+                    msgs.append(f"kept {k} on {L}: {gone}")
+                    continue
                 if yield_slot(a, k, a["why"] if op in ("withdraw", "rhold") else a.get("release")) and a.get("direct"):
                     import intents
                     if intents.direct(rows[k], name, a["direct"], a["why"]):

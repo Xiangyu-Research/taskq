@@ -61,7 +61,7 @@ ok("G resident: proven 24 GB cards exclude the task early and the reason names i
    not subs and "1 staged task need more memory than one slot of site-res-gpu1" in why, why)
 ok("G: a card without a total proves nothing", RS.capacity(RES, dict(cards=[dict(index=0, total=None)])) == {})
 site = refill.Site(RES, {"gpu": 2}, capacity=cap)
-why = site.check(big["taskq"]["tasks"][0], ["gpu1", "gpu0"], set(), None, None, None)
+why = site.trial(big["taskq"]["tasks"][0], ["gpu1", "gpu0"], set(), None, None, None)
 ok("G: dispatch refuses the same task on that executor for its limits", why and why.reason["code"] == "limits", why)
 ok("G Slurm: one node's model is no proof, no capacity", refill.capacity(SLU, dict(big, **cards)) == {})
 sp = big["taskq"]["tasks"][0]["spec"]

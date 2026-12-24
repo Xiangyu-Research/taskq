@@ -91,7 +91,10 @@ them (equal `nice` never displaces): the least urgent first, then the newest. A 
 to the Hub queue; one with progress first returns its results (below); an input transfer is stopped, and its claim goes back to the Hub
 queue when no copy was recorded (a recorded one is checked in the next pass like any other). Its reason names the task that
 takes its slot; the waiting task's says `displacing <key> on <executor>`, and it takes the slot only in a pass after the
-withdrawal is confirmed. A running copy keeps its claim and its slot.
+withdrawal is confirmed. A running copy keeps its claim and its slot. A withdrawal carries the claim token of the copy and the
+selection facts of the task it makes room for (`by`: key, submission time, nice, plan, move; none for a lowered limit); before
+acting, the pass that carries it out drops it when the copy's claim changed, or that task left, was resubmitted, reniced,
+claimed, or is no longer strictly more urgent than the copy.
 When the limit shrinks, the same order picks the waiting copies that yield. Unstarted excess tasks return to the Hub. For
 excess or displaced copies with progress the executor first records a capacity stop. The Hub returns writable outputs and part
 logs to the Store. Only after the Store verifies and acknowledges that stop can the executor remove the matching copy and the Hub
@@ -113,8 +116,9 @@ worker when it claims, so the hub counts such a slot as free. Another executor t
 `proto.ADD_FEATURES`; an older bundle gets no directed moves), takes it when it has more such free slots than copies it would have to wait
 behind there, or when nothing there would go before it while the copy has something before it where it is; idle executors
 first, then machine order; copies of the same `nice` on the target never yield to it. When that executor is full, the move is
-decided only if one of its copies would yield by the displacement rule above; that copy is withdrawn only once the moving task is
-back at the Hub and placed there. The copy is withdrawn from its executor (or its input transfer stopped), or, with progress, held
+decided only if one of its copies would yield by the displacement rule above; that copy is promised to this one move
+(`refill.Ready.promise`): no other moving task and no other candidate of that executor gets it in the same pass, and it is
+withdrawn only once the moving task is back at the Hub and placed there. The copy is withdrawn from its executor (or its input transfer stopped), or, with progress, held
 and returned to the Store as above, and only after that is confirmed is the claim released; the copy's slot there is filled again
 in the normal order (the next pass, as for displacement). The move is recorded as a `direct` intent naming both executors: from
 then on only the target takes the task (`intents.only`, also checked by the take), and it goes ahead of the target's queue order
@@ -122,8 +126,10 @@ then on only the target takes the task (`intents.only`, also checked by the take
 back at the Hub, a free ready slot on the target is kept for it across passes (`refill.Ready.reserve`), ahead of new work,
 while it can go this pass (a step waiting for its upstream reserves nothing). The
 intent is done once the target holds the claim; it ends when another executor holds the claim, by a user command on the task, or
-once the task has waited at the Hub for `INTENT_KEEP` from the pass that first saw it there; then the task competes for every
-executor again. A task whose current claim came by a directed move is not moved again until it has run
+once the task has waited at the Hub for `INTENT_KEEP` from the pass that first saw it there, or when its target can no longer
+take it (pausing or paused, drained for it, not eligible, its bundle no longer acting on `first`: `relay.reserve_pinned` drops
+it with that reason); then the task competes for every executor again. A user's move keeps its target and waits with the
+reason. A task whose current claim came by a directed move is not moved again until it has run
 there, so a copy never moves back and forth. This is decided each pass from what the pass read: a worker on either executor
 can still claim local work between passes.
 
@@ -755,7 +761,8 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      A move pins the target. Progress on an executor pins the task to its holders unless the move requests `--restart`;
      progress on the Store does not pin.
      If every remaining executor skipped the task, the hub reports `tqblocked`.
-   - Prefer a ready environment, then a free slot, then machine order. `Site.fit` needs an undrained matching worker,
+   - Prefer a ready environment, then a free slot, then machine order. Each executor is tried once without side effects
+     (`Site.trial`) and the chosen offer carried out once (`Site.commit`). A trial needs an undrained matching worker,
      an executor queue that hands out work (`refill.claim_refusal`: not refusing claims for its on-disk format, no unreadable
      rows; the same evidence gives that executor no worker demand), a queue that accepts the spec and room under `ready` for
      this worker kind. A resume or retry of a copy there competes the same way; when it is refused, its `placement` (with
