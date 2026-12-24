@@ -574,39 +574,57 @@ def openings(name, drains, now, *, windows=True):
             if all(d.get("until") for d in shut.get(w["name"], ())) else None for w in M.workers(name)}
 
 
-def worker_jobs(name, rs):
-    """{worker name: [(job id, allocation end)] per job that can take work}, from the executor type (sites/executors.py), None
-    when its jobs cannot be read."""
-    import executors as EX
-    return EX.of(name).worker_jobs(name, rs)
+def blocked(name, workers, drains):
+    """The strictest drain on each of workers (names) when a drain or pause stops every one of them (closures), else []; with no
+    workers, the machine's own drain."""
+    if not workers:
+        return [d] if (d := drains.get(name)) else []
+    shut = closures(name, drains)
+    return [proto.strictest_drain(shut[w]) for w in workers] if all(w in shut for w in workers) else []
+
+
+def holder(t):
+    """The worker id a queue row ties up a slot of: a claimed or busy row, or a finished one its worker still holds (worker_held)."""
+    if isinstance(t, dict) and t.get("worker") and (t.get("state") in (proto.S_CLAIMED, proto.S_BUSY) or t.get("worker_held")):
+        return str(t["worker"])
+    return None
+
+
+def held_slots(rows):
+    """{worker id: slots its queue rows tie up} (holder)."""
+    import collections
+    return collections.Counter(h for t in rows if (h := holder(t)))
+
+
+def free_slots(name, jobs, rows, open_now):
+    """{worker name: [allocation end per task slot free now]}: each job of jobs (the executor type's worker_jobs) less the slots
+    rows tie up (held_slots), on the workers named in open_now."""
+    held = held_slots(rows)
+    return {w["name"]: [end for job, end in jobs[w["name"]] for _ in range(max(0, w["slots"] - held[str(job)]))]
+            if w["name"] in open_now else [] for w in M.workers(name) if w["name"] in jobs}
 
 
 def idle(name, rs, drains, now):
-    """{worker name: [allocation end per task slot free now]}: each job of worker_jobs, less the tasks its queue shows it holding,
-    on a worker nothing stops from claiming now (openings); {} when the jobs, the queue or its claims cannot be read."""
-    jobs = worker_jobs(name, rs)
-    if jobs is None or (rs.get("taskq") or {}).get("tasks") is None or claim_refusal(rs):
+    """free_slots of the pass: rs's worker jobs and queue rows, on the workers nothing stops from claiming now (openings); {} when
+    the jobs, the queue or its claims cannot be read."""
+    import executors as EX
+    jobs, rows = EX.of(name).worker_jobs(name, rs), (rs.get("taskq") or {}).get("tasks")
+    if jobs is None or rows is None or claim_refusal(rs):
         return {}
-    opens = openings(name, drains, now)
-    held = held_slots(rs)
-    return {w["name"]: [end for job, end in jobs.get(w["name"], ()) for _ in range(max(0, w["slots"] - held[job]))]
-            if opens[w["name"]] is not None and opens[w["name"]] <= now else [] for w in M.workers(name) if w["name"] in jobs}
-
-
-def held_slots(rs):
-    """{job id: tasks it holds}, from the executor queue's claimed and busy rows."""
-    import collections
-    return collections.Counter(str(t["worker"]) for t in (rs.get("taskq") or {}).get("tasks", ())
-                               if t.get("worker") and t["state"] in (proto.S_CLAIMED, proto.S_BUSY))
+    return free_slots(name, jobs, rows, {w for w, at in openings(name, drains, now).items() if at is not None and at <= now})
 
 
 def unproven_stalls(name, rs):
     """Worker names whose workers keep refusing tasks as unproven: a current report (proto.WORKER_USAGE_FRESH) whose latest
     claim scans, over at least one report interval since it last ran out of tasks, refused most as unproven (consume.Worker
-    note_refused)."""
+    note_refused). A report goes to the template its job runs as the hub reads it (worker_jobs); a job the hub has not read
+    (its report is newer than the job listing, or the listing failed) can only go to every template of its device."""
+    import executors as EX
     at, ws, out = rs.get("now"), M.workers(name), set()
     if not at:
         return out
+    jobs = EX.of(name).worker_jobs(name, rs) or {}
+    runs = {str(job): w for w, js in jobs.items() for job, _ in js}
     for r in rs.get("worker_usage") or ():
         if not isinstance(r, dict) or (r.get("refused") or {}).get("code") != "unproven":
             continue
@@ -614,8 +632,9 @@ def unproven_stalls(name, rs):
         if not all(type(v) in (int, float) for v in (sampled, since)) or sampled < at - proto.WORKER_USAGE_FRESH \
                 or sampled - since < proto.WORKER_USAGE_EVERY:
             continue
-        mine = [w for w in ws if w["id"] == str(r.get("worker"))] or [w for w in ws if w["kind"] == ("gpu" if r.get("gpus") else "cpu")]
-        out.update(w["name"] for w in mine)
+        job = str(r.get("worker"))
+        out.update([runs[job]] if job in runs else [w["name"] for w in ws if w["id"] == job]
+                   or [w["name"] for w in ws if w["kind"] == ("gpu" if r.get("gpus") else "cpu")])
     return out
 
 

@@ -161,6 +161,7 @@ def worker_stats(name, snapshot, now):
     """API_WORKER_STATS rows: each Slurm job of this account, or each resident worker that reported or holds tasks, with its
     worker's usage report, else what the executor read about the job (job_usage) and its GPU log; None when nothing was read."""
     import cfg
+    import refill
     import telemetry
     reports = telemetry.worker_reports(snapshot)
     jobs = snapshot.get("job_usage") if isinstance(snapshot.get("job_usage"), dict) else {}
@@ -168,8 +169,8 @@ def worker_stats(name, snapshot, now):
     held = {}
     tasks = snapshot.get("tasks")
     for key, v in tasks.items() if isinstance(tasks, dict) else ():
-        if isinstance(v, dict) and isinstance(v.get("worker"), str) and v.get("state") == P.S_CLAIMED:
-            held.setdefault(v["worker"], []).append(key)
+        if job := refill.holder(v):
+            held.setdefault(job, []).append(key)
     t = now.timestamp()
     read = snapshot["time"] if type(snapshot.get("time")) in (int, float) else t
 

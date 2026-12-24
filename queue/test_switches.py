@@ -194,15 +194,17 @@ SW.put("drain", "site-res/gpu0", "on", why_="someone needs the card")
 doc = SW.site_doc("site-res", {n: w["id"] for n, w in ws.items()})
 ok("site_doc: keyed by worker id", list(doc.get("drain", {})) == [g0["id"]] and doc["drain"][g0["id"]]["value"] == "on", doc)
 ok("site_doc: says who set it", doc["drain"][g0["id"]]["by"] == SW.get("drain", "site-res/gpu0")["by"] != "", doc)
-ok("one worker drained: machine not drained", not SW.drain_rows("site-res", list(ws)))
-ok("drain_rows: one gpu worker of two drained leaves the kind usable; that worker alone is not",
-   SW.drain_rows("site-res", ["gpu0", "gpu1"]) == [] and [r["target"] for r in SW.drain_rows("site-res", ["gpu0"])] == ["site-res/gpu0"])
+blocked = lambda workers: refill.blocked("site-res", workers, SW.Controls.read().drains())  # noqa: E731
+ok("one worker drained: machine not drained", not blocked(list(ws)))
+ok("blocked: one gpu worker of two drained leaves the kind usable; that worker alone is not",
+   blocked(["gpu0", "gpu1"]) == [] and [r["target"] for r in blocked(["gpu0"])] == ["site-res/gpu0"])
 SW.put("drain", "site-res/gpu1", "soft", until=time.time() + 3600)
-ok("drain_rows: every worker of the kind drained -> one row each, with their end times",
-   [(r["target"], bool(r["until"])) for r in SW.drain_rows("site-res", ["gpu0", "gpu1"])] == [("site-res/gpu0", False), ("site-res/gpu1", True)])
+ok("blocked: every worker of the kind drained -> the strictest row on each, with their end times",
+   [(r["target"], bool(r["until"])) for r in blocked(["gpu0", "gpu1"])] == [("site-res/gpu0", False), ("site-res/gpu1", True)])
 SW.put("drain", "site-res", "soft")
-ok("drain_rows: the whole machine drained -> its row alone, also with no workers given",
-   [r["target"] for r in SW.drain_rows("site-res", ["gpu0", "gpu1"])] == ["site-res"] == [r["target"] for r in SW.drain_rows("site-res")])
+ok("blocked: the whole machine drained (soft) -> each worker's strictest row, its own first at the same level, and the"
+   " machine's row with no workers given",
+   [r["target"] for r in blocked(["gpu0", "gpu1"])] == ["site-res/gpu0", "site-res/gpu1"] and [r["target"] for r in blocked([])] == ["site-res"])
 SW.drop("drain", "site-res")
 SW.drop("drain", "site-res/gpu1")
 import resident  # noqa: E402

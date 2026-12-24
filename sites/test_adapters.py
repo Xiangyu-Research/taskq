@@ -617,6 +617,7 @@ def idle_slots():
     assert idle(rs, {"site-res/gpu0": dict(why="w", until=None)}) == dict(gpu1=[], gpu0=[], cpu=[None])
     assert idle(dict(rs, jobs=None)) == {} and idle(dict(rs, taskq=None)) == {}
     assert idle(dict(rs, taskq=dict(rs["taskq"], paused=True))) == {}
+    assert idle(dict(rs, taskq=dict(tasks=rs["taskq"]["tasks"] + [dict(t("c", proto.S_DONE, "site-res-gpu0"), worker_held=True)])))["gpu0"] == []
     failed = dict(rs, jobs=rs["jobs"] + [dict(name="site-res-gpu0", state="failed", id="9", rc=1)])
     with patch.object(events, "retries", lambda *a: [time.time()]):
         assert idle(failed)["gpu0"] == []

@@ -2298,7 +2298,14 @@ def test_stranded():
         drain(f"{R2}/gpu0", W + H)
         back, _ = run([res], name=R2)
         assert [x[:2] for x in back[R2]] == [("withdraw", K)], back
+        drain(R2, W + H, until=now + H)
+        back, _ = run([res], name=R2)
+        assert [x[:2] for x in back[R2]] == [("withdraw", K)], back
         SW.drop("drain", f"{R2}/gpu0")
+        assert run([res], name=R2) == ({}, {})
+        SW.drop("drain", R2)
+        ok("stranded: a timed machine drain over worker drains with no end does not open those workers at its end; one worker it"
+           " alone closes opens then")
         SW.drop("drain", f"{R2}/gpu1")
         ok("stranded: also when the executor has no worker of the task's kind, or every worker of that kind is drained one by one; one"
            " drained worker among several is not enough")

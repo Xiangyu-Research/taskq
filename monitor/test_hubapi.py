@@ -82,7 +82,8 @@ def q(key, state, assigned=None, nice=0, note=""):
 queue = dict(enabled=True, tasks=[q(DONE, "done"), q(RUN, "claimed", "site-res", 5, "assigned to site-res"), q(LATE, "claimed", "site-slurm"),
                                   q(WAIT, "claimed", "site-res"), q(HELD, "claimed", "site-slurm"), q(FAIL, "failed", note="failed 10-16 11:00 on site-res"), q(FREE, "free", nice=9)])
 since = (NOW - timedelta(hours=3)).timestamp()
-relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", claim_token="claim", runs=[])}, squeue=None, held={}),
+relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", claim_token="claim", runs=[])}, squeue=None, held={},
+                         worker_jobs=[]),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm", tasks={LATE: train(500, last=NOW - timedelta(hours=10))},
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
                             bundle="b2", held={HELD: dict(bundle="b2", err="the spec is missing fields res", since=since)}),
@@ -147,6 +148,11 @@ ok("a job whose worker does not report (an older bundle): the executor's reading
 resident_stats = HA.worker_stats("site-res", dict(time=NOW.timestamp(), worker_usage=[dict(usage, worker="site-res/gpu0", ends=None)]), NOW)
 claimed = HA.worker_stats("site-res", dict(tasks={RUN: dict(state="claimed", worker="site-res-gpu0"),
                                                  WAIT: dict(state="free", worker="site-res-gpu1")}), NOW)
+held_too = HA.worker_stats("site-res", dict(tasks={RUN: dict(state="busy", worker="site-res-gpu0"),
+                                                  DONE: dict(state="done", worker="site-res-gpu1", worker_held=True),
+                                                  FAIL: dict(state="failed", worker="site-res-gpu1")}), NOW)
+ok("resident workers list the tasks they hold as plan and the machine row count them: busy rows and finished ones still held",
+   [(x["job"], x["tasks"]) for x in held_too] == [("site-res-gpu0", [RUN]), ("site-res-gpu1", [DONE])], held_too)
 ok("a resident claim without a report still names the configured GPU, excluding free tasks",
    [(x["job"], x["gpu"], x["tasks"], x["left"]) for x in claimed] == [("site-res-gpu0", "0", [RUN], None)], claimed)
 with patch("slurm_eta.latest", return_value={}):

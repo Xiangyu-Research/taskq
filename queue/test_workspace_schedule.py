@@ -67,7 +67,7 @@ key, peer = left["key"], right["key"]
 spec = left["spec"]
 row = dict(left, assigned=site, state="claimed", since=100, claim_token="fresh")
 peer_row = dict(right, assigned=site, state="claimed", since=100, claim_token="fresh")
-with patch.object(relay.switches, "drain_rows", return_value=[dict(t=0)]):
+with patch.object(relay.refill, "blocked", return_value=[dict(t=0)]):
     assert fixture.relay_plan(snapshot(row), site, dict(taskq=dict(tasks=[])), {}) == ([], {})
 fixture.passed("an unstaged claim cannot start empty transfer jobs while every eligible worker is drained")
 

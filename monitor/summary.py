@@ -372,41 +372,48 @@ def finish(tasks, runs, now, queue, moves, *, capacity=None, timing=None, paused
                 pace=round(busy * 86400 / P.SUMMARY_PACE), over=P.SUMMARY_PACE, tasks=n, unknown=left - n, stuck=stuck)
 
 
-def capacity(name, enabled, running, known):
-    """Count open slots separately from running tasks on workers finishing a drain."""
+def capacity(name, site, enabled, known):
+    """(open slots, free slots) of a resident executor's row: the slots of the workers open now (enabled), and what is free of
+    them as refill.idle finds it in a pass (the recorded worker jobs less the slots the recorded queue rows tie up); free is None
+    when unknown or while its queue refuses claims (the row shows site["refusing"] instead). A held row naming no worker of the
+    executor (an older report) is subtracted only when every worker is open."""
+    import executors as EX
+    import refill
     if enabled is None:
         return None, None
-    opened = sum(w["slots"] for w in enabled)
-    if not known or not opened:
+    opened, tasks = sum(w["slots"] for w in enabled), site.get("tasks")
+    if not known or not opened or site.get("refusing") or not isinstance(tasks, dict):
         return opened, None
-    busy = Counter(t.get("worker") for t in running)
+    jobs = EX.of(name).worker_jobs(name, dict(jobs=site.get("worker_jobs"), squeue=site.get("squeue")))
+    if jobs is None:
+        return opened, None
     workers = M.workers(name)
-    if busy.keys() <= {w["id"] for w in workers}:
-        return opened, sum(max(0, w["slots"] - busy[w["id"]]) for w in enabled)
-    # Older reports may not name the worker. Only a fully open site is unambiguous.
-    if len(enabled) == len(workers) and len(running) <= opened:
-        return opened, opened - len(running)
-    return opened, None
+    loose = sum((h := refill.holder(t)) is not None and h not in {w["id"] for w in workers} for t in tasks.values())
+    if loose and len(enabled) < len(workers):
+        return opened, None
+    free = refill.free_slots(name, jobs, tasks.values(), {w["name"] for w in enabled})
+    return opened, max(0, sum(map(len, free.values())) - loose)
 
 
 def credible_capacity(machines, relay, controls, now):
     """{executor: {worker: [offsets from now when a worker job can take work]}} from this pass's records only (no remote
-    calls), from when telemetry.openings says each worker takes work again (working hours aside: slot_end applies them; a
+    calls), from when refill.openings says each worker takes work again (working hours aside: slot_end applies them; a
     pause, or a drain without an end: never, so absent): a resident template once its job runs or its executor would start
-    it (refill.worker_jobs from the recorded worker jobs); a Slurm template its observed workers of that device now and, for
+    it (the executor type's worker_jobs from the recorded worker jobs); a Slurm template its observed workers of that device now and, for
     gpu (the only template taskq submits worker jobs for), its pending worker jobs from their predicted start (taskq site
     eta). A stale executor, unread worker jobs or unreadable switches prove nothing (absent)."""
     if controls is None:
         return {}
+    import executors as EX
     import refill
     import slurm
     import slurm_eta
-    out = {}
+    drains, out = switches.Controls(controls, now=now).drains(), {}
     for m in machines:
         n = m["name"]
         if m["stale"]:
             continue
-        opening = telemetry.openings(n, controls, now, windows=False)
+        opening = refill.openings(n, drains, now, windows=False)
         templates = [w for w in M.workers(n) if opening[w["name"]] is not None]
         if m["scheduler"] == "slurm":
             # squeue includes other jobs of this account. Only observed workers and taskq's own pending worker jobs count.
@@ -422,7 +429,7 @@ def credible_capacity(machines, relay, controls, now):
             queued = sorted(starts[j] - now for j in pending if type(starts.get(j)) in (int, float))
             jobs = {w["name"]: [0] * seen[w["kind"]] + (queued if w["kind"] == "gpu" else []) for w in templates}
         else:
-            live = refill.worker_jobs(n, dict(jobs=(relay.get(n) or {}).get("worker_jobs")))
+            live = EX.of(n).worker_jobs(n, dict(jobs=(relay.get(n) or {}).get("worker_jobs")))
             if live is None:
                 continue
             jobs = {w["name"]: [0] * len(live.get(w["name"], ())) for w in templates}
@@ -504,7 +511,7 @@ def build(d, now, *, tasks=None):
         running = [t for t in mine if t["word"] in P.ACTIVE_WORDS]
         known = queue_ok and controls is not None and not (stale or n in pauses or count[TS.UNOBSERVED] or count[TS.STOPPING])
         enabled = telemetry.enabled_workers(n, controls, now.timestamp()) if slots and controls is not None else None
-        open_slots, free_slots = capacity(n, enabled, running, known)
+        open_slots, free_slots = capacity(n, r, enabled, known)
         resources = r.get("resources") if isinstance(r.get("resources"), dict) else None
         gpu = None
         if not stale and states.get(n) not in quiet and controls is not None:
@@ -513,6 +520,7 @@ def build(d, now, *, tasks=None):
                 resources = dict(resources or {}, gpus=cards)
         machines.append(dict(name=n, label=M.label(n), paused=pauses.get(n), pause=states.get(n), drains=drains[n], read=r.get("time"), age=age if r else None,
                              stale=stale, free_slots=free_slots, open_slots=open_slots, gpu=gpu,
+                             refusing=None if stale else r.get("refusing"),
                              count=count, slots=slots, scheduler=M.MACHINES[n].get("scheduler"),
                              resources=resources, free=r.get("free"), squeue=squeue,
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None,

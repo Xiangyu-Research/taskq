@@ -455,7 +455,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                     routes, base_of = pass_routes(s)
                     workers = refill.static_options(t["spec"], routes, base_of=base_of,
                                                     capacity={name: refill.capacity(name, rs)})[0].get(name)
-                    if not workers or switches.drain_rows(name, workers, now, active=controls.active):
+                    if not workers or refill.blocked(name, workers, controls.drains()):
                         return steps
                 why = reason_text(ws_wait(t))
                 if not why and not ST.in_use_by(st, name, key):
@@ -1033,7 +1033,7 @@ def reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks, inputs):
             why = f"{M.label(to)} is {pause['state']}"
         elif to not in workers:
             why = f"{M.label(to)} cannot run it ({reason_text(rejected[to].reason) if to in rejected else 'not an executor'})"
-        elif switches.drain_rows(to, workers[to], active=controls.active):
+        elif refill.blocked(to, workers[to], controls.drains()):
             why = f"{M.label(to)} is drained for it"
         elif to in sites and "first" not in sites[to].accepts:
             why = f"{M.label(to)} no longer takes a task first"
@@ -1059,7 +1059,7 @@ def stranded(s, ctxs, now=None):
     s = index_queue(s)
     back, stuck, (routes, base_of) = {}, {}, pass_routes(s)
     controls = pass_controls(s)
-    active = controls.active
+    drains = controls.drains()
     for n in M.executors():
         mine = [t for t in s["assigned"].get(n, {}).values() if t["state"] == proto.S_CLAIMED and t.get("spec")]
         if not mine:
@@ -1095,10 +1095,11 @@ def stranded(s, ctxs, now=None):
                 continue
             k = refill.kind_of(t["spec"])
             workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=pass_capacity(s, ctxs))
-            rows = switches.drain_rows(n, workers[n], active=active) if n in workers else []
-            if n in workers and (not rows or any(r.get("until") for r in rows)):
+            rows = refill.blocked(n, workers[n], drains) if n in workers else []
+            opens = refill.openings(n, drains, now)
+            if n in workers and (not rows or any(opens[w] is not None for w in workers[n])):
                 continue
-            h = (now - max([t.get("since") or 0] + [r["t"] for r in rows])) / 3600
+            h = (now - max([t.get("since") or 0] + [r.get("t") or 0 for r in rows])) / 3600
             if h * 3600 < proto.STRANDED_WAIT:
                 continue
             why = f"{L}: {rejected[n]}" if n in rejected else ""
@@ -1114,10 +1115,10 @@ def stranded(s, ctxs, now=None):
                 continue
             to, _ = refill.targets(t, {x: w for x, w in workers.items() if x != n}, {})
             stuck[alert_id("site", n, "stranded", key)] = alert(
-                f"{key} is half-done on {L} and cannot go on there: {why}. " + (f"Clear the drain (taskq drain {rows[0]['target']} --clear) or start" if rows else "Start")
+                f"{key} is half-done on {L} and cannot go on there: {why}. " + (f"Clear the drain (taskq drain {rows[0].get('target', n)} --clear) or start" if rows else "Start")
                 + f" it over elsewhere (taskq move {key} --to {to[0] if to else '<executor>'} --restart"
                 + (f"; it can also go to {', '.join(to[1:])})" if to[1:] else ")"), machine=n, key=key, kind=k,
-                hours=round(h, 1), drained=[r["target"] for r in rows], to=to)
+                hours=round(h, 1), drained=[r.get("target", n) for r in rows], to=to)
     return back, stuck
 
 
@@ -1522,7 +1523,8 @@ def write_status(name, rs, st, *, view=None, rt=None, observed=None):
                            tail_clipped=sorted(k for k in (rs.get("tail_clipped") or ()) if k in out), squeue=rs.get("squeue"),
                            resources=rs.get("resources"), cards=rs.get("cards"), free=rs.get("free"), worker_jobs=workers,
                            environments=rs.get("environments"), worker_usage=rs.get("worker_usage"),
-                           bundle=rs.get("bundle"), held=RT.refused(st, name, bundle=rs.get("bundle"))))
+                           bundle=rs.get("bundle"), held=RT.refused(st, name, bundle=rs.get("bundle")),
+                           refusing=refill.claim_refusal(rs)))
 
 
 def log(lines, name):

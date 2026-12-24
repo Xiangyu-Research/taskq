@@ -12,6 +12,7 @@ from datetime import datetime
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import proto as P  # noqa: E402
+import reasons  # noqa: E402
 
 
 def when(ts, now):
@@ -82,7 +83,9 @@ def machine_head(doc, m):
     run = sum(c(w, 0) for w in P.ACTIVE_WORDS)
     uncertain = not doc["queue_ok"] or m["stale"] or c("unobserved") or c("stopping")
     bits = [f"running {run}" if not uncertain else f"running ≥{run}" if run else "running unknown"]
-    if m["free_slots"] is not None:
+    if m.get("refusing"):
+        bits.append(f"claims refused: {reasons.text(m['refusing'])}")
+    elif m["free_slots"] is not None:
         bits.append(f"free {m['free_slots']}/{m.get('open_slots') or m['slots']}")
     elif m["slots"] is not None and m.get("open_slots") != 0:
         bits.append("capacity unknown")

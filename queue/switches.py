@@ -147,16 +147,6 @@ def drained(machine, worker=None, now=None):
     return proto.strictest_drain([d.get(f"{machine}/{worker}") if worker else None, d.get(machine)])
 
 
-def drain_rows(machine, workers=(), now=None, *, active=None):
-    """Switches preventing any of the eligible workers from accepting a task."""
-    if active is None:
-        active = _active(now)
-    if r := active.get(("drain", machine)):
-        return [r]
-    rs = [active.get(("drain", f"{machine}/{w}")) for w in workers]
-    return rs if all(rs) else []
-
-
 def queue_off(db=None):
     return _active(db=db).get(("queue", ""))
 
@@ -181,7 +171,7 @@ def assignment_block(db, machine, spec, fit=None):
         workers, reason = fit or refill.eligible(machine, spec)
         if reason:
             return f"{machine}: {reason}"
-        if blocked := drain_rows(machine, workers, active=active):
+        if blocked := refill.blocked(machine, workers, Controls([dict(r, name=n, target=t) for (n, t), r in active.items()]).drains()):
             return f"{machine} is drained ({why(blocked[0])})"
     return None
 

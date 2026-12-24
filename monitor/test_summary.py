@@ -51,7 +51,8 @@ def q(key, state, assigned=None):
 queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-res"), q(LATE, "claimed", "site-slurm"), q(WAIT, "claimed", "site-res"),
                                   q(SEND, "claimed", "site-res"), q(HELD, "claimed", "site-slurm"), q(BACK, "claimed", "site-slurm"),
                                   q(FAIL, "failed"), q(FREE, "free"), q(DONE, "done")])
-relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
+relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={},
+                         worker_jobs=[]),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm",
                             tasks={LATE: train(500, last=NOW - timedelta(hours=10)), BACK: dict(state="done", runs=[])},
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
@@ -186,6 +187,29 @@ try:
            and [g["enabled"] for g in m["resources"]["gpus"]] == [False, True])
 finally:
     _SW.drop("drain", "site-res/gpu0")
+
+
+def _row(site, **kw):
+    doc = HA.summary(NOW, dict(d, relay={**relay, "site-res": dict(relay["site-res"], **site)}), **kw)
+    return next(m for m in doc["machines"] if m["name"] == "site-res"), doc
+
+
+_named = {**relay["site-res"]["tasks"], RUN: dict(relay["site-res"]["tasks"][RUN], worker="site-res-gpu1")}
+_gone = [dict(id="9", name="site-res-gpu0", state="failed", rc=1)]
+with patch.object(SU.events, "retries", lambda *a: [0] * len(SU.P.WORKER_WAITS)):
+    _m0, _ = _row(dict(tasks=_named, worker_jobs=_gone))
+ok("machine row: a worker out of restarts has no free slot, from the same worker jobs as plan and idle",
+   (_m0["open_slots"], _m0["free_slots"]) == (3, 1), _m0)
+_kept = dict(_named, **{DONE: dict(state="done", worker="site-res-cpu", worker_held=True, claim_token=DONE, runs=[])})
+_m1, _ = _row(dict(tasks=_kept))
+ok("machine row: a finished task its worker still holds keeps that slot", _m1["free_slots"] == 1, _m1)
+_m2, _ = _row(dict(worker_jobs=None))
+ok("machine row: worker jobs not read give no free count (capacity unknown), not zero",
+   _m2["free_slots"] is None and _m2["open_slots"] == 3 and _m2["refusing"] is None, _m2)
+_m3, _doc3 = _row(dict(refusing=dict(code="claims_refused")))
+ok("machine row: a queue refusing claims shows the refusal instead of a free count, in the status text too",
+   _m3["free_slots"] is None and _m3["refusing"] == dict(code="claims_refused")
+   and "claims refused: its queue refuses claims" in V.summary(_doc3), _m3)
 S = HA.summary(NOW, d)
 _ids = V.attention_lines(S, ids=True)
 ok("attention_lines: the same items for taskq status and taskq problems; with ids",

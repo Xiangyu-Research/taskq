@@ -680,7 +680,9 @@ executor the task cannot run on. `plan` starts workers only for a worker with ma
 tasks wait that no worker matches, its reason names the most common mismatch (`proto.MISFIT`) and the count. The same codes come
 back from workers: `taskq next` prints the refusals of a pass that claimed nothing (`proto.NEXT_REFUSED`), and the worker writes the
 top one into its usage report, shown in the console's machine details. When a worker's fresh report keeps refusing as `unproven` (idle at least a report interval), the next match skips tasks that
-need proof for that worker, so `plan` starts no more workers for them there and its reason names the `unproven` count.
+need proof for that worker's template, so `plan` starts no more workers for them there and its reason names the `unproven` count.
+The template is the one the reporting job runs as the hub reads it (`worker_jobs`); a report from a job the hub has not read
+(its listing failed, or the job is newer than it) applies to every template of its device.
 
 #### Workers in Slurm jobs
 
@@ -830,7 +832,8 @@ started (`memory.events`, or `memory.oom_control` on cgroup v1), the failure rea
 is classed `oom`: a data loader killed for memory often leaves training waiting instead of failing.
 
 If an executor no longer matches the spec or all matching workers are drained indefinitely, `relay.stranded` waits
-`STRANDED_WAIT` from the claim or latest applicable switch. It returns an idle assignment to the hub queue only if
+`STRANDED_WAIT` from the claim or latest applicable switch (`refill.blocked`, the strictest drain on each matching worker, and
+`refill.openings`: the drains wait while any matching worker opens at a known time). It returns an idle assignment to the hub queue only if
 there is no progress on the executor or store and no transfer or other edit is pending. An existing executor copy
 must pass the same idle check as a capacity withdrawal. A task with progress stays there and `site:<executor>:stranded:<key>`
 suggests how to clear the drain or use `taskq move <key> --to <executor> --restart`. A timed drain, such as a worker
@@ -1384,7 +1387,12 @@ Time passing never creates a progress percentage. Only a measured estimate can t
 Expired estimates and completed phases awaiting a new report leave the outstanding time unknown.
 
 For resident machines, `slots` is configured capacity, `open_slots` excludes paused or drained workers and
-workers outside their window, and `free_slots` counts unoccupied open slots when ownership is known.
+workers outside their window, and `free_slots` counts what a pass would find free on those open workers (`refill.free_slots`,
+the same count as `refill.idle`): the recorded worker jobs (`worker_jobs`, so a worker out of restarts has none) less the
+slots the recorded queue rows tie up (`refill.held_slots`: claimed and busy rows, and finished ones their worker still holds,
+the same rows the GPU figures and the worker list count as busy). It is null when the worker jobs or the queue were not read,
+or while the executor's queue refuses claims; `refusing` then names that refusal, which `taskq status` and the console show
+in place of a count.
 The machine table and utilization history average only GPUs running tasks, counting each device once. Machine details retain the
 physical inventory and mark each device's eligibility. Slurm aggregates cover running allocations.
 

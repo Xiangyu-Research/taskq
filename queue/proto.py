@@ -1267,11 +1267,12 @@ API_ATTENTION = ("id", "text", "since", "more")
 # until it switches bundles; running: [API_TASK] running or overdue there
 # open_slots: resident slots accepting work after windows and drains. gpu: utilization and paired MiB totals
 # for enabled devices or running allocations. The detailed host inventory includes excluded devices too.
-# free_slots: null when unknown. Detailed observations are available only for the requested machine.
+# free_slots: null when unknown or while its queue refuses claims; refusing: that refusal ({code, ...}: claims_refused,
+# unreadable_rows; null: none). Detailed observations are available only for the requested machine.
 # resources: optional executor observation (sites/resident.py or sites/slurm.py resources), free: disk bytes;
 # squeue: this account's [id, name, state, elapsed, QOS, nodes or pending reason] rows, null when unavailable
 API_MACHINE = ("name", "label", "paused", "pause", "drains", "read", "stale", "count", "slots", "free_slots", "jobs", "held", "running",
-               "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle", "worker_stats", "open_slots", "gpu")
+               "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle", "worker_stats", "open_slots", "gpu", "refusing")
 # worker_stats (only with summary?machine=): [API_WORKER_STATS] one per Slurm job of this account (squeue) or per resident worker
 # that reported or holds tasks; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it
 # runs; elapsed / left: seconds run / until its time limit; reason: why it waits; start_eta: predicted start of a pending job

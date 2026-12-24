@@ -25,17 +25,11 @@ def mean(pairs):
     return round(total / weight, 2) if weight else None
 
 
-def openings(name, controls, at, *, windows=True):
-    """{worker name: when it takes new work again as far as pauses and drains go} (refill.openings) from the switch rows in
-    force at at, read once for this pass."""
-    import refill
-    return refill.openings(name, switches.Controls(controls, now=at).drains(), at, windows=windows)
-
-
 def enabled_workers(name, controls, at, *, windows=True):
     """Workers accepting new work, including between window changes and the next pass; windows=False: apart from their working
     hours (a window's own drain included), which the caller accounts for itself."""
-    opening = openings(name, controls, at, windows=windows)
+    import refill
+    opening = refill.openings(name, switches.Controls(controls, now=at).drains(), at, windows=windows)
     return [w for w in M.workers(name) if opening[w["name"]] is not None and opening[w["name"]] <= at
             and (not windows or switches.in_window(w.get("window"), at))]
 
@@ -88,8 +82,8 @@ def usage(name, site, enabled):
     reports = worker_reports(site)
     tasks = site.get("tasks")
     if isinstance(tasks, dict):
-        busy = {str(t["worker"]) for t in tasks.values() if isinstance(t, dict) and t.get("worker")
-                and (t.get("state") in (P.S_CLAIMED, P.S_BUSY) or t.get("worker_held"))}
+        import refill
+        busy = set(refill.held_slots(tasks.values()))
     else:
         busy = {key for key, report in reports.items() if report.get("tasks")}
     if M.resident(name):

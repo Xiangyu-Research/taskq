@@ -410,6 +410,7 @@
     if (m.paused) return pauseBadge(m);
     if (m.stale) return badge("lost","数据已过期");
     if (!known || (m.slots && m.open_slots === null)) return badge("unknown","状态未知");
+    if (m.refusing) return badge("stopped","停止接单",placementReason(m.refusing));
     if (m.open_slots === 0 || m.drains?.some(x => x.target === m.name)) return badge("stopped","停止接单");
     if (m.drains?.length || (m.open_slots != null && m.open_slots < m.slots)) return badge("stopped","部分停用");
     if (m.count.unobserved || m.count.stopping || m.held?.length) return badge("unobserved","待确认");
@@ -418,7 +419,7 @@
 
   function capacity(m, known) {
     if (m.scheduler === "slurm") return m.jobs && !m.stale && !m.paused ? `运行 ${m.jobs.running} · 排队 ${m.jobs.queued}` : "—";
-    if (!known || m.paused || m.open_slots === null) return "—";
+    if (!known || m.paused || m.open_slots === null || m.refusing) return "—";
     const open = m.open_slots ?? m.slots;
     if (open == null) return "—";
     const free = m.free_slots != null ? "空闲 " + m.free_slots : null;

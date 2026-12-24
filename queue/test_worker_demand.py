@@ -127,6 +127,12 @@ for label, report in (("an old report", refusing_report("4711", sampled=T - prot
                       ("one fresh refusal", refusing_report("4711", since=T - 1, gpus=["0"])),
                       ("another refusal", refusing_report("4711", code="env", gpus=["0"]))):
     ok(f"unproven feedback: {label} does not stop worker starts", slurm_plan(dict(only, worker_usage=[report]))[0], label)
+known = dict(only, squeue=[["4711", "late-plover", "RUNNING", "1:00", "long", "n1"]], worker_usage=[refusing_report("4711")])
+with patch("slurm.worker_job", return_value=True):
+    subs, why, _ = slurm_plan(known)
+    stalled = refill.unproven_stalls(SLU, known)
+ok("unproven feedback: a Slurm report from a worker job the hub reads in squeue counts for the template that job runs, even "
+   "without visible GPUs", stalled == {next(w["name"] for w in M.workers(SLU, "gpu"))} and not subs, (stalled, why))
 ok("unproven feedback: without the executor's clock nothing is inferred",
    refill.demand(SLU, dict(only, now=None, worker_usage=slurm_stuck["worker_usage"]), drains={}).waiting == dict(gpu=["m/0"]))
 
