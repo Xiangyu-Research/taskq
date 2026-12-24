@@ -202,7 +202,7 @@ def decode_handoff(text):
                         ("started", _num(t["started"], 1e-9, now)), ("stalled", t["stalled"] is None or _num(t["stalled"], 1e-9, now)),
                         ("outdir", isinstance(t["outdir"], str)), ("safe", isinstance(t["safe"], str)), ("jtag", isinstance(t["jtag"], str)),
                         ("why", t["why"] in WHYS), ("sid", t["sid"] is None or (_pid(t["sid"]) and t["sid"] not in sids)),
-                        ("session_start", t["sid"] is None and t["session_start"] is None or isinstance(t["session_start"], str)),
+                        ("session_start", t["session_start"] is None or t["sid"] is not None and isinstance(t["session_start"], str)),
                         ("zomb", type(t["zomb"]) is bool), ("ended", type(t["ended"]) is bool and (t["zomb"] or not t["ended"])),
                         ("ooms", t["ooms"] is None or (type(t["ooms"]) is int and t["ooms"] >= 0)),
                         ("quiet", t["quiet"] in (None, False) or _num(t["quiet"]))):
@@ -574,6 +574,7 @@ class Worker:
         return True
 
     def sid_of(self, r):
+        first = False
         if r.sid_fd is not None:
             try:
                 raw = os.read(r.sid_fd, 64)
@@ -582,16 +583,15 @@ class Worker:
             os.close(r.sid_fd)
             r.sid_fd = None
             if raw.strip().isdigit() and int(raw) > 1:
-                r.sid = int(raw)
+                r.sid, first = int(raw), True
         if r.sid:
-            # The original session can outlive its leader. Once the leader's
-            # number is reused, no member of that session can remain.
+            # The original session can outlive its leader. Once the leader's number is reused, no member of that session can
+            # remain; a leader not seen at the first read is gone, so a process under its number later is another one.
             st = C.proc_stat(r.sid)
-            if st:
-                if int(st[3]) != r.sid or r.session_start not in (None, st[19]):
-                    r.sid = None
-                else:
-                    r.session_start = st[19]
+            if st and first and int(st[3]) == r.sid:
+                r.session_start = st[19]
+            elif st and (int(st[3]) != r.sid or r.session_start != st[19]):
+                r.sid = None
 
     def state(self, r):
         """The one reading of exit evidence: True while run_task.sh runs or its session lives, False once both are verified gone,

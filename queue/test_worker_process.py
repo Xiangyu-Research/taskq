@@ -122,17 +122,31 @@ try:
            "unsettled exits": C.json.dumps(good(pending_missing={"handoff/run": "secret-tok-9"})),
            "a wrapper that is not this worker's child": C.json.dumps(good(tasks=[dict(good()["tasks"][0], pid=C.os.getppid())],
                                                                          lease_seen={str(C.os.getppid()): seen})),
-           "a session without its birth": C.json.dumps(good(tasks=[dict(good()["tasks"][0], session_start=None)]))}
+           "a birth without a session": C.json.dumps(good(tasks=[dict(good()["tasks"][0], sid=None)]))}
     for name, text in bad.items():
         new, can, rc, claimed, said = receive(text)
         fixture.ok(f"case F, {name}: nothing adopted, no claim, the worker exits nonzero and says why without the token",
                    not new.runs and rc == 1 and not claimed and any("cannot take over" in m for m in said)
                    and not any("secret-tok-9" in m for m in said), (name, said))
+    wrapper2 = C.subprocess.Popen(["sleep", "60"])
+    stranger = C.subprocess.Popen(["sleep", "60"], start_new_session=True)
+    second = dict(good()["tasks"][0], pid=wrapper2.pid, key="handoff/other", token="tok-2", sid=stranger.pid, session_start=None)
+    new, can, rc, claimed, said = receive(C.json.dumps(good(n=2, tasks=[good()["tasks"][0], second],
+                                                            lease_seen={str(wrapper.pid): seen, str(wrapper2.pid): seen})))
+    r, u = new.runs.get(wrapper.pid), new.runs.get(wrapper2.pid)
+    fixture.ok("a production handoff with a session but no recorded birth: both runs are adopted, the verified one as it was",
+               r is not None and u is not None and (r.sid, r.session_start) == (session.pid, born) and u.token == "tok-2", said)
+    with patch.object(C.os, "killpg") as group, patch.object(C.subprocess, "run") as pkill:
+        if u is not None:
+            new.stop_tree(u)
+    fixture.ok("its unverified session, whose number now belongs to another session leader, is dropped and never signalled",
+               u is not None and u.sid is None and u.session_start is None and not group.called and not pkill.called and stranger.poll() is None
+               and wrapper2.wait(5) is not None)
 finally:
-    wrapper.kill()
-    session.kill()
-    wrapper.wait()
-    session.wait()
+    for p in (wrapper, session, locals().get("wrapper2"), locals().get("stranger")):
+        if p is not None:
+            p.kill()
+            p.wait()
 
 # The sender: probe the target, dry-read the exact text, then exec; hold or back off otherwise.
 code = hroot / "core" / "queue"
