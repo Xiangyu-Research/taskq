@@ -854,12 +854,6 @@ def _unclaim(a):
         pass
 
 
-def owns(ci, a):
-    """The exact lease: the holder named by a, with the token its claim or assignment printed."""
-    token = getattr(a, "token", None)
-    return bool(ci and token and ci.get("token") == token and str(ci.get("assigned") or ci.get("worker")) == str(a.worker))
-
-
 class _RefusedLeaseEdit(Exception):
     """Carry an exit code out of a SQLite transaction so a rejected batch rolls back."""
 
@@ -925,7 +919,7 @@ def cmd_launch_check(a):
         with launch_lock():
             store = ST()
             lease = claim_info(a.key)
-            if not owns(lease, identity) or lease.get("assigned"):
+            if not proto.owns_lease(lease, identity.worker, identity.token) or lease.get("assigned"):
                 return _err("the original execution lease is unavailable", LOST)
             stop = store.get("stopped", a.key, strict=True)
             if stop is not None or format_problem() or drained(identity.worker, control):
@@ -943,7 +937,7 @@ def cmd_beat(a):
     lost, unknown = [], []
 
     def beat(key, lease):
-        if owns(lease, a):
+        if proto.owns_lease(lease, a.worker, a.token):
             if lease.get("assigned"):
                 return  # Hub assignments have no heartbeat or expiry.
             changed = dict(lease, beat=time.time())
@@ -1033,7 +1027,7 @@ def assignment_release_block(key):
 def _release(a, key, lease):
     if _uncertain_lease(key, lease):
         return _err(f"{key}: cannot confirm the original claim; retry release", REFUSED)
-    if not owns(lease, a):
+    if not proto.owns_lease(lease, a.worker, a.token):
         if lease is None and (a.failed or a.skip):
             print(f"{key}: this round's claim is gone (expired and claimed elsewhere, or already released); not recording failure / skip")
         return
@@ -1041,13 +1035,15 @@ def _release(a, key, lease):
         return _err(why, REFUSED)
     tail = _record_tail(key, lease, a) if a.failed else None
     with _commit(key, lease):
-        if a.skip:
-            ST().add_line("skips", key, f"{time.strftime('%F %T')}\t{a.worker}\t{a.skip}")
         if tail:
             if not write_fail_tail(key, tail):
                 return _err(f"{key}: could not save failed run; the lease was not released", REFUSED)
         else:
             ST().drop("failtail", key)
+        if a.skip:
+            why = a.skip.replace("\t", " ").replace("\n", " ")
+            if not any(str(w) == str(a.worker) and r == why for _, w, r in skips(key)):
+                ST().add_line("skips", key, f"{time.strftime('%F %T')}\t{a.worker}\t{why}")
         _finish_lease(key, a.worker, "failed" if a.failed else "skip" if a.skip else "back")
 
 
@@ -1071,7 +1067,7 @@ def cmd_missing(a):
     def missing(key, lease):
         if _uncertain_lease(key, lease):
             return _err(f"{key}: cannot confirm the original claim; retry missing", REFUSED)
-        if not owns(lease, a):
+        if not proto.owns_lease(lease, a.worker, a.token):
             return _err(f"{key} is not claimed by {a.worker}", 1)
         why = (a.why or "").replace("\t", " ").replace("\n", " ")
         with _commit(key, lease):
@@ -2007,7 +2003,7 @@ def _parser(alias):
     p.add_argument("--mem-mb", type=int, help="proven memory per task (MB); tasks with a larger res.mem, or with one when this is not given, are not claimed")
     p.add_argument("--gpu-mem", type=float, help="proven GPU memory (GB); tasks with a larger res.gpu_mem, or with one when this is not given, are not claimed")
     p.add_argument("--log-tag", help="job name in the part log (run_task.sh TASK_JOBTAG), given when it differs from --worker; recorded as log in the claim")
-    tok = "required: the token of this lease (third line printed by next, or the Hub assignment's)"
+    tok = "required: the token of this lease (third line printed by next, or the Hub assignment's); - reads it from the first line of stdin"
     for name, handler in (("beat", cmd_beat), ("release", cmd_release), ("missing", cmd_missing), ("take", cmd_take)):
         p = route(name, handler, hub=name == "take")
         p.add_argument("--worker", required=True)
@@ -2057,6 +2053,8 @@ def main(argv):
     a, extra = ap.parse_known_args(argv)  # parse first: --help and usage errors never touch the queue
     if extra:  # usage lists only this subcommand's arguments
         sub.choices[a.cmd].error(f"unrecognized arguments: {' '.join(extra)}")
+    if getattr(a, "token", None) == "-":
+        a.token = sys.stdin.readline().strip()
     if a.canonical in proto.HUB_EDITS and not os.environ.get("TASKQ_DIR") and cfg.refuse_in_task(a.cmd, TQ):
         return X["no_queue"]
     if a.forwards and not have_queue() and off_hub(a.cmd):

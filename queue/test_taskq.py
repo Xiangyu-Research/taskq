@@ -801,8 +801,10 @@ for name, who in attempts:
         refused = rc == taskq.REFUSED if name in ("no token", "empty token") else True
         check(f"{name} {op} {' '.join(extra)}: no side effect on T2" + (", refused" if name in ("no token", "empty token") else ""),
               refused and tree(TQL) == before, (rc, out))
-rc, _ = tql("beat", "--worker", "W", "--token", t2, "--strict", kl)
-check("T2 renews", rc == 0 and time.time() - lease_l.read()["beat"] < 10)
+rc0, _ = tql("beat", "--worker", "W", "--token", "-", "--strict", kl, stdin=t1 + "\n")
+rc, _ = tql("beat", "--worker", "W", "--token", "-", "--strict", kl, stdin=t2 + "\n")
+check("--token - reads the token from stdin, off the process list: T1 there is lost, T2 renews",
+      rc0 == taskq.LOST and rc == 0 and time.time() - lease_l.read()["beat"] < 10, (rc0, rc))
 rc, _ = tql("release", "--worker", "W", "--token", t2, "--failed", "this round failed", kl)
 after = tree(TQL)
 rc2, _ = tql("release", "--worker", "W", "--token", t2, "--failed", "this round failed", kl)

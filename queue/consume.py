@@ -282,7 +282,7 @@ class Worker:
 
     # ---------- queue ----------
     def tq(self, c, key, *args, quiet=False, token=None, timeout=None):
-        cmd = [PY, TASKQ, c, "--worker", self.W, *(["--token", token] if token else []), *args, "--", key]  # -- : a name is never an option
+        cmd = [PY, TASKQ, c, "--worker", self.W, *(["--token", "-"] if token else []), *args, "--", key]  # -- : a name is never an option
         sys.stdout.flush()
         child_out = subprocess.DEVNULL if quiet else None
         if timeout is None:
@@ -300,7 +300,13 @@ class Worker:
         if c in pending.values():
             return X["timeout"]
         try:
-            p = subprocess.Popen(cmd, stdout=child_out)
+            p = subprocess.Popen(cmd, stdout=child_out, stdin=subprocess.PIPE if token else None)
+            if token:
+                try:
+                    p.stdin.write(f"{token}\n".encode())
+                    p.stdin.close()
+                except OSError:
+                    pass
             try:
                 return p.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -570,7 +576,7 @@ class Worker:
                       tasks=sorted(r.key for r in self.runs.values() if not r.detached), sampled=int(now), ends=self.end or None,
                       gpu_util=round(sum(recent.values()) / len(recent)) if recent else None,
                       gpu_used=self.gpu_mem[0] if self.gpu_mem else None, gpu_total=self.gpu_mem[1] if self.gpu_mem else None,
-                      cpu=cpu, cpus=self.ncpu, mem_used=None if rss is None else rss // 2**20, mem_limit=self.mem_mb or None,
+                      cpu=cpu, cpus=self.ncpu, mem_used=None if rss is None else rss // 2**20, mem_limit=C.memory_limit_mb(self.mem_alloc) or None,
                       refused=self.refused, idle_since=None if self.runs else self.idle_since or None)
         path = self.usage_file()
         tmp = f"{path}.{os.getpid()}.tmp"

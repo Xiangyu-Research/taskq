@@ -82,6 +82,17 @@ ok("compare: a requirement against unproven capacity is unproven, one above it a
    and S.compare({"gpu_mem": 40}, gpu_mem=32)[0] and S.compare({"mem": "32G", "gpu_mem": 20}, 64 * 1024, 80) == ([], [])
    and S.compare({"gpu_mem": 40}, mem_mb=1) == ([], ["gpu_mem"])
    and C.memory_mb("2T") == 2 * 1024 ** 2)
+_cpu_gpu = dict(S.sendable(g), device="cpu", res={"gpu_mem": 8})
+try:
+    S.from_sent(_cpu_gpu)
+    _why = ""
+except S.SpecError as e:
+    _why = str(e)
+ok("a cpu task that requires GPU memory, which no cpu worker ever proves, is refused at admission with the reason; a stored"
+   " one is still read, and the same rule is the pipeline's", "never proves GPU memory" in _why
+   and S.from_sent(_cpu_gpu, stored=True)["res"] == {"gpu_mem": 8.0}
+   and S.from_sent(dict(_cpu_gpu, device="gpu"))["device"] == "gpu"
+   and S.unprovable("cpu", {"gpu_mem": None}) is None and S.unprovable(None, {"gpu_mem": 1}))
 for removed in ("wait_gpu", "gpus"):
     bad = {removed: 1}
     ok(f"reject removed {removed} on submission and receipt",

@@ -411,7 +411,7 @@ the queue lock. An unknown outcome keeps the assignment until a fresh observatio
 A Hub assignment names its executor in `assigned` and keeps its claim token until release.
 Local workers keep their distinct `worker`, `host` and heartbeat fields. Every `beat`, `release` and `missing` must carry the token of the lease it edits (the third line
 `next` printed, or the assignment's token): a call without one is refused, and an earlier round's or another worker's token
-changes nothing. A worker that still holds
+changes nothing. The worker gives it as `--token -` and writes it on the command's stdin, so it never shows in the process list. A worker that still holds
 the task can be writing results. Missing, stale or mismatched observations show as `unobserved`.
 Only a fresh executor report with no entry for the task can confirm that it is still being sent: a row there of another
 submission, or one the Hub has no placement for, is `unobserved` with cause `unmatched`.
@@ -820,7 +820,7 @@ Use `taskq plan` to preview this decision and `taskq show KEY` to inspect a task
 
 Use `[[step]]` with a single `command`, an optional `name`, one optional `env`, and optional
 `[step.resources]` (`gpu` defaults to false, `memory_gb` and `vram_gb` accept positive integers).
-Set `gpu = true` to request `vram_gb`. A comma-separated list in `env` is invalid.
+Set `gpu = true` to request `vram_gb`; a raw spec with `res.gpu_mem` needs `device = "gpu"` (a cpu worker never proves GPU memory, so the task would never be claimed). A comma-separated list in `env` is invalid.
 The project generates combinations and verifies its own results. A nonzero exit fails that step.
 Keep scripts idempotent and resume from files under writable targets. Later steps run in order,
 possibly on another executor. The worker runs the literal shell command, then writes a regular

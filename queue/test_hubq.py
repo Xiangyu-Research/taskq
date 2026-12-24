@@ -515,4 +515,98 @@ os.unlink(marker)
 rc, out = tq(unknown_queue, "next", "--worker", "worker-2", "--envs", "base,fixture")
 ok("normal reads allow the original task to be claimed after recovery", rc == 0 and out.startswith(owner + "\n"), out)
 
+
+# ---- leases: only the current token edits a lease, on both stores; one call with several keys is judged key by key ----
+def snapshot(where):
+    kind, path = where
+    if kind == "db":
+        with sqlite3.connect(path) as c:
+            tables = [t for t, in c.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            return {t: sorted(map(repr, c.execute(f"SELECT * FROM {t}"))) for t in tables}
+    out = {}
+    for dp, dirs, files in os.walk(path):
+        dirs[:] = [x for x in dirs if x != proto.QUEUE["lock"]]
+        for f in files:
+            with open(os.path.join(dp, f), "rb") as fh:
+                out[os.path.relpath(os.path.join(dp, f), path)] = fh.read()
+    return out
+
+
+def store_of(where):
+    return taskq.qstore.DbStore(where[1]) if where[0] == "db" else taskq.qstore.FileStore(where[1])
+
+
+def claim_next(where, *exclude):
+    rc, out = tq(where, "next", "--worker", "W", "--envs", "base", *(["--exclude", *exclude] if exclude else []))
+    return out.splitlines()[2] if rc == 0 else None
+
+
+def age(where, key, seconds):
+    st = store_of(where)
+    st.claim_put(key, dict(st.claim(key), beat=time.time() - seconds))
+
+
+def skip_lines(where, key):
+    return store_of(where).lines("skips", key)
+
+
+for where in (("files", os.path.join(T, "lease-files")), ("db", os.path.join(T, "lease.db"))):
+    kind = where[0]
+    for f in range(2):
+        assert tq(where, *toy(f))[0] == 0
+    ka, kb = sorted(t["key"] for t in status(where)["tasks"])
+    t1 = claim_next(where, kb)
+    age(where, ka, 1800)
+    t2 = claim_next(where, kb)
+    ok(f"{kind}: same worker name, same task: two leases T1 then T2", t1 and t2 and t1 != t2 and store_of(where).claim(ka)["token"] == t2)
+    age(where, ka, 600)
+    before = snapshot(where)
+    attempts = [("T1", ["--token", t1]), ("no token", []), ("empty token", ["--token", ""]), ("wrong token", ["--token", "not-" + t2]),
+                ("other worker", ["--token", t2])]
+    ops = [("beat", ["--strict"]), ("beat", []), ("release", []), ("release", ["--failed", "late"]), ("release", ["--skip", "no fit"]),
+           ("missing", ["--why", "gone"])]
+    for name, who in attempts:
+        worker = "V" if name == "other worker" else "W"
+        for op, extra in ops:
+            rc, out = tq(where, op, "--worker", worker, *who, *extra, ka)
+            refused = rc == taskq.REFUSED if name in ("no token", "empty token") else True
+            ok(f"{kind}: {name} {op} {' '.join(extra)}: no side effect on T2" + (", refused" if refused and name in ("no token", "empty token") else ""),
+               refused and snapshot(where) == before, (rc, out))
+    ok(f"{kind}: T2 renews", tq(where, "beat", "--worker", "W", "--token", t2, "--strict", ka)[0] == 0
+       and time.time() - store_of(where).claim(ka)["beat"] < 10)
+    rc, _ = tq(where, "release", "--worker", "W", "--token", t2, "--failed", "this round failed", ka)
+    after = snapshot(where)
+    rc2, _ = tq(where, "release", "--worker", "W", "--token", t2, "--failed", "this round failed", ka)
+    ok(f"{kind}: T2 releases once; a replay after a lost reply records nothing more",
+       rc == rc2 == 0 and store_of(where).claim(ka) is None and store_of(where).get("failtail", ka) and snapshot(where) == after)
+
+    tq(where, "retry", ka)
+    ta, tb = claim_next(where, kb), claim_next(where, ka)
+    old_b = store_of(where).claim(kb)
+    age(where, ka, 600)
+    rc, out = tq(where, "beat", "--worker", "W", "--token", ta, "--strict", ka, kb)
+    ok(f"{kind}: beat --strict with one key's token over two keys renews that key, reports the other lost and leaves its lease",
+       rc == proto.EXIT["lost"] and out.split() == [kb] and time.time() - store_of(where).claim(ka)["beat"] < 10
+       and store_of(where).claim(kb) == old_b, (rc, out))
+    rc, out = tq(where, "release", "--worker", "W", "--token", ta, "--skip", "no fit", ka, kb)
+    ok(f"{kind}: release --skip with one key's token over two keys skips and releases only that key",
+       rc == 0 and store_of(where).claim(ka) is None and len(skip_lines(where, ka)) == 1
+       and store_of(where).claim(kb) == old_b and not skip_lines(where, kb), (rc, out))
+
+    tq(where, "retry", ka)
+    tc = claim_next(where, kb)
+    held = store_of(where).claim(ka)
+    with patch.object(taskq, "write_fail_tail", return_value=False):
+        rc, _ = tq(where, "release", "--worker", "W", "--token", tc, "--failed", "boom", "--skip", "no fit", ka)
+    ok(f"{kind}: a failure record that cannot be saved writes no skip and keeps the lease",
+       rc == taskq.REFUSED and store_of(where).claim(ka) == held and not skip_lines(where, ka))
+    with patch.object(taskq, "_finish_lease", side_effect=OSError("fixture: release write failed")):
+        rc, _ = tq(where, "release", "--worker", "W", "--token", tc, "--skip", "no fit", ka)
+    left = len(skip_lines(where, ka))
+    ok(f"{kind}: a release that fails after the skip keeps the lease", rc == taskq.REFUSED and store_of(where).claim(ka) == held
+       and left == (0 if kind == "db" else 1), left)
+    rc, _ = tq(where, "release", "--worker", "W", "--token", tc, "--skip", "no fit", ka)
+    ok(f"{kind}: the retry releases and leaves one skip line", rc == 0 and store_of(where).claim(ka) is None
+       and len(skip_lines(where, ka)) == 1, skip_lines(where, ka))
+
 fixture.finish()

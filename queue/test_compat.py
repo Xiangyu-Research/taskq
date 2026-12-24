@@ -269,7 +269,8 @@ ok(f"worker next with no task for these envs: exit {WORKER_RC['nothing']}, print
 rcs = [worker("beat", "--worker", "pw", "--token", tb, "--strict", "--", "pin/b").returncode,
        worker("beat", "--worker", "pw", "--token", tb, "pin/b", "--strict").returncode,
        worker("beat", "--worker", "pw", "--token", tb, "pin/b").returncode]
-ok("worker beat: --strict before or after the key, or left out: exit 0", rcs == [0, 0, 0])
+rcs.append(run([BIN, "worker", "beat", "--worker", "pw", "--token", "-", "--strict", "--", "pin/b"], ENVP, stdin=tb + "\n", cwd=PROJ).returncode)
+ok("worker beat: --strict before or after the key, or left out, or the token on stdin (--token -): exit 0", rcs == [0, 0, 0, 0])
 r = worker("beat", "--worker", "other", "--token", tb, "--strict", "--", "pin/b")
 ok(f"worker beat --strict on a claim that is not ours: exit {WORKER_RC['lost']}, prints the key",
    r.returncode == WORKER_RC["lost"] and r.stdout.split() == ["pin/b"])
@@ -284,13 +285,12 @@ _, st = status(CORE, QP, DP)
 ok("worker release --lock-wait: exit 0, the claim is gone", r.returncode == 0 and st["pin/a"]["worker"] is None)
 
 
-HEAVY = ["res={\"mem\": \"200G\", \"gpu_mem\": 48}"]
+HEAVY = ["res={\"mem\": \"200G\"}"]
 QH, DH = new_queue("heavy")
 add(CORE, QH, DH, "hv/a", extra=HEAVY)
 known = drive(CORE, CORE, QH, DH, "hk", [["claim", "hk-1"]])
 unknown = drive(CORE, CORE, QH, DH, "hu", [["claim", "hu-1"]], COMPAT_UNKNOWN="1")
-ok("a worker with known memory refuses a task needing more; one that cannot read its memory or GPU memory refuses it too, as"
-   " unproven", known[0][0] == WORKER_RC["nothing"] and unknown[0][0] == WORKER_RC["nothing"] and '"unproven": 1' in unknown[0][2],
+ok("a worker with known memory refuses a task needing more; one that cannot read its memory refuses it too, as unproven", known[0][0] == WORKER_RC["nothing"] and unknown[0][0] == WORKER_RC["nothing"] and '"unproven": 1' in unknown[0][2],
    (known, unknown))
 
 

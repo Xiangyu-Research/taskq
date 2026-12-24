@@ -16,7 +16,7 @@ import taskq  # noqa: E402
 
 w = C.Worker.__new__(C.Worker)
 w.qdir = fixture.tmpdir()
-w.W, w.host, w.ncpu, w.mem_mb, w.end = "4242", "n1", 2, 4096, int(time.time()) + 3600
+w.W, w.host, w.ncpu, w.mem_alloc, w.end = "4242", "n1", 2, 4096, int(time.time()) + 3600
 w.gpu_samples, w.gpu_mem = ((int(time.time()), {"u0": 80, "u1": 60}),), [3000, 16000]
 w.usage_due, w.usage_ticks, w.usage_at = 0, {}, None
 w.refused, w.idle_since = None, 0
@@ -26,7 +26,7 @@ try:
     r.sid = busy.pid
     w.runs = {busy.pid: r}
     clock = [1000.0]
-    with patch.object(C.time, "monotonic", lambda: clock[0]):
+    with patch.object(C.time, "monotonic", lambda: clock[0]), patch.object(C.C, "memory_limit_mb", lambda allocated=None: allocated):
         w.report_usage()
         first = w.usage_at
         time.sleep(1.5)
@@ -37,8 +37,9 @@ try:
     path = w.usage_file()
     with open(path) as f:
         report = json.load(f)
-    fixture.ok("a worker that has not tried to claim yet reports its refusals as unknown; a busy one has no idle time",
-               report["refused"] is None and report["idle_since"] is None, report)
+    fixture.ok("a worker that has not tried to claim yet (its slots filled by adopted runs) reports its refusals as unknown, its"
+               " memory limit read at report time; a busy one has no idle time",
+               report["refused"] is None and report["idle_since"] is None and report["mem_limit"] == 4096 and not hasattr(w, "mem_mb"), report)
     fixture.ok("the report has the fields of WORKER_USAGE, its tasks, its job's end and the mean GPU use",
                tuple(report) == C.proto.WORKER_USAGE and report["tasks"] == ["runs/a/train"] and report["ends"] == w.end
                and report["gpu_util"] == 70 and (report["gpu_used"], report["gpu_total"]) == (3000, 16000)

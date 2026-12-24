@@ -9,6 +9,7 @@ import uuid
 import mounted as mounts_io
 import proto as P
 import schema
+import spec as S
 import ws
 import ws_files
 
@@ -48,8 +49,8 @@ def steps(doc):
         validate(s, schema.PIPELINE_STEP_FIELDS, f"step {i}")
         r = s.get("resources", {})
         validate(r, schema.PIPELINE_RESOURCE_FIELDS, f"step {i} resources")
-        if "vram_gb" in r and not r.get("gpu"):
-            raise ws.WsError("vram_gb requires gpu = true")
+        if why := S.unprovable("gpu" if r.get("gpu") else "cpu", {"gpu_mem": r.get("vram_gb")}):
+            raise ws.WsError(f"step {i}: {why}")
         env = s.get("env")
         if env and ("," in env or env != env.strip() or not env.isprintable()):
             raise ws.WsError(f"step {i}: env must name one environment")
@@ -162,7 +163,6 @@ def execution_spec(path, plan, index):
 
 def freeze(path, w, needs):
     """Resolve once, binding each prerequisite to its submitted plan version."""
-    import spec as S
     steps = []
     for i in range(1, len(w["steps"]) + 1):
         try:

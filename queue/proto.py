@@ -472,10 +472,15 @@ def same_submission(row, added):
     return isinstance(row, dict) and same_stamp(row.get("added"), added)
 
 
+def owns_lease(claim, holder, token):
+    """The exact lease: its holder (the assigned site, else the worker) and the token its claim or assignment printed."""
+    return (isinstance(claim, dict) and isinstance(token, str) and bool(token) and bool(holder)
+            and str(claim.get("assigned") or claim.get("worker")) == str(holder) and claim.get("token") == token)
+
+
 def owns_assignment(claim, site, token):
     """Check the Hub's claim record under the task key before changing an assignment."""
-    return (isinstance(claim, dict) and isinstance(token, str) and bool(token) and bool(site)
-            and claim.get("assigned") == site and claim.get("token") == token)
+    return owns_lease(claim, site, token) and bool(claim.get("assigned"))
 
 
 def same_claim(row, token):

@@ -269,9 +269,10 @@ with patch.object(w, "make_room", return_value=True), patch.object(C.subprocess,
         write(w.task_log(live), "not started: token=fixture-secret")
         w.settle(live, live.started + w.EARLY_FAIL + 1)
         argv = issued.call_args.args[0]
-        ok(f"actual settlement {command} (failed={failed}) keeps the original token and no raw logs",
+        ok(f"actual settlement {command} (failed={failed}) keeps the original token, sent on stdin, and no raw logs",
            issued.call_count == 1 and argv[2] == command and argv[-1] == live.key
-           and argv.count("--token") == 1 and argv[argv.index("--token")+1] == "started-token"
+           and argv.count("--token") == 1 and argv[argv.index("--token")+1] == "-" and "started-token" not in argv
+           and issued.return_value.stdin.write.call_args.args[0] == b"started-token\n"
            and ("--failed" in argv) == failed and "fixture-secret" not in " ".join(argv))
     live.why = "lost"
     issued.reset_mock()
@@ -283,7 +284,8 @@ with patch.object(w, "make_room", return_value=True), patch.object(C.subprocess,
     argv = issued.call_args.args[0]
     ok("failed launch settles only its original token and does not register an execution",
        set(w.runs) == prior and issued.call_count == 2 and argv[2] == "release" and argv[-1] == "fixture/not-started"
-       and argv.count("--token") == 1 and argv[argv.index("--token")+1] == "failed-launch-token"
+       and argv.count("--token") == 1 and argv[argv.index("--token")+1] == "-" and "failed-launch-token" not in argv
+       and queue_child.stdin.write.call_args.args[0] == b"failed-launch-token\n"
        and "--failed" in argv)
 
 exited = C.Run(421, "fixture/already-failed", token="failed")

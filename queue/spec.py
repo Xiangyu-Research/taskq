@@ -193,6 +193,13 @@ def envs_of(s):
     return names
 
 
+def unprovable(device, res):
+    """A requirement no worker that claims this device can ever prove: GPU memory on a cpu task."""
+    if (res or {}).get("gpu_mem") is not None and device != "gpu":
+        return "a GPU memory requirement (res.gpu_mem, vram_gb) needs a GPU task (device = gpu, gpu = true): a cpu worker never proves GPU memory"
+    return None
+
+
 def compare(res, mem_mb=None, gpu_mem=None):
     """Each item the task's res requires against what is proven to be offered (None: not proven) -> (shortfall [(item, need,
     have)], unproven [item]). The hub rules out only a shortfall; a worker claims only with neither."""
@@ -796,6 +803,8 @@ def from_sent(text, *, stored=False):
     if _pipeline_step(s) or (s.get("ws") and (not stored or mounted)):
         check_pipeline(s)
     if not stored:
+        if why := unprovable(s.get("device"), s["res"]):
+            raise SpecError(why)
         _size_ok(sendable(s))
     return s
 
