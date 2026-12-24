@@ -97,7 +97,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py` |
 | `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py`, `test_hubloop.py` |
 | `monitor/hubloop.py` | `test_hubloop.py`, `test_hubrun.py` |
-| frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |
+| frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls, their arguments and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_remote_transport.py`, `test_tunnel_control.py`, `test_transfer_rules.py` (`sync/tunnel.py`), `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |
 | anything crossing modules (send, transfer, finish, fetch in one pass) | `test_e2e.py` (resident, separate store and fake Slurm layouts) |
 <!-- /tests -->
@@ -111,7 +111,8 @@ finds it), plus those in the table (run the full suite once at the end of a chan
   records name; such sweeps run in the upkeep pass, which waits for the format check (a renamed field once emptied the input file lists).
 - Changes that go live without a cutover do not change:
   - the arguments and exit codes of `taskq worker next/beat/release` (running workers and queued Slurm jobs use them); the tests in `self test` guarding this interface (worker calls,
-    stops, bundles) must pass;
+    stops, bundles) must pass. What `next` prints (one JSON line, `proto.CLAIM_REPLY`) is read only by the worker of the same bundle,
+    so it is not frozen;
   - the versioned `taskq status --json` and `spec collect --json` the hub reads from executors (one line starting with `@@JSON`), fields add-only;
   - the launcher path inside a bundle (queued Slurm jobs find it at the same path under `code/current` when they start).
 

@@ -43,6 +43,10 @@ An omitted mount means scratch space. Use explicit `after = ["../prepare"]` abov
 for dependencies. Submit prerequisites first or in the same batch. A resumed pipeline uses the
 original frozen steps. Use explicit mounts for external files and keep workspace symlinks internal.
 A directory-free command resolves file arguments relative to the calling directory.
+`memory_gb` and `vram_gb` are minimums. The hub sends a task nowhere it is proven too small for, and a worker
+claims it only once it has proven each one (RAM from its allocation, GPU memory from its smallest card); an executor that
+reports neither does not refuse the task, but its workers leave it waiting (`unproven`) until one can prove them.
+`vram_gb` needs `gpu = true`.
 See [workspace semantics](queue/README.md#workspaces) for details.
 A workspace needs no Git checkout, project file or plugin. Configure the machines once on the account.
 For scheduling, transfers and task configuration see [how taskq works](queue/README.md).
@@ -134,7 +138,9 @@ with a whole percentage and the amounts on hover, sizes in binary units (KiB, Mi
   The time remaining uses live progress first; hover over it to see whether it comes from progress or historical runtimes. A task's
   details give its waiting reason or failure, its pipeline steps with the machines each ran on and for how long, its events and log.
 - **机器** lists machines with running and ready task counts, capacity and GPU use. Resident totals cover workers open for new tasks.
-  A partial drain shows open and free slots separately. A machine's details show all physical GPUs, CPU and
+  A partial drain shows open and free slots separately: open slots are those of workers not drained, paused or outside
+  their window; free slots are what the last pass found free on them (a slot whose worker still cleans up or settles after a
+  task counts as busy), shown as unknown, never 0, when the pass could not read them. A machine's details show all physical GPUs, CPU and
   memory, or for a Slurm cluster its jobs (with the predicted start of queued ones), what each running job uses, and its tasks.
 - **传输** has two tables. 进行中 shows route and task, checking, copying, live speed and total time; each row draws at most
   one bar, for an unfinished step with a fixed total (copying first), and writes the other as numbers. Copying amount,
@@ -200,9 +206,9 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | command | what it does |
 |---|---|
 | `taskq switches` | switches in force: drains, pauses, queue off, with reason and end ([--json]) |
-| `taskq queue` | the hub queue's master switch: off (nothing is assigned or sent; running tasks keep running) \| --clear |
+| `taskq queue` | the hub queue's master switch: off (nothing is assigned or sent, and the hub fetches, stops and brings back nothing on executors; running tasks keep running) \| --clear |
 | `taskq drain` | stop a machine's or one worker's tasks now and start none (`machine[/worker]`; --soft: let them finish; --for / --until: ends by itself; --why; --clear) |
-| `taskq pause` | take a machine out: nothing new starts there, its workers stop at once and each of its tasks comes back (progress kept) to run elsewhere; `taskq switches` shows pausing, then paused once all are back and the hub stops contacting it; a failed task comes back still failed and runs again only after `taskq retry`; a pause carried over by `taskq self migrate` shows as kept until it is issued again or cleared (--for / --until, --why; --clear) |
+| `taskq pause` | take a machine out: nothing new starts there, its workers stop at once and each of its tasks comes back one by one to run elsewhere, bringing what its `rw` mounts and logs hold on disk (what was only in memory is lost: the command resumes from its own checkpoints); `taskq switches` shows pausing, then paused once all are back and the hub stops contacting it; a failed task comes back still failed and runs again only after `taskq retry`; a pause carried over by `taskq self migrate` shows as kept until it is issued again or cleared (--for / --until, --why; --clear) |
 
 **Executors**
 
@@ -297,7 +303,7 @@ Exit codes (`proto.EXIT`):
 | `taskq submit` | 0 queued or previewed; 2 invalid submission; 3 already queued; 6 every step done |
 | `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log changed within `FRESH_LOG`, or its files could not be read); 4 none of them in the queue. Dependent pipelines wait until their prerequisites finish |
 | `taskq status` | 1 queue unreadable |
-| `taskq worker next` | 0 claimed; 10 nothing to claim; 11 wait first (leave room for queued, recently stopped tasks); 12 paused (data dir unreadable, or the on-disk format is not this code's: `taskq self migrate`) |
+| `taskq worker next` | 0 claimed; 10 nothing to claim; 11 wait first (leave room for queued, recently stopped tasks); 12 paused (the worker or machine is drained or its controls are unreadable, the data dir is unreadable, or the on-disk format is not this code's: `taskq self migrate`); 0 prints the claim as one JSON line |
 | `taskq worker beat --strict` | 13 some claims are no longer ours |
 | `taskq worker missing` | 1 not claimed by us |
 | `taskq worker beat`, `release`, `missing` | 3 refused without the lease's `--token`, nothing changed |

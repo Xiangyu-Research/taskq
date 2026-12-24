@@ -939,15 +939,15 @@ AUTO_SWITCHES = {  # the [auto] table of .taskq.toml
 }
 # Day-to-day switches. The first value is the default. Worker scope also accepts an entire machine.
 SWITCHES = dict(
-    queue=dict(scope=None, values=("off",), help="nothing is assigned or sent; running tasks keep running"),
+    queue=dict(scope=None, values=("off",), help="nothing is assigned or sent and nothing fetched, stopped or brought back; running tasks keep running"),
     drain=dict(scope="worker", values=("on", "soft"), help="stop workers and release their tasks on the next pass; "
                "with --soft let running tasks finish. Drained workers take no new tasks"),
     pause=dict(scope="machine", values=("on", "stopped", "kept"), help="nothing new starts there; its workers stop at once and each of its tasks"
-               " comes back (progress returned to the store) to run elsewhere; once all are back the hub stops contacting it"),
+               " comes back with what its rw mounts and logs hold on disk to run elsewhere; once all are back the hub stops contacting it"),
 )
 # A pause row's value: "on" while it winds down (pausing), "stopped" once the hub confirmed that request complete (paused); only the
-# hub's confirmation writes "stopped" (switches.settle_pause), a repeated taskq pause keeps the request. "kept": a pause from before
-# hub schema 17 (self migrate): no contact and nothing pulled back until taskq pause renews it as a new request or --clear removes it.
+# hub's confirmation writes "stopped" (switches.settle_pause), a repeated taskq pause keeps the request. "kept": a pause carried
+# over by self migrate: no contact and nothing pulled back until taskq pause renews it as a new request or --clear removes it.
 PAUSE_ON, PAUSE_DONE, PAUSE_KEPT = "on", "stopped", "kept"
 PAUSE_STATE = {PAUSE_ON: "pausing", PAUSE_DONE: "paused", PAUSE_KEPT: "kept"}
 PAUSE_UNKNOWN = "unknown"

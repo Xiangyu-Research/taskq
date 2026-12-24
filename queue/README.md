@@ -184,9 +184,9 @@ force; `proto.SWITCHES` lists the kinds:
 
 | switch | target | what it does |
 |---|---|---|
-| `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
+| `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent and no executor action runs (`relay.plan` plans no fetch, stop, removal or pause return); running tasks keep running and workers are still started for tasks already there; alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
-| `pause` (`taskq pause`) | machine | one request, in three states (`proto.PAUSE_STATE`; `taskq switches` and `--json` `state`). **pausing** (value `on`): nothing new starts there (takes, sends, resumes, retries, moves, new workers or jobs, environment builds, backups), its whole machine is hard-drained, and the hub keeps contacting it only to stop its workers and bring each task back; **paused** (value `stopped`): every task is back and the hub makes no regular contact; **kept** (value `kept`): a pause from before hub schema 17, no contact until renewed or cleared. While a machine or the Store pauses, no assignment reaches it. Unreadable controls count as `unknown`: nothing new starts and the machine is not contacted |
+| `pause` (`taskq pause`) | machine | one request, in three states (`proto.PAUSE_STATE`; `taskq switches` and `--json` `state`). **pausing** (value `on`): nothing new starts there (takes, sends, resumes, retries, moves, new workers or jobs, environment builds, backups), its whole machine is hard-drained, and the hub keeps contacting it only to stop its workers and bring each task back; **paused** (value `stopped`): every task is back and the hub makes no regular contact; **kept** (value `kept`): a pause carried over by `taskq self migrate`, no contact until issued again or cleared. While a machine or the Store pauses, no assignment reaches it. Unreadable controls count as `unknown`: nothing new starts and the machine is not contacted |
 
 Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
 (`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time, reason and who set it); a
@@ -216,7 +216,7 @@ retry`; no automatic retry starts on the sealed machine), a copy stopped on the 
 retry`, `stop`, `rm` and `move` act on the hub alone. When the hub claims, read again under the hub queue lock, hold none there,
 the request is marked complete in the same lock (`switches.settle_pause`: only the request with that `t` still pausing, so a late
 confirmation never ends a newer request; event `paused`). Pausing a pausing or paused machine again keeps the request. A pause
-kept from before hub schema 17 (state `kept`) starts no contact and brings nothing back; `site:<machine>:pausing` says so until
+carried over by `taskq self migrate` (state `kept`) starts no contact and brings nothing back; `site:<machine>:pausing` says so until
 `taskq pause <machine>` starts a request that brings each task back, or `--clear` lifts it. `taskq pause --clear` or the end time
 removes the request: no further take-back starts; returns already begun (a held
 copy, a fetch, a removal) finish by their own conditions, since their records are the placement and hold, not the pause.
@@ -436,8 +436,8 @@ The executor returns a structured receipt per key. A later edit checks the origi
 the queue lock. An unknown outcome keeps the assignment until a fresh observation resolves it.
 
 A Hub assignment names its executor in `assigned` and keeps its claim token until release.
-Local workers keep their distinct `worker`, `host` and heartbeat fields. Every `beat`, `release` and `missing` must carry the token of the lease it edits (the third line
-`next` printed, or the assignment's token): a call without one is refused, and an earlier round's or another worker's token
+Local workers keep their distinct `worker`, `host` and heartbeat fields. Every `beat`, `release` and `missing` must carry the token of the lease it edits (the `token`
+of the JSON line `next` printed, or the assignment's token): a call without one is refused, and an earlier round's or another worker's token
 changes nothing. The worker gives it as `--token -` and writes it on the command's stdin, so it never shows in the process list. A worker that still holds
 the task can be writing results. Missing, stale or mismatched observations show as `unobserved`.
 Only a fresh executor report with no entry for the task can confirm that it is still being sent: a row there of another
@@ -699,7 +699,7 @@ where the type's `capacity` proves it from the card totals (`cards`) every statu
 otherwise the worker stays a candidate. At the claim the worker must prove each resource a task requires: it reads its memory
 (the allocation, capped by every cgroup, divided by its slots) and its smallest card's total again at each claim, and skips a
 task whose requirement it cannot prove (`unproven`) or that is larger, then claims the next one. The proven limits of a pass also enter its eligibility answer
-(`refill.static_options`), so dispatch, `taskq move --to` and the hand-back of stranded tasks all treat a proven shortfall as an
+(`refill.static_options`), so dispatch, `taskq move --to` and the return of stranded tasks all treat a proven shortfall as an
 executor the task cannot run on. `plan` starts workers only for a worker with matching tasks; when
 tasks wait that no worker matches, its reason names the most common mismatch (`proto.MISFIT`) and the count. The same codes come
 back from workers: `taskq next` prints the refusals of a pass that claimed nothing (`proto.NEXT_REFUSED`), and the worker writes the
@@ -861,7 +861,7 @@ If an executor no longer matches the spec or all matching workers are drained in
 there is no progress on the executor or store and no transfer or other edit is pending. An existing executor copy
 must pass the same idle check as a capacity withdrawal. A task with progress stays there and `site:<executor>:stranded:<key>`
 suggests how to clear the drain or use `taskq move <key> --to <executor> --restart`. A timed drain, such as a worker
-window, waits for its end. On a pausing executor `relay.stranded` hands back every assignment at once, each as soon as nothing
+window, waits for its end. On a pausing executor `relay.stranded` brings back each assignment as soon as nothing
 there can write it: an unstarted or unpublished one by `withdraw` (an input transfer under way is stopped first), a half-done or
 interrupted copy by `rhold` (held ready, partially fetched to the store, dropped, then released), so it keeps its key, `added`,
 `nice`, order and verified store progress and runs elsewhere by the usual choice. A copy a worker still runs waits for the hard
@@ -1322,8 +1322,9 @@ Database upgrades preserve claims and frozen placements so existing executor cop
 Rolling back across the schema boundary requires restoring the matching Hub snapshot.
 A step that removes fields from task definitions (schema 16: place, hours, resume, resumable and `res.cpus`) cannot keep a placed
 copy that still carries them, since the copy's identity is its frozen definition: it refuses, changing nothing, and the listing names
-those copies (`cannot apply yet`). Cutover order: stop `taskq hub run`, update the code, run `taskq self migrate` and let each copy it
-names finish or move it back to the Hub, run `taskq self migrate --apply`, then start the loop again.
+those copies (`cannot apply yet`). Cutover order: run the new code's `taskq self migrate` (it only reads) while the old hub still
+runs, let each copy it names finish and come back under the old hub's passes (they fetch nothing while it is stopped), then stop
+`taskq hub run`, update the code, run `taskq self migrate --apply` and start the loop again.
 
 ### Moving a dir tree
 
