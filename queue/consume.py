@@ -6,7 +6,9 @@ Slurm and resident workers share the drain, GPU admission and pad policies in qu
     python3 consume.py --selftest   run in a new bundle before switching: exit 0 when imports, script syntax and the handoff format are fine
 """
 from contextlib import contextmanager
+import hashlib
 import json
+import math
 import os
 import shlex
 import signal
@@ -133,6 +135,116 @@ def worker_base_env(env):
     return out
 
 
+class HandoffError(ValueError):
+    pass
+
+
+LAUNCHER_MARKS = {"# taskq-worker-preflight-v2": 2, "# taskq-worker-preflight-v1": 1}
+WHYS = ("", "stop", "shutdown", "killed", "signal", "lost", "lease-unconfirmed")
+
+
+def _fields(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise HandoffError(f"field {k} appears twice")
+        d[k] = v
+    return d
+
+
+def _num(x, lo=0, hi=float("inf")):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and lo <= x <= hi
+
+
+def _pid(x):
+    return type(x) is int and 1 < x < 2**31
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def decode_handoff(text):
+    """The one reading of a bundle-switch handoff: the whole document checked, or HandoffError naming the first fault (never a value)."""
+    try:
+        d = json.loads(text, object_pairs_hook=_fields)
+    except HandoffError:
+        raise
+    except (ValueError, TypeError):
+        raise HandoffError("not JSON") from None
+    if not isinstance(d, dict) or d.get("v") != proto.HANDOFF:
+        raise HandoffError(f"not version {proto.HANDOFF}")
+    top = set(proto.HANDOFF_TOP)
+    if not top - {"n"} <= set(d) <= top:
+        raise HandoffError("its fields differ from the protocol")
+    if d["pending_missing"] != {} or d["pending_stopped"] != {}:
+        raise HandoffError("it carries unsettled exits")
+    now, mono = time.time() + 5, time.monotonic()
+    tasks = d["tasks"]
+    if not isinstance(tasks, list) or ("n" in d and d["n"] != len(tasks)):
+        raise HandoffError("its task list is incomplete")
+    for f, good in (("t0", type(d["t0"]) is int and 0 < d["t0"] <= now), ("changed", type(d["changed"]) is int and d["changed"] >= 0),
+                    ("idle_since", type(d["idle_since"]) is int and d["idle_since"] >= 0),
+                    ("excl", isinstance(d["excl"], list) and all(isinstance(k, str) for k in d["excl"])),
+                    ("later", isinstance(d["later"], dict) and all(_num(t) for t in d["later"].values())),
+                    ("fail_at", isinstance(d["fail_at"], list) and all(_num(t, 0, now) for t in d["fail_at"])),
+                    ("lease_seen", isinstance(d["lease_seen"], dict) and all(_num(t, 1e-9, mono) for t in d["lease_seen"].values())),
+                    ("lease_unknown", isinstance(d["lease_unknown"], dict))):
+        if not good:
+            raise HandoffError(f"bad {f}")
+    pids, sids, keys = set(), set(), set()
+    for i, t in enumerate(tasks):
+        if not isinstance(t, dict) or set(t) != set(proto.HANDOFF_TASK):
+            raise HandoffError(f"task {i}: its fields differ from the protocol")
+        for f, good in (("pid", _pid(t["pid"]) and t["pid"] not in pids),
+                        ("key", isinstance(t["key"], str) and not spec.bad_key(t["key"]) and t["key"] not in keys),
+                        ("token", isinstance(t["token"], str) and t["token"] and not any(c.isspace() for c in t["token"])),
+                        ("started", _num(t["started"], 1e-9, now)), ("stalled", t["stalled"] is None or _num(t["stalled"], 1e-9, now)),
+                        ("outdir", isinstance(t["outdir"], str)), ("safe", isinstance(t["safe"], str)), ("jtag", isinstance(t["jtag"], str)),
+                        ("why", t["why"] in WHYS), ("sid", t["sid"] is None or (_pid(t["sid"]) and t["sid"] not in sids)),
+                        ("session_start", t["sid"] is None and t["session_start"] is None or isinstance(t["session_start"], str)),
+                        ("zomb", type(t["zomb"]) is bool), ("ended", type(t["ended"]) is bool and (t["zomb"] or not t["ended"])),
+                        ("ooms", t["ooms"] is None or (type(t["ooms"]) is int and t["ooms"] >= 0)),
+                        ("quiet", t["quiet"] in (None, False) or _num(t["quiet"]))):
+            if not good:
+                raise HandoffError(f"task {i}: bad {f}")
+        pids.add(t["pid"])
+        keys.add(t["key"])
+        sids.add(t["sid"])
+    by_pid = {str(t["pid"]): t["token"] for t in tasks}
+    if set(d["lease_seen"]) != set(by_pid):
+        raise HandoffError("its lease records differ from its tasks")
+    if any(by_pid.get(p) != tok for p, tok in d["lease_unknown"].items()):
+        raise HandoffError("an unconfirmed lease names no task")
+    return d
+
+
+def check_identity(tasks, owner):
+    """Every wrapper still running must be a child of owner, the process that will supervise it."""
+    for t in tasks:
+        st = None if t["ended"] else C.proc_stat(t["pid"])
+        if not t["ended"] and (not st or int(st[1]) != owner):
+            raise HandoffError(f"{t['key']}: its run_task.sh is not this worker's child")
+
+
+def dry_read(text, owner):
+    """A new bundle's verdict on a handoff before the old process execs it: {"n", "digest"} or {"error"}; it changes nothing."""
+    try:
+        d = decode_handoff(text)
+        check_identity(d["tasks"], owner)
+    except HandoffError as e:
+        return {"error": str(e)[:300]}
+    return {"n": len(d["tasks"]), "digest": digest(text)}
+
+
+def launcher_level(path):
+    try:
+        with open(path) as f:
+            return max((LAUNCHER_MARKS.get(s.strip(), 0) for s in f), default=0)
+    except OSError:
+        return 0
+
+
 class Run:
     """One claim: its lease and token from the claim reply on, then the run_task.sh and the training it started. It settles once."""
 
@@ -150,7 +262,7 @@ class Run:
         self.lease_seen, self.lease_unknown = time.monotonic(), False
         self.raw, self.unstarted, self.settled = None, None, False
         self.stop_mono = self.kill_at = self.signalled = None
-        self.kill_sent, self.lost, self.stop_first = 0, "", False
+        self.kill_sent, self.lost, self.stop_first, self.unreadable = 0, "", False, False
 
 
 class Worker:
@@ -190,7 +302,7 @@ class Worker:
         self.err = ""
         self.blocked = ""
         self.stopping = False
-        self.retry_after = {}
+        self.retry_after, self.hold_until, self.held = {}, {}, None
         self.mon_stop = threading.Event()
         self.backend = slurm if os.environ.get("SLURM_JOB_ID") else resident
         self.setup_error = None
@@ -340,12 +452,6 @@ class Worker:
         d = n - r.ooms
         return f"; out of memory: {d} process{'es' if d > 1 else ''} of this job killed by the OOM killer since it started"
 
-    def adopt_exits(self, d):
-        """Translate pending work inherited from an older bundle once, at the boundary."""
-        self.pending_exits = {k: (token, deadline, "release", ()) for k, (token, deadline) in (d.get("pending_stopped") or {}).items()}
-        for key, token in (d.get("pending_missing") or {}).items():
-            self.pending_exits[key] = (token, time.monotonic() + 30, "missing", ())
-
     def write_exit(self, key, token, cmd, args, quiet=False):
         """Only the original token may settle. Both commands check it under the queue lock; never renew a finished run."""
         if not token:
@@ -469,9 +575,6 @@ class Worker:
             r.sid_fd = None
             if raw.strip().isdigit() and int(raw) > 1:
                 r.sid = int(raw)
-        elif not r.sid and not r.ended:
-            # Older bundles handed over without a session id.
-            r.sid = next((p for p, st in procs() if st[1] == r.pid and st[3] == p), None)
         if r.sid:
             # The original session can outlive its leader. Once the leader's
             # number is reused, no member of that session can remain.
@@ -643,7 +746,9 @@ class Worker:
                 try:
                     clear = self.state(r) is False
                 except Exception as e:  # noqa: BLE001
-                    say(f"{r.key}: could not read its session during shutdown ({type(e).__name__}); still supervising it")
+                    if not r.unreadable:
+                        r.unreadable = True
+                        say(f"{r.key}: could not read its session during shutdown ({type(e).__name__}); still supervising it")
                     continue
                 if not clear:
                     continue
@@ -753,7 +858,9 @@ class Worker:
     def can_add(self):
         """→ (whether another task can be claimed, what blocks it); with training running the reason goes to why_not."""
         n = len(self.runs)
-        if any(r.lease_unknown for r in self.runs.values()):
+        if getattr(self, "handoff_error", None):
+            why = self.handoff_error
+        elif any(r.lease_unknown for r in self.runs.values()):
             why = "waiting for confirmation of an existing lease"
         elif n >= self.slots:
             why = f"already {n} running"
@@ -906,143 +1013,146 @@ class Worker:
 
     # ---------- bundle switch ----------
     def handoff(self):
-        # Keep the existing wire names so an upgrade can be rolled back in place.
         names = {"zomb": "detached", "stalled": "stop_requested_at"}
         runs = [r for r in self.all_runs() if r.pid is not None]
         tasks = [dict({k: getattr(r, names.get(k, k)) for k in proto.HANDOFF_TASK}, why=r.lost or r.why) for r in runs]
-        return dict(v=proto.HANDOFF, t0=self.t0, changed=self.changed, excl=self.excl, later=self.later, fail_at=self.fail_at,
-                    idle_since=0 if self.busy() else self.idle_since, tasks=tasks,
+        return dict(v=proto.HANDOFF, n=len(tasks), t0=self.t0, changed=self.changed, excl=self.excl, later=self.later,
+                    fail_at=self.fail_at, idle_since=0 if self.busy() else self.idle_since, tasks=tasks,
                     lease_seen={str(r.pid): r.lease_seen for r in runs},
                     lease_unknown={str(r.pid): r.token for r in runs if r.lease_unknown},
-                    pending_missing={}, pending_stopped={})  # finish settlement before switching
+                    pending_missing={}, pending_stopped={})
 
     def adopt(self):
+        """Take over all of a handoff or none of it: a fault leaves this worker claiming nothing, and loop() exits."""
+        self.handoff_error = None
         h = os.environ.pop("TASKQ_HANDOFF", None)
-        if h:
-            try:
-                d = json.loads(h)
-                if d.get("v") != proto.HANDOFF:
-                    raise ValueError(f"version {d.get('v')}")
-            except ValueError as e:
-                say(f"!! cannot read the handoff ({e}); running tasks were not adopted, and once their claim expires someone else can take them")
-                d = {}
-            self.t0 = int(d.get("t0") or self.t0)
-            self.changed = int(d.get("changed") or self.changed)
-            self.excl = list(d.get("excl") or [])
-            self.later = dict(d.get("later") or {})
-            self.adopt_exits(d)
-            self.fail_at = list(d.get("fail_at") or [])
-            s = int(d.get("idle_since") or 0)
-            if self.t0 <= s <= time.time():
-                self.idle_since = s
-                say(f"idle time carried over: idle for {int(time.time()) - s} s")
-            for t in d.get("tasks") or []:
-                pid, sid = t.get("pid"), t.get("sid")
-                ids = (pid,) if sid is None else (pid, sid)
-                if any(not isinstance(p, int) or not 1 < p < 2**31 for p in ids):
-                    say("!! ignoring invalid process identity in worker handoff")
-                    continue
-                fields = {k: t.get(k) for k in proto.HANDOFF_TASK if k not in ("pid", "key", "zomb", "ended", "stalled", "session_start")}
-                r = Run(pid, t["key"], stop_requested_at=t.get("stalled"), **fields)
-                r.session_start = t.get("session_start")
-                r.ended = bool(t.get("ended"))
-                r.detached = bool(t.get("zomb"))
-                if r.why in ("lost", "lease-unconfirmed"):
-                    r.lost = r.why
-                if r.stop_requested_at:
-                    r.stop_mono = time.monotonic() - max(0, time.time() - r.stop_requested_at)
-                    r.kill_at, r.stop_first = r.stop_mono + self.grace(r.lost or r.why), True
-                # Old workers did not send this optional field. Refresh immediately
-                # and avoid assuming the whole lease is still available on failure.
-                seen = (d.get("lease_seen") or {}).get(str(r.pid))
-                if isinstance(seen, (int, float)) and 0 < seen <= time.monotonic():
-                    r.lease_seen = seen
-                else:
-                    r.lease_seen = None
-                pending = d.get("lease_unknown") or {}
-                r.lease_unknown = str(r.pid) in pending and pending[str(r.pid)] == r.token
-                self.runs[r.pid] = r
-                say(f"{'following unstoppable' if r.detached else 'taking over'} {r.key} (pid {r.pid})")
-
-    def selftest(self, core):
+        if not h:
+            return
         try:
-            r = subprocess.run([PY, os.path.join(core, "queue", "consume.py"), "--selftest"], stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError) as e:
-            return False, str(e)
-        last = (r.stdout.strip().split("\n") or [""])[-1][:300]
-        return r.returncode == 0, last or f"exit code {r.returncode}"
+            d = decode_handoff(h)
+            check_identity(d["tasks"], os.getpid())
+        except HandoffError as e:
+            self.handoff_error = f"cannot take over the previous worker's tasks ({e})"
+            say(f"!! {self.handoff_error}; claiming nothing and exiting: their training stops without the old worker and their claims expire")
+            return
+        self.take(d)
 
-    def prepare_launcher(self, launcher, env):
-        """Check and capture a modern launcher's actual interpreter environment without starting a worker."""
+    def take(self, d):
+        self.t0, self.changed, self.excl, self.later, self.fail_at = d["t0"], d["changed"], d["excl"], d["later"], d["fail_at"]
+        s = d["idle_since"]
+        if self.t0 <= s <= time.time():
+            self.idle_since = s
+            say(f"idle time carried over: idle for {int(time.time()) - s} s")
+        for t in d["tasks"]:
+            fields = {k: t[k] for k in proto.HANDOFF_TASK if k not in ("pid", "key", "zomb", "ended", "stalled", "session_start")}
+            r = Run(t["pid"], t["key"], stop_requested_at=t["stalled"], **fields)
+            r.session_start, r.ended, r.detached = t["session_start"], t["ended"], t["zomb"]
+            if r.why in ("lost", "lease-unconfirmed"):
+                r.lost = r.why
+            if r.stop_requested_at:
+                r.stop_mono = time.monotonic() - max(0, time.time() - r.stop_requested_at)
+                r.kill_at, r.stop_first = r.stop_mono + self.grace(r.lost or r.why), True
+            r.lease_seen = d["lease_seen"][str(r.pid)]
+            r.lease_unknown = d["lease_unknown"].get(str(r.pid)) == r.token
+            self.runs[r.pid] = r
+            say(f"{'following unstoppable' if r.detached else 'taking over'} {r.key} (pid {r.pid})")
+
+    def prepare_launcher(self, launcher, env, text=None):
+        """Run the candidate launcher's probe: its checked interpreter environment, and its dry read of text -> (env, verdict)."""
         try:
-            with tempfile.TemporaryFile() as private:
-                fd = private.fileno()
-                p = subprocess.run(["bash", launcher, "--probe"], env=dict(env, TASKQ_PREFLIGHT_FD=str(fd)),
-                                   pass_fds=(fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18)
+            with tempfile.TemporaryFile() as private, tempfile.TemporaryFile() as hand:
+                fds, penv = [private.fileno()], dict(env, TASKQ_PREFLIGHT_FD=str(private.fileno()))
+                penv.pop("TASKQ_HANDOFF", None)
+                if text is not None:
+                    hand.write(text.encode())
+                    hand.seek(0)
+                    fds.append(hand.fileno())
+                    penv["TASKQ_HANDOFF_FD"] = str(hand.fileno())
+                p = subprocess.run(["bash", launcher, "--probe"], env=penv, pass_fds=fds,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18)
                 if p.returncode != 0:
-                    return None
+                    return None, None
                 private.seek(0)
                 r = json.loads(private.read(512 * 1024))
-            path, prepared = r["python"], r["env"]
+            path, prepared, verdict = r["python"], r["env"], r.get("handoff")
             if not os.path.isabs(path) or not os.access(path, os.X_OK) or not isinstance(prepared, dict):
-                return None
+                return None, None
             if any(not isinstance(k, str) or not isinstance(v, str) for k, v in prepared.items()):
-                return None
+                return None, None
             prepared["TASKQ_CHECKED_WORKER_PY"] = path
-            return prepared
+            return prepared, verdict if isinstance(verdict, dict) else None
         except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
-            return None
+            return None, None
+
+    def unswitchable(self):
+        """What must finish its own flow before the running tasks can be handed over; None when nothing."""
+        if self.pending_exits:
+            return "an exit is not settled yet"
+        if any(p.poll() is None for p in getattr(self, "_queue_children", ())):
+            return "a queue command is still running"
+        for r in self.runs.values():
+            if r.pid is None or r.sid_fd is not None:
+                return f"{r.key} is still being claimed or started"
+            if r.lease_unknown:
+                return f"{r.key}'s lease renewal is unconfirmed"
+            if r.ended and not (r.detached and r.why == "stop"):
+                return f"{r.key}'s exit is not settled yet"
+            if r.sid is not None and r.session_start is None:
+                return f"{r.key}'s session is not verified"
+        return None
+
+    def hold(self, target, why):
+        """Keep supervising and renewing here, claim nothing new, and try the switch again later; say each reason once."""
+        self.hold_until[target] = time.monotonic() + 30, set(self.runs)
+        if why != self.held:
+            self.held = why
+            say(f"{why}; staying on {self.commit}, finishing what runs here and claiming nothing new")
 
     def switch(self, target):
-        """The bundle changed: selftest the new bundle, exec its worker_start.sh when it passes and hand over the running tasks; False when it cannot switch."""
-        # A reaped wrapper's exit code cannot be recovered after exec. Only a
-        # lingering session explicitly stopped by the user no longer needs it.
-        if self.pending_exits or any(p.poll() is None for p in getattr(self, "_queue_children", ())):
+        """Exec the new bundle's launcher once its probe has checked its environment and dry-read this exact handoff; False otherwise."""
+        until, held = self.hold_until.get(target, (0, None))
+        if (time.monotonic() < until and held == set(self.runs)) or self.unswitchable():
             return False
-        for r in self.runs.values():
-            if r.pid is None or r.sid_fd is not None or r.lease_unknown:
-                return False  # finish launch or renewal before a potentially slow probe
-            if r.ended and not (r.detached and r.why == "stop"):
-                return False
         core = self.new_core(target)
         if not core:
             return False
         name = os.path.basename(target)
-        env = worker_base_env(os.environ)
         launcher = os.path.join(core, "queue", "worker_start.sh")
-        launch = ["bash", launcher]
-        try:
-            with open(launcher) as f:
-                probe_aware = any(s.strip() == "# taskq-worker-preflight-v1" for s in f)
-        except OSError:
+        level = launcher_level(launcher)
+        if level == 0:
+            say(f"new bundle {name} has no worker launcher this worker can check; staying on {self.commit}")
+            self.retry_after[target] = time.monotonic() + 30
             return False
-        if probe_aware:
-            prepared = self.prepare_launcher(launcher, env)
-            if prepared is None:
-                say(f"new bundle {name} could not validate its worker environment; staying on {self.commit}")
+        if level < 2 and self.runs:
+            self.hold(target, f"new bundle {name} cannot check a handoff of running tasks")
+            return False
+        text = json.dumps(self.handoff(), ensure_ascii=False)
+        env, verdict = self.prepare_launcher(launcher, worker_base_env(os.environ), text if level >= 2 else None)
+        if env is None:
+            say(f"new bundle {name} could not validate its worker environment; staying on {self.commit}")
+            self.retry_after[target] = time.monotonic() + 30
+            return False
+        if level >= 2 and (verdict or {}).get("digest") != digest(text):
+            self.hold(target, f"new bundle {name} cannot take over the running tasks ({(verdict or {}).get('error') or 'no verdict'})")
+            return False
+        with self.defer_shutdown():
+            if self.termination_pending or self.bundle_cur() != target:
+                return False
+            for r in self.runs.values():
+                self.ended(r)
+                self.sid_of(r)
+            if self.unswitchable() or json.dumps(self.handoff(), ensure_ascii=False) != text:
+                return False
+            env["TASKQ_HANDOFF"] = text
+            n = len(self.runs)
+            say("code updated")
+            say(f"switching to new code {name} and continuing" + (f" ({n} running handed to the new code)" if n else ""))
+            sys.stdout.flush()
+            try:
+                os.execvpe("bash", ["bash", launcher, "--prepared"], env)
+            except OSError as e:
+                say(f"!! cannot switch to new code ({e}); staying on {self.commit}")
                 self.retry_after[target] = time.monotonic() + 30
-                return False
-            env = prepared
-            launch.append("--prepared")
-        else:
-            ok, why = self.selftest(core)
-            if not ok:
-                say(f"new bundle {name} failed its selftest ({why}); staying on {self.commit}")
-                self.retry_after[target] = float("inf")
-                return False
-        if self.bundle_cur() != target:
-            return False  # a different bundle was selected during selftest
-        env["TASKQ_HANDOFF"] = json.dumps(self.handoff(), ensure_ascii=False)
-        say("code updated")
-        n = self.busy()
-        say(f"switching to new code {name} and continuing" + (f" ({n} running handed to the new code)" if n else ""))
-        sys.stdout.flush()
-        try:
-            os.execvpe("bash", launch, env)
-        except OSError as e:
-            say(f"!! cannot switch to new code ({e}); staying on {self.commit}")
-            self.retry_after[target] = float("inf")
         return False
 
     # ---------- main loop ----------
@@ -1130,27 +1240,25 @@ class Worker:
         self.next_beat = time.monotonic() + min(getattr(self, "BEAT", proto.BEAT), ttl / 4)
         reserve = min(ttl / 2, self.TERM_WAIT + self.POLL + 5)
         runs = [r for r in self.all_runs() if not r.lost and r.pid is not None]
-        todo = sorted(runs, key=lambda r: r.lease_seen if r.lease_seen is not None else float("-inf"))
-        for r in todo:
-            # A bounded probe may not wait beyond a known lease's stop margin.
-            # Older handoffs with no observed renewal get one short initial probe.
+        for r in sorted(runs, key=lambda r: r.lease_seen):
+            # A bounded probe may not wait beyond the lease's stop margin.
             now_mono = time.monotonic()
-            stop_at = r.lease_seen + ttl - reserve if r.lease_seen is not None else None
-            left = stop_at - now_mono if stop_at is not None else min(ttl / 8, 5)
+            stop_at = r.lease_seen + ttl - reserve
+            left = stop_at - now_mono
             # Scheduler polling can be much faster than starting and loading the
             # isolated queue CLI. Keep a separate bounded I/O budget per probe.
             budget = min(5, max(2, self.POLL))
             rc = (self.tq("beat", r.key, "--strict", "--idle-since", str(r.idle_since or 0), quiet=True,
                           token=r.token, timeout=min(budget, left))
                   if left > 0 else X["timeout"])
-            if rc == 0 and (stop_at is None or time.monotonic() <= stop_at):
+            if rc == 0 and time.monotonic() <= stop_at:
                 # The child may have written the record well before it exited.
                 # Its start is the conservative lower bound on renewal time.
                 r.lease_seen, r.lease_unknown = now_mono, False
                 continue
             if rc != X["lost"]:
                 r.lease_unknown = True
-                if stop_at is not None and time.monotonic() < stop_at:
+                if time.monotonic() < stop_at:
                     self.next_beat = min(self.next_beat, now_mono + self.POLL, stop_at)
                     continue
                 r.lost = "lease-unconfirmed"
@@ -1175,6 +1283,9 @@ class Worker:
             raise  # only when already shutting down (shutdown exits)
 
     def loop(self):
+        if getattr(self, "handoff_error", None) and not self.runs:
+            self.finish()
+            return 1
         signal.signal(signal.SIGTERM, self.on_signal)
         signal.signal(signal.SIGINT, self.on_signal)
         self.next_beat = float("-inf")  # renew adopted leases before any slow probes
@@ -1271,17 +1382,19 @@ def selftest():
     w = Worker.__new__(Worker)
     w.t0 = w.changed = 1
     w.excl, w.later, w.fail_at, w.idle_since = ["a/c"], {}, [], 0
-    w.runs = {2: Run(2, "a/b", sid=3, token="t", ooms=0)}
-    w.runs[2].session_start = "1234"
-    w.runs[2].lease_unknown = True
+    r = Run(2, "a/b", sid=3, token="t", ooms=0, why="stop")
+    r.session_start, r.ended, r.detached = "1234", True, True
+    w.runs = {2: r}
     h = w.handoff()
     if set(h) != set(proto.HANDOFF_TOP) or set(h["tasks"][0]) != set(proto.HANDOFF_TASK):
         raise ValueError("worker handoff fields differ from the protocol")
+    text = json.dumps(h)
+    if dry_read(text, os.getpid()) != {"n": 1, "digest": digest(text)}:
+        raise ValueError("worker handoff did not pass its own dry read")
     new = Worker.__new__(Worker)
-    new.runs = {}
-    os.environ["TASKQ_HANDOFF"] = json.dumps(h)
-    new.adopt()
-    if new.handoff() != h or h["lease_unknown"] != {"2": "t"} or new.pending_exits:
+    new.runs, new.idle_since = {}, 0
+    new.take(decode_handoff(text))
+    if new.handoff() != h:
         raise ValueError("worker handoff did not round-trip")
     print("selftest passed")
     return 0

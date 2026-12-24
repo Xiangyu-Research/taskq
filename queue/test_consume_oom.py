@@ -88,19 +88,20 @@ w.bundle_cur = lambda: None
 stopped = []
 w.stop_tree = lambda rr, sig=None: stopped.append(rr.key)
 w.tq = lambda *_a, **_kw: proto.EXIT["refused"]
-r.lease_seen = 100
+r.lease_seen, r.session_start = 100, "77"
 with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "monotonic", return_value=112):
     w.beat(112)
     ok("an unconfirmed lease temporarily prevents claiming new work", not w.can_add()[0] and not stopped)
     handoff = w.handoff()
-    with patch.dict(os.environ, {"TASKQ_HANDOFF": json.dumps(handoff)}):
+    with patch.dict(os.environ, {"TASKQ_HANDOFF": json.dumps(handoff)}), patch.object(C, "check_identity"):
         w.adopt()
     r = w.runs[r.pid]
-    with patch.dict(os.environ, {"TASKQ_HANDOFF":json.dumps(w.handoff())}):
+    with patch.dict(os.environ, {"TASKQ_HANDOFF":json.dumps(w.handoff())}), patch.object(C, "check_identity"):
         w.adopt()
+    adopted = w.runs[r.pid] is not r and w.handoff_error is None
     r = w.runs[r.pid]
     ok("two successive handoffs preserve an existing lease's original deadline and unknown state",
-       r.lease_seen == 100 and r.lease_unknown and not w.can_add()[0])
+       adopted and r.lease_seen == 100 and r.lease_unknown and not w.can_add()[0])
     with patch.object(C.time, "monotonic", return_value=156):
         w.beat(156)
     ok("continued uncertainty stops the task before lease expiry, without releasing it",
@@ -112,11 +113,11 @@ with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "m
 
 # The scheduler's fast polling does not imply a new process can load the queue that fast.
 with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "monotonic", return_value=115), \
-        patch.object(w, "tq", return_value=0) as legacy_probe:
-    r.lease_seen, w.POLL = None, .3
+        patch.object(w, "tq", return_value=0) as probe:
+    r.lease_seen, w.POLL = 110, .3
     w.beat(115)
-    ok("a legacy lease gets a bounded real process startup budget independent of fast polling",
-       .3 < legacy_probe.call_args.kwargs["timeout"] <= 5 and r.lease_seen == 115 and not r.lease_unknown)
+    ok("a renewal gets a bounded real process startup budget independent of fast polling",
+       .3 < probe.call_args.kwargs["timeout"] <= 5 and r.lease_seen == 115 and not r.lease_unknown)
     w.POLL = 1
 
 timing = 200
@@ -141,6 +142,7 @@ expected = C.X["timeout"]
 with patch.object(C.subprocess,"Popen",return_value=child) as start:
     rc = C.Worker.tq(w,"beat","a/b",quiet=True,token="exact",timeout=.2)
     again = C.Worker.tq(w,"beat","a/b",quiet=True,token="exact",timeout=.2)
+    w.hold_until = {}
     blocked = not C.Worker.switch(w,"fixture-next-code")
 ok("a timed probe is killed once without waiting behind it or starting another while it cannot be reaped",
    rc == again == expected and child.kill.call_count == 1 and child.wait.call_count == 1 and start.call_count == 1
@@ -226,10 +228,10 @@ with patch.object(w, "tq", side_effect=[C.X["refused"], 0]) as calls, patch.obje
     ok("missing-input settlement never renews an ended run and retries only its original lease",
        not w.pending_exits and [c.args[0] for c in calls.call_args_list] == ["missing", "missing"]
        and all(c.kwargs["token"] == "original" for c in calls.call_args_list))
-w.adopt_exits(dict(pending_missing={"fixture/replaced-lease": "old"}))
+w.pending_exits["fixture/replaced-lease"] = ("old", C.time.monotonic() + 30, "missing", ())
 with patch.object(w, "tq", return_value=1) as calls:
     w.retry_exits(final=True)
-    ok("a deferred mark from an older bundle is discarded on lease loss",
+    ok("a deferred missing-input mark is discarded on lease loss",
        not w.pending_exits and calls.call_args.kwargs["token"] == "old" and calls.call_count == 1)
 with patch.object(w, "tq", side_effect=[C.X["timeout"], 0]) as calls:
     w.record_exit("release", "fixture/key", "--failed", "fixture", token="old")
@@ -332,7 +334,7 @@ with patch.object(w, "stop_tree") as signal_run, patch.object(w, "state", side_e
     w.retry_exits()
     ok("a recovered scheduler releases only the original stopped lease", not w.pending_exits
        and calls.call_args.kwargs["token"] == "stopped-lease" and calls.call_args.args[1] == older.key)
-    w.adopt_exits(dict(pending_stopped={older.key: [older.token, 103]}))
+    w.pending_exits[older.key] = (older.token, 103, "release", ())
     clock.return_value = 104
     w.retry_exits()
     ok("retry remains bounded after the original stopped lease times out", not w.pending_exits and calls.call_count == 3)

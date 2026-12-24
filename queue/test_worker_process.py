@@ -77,11 +77,140 @@ with (patch.object(C.os, "waitpid", side_effect=ChildProcessError),
                group.call_args.args == (104, signal.SIGTERM) and pkill.call_args.args[0][-2:] == ["-s", "104"])
 hroot = Path(fixture.tmpdir())
 henv = dict(TASKQ_DIR=str(hroot / "taskq"), TASKQ_DATA=str(hroot / "data"), TASKQ_MACHINE="site-slurm", SLURM_JOB_ID="123",
-            WORKER_DEVICE="gpu", TASKQ_HANDOFF=C.json.dumps(dict(v=C.proto.HANDOFF + 1, tasks=[dict(pid=123456, key="handoff/run")])))
-with patch.dict(C.os.environ, henv), patch.object(C, "say"), patch.object(C.C, "gpu_memory", return_value={"gpu": (0, 81920)}):
-    new = C.Worker()
-    new.gpu_gb, new.next_beat = None, C.time.monotonic() + 60
+            WORKER_DEVICE="gpu")
+wrapper = C.subprocess.Popen(["sleep", "60"])
+session = C.subprocess.Popen(["sleep", "60"], start_new_session=True)
+born = C.C.proc_stat(session.pid)[19]
+seen = C.time.monotonic() - 3
 
-    fixture.pending(6, "case F: a handoff the new code cannot read is not taken for an empty worker that claims again",
-                    (len(new.runs), new.can_add()[0]), (0, True), lambda g: g[0] or not g[1])
+
+def good(**top):
+    task = dict(pid=wrapper.pid, key="handoff/run", token="secret-tok-9", started=C.time.time() - 50, outdir="", safe="handoff__run", jtag="123",
+                stalled=None, why="", sid=session.pid, zomb=False, ended=False, ooms=0, quiet=None, session_start=born)
+    d = dict(v=C.proto.HANDOFF, n=1, t0=int(C.time.time()) - 100, changed=1, excl=[], later={}, fail_at=[], idle_since=0, tasks=[task],
+             lease_seen={str(wrapper.pid): seen}, lease_unknown={}, pending_missing={}, pending_stopped={})
+    d.update(top)
+    return d
+
+
+def receive(text):
+    env = dict(henv) if text is None else dict(henv, TASKQ_HANDOFF=text)
+    with patch.dict(C.os.environ, env), patch.object(C, "say") as said, patch.object(C.C, "gpu_memory", return_value={"gpu": (0, 81920)}):
+        C.os.environ.pop("TASKQ_HANDOFF", None) if text is None else None
+        new = C.Worker()
+        new.gpu_gb, new.next_beat = None, C.time.monotonic() + 60
+        can = new.can_add()[0]
+        with patch.object(new, "claim") as claim, patch.object(new, "beat"), patch.object(C.signal, "signal"):
+            rc = new.loop() if not new.runs and not can else None
+    return new, can, rc, claim.called, [c.args[0] for c in said.call_args_list]
+
+
+try:
+    new, can, *_ = receive(None)
+    fixture.ok("cold start: nothing adopted, claiming allowed", not new.runs and can)
+    new, can, *_ = receive(C.json.dumps(good(tasks=[], n=0, lease_seen={})))
+    fixture.ok("a valid empty handoff: nothing adopted, claiming allowed", not new.runs and can)
+    new, can, *_ = receive(C.json.dumps(good()))
+    r = new.runs.get(wrapper.pid)
+    fixture.ok("a valid handoff: the same wrapper, session, token and lease time continue, with no launch",
+               r is not None and (r.sid, r.session_start, r.token, r.lease_seen, r.proc) == (session.pid, born, "secret-tok-9", seen, None) and can is False)
+    bad = {"corrupt JSON": "{", "a wrong version": C.json.dumps(good(v=C.proto.HANDOFF + 1)),
+           "a missing item": C.json.dumps(good(n=2)),
+           "a duplicate PID": C.json.dumps(good(tasks=[good()["tasks"][0], dict(good()["tasks"][0], key="handoff/other", sid=None, session_start=None)])),
+           "one malformed item": C.json.dumps(good(tasks=[dict(good()["tasks"][0], token=" ")])),
+           "a duplicate field": C.json.dumps(good()).replace('"v": 1', '"v": 1, "v": 1'),
+           "unsettled exits": C.json.dumps(good(pending_missing={"handoff/run": "secret-tok-9"})),
+           "a wrapper that is not this worker's child": C.json.dumps(good(tasks=[dict(good()["tasks"][0], pid=C.os.getppid())],
+                                                                         lease_seen={str(C.os.getppid()): seen})),
+           "a session without its birth": C.json.dumps(good(tasks=[dict(good()["tasks"][0], session_start=None)]))}
+    for name, text in bad.items():
+        new, can, rc, claimed, said = receive(text)
+        fixture.ok(f"case F, {name}: nothing adopted, no claim, the worker exits nonzero and says why without the token",
+                   not new.runs and can is False and rc == 1 and not claimed and any("cannot take over" in m for m in said)
+                   and not any("secret-tok-9" in m for m in said), (name, said))
+finally:
+    wrapper.kill()
+    session.kill()
+    wrapper.wait()
+    session.wait()
+
+# The sender: probe the target, dry-read the exact text, then exec; hold or back off otherwise.
+code = hroot / "core" / "queue"
+probe = code / "worker_start.sh"
+code.mkdir(parents=True)
+probe.write_text("#!/bin/bash\n# taskq-worker-preflight-v2\n[[ ${1:-} == --probe ]] || exit 9\n[[ $FAKE_PROBE == broken ]] && exit 1\n"
+                 f"exec {C.sys.executable} - <<'PY'\nimport json, os, sys\nsys.path.insert(0, {str(C.HERE)!r})\nimport consume\n"
+                 "out = {'python': sys.executable, 'env': {'A': '1'}}\nhand = os.environ.get('TASKQ_HANDOFF_FD')\n"
+                 "if hand:\n    text = os.fdopen(int(hand)).read()\n"
+                 "    out['handoff'] = consume.dry_read(text if os.environ['FAKE_PROBE'] == 'ok' else text.replace('tok', 'other'), os.getppid())\n"
+                 "    open(os.environ['FAKE_SEEN'], 'w').write(text)\n"
+                 "with os.fdopen(int(os.environ['TASKQ_PREFLIGHT_FD']), 'w') as f:\n    json.dump(out, f)\nPY\n")
+seen_file = hroot / "seen.json"
+
+
+def sender(mode, runs=True, marker="v2", on_probe=None, exec_fails=False):
+    probe.write_text(probe.read_text().replace("-v2\n", "-v1\n") if marker == "v1" else probe.read_text().replace("-v1\n", "-v2\n"))
+    s = C.Worker.__new__(C.Worker)
+    s.t0 = s.changed = int(C.time.time()) - 10
+    s.excl, s.later, s.fail_at, s.idle_since, s.pending_exits, s.commit = [], {}, [], 0, {}, "old"
+    s.retry_after, s.hold_until, s.held = {}, {}, None
+    s.termination_pending = s.deferring = False
+    s.term_rc, s.term_why = 143, "test"
+    s.runs = {}
+    kid = C.subprocess.Popen(["sleep", "60"], start_new_session=True) if runs else None
+    if kid:
+        r = C.Run(kid.pid, "send/run", token="tok", sid=kid.pid, proc=kid)
+        r.session_start = C.C.proc_stat(kid.pid)[19]
+        s.runs[kid.pid] = r
+    real = s.prepare_launcher
+
+    def probing(*a):
+        got = real(*a)
+        if on_probe:
+            on_probe(s)
+        return got
+    execs, said = [], []
+
+    class Exec(Exception):
+        pass
+
+    def execvpe(*a):
+        if exec_fails:
+            raise OSError("boom")
+        execs.append(a)
+        raise Exec
+    with (patch.dict(C.os.environ, FAKE_PROBE=mode, FAKE_SEEN=str(seen_file)), patch.object(s, "new_core", return_value=str(hroot / "core")),
+          patch.object(s, "bundle_cur", return_value="target"), patch.object(s, "prepare_launcher", probing), patch.object(C, "say", said.append),
+          patch.object(s, "shutdown"), patch.object(C.os, "execvpe", execvpe)):
+        first = again = False
+        try:
+            first = s.switch("target")
+            again = s.switch("target")
+        except Exec:
+            pass
+    if kid:
+        kid.kill()
+        kid.wait()
+    return s, first or again, execs, said
+
+
+s, switched, execs, said = sender("ok")
+fixture.ok("switch while running: the probe dry-reads the exact handoff, which the exec carries with --prepared",
+           execs and execs[0][1][-1] == "--prepared" and execs[0][2]["TASKQ_HANDOFF"] == seen_file.read_text()
+           and C.json.loads(seen_file.read_text())["n"] == 1 and execs[0][2]["A"] == "1", (execs, said))
+s, switched, execs, said = sender("tamper")
+fixture.ok("a handoff the new code refuses: no exec, the old worker holds (code_changed stays, claims stop) and says it once",
+           not execs and s.hold_until["target"][0] > C.time.monotonic() and len([m for m in said if "cannot take over" in m]) == 1, said)
+s, switched, execs, said = sender("broken")
+fixture.ok("a new-version precheck failure: no exec, a bounded back-off during which this worker keeps claiming",
+           not execs and C.time.monotonic() < s.retry_after["target"] < C.time.monotonic() + 31 and not s.hold_until, said)
+s, switched, execs, said = sender("ok", marker="v1")
+fixture.ok("a target that cannot dry-read a handoff never gets running tasks: the worker holds", not execs and s.hold_until, said)
+s, switched, execs, said = sender("ok", runs=False, marker="v1")
+fixture.ok("a target that cannot dry-read takes over an idle worker", len(execs) == 1, said)
+s, switched, execs, said = sender("ok", on_probe=lambda s: setattr(s, "termination_pending", True))
+fixture.ok("a stop during the switch: no exec", not execs, said)
+s, switched, execs, said = sender("ok", exec_fails=True)
+fixture.ok("an exec failure: the old worker keeps running and retries after a bounded back-off",
+           not switched and C.time.monotonic() < s.retry_after["target"] < C.time.monotonic() + 31 and any("cannot switch" in m for m in said), said)
 fixture.finish()

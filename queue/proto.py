@@ -840,11 +840,12 @@ WORK_LIMITS = dict(ADD_AFTER=900, UTIL_MAX=90, MIN_LEFT=MIN_LEFT, ERR_MAX=600,
 for _k in (*WORK_LIMITS, "PATIENCE"):
     ENV["TASKQ_" + _k] = ("test", "override a worker threshold")
 # consumer bundle switch: the old process writes its tasks as JSON into TASKQ_HANDOFF and execs the new bundle's worker_start.sh, which takes over
-HANDOFF = 1                # handoff format version; a new process accepts only the same version, otherwise the claim expires and someone else can take it
-HANDOFF_TOP = ("v", "t0", "changed", "excl", "later", "fail_at", "tasks", "idle_since", "lease_seen", "lease_unknown", "pending_missing", "pending_stopped")  # idle_since: when the worker went idle,
-# so IDLE_EXIT keeps counting across a bundle switch; missing → counted from the switch. pending_missing is optional in older handoffs.
+HANDOFF = 1                # handoff format version; the new bundle's probe dry-reads the exact handoff before the old process execs it
+HANDOFF_TOP = ("v", "t0", "changed", "excl", "later", "fail_at", "tasks", "idle_since", "lease_seen", "lease_unknown", "pending_missing", "pending_stopped",
+               "n")  # idle_since: when the worker went idle, so IDLE_EXIT keeps counting across a bundle switch; pending_* always empty
+# (exits settle before a switch); n: the number of tasks (absent from older senders)
 HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "stalled", "why", "sid", "zomb", "ended", "ooms", "quiet",
-                "session_start")  # optional /proc start time of the session leader to detect a reused SID after exec
+                "session_start")  # /proc start time of the session leader to detect a reused SID after exec
 ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one on a bundle switch (JSON, fields in HANDOFF_TOP / HANDOFF_TASK)")
 ENV["TASKQ_WORKER_ORIGIN"] = ("run", "1 when the launcher has saved the pre-activation environment")
 WORKER_ORIGIN_KEYS = ("PATH", "VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT", "PYTHONHOME", "_OLD_VIRTUAL_PATH",
@@ -852,6 +853,7 @@ WORKER_ORIGIN_KEYS = ("PATH", "VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT", "PYTHONHOME",
 for _base in WORKER_ORIGIN_KEYS:
     ENV["TASKQ_WORKER_ORIGIN_" + _base] = ("run", "optional original worker-launch environment value, restored at handoff")
 ENV["TASKQ_PREFLIGHT_FD"] = ("run", "private descriptor for the candidate launcher to return its checked environment")
+ENV["TASKQ_HANDOFF_FD"] = ("run", "private descriptor holding the handoff the candidate launcher's probe dry-reads before a switch")
 ENV["TASKQ_CHECKED_WORKER_PY"] = ("run", "the interpreter selected by the Worker launcher preflight; consumed at exec")
 ENV["TASKQ_ALLOC_END"] = ("run", "worker allocation end in epoch seconds for next; 0 for unknown, unset for no limit")
 ENV["TASKQ_SESSION_FD"] = ("run", "private pipe from the new training session to its worker; closed before running the task")

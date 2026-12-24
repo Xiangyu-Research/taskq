@@ -19,6 +19,11 @@ copy_core() {
     done
 }
 
+stub_launcher() {  # $1 queue dir, $2 the stub's own lines; its probe is the real launcher's
+    mv "$1/worker_start.sh" "$1/worker_start_real.sh"
+    printf '#!/bin/bash\n# taskq-worker-preflight-v2\n[[ ${1:-} == --probe ]] && exec bash "$(dirname "$0")/worker_start_real.sh" --probe\n%s\n' "$2" > "$1/worker_start.sh"
+}
+
 # 6. outside Slurm (a resident worker of site-res, on GPU 1): WORKER_ID is the name, slots from the machine table worker's slots (unset → 1), only the GPU in CUDA_VISIBLE_DEVICES;
 #    idle less than IDLE_EXIT (default 30 minutes) and queue errors do not exit, failures do not stop claiming
 if want 6; then
@@ -72,9 +77,7 @@ fi
 if want 6e; then
 fresh_queue 't/k base'
 for bundle in a b; do copy_core "$T/code/$bundle/scripts/taskq"; done  # config and plugins come from the fixture
-printf '#!/bin/bash
-echo "new bundle start $WORKER_ID"
-' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
+stub_launcher "$T/code/b/scripts/taskq/queue" 'echo "new bundle start $WORKER_ID"'
 ln -sfn a "$T/code/current"
 touch -d "5 days ago" "$T/code/a"
 (unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=30 exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6e.out" 2>&1 &
@@ -107,7 +110,7 @@ if want 6z; then
 fresh_queue 't/z base'
 rm -rf "$T/code"; mkdir -p "$T/binz"
 for bundle in a b; do copy_core "$T/code/$bundle/scripts/taskq"; done
-printf '#!/bin/bash\necho "new bundle start"\nexec python3 "$(dirname "$0")/consume.py"\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
+stub_launcher "$T/code/b/scripts/taskq/queue" 'echo "new bundle start"; exec bash "$(dirname "$0")/worker_start_real.sh" "$@"'
 printf '#!/bin/bash\nexit 0\n' > "$T/binz/pkill"; chmod +x "$T/binz/pkill"
 ln -sfn a "$T/code/current"
 (unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 TASKQ_STALL_MAX=2 TASKQ_STOP_WAIT=1 TASKQ_GIVEUP=3 TASKQ_BEAT=1 \
@@ -126,7 +129,7 @@ fi
 
 # 6m. Upgrade a resident worker running a real synthetic child, then roll back while the same child is alive.
 if want 6m; then
-baseline=2d1d9439edb6525d292ebccd967af639850a7bc5
+baseline=01d8408b16bda2a05dc646fe269cfa0c2eb12c58
 if git -C "$CORE" cat-file -e "$baseline^{commit}" 2> /dev/null; then
     rm -rf "$T/code"
     old=$T/code/baseline/scripts/taskq
@@ -155,16 +158,18 @@ if git -C "$CORE" cat-file -e "$baseline^{commit}" 2> /dev/null; then
         lease=$(record token)
         beat=$(record beat)
         if [[ $slots == 2 ]]; then
-            for bundle in candidate baseline; do
-                set_current "$bundle" || exit 1
-                waitfor 20 'grep -q "switching to new code $bundle and continuing (1 running handed to the new code)" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
-                # Check the actual new process image is running before publishing another current link.
-                waitfor 20 '[[ $(grep -c "code $bundle$" "$T/migrate.log") == $([[ $bundle == baseline ]] && echo 2 || echo 1) ]]' || { cat "$T/migrate.log"; exit 1; }
-                waitfor 20 '[[ $(record token 2> /dev/null) == "$lease" && $(record beat 2> /dev/null) != "$beat" ]]'
-                check "$bundle: keeps both PIDs, claim generation and heartbeat; CPU task still pending" \
-                      'kill -0 "$wpid" "$train_pid" && [[ $(cat "$T/train.pid") == "$train_pid" && -n $lease && $(record token) == "$lease" && $(record beat) != "$beat" ]] && ! grep -q "start .* t/pending" "$FAKE_LOG"'
-                beat=$(record beat)
-            done
+            set_current candidate || exit 1
+            waitfor 20 'grep -q "switching to new code candidate and continuing (1 running handed to the new code)" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
+            waitfor 20 '[[ $(grep -c "code candidate$" "$T/migrate.log") == 1 ]]' || { cat "$T/migrate.log"; exit 1; }
+            waitfor 20 '[[ $(record token 2> /dev/null) == "$lease" && $(record beat 2> /dev/null) != "$beat" ]]'
+            check "candidate: keeps both PIDs, claim generation and heartbeat; CPU task still pending" \
+                  'kill -0 "$wpid" "$train_pid" && [[ $(cat "$T/train.pid") == "$train_pid" && -n $lease && $(record token) == "$lease" && $(record beat) != "$beat" ]] && ! grep -q "start .* t/pending" "$FAKE_LOG"'
+            beat=$(record beat)
+            set_current baseline || exit 1
+            waitfor 20 'grep -q "new bundle baseline cannot check a handoff of running tasks; staying on candidate" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
+            waitfor 20 '[[ $(record beat 2> /dev/null) != "$beat" ]]'
+            check "rollback to a bundle that cannot dry-read a handoff: the running training stays here, renewed, and nothing is handed over" \
+                  'kill -0 "$wpid" "$train_pid" && [[ $(record token) == "$lease" && $(record beat) != "$beat" ]] && ! grep -q "switching to new code baseline" "$T/migrate.log"'
         else
             set_current candidate || exit 1
             waitfor 10 '[[ $(record beat 2> /dev/null) != "$beat" ]]'
@@ -178,8 +183,8 @@ if git -C "$CORE" cat-file -e "$baseline^{commit}" 2> /dev/null; then
                   '[[ -f $TASKQ_DATA/runs/t/live/DONE && ! -e $TASKQ_DIR/claims/t__live ]] && ! grep -q "running handed" "$T/migrate.log"'
             waitfor 10 'grep -q "code candidate$" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
             set_current baseline || exit 1
-            waitfor 20 'grep -q "switching to new code baseline and continuing" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
         fi
+        waitfor 20 'grep -q "switching to new code baseline and continuing$" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
         finish_resident
         check "after rollback (slots=$slots): output completes exactly once; no stop, failure, or claim leak" \
               '[[ $rc == 0 && -f $TASKQ_DATA/runs/t/live/DONE && ! -e $TASKQ_DIR/claims/t__live && ! -e $TASKQ_DIR/failtail/t__live ]] && starts_once t/live && ! grep -q "^term t/live$" "$FAKE_LOG"'
@@ -252,7 +257,7 @@ import consume as c
 launcher = pathlib.Path(sys.argv[1], "worker_start.sh").read_text()
 assert re.search(r"^_worker_env_keys=\((.*)\)$", launcher, re.M)[1].split() == list(c.proto.WORKER_ORIGIN_KEYS)
 w = c.Worker.__new__(c.Worker)
-w.pending_exits = {}
+w.pending_exits, w.hold_until = {}, {}
 w.runs = {20: c.Run(20, "a/b", token="first", sid=21)}
 r = w.runs[20]
 with patch.object(w, "new_core", return_value=None) as lookup:
@@ -267,17 +272,19 @@ with patch.object(w, "new_core", return_value=None) as lookup:
     assert not w.switch("next") and not lookup.called
 w.t0 = w.changed = 1
 w.excl, w.later, w.fail_at, w.idle_since = [], {}, [], 0
+r.session_start = "5"
+w.pending_exits = {}
 h = w.handoff()
-h["tasks"] += [dict(h["tasks"][0], pid=1), dict(h["tasks"][0], pid=30, sid=0)]
-h["pending_missing"], h["pending_stopped"] = {"missing": "u"}, {"stopped": ["v", 100]}
-os.environ["TASKQ_HANDOFF"] = json.dumps(h)
-w.runs.clear()
-w.adopt()
-assert list(w.runs) == [20] and w.runs[20].token == "first"
-assert {k: v[0] for k, v in w.pending_exits.items()} == {"missing": "u", "stopped": "v"}
+for bad in (dict(h, n=2, tasks=h["tasks"] + [dict(h["tasks"][0], pid=1, key="a/c")]), dict(h, n=2, tasks=h["tasks"] + [dict(h["tasks"][0], pid=30, sid=0, key="a/c")]),
+            dict(h, pending_missing={"missing": "u"}), dict(h, pending_stopped={"stopped": ["v", 100]})):
+    os.environ["TASKQ_HANDOFF"] = json.dumps(bad)
+    w.runs.clear()
+    with patch.object(c, "say"):
+        w.adopt()
+    assert not w.runs and w.handoff_error and not w.pending_exits
 PY2
 rc=$?
-check "handoff: launcher origin keys, settlement deferral, valid identities and inherited pending tokens" '[[ $rc == 0 ]]'
+check "handoff: launcher origin keys, settlement deferral, and a handoff with any invalid identity or unsettled exit adopted not at all" '[[ $rc == 0 ]]'
 
 # Probe using the actual candidate core and the activated interpreter; it must not launch the Worker.
 probe="$(TASKQ_CONFIG=$T/cfg-none TASKQ_MACHINE=ws TASKQ_PREFLIGHT_FD=3 bash "$HERE/worker_start.sh" --probe \

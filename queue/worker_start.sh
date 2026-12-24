@@ -1,6 +1,6 @@
 #!/bin/bash
 set -uo pipefail
-# taskq-worker-preflight-v1
+# taskq-worker-preflight-v2
 _pref=${1:-}
 HERE=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)  # real path: entered through code/current, stay pinned to the bundle it started with
 if [[ $_pref == --prepared ]]; then
@@ -52,10 +52,15 @@ if [[ $_pref == --probe ]]; then
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
 import taskq
-fd = os.environ.pop("TASKQ_PREFLIGHT_FD", None)
+import consume
+fd, hand = os.environ.pop("TASKQ_PREFLIGHT_FD", None), os.environ.pop("TASKQ_HANDOFF_FD", None)
+out = {"python": sys.executable, "env": dict(os.environ)}
+if hand is not None:
+    with os.fdopen(int(hand)) as f:
+        out["handoff"] = consume.dry_read(f.read(), os.getppid())
 if fd is not None:
     with os.fdopen(int(fd), "w") as private:
-        json.dump({"python": sys.executable, "env": dict(os.environ)}, private)
+        json.dump(out, private)
 print("worker preflight ready")
 PY2
 fi

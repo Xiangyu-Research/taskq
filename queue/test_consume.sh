@@ -10,10 +10,12 @@ trap 'rm -rf "${T:?}"' EXIT
 export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res   # this machine is a resident executor (the Slurm cases set site-slurm instead)
 source "$HERE/testdata/worker_harness.sh"
 unset TASKQ_GPU_PAD_BASE   # the resident worker has no GPU pad
-bundle() {  # bundles a and b (the full core); b's worker_start.sh only prints a line and hands over to consume.py (no worker env)
+bundle() {  # bundles a and b (the full core); b's worker_start.sh prints a line, then runs its real launcher (whose probe it uses)
     rm -rf "$T/code"; mkdir -p "$T/code/a/scripts/taskq" "$T/code/b/scripts/taskq"
     cp -r "$CORE/." "$T/code/a/scripts/taskq/"; cp -r "$CORE/." "$T/code/b/scripts/taskq/"
-    printf '#!/bin/bash\necho "new bundle start"\nexec python3 "$(dirname "$0")/consume.py"\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
+    local q=$T/code/b/scripts/taskq/queue
+    mv "$q/worker_start.sh" "$q/worker_start_real.sh"
+    printf '#!/bin/bash\n# taskq-worker-preflight-v2\n[[ ${1:-} == --probe ]] || echo "new bundle start"\nexec bash "$(dirname "$0")/worker_start_real.sh" "$@"\n' > "$q/worker_start.sh"
     ln -sfn a "$T/code/current"
 }
 nclaims() { ls "$TASKQ_DIR/claims" 2> /dev/null | grep -vc '\.'; }
@@ -35,7 +37,7 @@ check "switch: done and failed exit codes received in the new process, then rele
 check "switch: the new process records the new bundle as code" 'grep -q ", code b$" $T/wh.out'
 fi
 
-# hs. new bundle fails its selftest: stay on the old bundle and keep claiming
+# hs. new bundle fails its probe (its selftest): stay on the old bundle and keep claiming
 if want hs; then
 fresh_queue 't/s base' 't/s2 base'
 bundle
@@ -47,7 +49,7 @@ wpid=$!
 waitfor 30 'grep -q "started t/s (" $T/whs.out'
 ln -sfn b "$T/code/current"
 waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "selftest fails: one line, stay on the old bundle and keep claiming and training" '[[ $rc == 0 ]] && grep -q "new bundle b failed its selftest (.*broken); staying on a" $T/whs.out && grep -q "done t/s2" $T/whs.out && ! grep -q "new bundle start" $T/whs.out'
+check "selftest fails: one line, stay on the old bundle and keep claiming and training" '[[ $rc == 0 && $(grep -c "new bundle b could not validate its worker environment; staying on a" $T/whs.out) == 1 ]] && grep -q "done t/s2" $T/whs.out && ! grep -q "new bundle start" $T/whs.out'
 fi
 
 # retry. after a failed release nobody claims the task, this worker included: its failure record waits for the hub, which runs it

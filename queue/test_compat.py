@@ -12,8 +12,8 @@ once still fails here.
               failed, missing inputs, lost claim, nothing to claim;
             - its worker with its own taskq.py on a queue the current taskq.py writes (add) and reads (status --json, next);
             - tasks added by the old taskq.py, claimed and released by the current worker;
-            - bundle switch: its handoff is adopted by the current consume.py, which beats and releases the claim the old
-              taskq.py made; and the reverse (a rollback to an older bundle);
+            - bundle switch (from HANDOFF_FROM): its handoff is adopted by the current consume.py, which beats and releases the
+              claim the old taskq.py made; and the reverse (the wire an older receiver still reads);
             - old and current status --json / collect --json on the same input: every field the old one prints, at any
               depth, is still printed; old proto field tables and worker exit codes are kept by the current proto.py.
             Skipped with a SKIP line when OLD is not in the git history (a shallow clone; CI checks out with fetch-depth 0).
@@ -42,6 +42,7 @@ import proto  # noqa: E402
 
 AUDITED = "ee6eced4a5f5628ba6ba51934f2c4416e4fb380a"  # main immediately before the audit repairs
 PREVIOUS = "2d1d9439edb6525d292ebccd967af639850a7bc5"  # immediately before queue edit consolidation
+HANDOFF_FROM = "01d8408b16bda2a05dc646fe269cfa0c2eb12c58"  # main before the checked handoff: the worker that hands tasks to it
 OLD = "f2abd7a2db5ce7204d9e2ac9c824690b581b2fcd"  # the format 7 cutover (12-01): self migrate --apply moved every executor to a bundle at least this new
 
 # ---------------- pinned: written here on purpose, not read from proto.py ----------------
@@ -122,6 +123,8 @@ for st in steps:
         res.append(json.dumps(w.handoff()))
     elif m == "adopt":
         os.environ["TASKQ_HANDOFF"] = a[0]
+        if hasattr(C, "check_identity"):
+            C.check_identity = lambda *_a: None  # the sending process has exited
         w.adopt()
         res.append([lease(r) for r in w.runs.values()])
 for r in w.runs.values():
@@ -450,6 +453,11 @@ def old_core_tests(OLDC):
        res[0][:2] == [0, "ot/a"] and res[1] == 0 and res[3][:2] == [0, "ot/b"] and res[4] == 0 and st["ot/a"]["failures"] == 1
        and st["ot/b"]["worker"] is None and not gone)
 
+    # --- collect --json, old vs current on the same input
+    collect_tests(OLDC)
+
+
+def handoff_tests(OLDC):
     q, d = new_queue("handoff")
     add(CORE, q, d, "ho/a", "ho/b")
     for sender, receiver, key, name in (
@@ -465,7 +473,8 @@ def old_core_tests(OLDC):
            launch[:2] == [0, key] and adopted == [[key, launch[2]]] and launch[2]
            and beat == release == 0 and all(t["worker"] is None for t in current.values()))
 
-    # --- collect --json, old vs current on the same input
+
+def collect_tests(OLDC):
     env_o, env_n = env_for(OLDC, QP, DP), env_for(CORE, QP, DP)
     ro = run([os.path.join(OLDC, "queue", "spec.py"), "collect", "--json"], env_o, stdin=CIN)
     rn = run([os.path.join(CORE, "queue", "spec.py"), "collect", "--json"], env_n, stdin=CIN)
@@ -618,7 +627,7 @@ def audited_hub(previous):
     mixed_hub(previous, "audited")
 
 
-for rev, fn in ((OLD, old_core_tests), (PREVIOUS, mixed_hub), (AUDITED, audited_hub)):
+for rev, fn in ((OLD, old_core_tests), (HANDOFF_FROM, handoff_tests), (PREVIOUS, mixed_hub), (AUDITED, audited_hub)):
     if have(rev):
         t0 = time.monotonic()
         fn(unpack(rev))
