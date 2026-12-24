@@ -381,6 +381,22 @@ ok("plugin automatic soft: idle → stays, claims nothing (its idle rule decides
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
     json.dump({"drain": {"*": dict(value="on", until=time.time() - 1, why="")}}, f)
 ok("plugin: ended entry no longer counts", DP.admit(w) is None)
+_ws = RM.M.workers("site-res")
+_mixed = {"drain": {"*": dict(value="soft", until=None, why="machine", by=""),
+                    _ws[0]["id"]: dict(value="on", until=time.time() - 60, why="ended", by=""),
+                    _ws[1]["id"]: dict(value="on", until=time.time() + 3600, why="timed", by=""),
+                    _ws[2]["id"]: dict(value="soft", until=None, why="worker soft", by="")}}
+with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
+    json.dump(_mixed, f)
+with patch.object(SW, "site_doc", return_value=_mixed):
+    _push = relay.push_switches("site-res", dict(jobs=[dict(wj, name=x["id"]) for x in _ws],
+                                                 overrides_digest=relay.C.controls_digest(_mixed)), dry=True)[0]
+_hub = {x["id"] for x in _ws if any(m.endswith(f"stop {x['id']}") or f"stop {x['id']}," in m for m in _push)}
+_worker = {x["id"]: DP.entry(types.SimpleNamespace(W=x["id"], qdir=w.qdir)) for x in _ws}
+ok("hub and worker pick the same drain from a mixed set (machine soft, worker hard ended, hard with an end, soft): the hub stops "
+   "exactly the workers that read a hard drain",
+   _hub == {k for k, e in _worker.items() if e["value"] == "on"} == {_ws[1]["id"]}
+   and [_worker[x["id"]]["why"] for x in _ws] == ["machine", "timed", "worker soft"], (_push, _worker))
 from consumers import slurm as slurm_worker  # noqa: E402
 
 j = types.SimpleNamespace(qdir=w.qdir, ncpu=1, device="gpu", runs={1: object()},

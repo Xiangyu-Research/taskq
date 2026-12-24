@@ -22,8 +22,7 @@ def entry(w, now=None):
         raise ValueError("invalid executor controls")
     d = doc.get("drain", {})
     now = time.time() if now is None else now
-    return proto.strictest_drain([d[k] for k in (w.W, getattr(w, "control_worker_id", None), "*")
-                                  if k and k in d and proto.switch_live("drain", d[k], now)])
+    return proto.applied_drain(d, (w.W, getattr(w, "control_worker_id", None)), now)
 
 
 def why(e):

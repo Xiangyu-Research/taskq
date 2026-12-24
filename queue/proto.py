@@ -972,6 +972,12 @@ def switch_live(name, row, now):
     return not until or until > now
 
 
+def applied_drain(drains, keys, now):
+    """The drain in force on one worker of an executor's overrides ({worker id or "*": entry}): the live entries (switch_live) under
+    its keys and "*", the strictest. The hub's enforcement (relay.push_switches) and the worker (consumers/drain.py) both use it."""
+    return strictest_drain([drains[k] for k in (*keys, "*") if k and k in drains and switch_live("drain", drains[k], now)])
+
+
 TASK_TRANSFER_STEPS = frozenset(TASK_TRANSFERS)
 ENV_BUILD = "env_build"    # step of the hub job taskq site env MACHINE --build starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
 BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)

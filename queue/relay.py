@@ -1916,7 +1916,8 @@ def push_switches(name, rs, dry, now=False, run=None):
         return [], {}
     live = (rs or {}).get("jobs")
     live = None if live is None else {j["name"] for j in live if j["state"] == "running"}
-    kill = [w for w in ws if (proto.strictest_drain([drains.get(w["id"]), drains.get("*")]) or {}).get("value") == "on" and EX.of(name).RESIDENT
+    at = time.time()
+    kill = [w for w in ws if (proto.applied_drain(drains, (w["id"],), at) or {}).get("value") == "on" and EX.of(name).RESIDENT
             and (live is None or w["id"] in live)]
     # Without a report we can apply a drain, but must not blindly clear an existing one.
     write = (rs["overrides_digest"] != C.controls_digest(doc)

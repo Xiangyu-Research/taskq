@@ -196,8 +196,9 @@ to reachable, unpaused executors and asks the affected resident workers to stop.
 
 A pausing machine's part carries a whole-machine `*` entry `on` by `proto.PAUSE_BY` with no end time (`switches.pause_drain`): only the
 hub lifts it, after the pause is cleared or has ended and the hub reaches the machine again. Where several entries apply to one worker,
-the strictest counts (`proto.strictest_drain`: `on` before `soft`), at the hub (`site_doc`, `Controls.drains`, the stop list of
-`push_switches`) and in the worker (`consumers/drain.py`), so a worker's own soft drain never hides the machine's hard one.
+the strictest counts (`proto.strictest_drain`: `on` before `soft`), at the hub (`site_doc`, `Controls.drains`); which entries of the
+executor's copy apply to a worker (its own and `*`, ended ones left out) is chosen only by `proto.applied_drain`, for both the stop list
+of `push_switches` and the worker (`consumers/drain.py`), so a worker's own soft drain never hides the machine's hard one.
 `taskq worker next` checks it inside the queue lock and `taskq internal launch-check` before each start, so a worker or Slurm job
 that started before the pause, or is handing over to new code, claims and starts nothing. Queued Slurm jobs are not cancelled:
 each reads the drain when it starts and exits.
