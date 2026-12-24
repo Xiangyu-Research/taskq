@@ -268,6 +268,10 @@ def shutdown_unverified(w):
         stop = threading.Thread(target=w.stop_all)
         stop.start()
         time.sleep(4)
+        import json
+        usage = json.loads(Path(w.usage_file()).read_text())
+        ok("a shutdown waiting on a session keeps its usage report, with the time its stop began",
+           isinstance(usage.get("stopping_since"), (int, float)) and usage["stopping_since"] <= time.time() - 3, usage)
         beat_at = (claimed("t/unverified") or {}).get("beat", 0)
         rival = taskq.run(["next", "--worker", "other", "--envs", "base", "--device", "cpu", "--free-slots", "1"])[0]
         ok("shutdown with a session not verified clear keeps supervising it, holds and renews the lease, no other claim",
@@ -277,8 +281,39 @@ def shutdown_unverified(w):
     ok("once the session is verified clear the shutdown releases it", not stop.is_alive() and not claimed("t/unverified"))
 
 
+def shutdown_state_error(w):
+    tok = lease("t/unreadable")
+    r, _ = launch(w, "t/unreadable", tok, "run")
+    real, errors = w.state, []
+    def flaky(run):
+        if run is r and len(errors) < 2:
+            errors.append(1)
+            raise RuntimeError("unreadable")
+        return real(run)
+    with patch.object(w, "state", flaky):
+        stop = threading.Thread(target=w.stop_all)
+        stop.start()
+        stop.join(15)
+    ok("a session whose state could not be read during shutdown stays supervised and is released once clear",
+       len(errors) == 2 and not stop.is_alive() and not claimed("t/unreadable") and not os.path.exists(f"/proc/{r.sid}"), errors)
+
+
+def adopted_user_stop(w):
+    tok = lease("t/adopted")
+    r, _ = launch(w, "t/adopted", tok, "stubborn")
+    w.request_stop(r, "stop", w.STOP_WAIT)
+    import json
+    os.environ["TASKQ_HANDOFF"] = json.dumps(w.handoff())
+    w2 = worker()
+    a = w2.runs.get(r.pid)
+    ok("a user stop handed over to a new worker keeps the stop wait as its kill deadline",
+       a is not None and abs(a.kill_at - a.stop_mono - C.proto.WORK_LIMITS["STOP_WAIT"]) < 0.5, a and a.kill_at - a.stop_mono)
+    w.runs.clear()
+    w2.runs.clear()
+
+
 for case in (stop_is_a_request, failure_before_stop, wrapper_left_writer, pid_reuse, settle_once, replay_generation, lost_lease,
-             error_before_launch, term_before_launch, shutdown_unverified):
+             error_before_launch, term_before_launch, shutdown_unverified, shutdown_state_error, adopted_user_stop):
     with taskq.Lock():
         taskq.write_tasks([t for t in taskq.read_tasks() if claimed(t["key"])])
     with patch.object(C, "say", said.append):

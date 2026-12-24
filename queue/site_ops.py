@@ -220,6 +220,12 @@ def op_prepare_copy(a):
         # and is replaced by begin only after this exact step is allowed to run.
         marker = rel_ok(a["marker"]) if "marker" in a else ""
         pending = os.path.join(out, marker + proto.TMP) if os.path.dirname(marker) == proto.WS_DONE else None
+        def reserved(path):
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                return os.read(fd, 2 * proto.LAUNCH_NONCE + 1)
+            finally:
+                os.close(fd)
         def inspect(d):
             with os.scandir(os.path.join(data, d)) as entries:
                 for entry in entries:
@@ -233,7 +239,8 @@ def op_prepare_copy(a):
                         continue
                     elif rel == pending and entry.is_file(follow_symlinks=False):
                         st = entry.stat(follow_symlinks=False)
-                        if st.st_size or st.st_nlink != 1 or st.st_uid != os.geteuid():
+                        if (st.st_size not in (0, 2 * proto.LAUNCH_NONCE) or st.st_nlink != 1 or st.st_uid != os.geteuid()
+                                or not re.fullmatch(rb"[0-9a-f]*", reserved(os.path.join(data, rel)))):
                             raise Bad(f"invalid completion reservation: {rel}")
                     elif existing and C.under(d, out) and d not in metadata and rel not in required:
                         continue  # unrelated scratch left by this task

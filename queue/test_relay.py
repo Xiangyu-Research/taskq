@@ -3444,6 +3444,20 @@ def test_env_remote():
     ok("remote side: writes .building or .failed nospace based on required space; status reads it back")
 
 
+def test_stopping_worker():
+    """A worker whose stop has waited past GIVEUP for a session to clear is one problem site:<machine>:stopping:<worker>."""
+    now, give = 2_000_000_000, proto.WORK_LIMITS["GIVEUP"]
+    rows = [dict(worker="w1", sampled=now, stopping_since=now - give - 1, tasks=["a"]),
+            dict(worker="w2", sampled=now, stopping_since=now - 5), dict(worker="w3", sampled=now)]
+    got = relay.stopping_problem(NAME, dict(worker_usage=rows))
+    assert list(got) == [proto.alert_id("site", NAME, "stopping", "w1")], got
+    import plain
+    pid = next(iter(got))
+    assert "w1" in plain.problem(pid, got[pid]) and "SIGKILL" in plain.problem(pid, got[pid]), plain.problem(pid, got[pid])
+    assert relay.stopping_problem(NAME, dict(worker_usage=None)) == {}
+    ok("a worker stuck waiting for a session to clear past GIVEUP is a site problem naming the worker")
+
+
 def test_env_problem():
     """A pass builds no env: the spec envs an executor needs that are not ready are one problem site:<machine>:env, each with
     its state in words and the command that builds them (only recorded while all are building); no hub job is started; a down
@@ -4370,6 +4384,7 @@ if __name__ == "__main__":
     test_yield_identity()
     test_outputs_used()
     test_env_remote()
+    test_stopping_worker()
     test_env_problem()
     test_copy_isolation()
     test_place_lock()

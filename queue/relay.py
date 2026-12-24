@@ -1560,6 +1560,18 @@ def env_problem(name, states, ws=None):
                                                  machine=name, sub="env", envs=bad)}
 
 
+def stopping_problem(name, rs):
+    """Workers whose stop has waited past GIVEUP for a session to be verified clear -> {site:<machine>:stopping:<worker>: alert}."""
+    out, give = {}, proto.WORK_LIMITS["GIVEUP"]
+    for u in rs.get("worker_usage") or ():
+        since, at = u.get("stopping_since"), u.get("sampled")
+        if isinstance(since, (int, float)) and isinstance(at, (int, float)) and at - since >= give:
+            out[alert_id("site", name, "stopping", u.get("worker"))] = alert(
+                f"worker {u.get('worker')} on {M.label(name)} has waited {int(at - since) // 60} min for a task's training to stop",
+                machine=name, sub="stopping", worker=u.get("worker"), since=since)
+    return out
+
+
 def nobody(ctq):
     """Tasks in the hub queue assigned to a name that is not an executor (left after a rename or removal) -> {problem id: message}."""
     own = set(M.executors())
@@ -1842,6 +1854,7 @@ def project_report(s, name, c, st, dry):
 def reconcile(s, name, c, st):
     acts, stuck = plan(s, name, c["rs"], st, view=c["view"], rt=c["rt"], blocking=s["blocking"])
     stuck.update(env_problem(name, c["envs"], c["ws"]))
+    stuck.update(stopping_problem(name, c["rs"] or {}))
     stuck.update(RT.lock_problem(name))
     c.update(acts=acts, stuck=stuck)
     return c

@@ -379,8 +379,8 @@ class Worker:
             if not final and not expired:
                 break
 
-    def fail(self, key, why, ran, r=None, token=None):
-        self.record_exit("release", key, "--failed", proto.log_line(why) + self.oom_note(r), token=r.token if r else token)
+    def fail(self, key, why, ran, r):
+        self.record_exit("release", key, "--failed", proto.log_line(why) + self.oom_note(r), token=r.token)
         if ran >= self.EARLY_FAIL:
             return
         self.fail_at.append(time.time())
@@ -581,7 +581,9 @@ class Worker:
                       gpu_util=round(sum(recent.values()) / len(recent)) if recent else None,
                       gpu_used=self.gpu_mem[0] if self.gpu_mem else None, gpu_total=self.gpu_mem[1] if self.gpu_mem else None,
                       cpu=cpu, cpus=self.ncpu, mem_used=None if rss is None else rss // 2**20, mem_limit=C.memory_limit_mb(self.mem_alloc) or None,
-                      refused=self.refused, idle_since=None if self.runs else self.idle_since or None)
+                      refused=self.refused, idle_since=None if self.runs else self.idle_since or None,
+                      stopping_since=min((r.stop_requested_at for r in self.runs.values() if r.stop_mono is not None and r.stop_requested_at),
+                                         default=None))
         path = self.usage_file()
         tmp = f"{path}.{os.getpid()}.tmp"
         try:
@@ -595,7 +597,10 @@ class Worker:
             except OSError:
                 pass
 
-    def request_stop(self, r, why, grace):
+    def grace(self, why):
+        return {"stop": self.STOP_WAIT, "killed": self.STOP_WAIT, "signal": self.STOP_WAIT, "shutdown": self.TERM_WAIT}.get(why, self.GIVEUP // 3)
+
+    def request_stop(self, r, why, grace=None):
         """Only a request: the first reason and time stay, the kill deadline can only move closer. supervise() escalates."""
         with self.defer_shutdown():
             ended = self.ended(r)
@@ -603,7 +608,7 @@ class Worker:
         if r.stop_mono is None:
             r.stop_mono, r.stop_first = now, not ended
             r.stop_requested_at, r.why = r.stop_requested_at or time.time(), r.why or why
-        r.kill_at = min(r.kill_at if r.kill_at is not None else float("inf"), now + grace)
+        r.kill_at = min(r.kill_at if r.kill_at is not None else float("inf"), now + (self.grace(why) if grace is None else grace))
 
     def supervise(self):
         """Signal every newly stopping run first, then force each by its own deadline; a run past GIVEUP is followed."""
@@ -623,24 +628,31 @@ class Worker:
                 r.kill_sent = now
                 self.stop_tree(r, signal.SIGKILL)
             if not r.detached and now - r.stop_mono >= self.GIVEUP:
-                say(f"{r.key} has not stopped for {self.GIVEUP} seconds (likely stuck in I/O); holding its slot, still heartbeating, releasing once it stops")
+                say(f"{r.key} has not stopped for {self.GIVEUP} seconds (likely stuck in I/O); holding its slot, still heartbeating, releasing once it stops; to give up, kill this worker with SIGKILL and its claim expires")
                 self.follow(r)
 
     def stop_all(self):
         """Request a stop of every run, then keep supervising and renewing until each session is verified clear; settle only then."""
         for r in self.all_runs():
-            self.request_stop(r, "shutdown", self.TERM_WAIT)
+            self.request_stop(r, "shutdown")
         while self.runs:
             if time.monotonic() >= getattr(self, "next_beat", float("-inf")):
                 self.beat(time.time())
             self.supervise()
             for r in self.all_runs():
                 try:
-                    if self.state(r) is False:
-                        self.close_run(r, time.time())
-                except Exception as e:  # one unreadable task must not stop shutdown for the remaining sessions
+                    clear = self.state(r) is False
+                except Exception as e:  # noqa: BLE001
+                    say(f"{r.key}: could not read its session during shutdown ({type(e).__name__}); still supervising it")
+                    continue
+                if not clear:
+                    continue
+                try:
+                    self.close_run(r, time.time())
+                except Exception as e:  # noqa: BLE001
                     self.runs = {k: v for k, v in self.runs.items() if v is not r}
-                    say(f"{r.key}: could not settle its exit during shutdown: {type(e).__name__}")
+                    say(f"{r.key}: could not settle its exit during shutdown ({type(e).__name__}); its claim will expire")
+            self.report_usage()
             self.retry_exits()
             if self.runs:
                 time.sleep(min(1, self.STOP_POLL))
@@ -686,7 +698,7 @@ class Worker:
                     and os.path.exists(os.path.join(stopped, proto.safe(r.key)))]
         for r in requests:
             say(f"{r.key} stopped (taskq.py stop); stopping training and releasing")
-            self.request_stop(r, "stop", self.STOP_WAIT)
+            self.request_stop(r, "stop")
         if requests:
             self.supervise()
         return bool(requests)
@@ -939,7 +951,7 @@ class Worker:
                     r.lost = r.why
                 if r.stop_requested_at:
                     r.stop_mono = time.monotonic() - max(0, time.time() - r.stop_requested_at)
-                    r.kill_at, r.stop_first = r.stop_mono + (self.STOP_WAIT if r.detached else self.GIVEUP // 3), True
+                    r.kill_at, r.stop_first = r.stop_mono + self.grace(r.lost or r.why), True
                 # Old workers did not send this optional field. Refresh immediately
                 # and avoid assuming the whole lease is still available on failure.
                 seen = (d.get("lease_seen") or {}).get(str(r.pid))
@@ -1054,7 +1066,7 @@ class Worker:
         else:
             say(f"{r.key}'s run_task.sh was killed ({signame(r.rc) or f'exit code {r.rc}'}), not by this worker, but training is still running: stopping it, then releasing and recording a failure; this job will not claim it again")
             why = "signal"
-        self.request_stop(r, why, self.STOP_WAIT)
+        self.request_stop(r, why)
         self.follow(r)
         self.supervise()
 
@@ -1147,7 +1159,7 @@ class Worker:
                 r.lost = "lost"
                 say(f"{r.key}: claim is no longer this job's (taken over after expiry, or gone); stopping this training and not releasing")
             self.exclude(r.key)
-            self.request_stop(r, r.lost, self.GIVEUP // 3)
+            self.request_stop(r, r.lost)
         self.supervise()
         if self.bundle_cur():
             self.touch_repo()

@@ -96,6 +96,9 @@ def problem(pid, p):
                 return f"The {key.upper()} worker on {site} failed and stopped; no one runs {key.upper()} tasks there, check the log and restart it"
             if sub == "worker":
                 return f"A worker on {site} failed and stopped; its GPUs will idle, check the log and restart it"
+            if sub == "stopping":
+                return (f"Worker {key} on {site} cannot confirm that a stopped task's training has exited (likely stuck in I/O); it keeps "
+                        f"the slot and the claim until it does. To give up, kill that worker with SIGKILL; its claims then expire and run again")
             if sub == "drained":
                 return f"{site} was drained automatically after several different tasks failed there; check it, then taskq drain {part[1]} --clear"
             if sub == "stagelock" and "hours" in d:

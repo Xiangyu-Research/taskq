@@ -82,7 +82,7 @@ ok("the handoff carries each run's own stall limit; without it the worker's limi
    h["tasks"][0]["quiet"] == 7200 and w.limit(r) == 7200 and w.limit(C.Run(3, "a/c", ooms=0)) == 1800)
 
 # Renewal failures may recover. Re-exec must not grant a fresh lease window.
-w.POLL, w.TERM_WAIT, w.slots, w.STOP_WAIT, w.GIVEUP = 1, 1, 3, 1, 180
+w.POLL, w.TERM_WAIT, w.slots, w.STOP_WAIT, w.GIVEUP, w.usage_due = 1, 1, 3, 1, 180, float("inf")
 w.setup_error, w.device, w.qdir = None, "cpu", T
 w.bundle_cur = lambda: None
 stopped = []

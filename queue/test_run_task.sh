@@ -196,6 +196,18 @@ held=$(cat "$W/held")
 check "training still live after the force kill leaves completion pending" \
   "(( rc == 5 )) && kill -0 $held && [[ ! -e $W/.taskq/done/1 && -f $W/.taskq/done/1.tmp ]]"
 kill -KILL "$held" 2> /dev/null
+rm -f "$W/held"
+linger=$(python3 -c 'import json, sys
+s = json.loads(sys.argv[1])
+s["cmd"] = "set -m; (sleep 15 & echo $! > held); trap \"\" TERM; sleep 30 & wait"
+print(json.dumps(s))' "$SPW2")
+RUN_TASK_STOP_WAIT=0 PATH=$T/spy:$PATH $R --spec "$linger" > /dev/null & rp=$!
+for _ in $(seq 100); do [[ -s $W/held ]] && break; sleep 0.1; done
+held=$(cat "$W/held")
+kill -TERM $rp; wait $rp; rc=$?
+check "a stop whose training survives the force kill leaves completion pending, not failed" \
+  "(( rc == 5 )) && kill -0 $held && [[ ! -e $W/.taskq/done/1 && -s $W/.taskq/done/1.tmp ]] && grep -q 'cannot confirm' $T/logs/tasks/*part1.log"
+kill -KILL "$held" 2> /dev/null
 echo 'def session_state(sid): return None' >> "$T/core/queue/common.py"
 bash "$T/core/queue/run_task.sh" --spec "$SPW2" > /dev/null; rc=$?
 check "unknown session state leaves completion pending" "(( rc == 5 )) && [[ ! -e $W/.taskq/done/1 && -f $W/.taskq/done/1.tmp ]]"

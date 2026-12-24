@@ -968,20 +968,20 @@ def marker_command(cmd, s, data):
     import ws_files
     marker = s["done"][0]
     present = ws_files.complete(root, marker, include_pending=cmd != "done")
-    def reservation(st):
-        return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}"
     if cmd == "begin":
         # Ignore command-created markers while running, including after an abrupt kill.
-        _C.atomic_write(marker + P.TMP, "")
-        print(reservation(os.lstat(marker + P.TMP)))
+        nonce = os.urandom(P.LAUNCH_NONCE).hex()
+        _C.atomic_write(marker + P.TMP, nonce)
+        print(nonce)
         return 0
     if cmd != "done":
         fd = os.open(marker + P.TMP, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            st = os.fstat(fd)
+            regular = stat.S_ISREG(os.fstat(fd).st_mode)
+            held = os.read(fd, 2 * P.LAUNCH_NONCE + 1).decode(errors="replace")
         finally:
             os.close(fd)
-        if not stat.S_ISREG(st.st_mode) or reservation(st) != os.environ.get("TASKQ_LAUNCH_ID"):
+        if not regular or not held or held != os.environ.get("TASKQ_LAUNCH_ID"):
             raise OSError("missing, invalid or another launch's completion reservation")
         if cmd == "complete":
             _C.atomic_write(marker, "")

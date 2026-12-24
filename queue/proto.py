@@ -134,6 +134,7 @@ SNAPSHOT_KEEP = 3        # self migrate keeps this many snapshots (the newest)
 
 
 TMP = ".tmp"            # suffix of half-written files (common.tmp_of: <name>.<pid>.tmp), renamed when done
+LAUNCH_NONCE = 16        # random bytes (written as hex) in a completion reservation: the launch that made it
 OUT_GB = 10             # default output allowance in GB for placement and staging (budget.out_gb)
 
 
@@ -154,9 +155,10 @@ QUEUE = dict(
 # job ends (null: unknown or never); gpu_util: mean % over its GPUs at the last sample; gpu_used / gpu_total, mem_used / mem_limit:
 # MiB; cpu: % of its cpus used by it and its tasks since the previous report; refused: its last claim scan's most common
 # refusal, {code (MISFIT), n: tasks}, {} when that scan refused none (null in an older worker's report: unknown); idle_since:
-# when it last ran out of tasks (null while it runs one)
+# when it last ran out of tasks (null while it runs one); stopping_since: when the oldest stop of a run whose session is not yet
+# verified clear was requested (null: none, or an older worker)
 WORKER_USAGE = ("worker", "host", "gpus", "tasks", "sampled", "ends", "gpu_util", "gpu_used", "gpu_total", "cpu", "cpus",
-                "mem_used", "mem_limit", "refused", "idle_since")
+                "mem_used", "mem_limit", "refused", "idle_since", "stopping_since")
 # why a worker template cannot claim a task of its device, in the words "<n> staged tasks <words> <worker>": the Hub's match
 # (refill.demand) and the worker's claim scan (taskq next) use the same codes
 MISFIT = dict(limits="need more memory than one slot of", unproven="need memory not yet proven on", env="need an environment missing on",
@@ -854,7 +856,7 @@ ENV["TASKQ_CHECKED_WORKER_PY"] = ("run", "the interpreter selected by the Worker
 ENV["TASKQ_ALLOC_END"] = ("run", "worker allocation end in epoch seconds for next; 0 for unknown, unset for no limit")
 ENV["TASKQ_SESSION_FD"] = ("run", "private pipe from the new training session to its worker; closed before running the task")
 ENV["TASKQ_LAUNCH_FD"] = ("run", "private unlinked file containing the worker lease to recheck immediately before running")
-ENV["TASKQ_LAUNCH_ID"] = ("run", "identity of the completion reservation that spec.py begin made for this run_task.sh launch; only that launch may complete or fail it")
+ENV["TASKQ_LAUNCH_ID"] = ("run", "the random nonce spec.py begin wrote into this run_task.sh launch's completion reservation; only that launch may complete or fail it")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
 ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in the switches and intents it makes; bin/taskq sets it to the caller when it runs a command in the hub's container (HUB_EXEC); default <user>@<host>")
 ENV["TASKQ_AT"] = ("run", "JSON with project, origin and commit from bin/taskq for forwarded changes. The Hub verifies the checkout and waits for that revision (GIT_WAIT)")

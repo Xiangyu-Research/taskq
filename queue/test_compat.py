@@ -110,7 +110,8 @@ for st in steps:
     elif m == "tq":
         res.append(w.tq(*a, quiet=True, **opts(a[1])))
     elif m == "fail":
-        res.append(w.fail(a[0], a[1], 99999, **opts(a[0])))
+        kw = opts(a[0]) if "token" in inspect.signature(w.fail).parameters or not explicit else {"r": C.Run(None, a[0], token=w.tok.get(a[0]))}
+        res.append(w.fail(a[0], a[1], 99999, **kw))
     elif m == "token":
         w.tok[a[0]] = a[1]
         res.append(None)

@@ -23,7 +23,7 @@ with patch.object(w, "shutdown") as stop:
     fixture.ok("shutdown runs once on leaving the launch section", stop.call_count == 1 and stop.call_args.args[1] == 143)
 
 w.termination_pending = False
-w.STOP_WAIT, w.GIVEUP = 4, 180
+w.STOP_WAIT, w.GIVEUP, w.TERM_WAIT = 4, 180, 15
 w.runs = {r.pid: r for r in (a, b, c)}
 stops = Path(w.qdir, C.proto.QUEUE["stopped"])
 stops.mkdir()

@@ -238,6 +238,15 @@ assert marker("failed", first)[0] == P.EXIT["done_unreadable"]
 assert marker("complete", second)[0] == P.EXIT["done_yes"] and done.is_file()
 done.unlink()
 fixture.ok("an older launch of the same step can neither complete nor fail the newer launch's reservation", True)
+rc, launch = marker("begin")
+pending = Path(str(done) + P.TMP)
+pending.chmod(0o600)
+os.link(pending, str(pending) + ".extra")
+os.unlink(str(pending) + ".extra")
+pending.chmod(0o644)
+assert rc == 0 and marker("complete", launch)[0] == P.EXIT["done_yes"] and done.is_file(), launch
+done.unlink()
+fixture.ok("permission and link changes to the reservation during the run do not block its own completion", True)
 
 # A dependency orders the whole mount, including aliases through ancestor paths.
 source = data / "overlap"
