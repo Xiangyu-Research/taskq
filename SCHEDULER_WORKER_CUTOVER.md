@@ -6,7 +6,7 @@
 
 ## 0. 前提
 
-- 本分支要先合并生产 `main` 上多出来的那一个提交（常驻 GPU 判空闲的规则），然后在合并后的代码上跑完整测试和 CI。
+- 生产 `main` 已经合进本分支（`main` 是本分支的祖先），在本分支上跑完整测试和 CI 即可。
 - 推送到 `main` 就等于上线。所以推送必须放在第 4 步里、Hub 已经停下之后，不能提前。
 - 窗口期间不要有人提交或修改任务（`submit`、`move`、`rm`、`nice`、`stop`）。
 
@@ -29,26 +29,19 @@
 
 新版目标代码读不了第 15 版的数据库（只读连接直接返回空），所以下面的清点脚本直接读库。先用 `sqlite3 <库> ".backup <副本>"` 拷一份，再对副本运行 `python3 -I inv.py <新版检出目录> <副本>`。它逐行输出 JSON：
 
-- `placed`：执行器上的拷贝在冻结定义里带着旧字段。这种拷贝会让第 16 版迁移拒绝执行。
-- `task`：Hub 任务带着真正起作用的旧约束。值为空或 `false` 的不算，因为旧代码会给每个任务都写上空值。每条都附带有没有 claim、在哪些机器上有放置记录、带哪些 mark。
+- `placed`：执行器上的拷贝在冻结定义里带着起作用的旧字段。这种拷贝会让第 16 版迁移拒绝执行。
+- `task`：Hub 任务带着起作用的旧约束。
+
+"起作用"指值不是空、`false`、空串、空列表或空字典；旧代码给每个任务都写了空值，这些不算。脚本直接调用迁移自己的判断（`migrate.live_retired`），所以清点和迁移用的是同一条规则。每条都附带有没有 claim、在哪些机器上有放置记录、带哪些 mark。
 - `plan`：冻结的工作区计划里带旧约束的步骤。
 - `pause`：每一行暂停记录。
 
 ```python
 import json, sqlite3, sys
 sys.path.insert(0, sys.argv[1] + "/queue")
-import frozen, proto
+import frozen, migrate, proto
 db = sqlite3.connect(f"file:{sys.argv[2]}?mode=ro", uri=True)
-def live(s):
-    if not isinstance(s, dict):
-        return {}
-    out = {k: s[k] for k in ("place", "hours", "resume", "resumable") if s.get(k) not in (None, False, "", [], {})}
-    for d in (s, s.get("params")):
-        if isinstance(d, dict) and isinstance(d.get("res"), dict) and d["res"].get("cpus") is not None:
-            out["res.cpus"] = d["res"]["cpus"]
-    if isinstance(s.get("params"), dict) and s["params"].get("place") not in (None, "", []):
-        out["params.place"] = s["params"]["place"]
-    return out
+live = migrate.live_retired
 claimed = {k for k, in db.execute("SELECT key FROM claim")}
 placed = {}
 for site, key, raw in db.execute("SELECT site,key,body FROM placed"):
@@ -76,7 +69,7 @@ for target, value, t, until, why in db.execute("SELECT target,value,t,until,why 
     print(json.dumps(dict(kind="pause", target=target, value=value, t=t, until=until, why=why), ensure_ascii=False))
 ```
 
-（这个脚本在一个按第 15 版表结构造的测试库上跑过：带旧字段的放置记录、带 `place` 和 `res.cpus` 的任务和计划、只有空值的任务、暂停行，都按预期列出或略过。）
+（这个脚本在一个按第 15 版表结构造的测试库上跑过：带起作用旧字段的放置记录、带 `place` 和 `res.cpus` 的任务和计划、只有空值的任务和放置、暂停行，都按预期列出或略过。）
 
 ## 2. 旧字段和被冻结的放置
 
@@ -88,7 +81,8 @@ for target, value, t, until, why in db.execute("SELECT target,value,t,until,why 
   - 或者由负责人确认可以放宽。
   `hours`（时间窗）在新版里没有对应的任务级写法，只能用执行器的工作时间或排空来表达。
 - **已完成或归档的任务**：删掉旧字段不影响任何调度，只记一下数字。
-- **带旧字段的放置拷贝**（`placed` 行）：第 16 版遇到它们会整步拒绝，什么都不改，并列出 `cannot apply yet`。必须在旧 Hub 还在跑的时候让它们跑完、回传完，或者用旧版移回 Hub。Hub 停了就不会再回传任何东西，所以不能先停 Hub 再等它们。
+- **只带空值旧字段的放置拷贝**（生产 Hub 上大多数在跑的工作区任务都是这样）：直接通过。迁移不动它们的冻结定义，也不动对应的 Hub 任务，这样放置身份、执行器上的那份拷贝和 Hub 任务三者仍然一致；空值本来就不约束任何东西。
+- **带起作用旧字段的放置拷贝**（`placed` 行）：第 16 版遇到它们会整步拒绝，什么都不改，并列出 `cannot apply yet`。必须在旧 Hub 还在跑的时候让它们跑完、回传完，或者用旧版移回 Hub。Hub 停了就不会再回传任何东西，所以不能先停 Hub 再等它们。
 
 ## 3. 在跑的任务和旧暂停
 
@@ -104,15 +98,14 @@ for target, value, t, until, why in db.execute("SELECT target,value,t,until,why 
 2. **快照。** 把数据库连同 `format` 戳拷一份到 Hub 状态目录之外（`sqlite3 <库> ".backup <文件>"`，再做一次 `PRAGMA quick_check`）。`--apply` 自己还会在 `<state>/snapshots/` 下再存一份。
 3. **切换代码。** 推送合并后的 `main`，然后在容器里运行 `taskq self update`（因为 `hub run` 停着，不会自己更新），再用 `taskq self version` 确认版本。
 4. **迁移。** 先跑 `taskq self migrate` 看清单（应该是第 16、17 版，没有 `cannot apply yet`，每台执行器格式都是 7），再跑 `taskq self migrate --apply`。它会拿到轮次锁、存快照，并在一个事务里完成两步升级。
-5. **切换包。** 对每台执行器运行 `taskq site bundle <机器>`（或者交给 Hub 启动后第一轮的更新步骤），然后看 `taskq site status <机器>` 的代码那一行是不是新包。在跑的 Worker 按第 3 节交接或留在旧包上跑完。
-6. **验证**（新版只读命令，和第 1 步存下的文件对照）：
+5. **验证**（新版只读命令，和第 1 步存下的文件对照）：
    - 身份和优先级：`taskq status --all --json` 里的任务键、nice 和状态，跟之前一一对应。
    - 统计：`taskq hub get summary` 的累计完成数和 GPU 小时不变。GPU 使用记录在各执行器的状态目录里，迁移不动它们。
    - 放置和回执：`taskq status --all` 里放置记录还在，`taskq intents --all --json` 跟之前一致。
    - 开关：`taskq switches --json` 里的排空原样保留；原来值为 `on` 的暂停现在是 `kept`。
    - 第 2 步列出的任务已按决定处理。
    - `taskq plan` 不报格式问题，计划的动作在预期之内。
-7. **启动并观察第一次派发。** `docker compose up -d`，然后 `taskq hub poke --wait`。看每台执行器：在跑任务心跳正常（`taskq status --all`），交接日志里有 "taking over"，Worker 领到新任务，跑完能回传。对每个 `kept` 暂停决定是 `taskq pause <机器>` 重新发起还是 `--clear` 清除。建议重新发起，这样任务会走新的逐个回收流程。
+6. **启动，由第一轮换包，观察第一次派发。** 这一步之前不要手动 `taskq site bundle`：执行器的包由 Hub 第一轮的更新步骤来换（`relay.update_code` 和发送前的准备步骤，`test_cutover.py` 走的就是这条路）。这样在 Hub 启动前，执行器上还全是生产包，回滚是干净的。`docker compose up -d`，然后 `taskq hub poke --wait`。看 `taskq site status <机器>` 的代码那一行是不是新包，在跑的 Worker 按第 3 节交接或留在旧包上跑完。再看每台执行器：在跑任务心跳正常（`taskq status --all`），交接日志里有 "taking over"，Worker 领到新任务，跑完能回传。对每个 `kept` 暂停决定是 `taskq pause <机器>` 重新发起还是 `--clear` 清除。建议重新发起，这样任务会走新的逐个回收流程。
 
 ## 5. 停止条件和回滚
 
@@ -124,14 +117,14 @@ for target, value, t, until, why in db.execute("SELECT target,value,t,until,why 
 - 旧暂停的任务还没确认唯一写者。
 - Hub 停下前还有回传或发送作业在进行（`taskq jobs`），等它们结束。
 - 快照的 `quick_check` 没通过。
-- 迁移后第 6 步任何一项对不上。
+- 迁移后第 5 步任何一项对不上。
 - 第一次派发出现拒领（`limits` / `unproven` 跟预期不符）、令牌被拒（退出码 3）、Worker 保持（`gate`、`site:<机器>:held:<worker>`）或 `stopping` 问题。
 
 **怎么回滚，取决于走到了哪一步：**
 
 - **在 `--apply` 之前：** 只要在 `main` 上推送一个还原提交（不能强推），再在容器里 `taskq self update`；数据库没动过。
-- **在 `--apply` 之后、启动 Hub 之前：** 用快照恢复第 15 版的库（旧代码打开第 17 版的库会报"newer than this code's"并拒绝），再同样用还原提交把代码退回，并对已切换的执行器运行旧版 `taskq site bundle <机器>`。这时新版没有派发过任务，执行器上不会有新式的预留。已经切到新包的 Worker 会守着手上的任务，等空闲才倒切回旧包，所以退回包不会打断在跑的任务。
-- **在 Hub 已经启动之后：** 新版可能已经对外写过东西：发送了任务、写了带随机数的完成预留、回传、删除了 orphan 拷贝、重新发起了暂停。恢复旧库之前必须先停下 Hub，用 `taskq events --since <启动时间>` 把这些动作逐条核对，让新版派出去的任务跑完或者撤回。否则旧库不认识这些 claim，又会造成两个写者。
+- **在 `--apply` 之后、启动 Hub 之前：** 用快照恢复第 15 版的库，再同样用还原提交把代码退回。必须恢复库：旧代码打开第 17 版的库不会拒绝，而是以只读方式打开（生产版 `db.py`），旧 Hub 就会在一个写不进去的库上运行。这时执行器还没换包（第 6 步之前不换），新版也没有派发过任务，执行器上不会有新式的预留，所以回滚是干净的。
+- **在 Hub 已经启动之后：** 执行器可能已经换到新包，新包的 Worker 可能已经从本机队列领了任务、写了带随机数的完成预留。新版也可能已经对外写过东西：发送了任务、写了带随机数的完成预留、回传、删除了 orphan 拷贝、重新发起了暂停。恢复旧库之前必须先停下 Hub，用 `taskq events --since <启动时间>` 把这些动作逐条核对，让新版派出去的任务跑完或者撤回，再对已切换的执行器运行旧版 `taskq site bundle <机器>`。已经切到新包的 Worker 会守着手上的任务，等空闲才倒切回旧包，所以退回包不会打断在跑的任务。否则旧库不认识这些 claim，又会造成两个写者。
 
 注意：执行器退回旧包后，旧的 `site_ops` 会拒绝覆盖带随机数的预留（`invalid completion reservation`，保留拷贝供检查），直到那份预留被清掉为止。倒切回 v1 启动器只会在 Worker 空闲时发生；有任务在跑时 Worker 会守在当前包上。
 
@@ -148,7 +141,7 @@ for target, value, t, until, why in db.execute("SELECT target,value,t,until,why 
 | `collect --json` 输出版本 2（去掉 `resume`、`resumable`） | 新 Hub 读旧包的版本 1 输出，结果和版本 2 一样（`test_compat.py`） |
 | Worker 用 `--token -` 从标准输入传令牌 | 同一个包内无影响；新的 `taskq.py` 仍接受旧 Worker 的 `--token T` |
 | `next` 输出一行 JSON | 无影响：Worker 只调用自己包里的 `taskq.py`，切换不会发生在 `next` 子进程运行期间；冻结的是参数和退出码 |
-| 交接先校验再切换 | 来自生产版的交接可以接受；来自比生产版更旧的包（没有 `session_start`）的交接会被拒绝：新 Worker 不接管、不领任务、直接退出，原训练被停止，claim 在 `STALE_BEAT` 后到期，任务到别处从检查点继续 |
+| 交接先校验再切换 | 来自生产版的交接可以接受，包括有会话编号但没记下会话启动时间的运行（生产版第一次读时会话首进程已经退出）：这种会话算未核实，它的编号一旦被别的进程占用就丢弃，不会向它发信号；来自比生产版更旧的包（没有 `session_start`）的交接会被拒绝：新 Worker 不接管、不领任务、直接退出，原训练被停止，claim 在 `STALE_BEAT` 后到期，任务到别处从检查点继续 |
 | 新包检查失败时 Worker 保持 | 执行器上的包坏了，就停止领新任务，直到 `current` 指向一个可用的包；`gate` 写明原因，没有任务在跑的 Worker 会退出 |
 | 完成预留带随机数 | 旧包启动的任务用自己的旧 `spec.py` 收尾，新 `site_ops` 接受空预留；只有执行器退回旧包时才会被拒（见第 5 节） |
 | Worker 关闭时要等每个会话都确认清空 | 训练不理会 TERM 和 KILL 时 Worker 会一直心跳等待，Slurm 作业只能等到时限才结束 |

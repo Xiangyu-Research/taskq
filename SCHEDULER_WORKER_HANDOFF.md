@@ -51,10 +51,24 @@
 
 - **`proto.FORMAT` 仍是 7。** 这次只改 Hub 数据库（第 15 版升到第 17 版）。要是提升 FORMAT，每台执行器都会拒绝工作，直到重新盖章。
 - **交接线格式仍是第 1 版。** 生产版发送的交接能被接受，由 `test_compat.py` 固定。别名 `zomb`、`stalled` 只在交接代码里保留，到下次升版本时去掉。
-- **新的 `taskq.py` 仍接受命令行上的 `--token T`。** 这是旧 Worker 的写法；新 Worker 用标准输入传。
-- **新的 `site_ops` 接受旧包留下的空预留。** 旧包启动的任务用旧的 `spec.py` 收尾，不受新规则影响。
+- **新的 `taskq.py` 仍接受命令行上的 `--token T`。** 这是旧 Worker 的写法；新 Worker 用标准输入传。去掉的条件：所有执行器上都没有比本分支更旧的包在跑 Worker（`taskq site status` 每台的代码一行都是本分支或更新，且没有还留在旧包上的 Worker 作业）。
+- **新的 `site_ops` 接受旧包留下的空预留。** 旧包启动的任务用旧的 `spec.py` 收尾，不受新规则影响。去掉的条件：同上，且所有执行器上都没有旧包启动、还没回传的任务（各执行器队列里没有不带随机数的预留）。
+- **交接接受有会话编号、没有会话启动时间的运行。** 生产版只在第一次读到会话首进程时记下启动时间；这种会话算未核实，编号被别的进程占用就丢弃，不发信号。去掉的条件：同第一条，生产版的 Worker 都已换包退出。
 - **迁移过来的暂停（`kept`）。** 旧暂停已把任务交回 Hub 并停止联系；kept 只保留'不联系'，不再拉回，直到有人重新发起暂停或清除。它不会自动变成新的暂停，因为任务已经交回，再拉一次可能出现两个写者。
 - **自动软排空（`DRAIN_BY`）下，Worker 按自己的空闲规则退出。** 这样刚启动的作业不会立刻让出位置。
+
+## 复审材料
+
+在仓库根目录运行，覆盖全部用例、双站测试、切换演练、兼容和迁移：
+
+```bash
+bin/taskq self test -j 8 queue/test_relay.py queue/test_switches.py queue/test_taskq.py queue/test_worker_resources.py \
+  monitor/test_summary.py sites/test_adapters.py queue/test_worker_demand.py queue/test_worker_process.py \
+  queue/test_worker_code.sh queue/test_worker_usage.py queue/test_worker_run.py queue/test_races.py \
+  sites/test_two_site.py sites/test_cutover.py queue/test_compat.py queue/test_migrate.py
+```
+
+最近一次结果：完整测试 101 个通过，2 个跳过（要真 GPU 和真 sshd），只有 WebKit 用例失败，原因是构建机缺系统库；示例检查通过。
 
 ## 没有真机无法验证的
 
