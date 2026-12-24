@@ -29,7 +29,10 @@
   - 交接：先完整校验交接数据和进程身份，再切换。`--probe` 只做干读。任何一项检查失败，Worker 都保持原样不领新任务；没有任务在跑的就直接退出；有任务在跑并且保持超过 `ERR_MAX` 的报 `site:<机器>:held:<worker>`。
   - 占用：只有一个口径（`Worker.occupancy`：保持、清理、收尾），当前为什么不领任务也只有一个原因（`Worker.gate`）。使用报告增加了 `cleaning`、`gate`、`scanned`、`stopping_since`、`held_since`。
   - 回复：`taskq worker next` 改为输出一行 JSON（`key`、`token`、`spec`）。
-- **第 7 批（文档部分）：** README、queue/README、命令帮助和技能文档按代码重写，并写了这两份说明。
+- **第 7 批：显示只读 Hub 的结论，加双站测试。**
+  - 哪个排空生效只由 `proto.applied_drain` 决定；机器状态（`summary.machine_state`）、在跑数、可接数、容量、要不要人看、每张卡的状态、预计完成的状态都由 Hub 算好，命令行和网页只显示。Worker 自己上报是否在领取以及原因。
+  - 新增 `sites/test_two_site.py`：真实 Hub、Store、两台常驻执行器，覆盖暂停全流程和各类故障注入（过期报告、回执丢失、控制写失败、暂停中的 rm/move/同名提交/换包、GPU 时段排空、换进程的 Hub 轮次）。
+  - README、queue/README、命令帮助和技能文档按代码重写，并写了这两份说明。
 
 ## 删掉的东西
 
@@ -40,6 +43,7 @@
 - `Worker.terminate` 及其阻塞等待；停止时放弃等待的那条分支；`watch_runs` 里的 KILL；领取和启动里直接写回的 release。
 - 交接接受旧格式的补放（`adopt_exits`、`pending_*` 重放）；猜测会话编号；`Worker.selftest`；对没有启动器标记的目标仍然切换。
 - 三行 `next` 回复及其 `shlex` 解析；通过标准输入传参数列表的写法；切换失败后的退避重试（它会一边退避一边继续领任务）。
+- 网页和命令行各自推算机器状态、空闲、卡状态、传输状态的代码；`switches.drain_rows`。
 - 文档里过时的说法：暂停立刻断联、暂停的任务到别处从头跑、暂停前要手动排空、`--abandon`、直接交回、三行回复、旧的空位算法。
 
 ## 保留的特例和原因
@@ -55,6 +59,6 @@
 
 - 真实 GPU 卡显存、cgroup 限额和 Slurm 分配下的 RAM 读取：测试里只用模拟数值和真实文件队列。
 - 训练程序不理会 TERM 和 KILL（卡在 I/O 里）时的情况：真机上 Worker 会一直心跳等待，Slurm 作业只能等到时限才结束。
-- 跨层的双站用例（Hub、执行器队列、Worker、传输一起跑）：本分支还没有这个测试。
+- 双站测试用的是本机假 ssh 和本机目录，真实网络中断、真实 Slurm 排队下的暂停只能在切换演练时看。
 - 网页的 WebKit 用例：构建机缺少系统库，只在 CI 上跑。
 - 真实 ssh 下的暂停回收和部分回传：只有用 `TQTEST_SSH_HOST` 运行 `test_real_ssh.py` 时才会走真实 sshd。
