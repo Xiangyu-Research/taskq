@@ -254,6 +254,16 @@ ok("machine heads: free slots on a resident executor, jobs on Slurm, tasks its q
    "free 2/3" in txt and "jobs 1 running, 1 queued" in txt
    and f"held: {HELD} (its bundle b2 cannot read the spec (the spec is missing fields res); waits for its next bundle, since" in txt
    and any(RUN in x and "running  50%  done ~" in x for x in txt.splitlines()))
+_mh = dict(next(m for m in S["machines"] if m["name"] == "site-res"), free_slots=99, open_slots=99, slots=99, refusing=None, jobs=None,
+           state="drained", running_count=None, capacity=dict(open=2, slots=3, free=1),
+           worker_stats=[dict(job="site-res-gpu0", claiming=False, claiming_why="all 1 slot held"), dict(job="site-res-gpu1", claiming=True)])
+_mt = V.machine_head(S, _mh)
+ok("machine head: the hub's state, running count, capacity and claiming, nothing decided from the raw counts",
+   "not taking work" in _mt and "running unknown" in _mt and "open 2/3, free 1" in _mt and "99" not in _mt
+   and "not claiming: site-res-gpu0 (all 1 slot held)" in _mt and "site-res-gpu1" not in _mt
+   and "jobs 4 running, 5 queued" in V.machine_head(S, dict(_mh, state="ok", capacity=dict(running=4, queued=5)))
+   and "free 1/3" in V.machine_head(S, dict(_mh, capacity=dict(open=3, slots=3, free=1)))
+   and "capacity" not in V.machine_head(S, dict(_mh, capacity=None)), _mt)
 ok("progress lines: done / all and the words of the rest", any(x.startswith("  toy ") and " 1 / " in x and all(w in x for w in ("1 running", "1 overdue", "1 failed", "1 done, coming back"))
                                                              for x in txt.splitlines()), txt)
 _one = [dict(step=n, total=1, count=c) for n, c in (("a1", {"done": 1}), ("a2", {"done": 1}), ("a3", {"done": 1}),

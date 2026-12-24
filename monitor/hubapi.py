@@ -182,7 +182,9 @@ def worker_stats(name, snapshot, now):
             ends = read + left if type(left) in (int, float) else None
         mine = sorted(held.get(job, ())) or [k for k in r.get("tasks") or () if isinstance(k, str)]
         claiming = None if not r else not (r.get("gate") and (r.get("held_since") is not None or not mine))
+        idle = "cleaning" if r.get("cleaning") else "idle" if r.get("idle_since") else "busy" if mine else "unknown"
         return dict(gpu=r.get("gpus") or gpu, tasks=mine, claiming=claiming, claiming_why=r.get("gate") if claiming is False else None,
+                    idle_state=idle,
                     left=max(0, int(ends - t)) if ends is not None else None,
                     **{k: r.get(k) for k in ("gpu_util", "gpu_used", "gpu_total", "sampled", "refused", "idle_since", "cleaning", "gate", "scanned", "held_since")},
                     **{k: r.get(k) if r.get(k) is not None else u.get(k) for k in ("cpu", "cpus", "mem_used", "mem_limit")})
@@ -463,8 +465,17 @@ def progress(sample):
     """The one reading of a snapshot, old or new, that pages and tasks show."""
     if not sample:
         return None
-    if sample.get("model") != P.XFER_MODEL:
-        return _legacy_progress(sample)
+    return _reading_state(_legacy_progress(sample) if sample.get("model") != P.XFER_MODEL else _progress(sample))
+
+
+def _reading_state(view):
+    """state: waiting or reported; exempt: why no body was needed (XFER_BODIES), only when no body bytes were sent or sized."""
+    body = view.get("body")
+    exempt = body if body in P.XFER_BODIES and not (view.get("sent") or 0) > 0 and not ((view.get("bytes") or {}).get("total") or 0) > 0 else None
+    return dict(view, state="waiting" if view.get("wait") else "reported", exempt=exempt)
+
+
+def _progress(sample):
     files, reading, wait = sample.get("files"), sample.get("bytes"), sample.get("wait")
     out = dict(model=P.XFER_MODEL, wait=wait and dict(why=wait["why"], at=wait["at"]), body=sample.get("body"),
                outcome=sample.get("outcome"), lanes=_lanes(sample),

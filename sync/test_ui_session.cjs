@@ -216,6 +216,13 @@ function seed(f) {
     {job:"8",state:"RUNNING",tasks:["x"],gate:null,claiming:false,claiming_why:"fixture why",refused:null}],10).textContent;
   assert.match(claims,/7.*未知.*8.*暂不领取/);
   assert.doesNotMatch(claims,/7[^8]*暂不领取/);
+  const idle = f.workerClaims([{job:"1",state:"RUNNING",idle_state:"cleaning",cleaning:["a"],idle_since:5,tasks:["x"]},
+    {job:"2",state:"RUNNING",idle_state:"idle",cleaning:[],idle_since:5,tasks:["x"]},
+    {job:"3",state:"RUNNING",idle_state:"busy",cleaning:[],idle_since:null,tasks:[]},
+    {job:"4",state:"RUNNING",idle_state:"unknown",cleaning:[],idle_since:null,tasks:["x"]}],10);
+  assert.match(idle.textContent,/1清理中 · a未知2不到 1 分钟前未知3—未知4—未知/);
+  const titled = e => typeof e === "string" ? [] : [...((e.title ?? e.attrs?.title) ? [e.title ?? e.attrs.title] : []), ...e.children.flatMap(titled)];
+  assert.deepEqual(titled(idle).filter(t => !/^1970/.test(t)),["未知"],"only the worker the hub calls unknown is shown as unknown");
   for (const state of [{paused:"maintenance",state:"paused"},{stale:true,state:"stale"}])
     assert.doesNotMatch(table({...state,gpu:null,capacity:null,running_count:null,ready_count:null}),/99%|GiB|空闲|运行中1/);
   assert.match(table({stale:true,paused:"x",queue_ok:false,open_slots:null,refusing:{code:"claims_refused"}}),
@@ -318,6 +325,10 @@ function seed(f) {
   assert.deepEqual(live("parallel").slice(1,3),["核对 5 / 10 项 · 50%","已传 4.1 KiB"],"an unsized copy leaves the bar to the fixed check");
   assert.equal(meters(row(cases.parallel)),1);
   assert.equal(live("backup_dirs")[2],"已传 0 B","the current directory's own reading, not a skip");
+  assert.equal(cells({...cases.skipped,exempt:null})[2] === "无需传输",false,"the hub's exempt alone says no body was needed");
+  assert.match(cells({...cases.copying,exempt:"links"})[2],/^仅更新链接/);
+  assert.deepEqual(cells({...cases.waiting,state:"reported"}).slice(1,3).includes("待开始"),false,"the hub's state alone says it waits");
+  assert.match(cells({...cases.copying,state:"waiting"})[0],/等待中/);
   assert.deepEqual(live("reported").slice(1,4),["等待上报","等待上报","—"]);
   assert.deepEqual(live("legacy").slice(1,4),["已核对 30 项","已传 50 B","5 B/s"],"an old sample keeps only its reliable counts");
   assert.deepEqual(cells(null).slice(1,3),["等待上报","等待上报"],"an active job without a sample is not yet reported");

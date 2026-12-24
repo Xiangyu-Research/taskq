@@ -1303,9 +1303,10 @@ MACHINE_STATES = ("paused", "stale", "unknown", "refusing", "drained", "partial"
 # (taskq site eta), null when unknown; usage from WORKER_USAGE, the scheduler and recent GPU logs, null when unavailable
 # (refused, cleaning, gate, scanned, held_since null: unknown or its report predates the field); claiming: whether it takes new work
 # now (false: held, or gated with nothing running; null: no report), claiming_why: its gate when not
+# claiming; idle_state: cleaning, idle (since idle_since), busy (holds tasks) or unknown
 API_WORKER_STATS = ("job", "state", "node", "elapsed", "left", "reason", "start_eta", "gpu", "tasks", "gpu_util", "gpu_used",
                     "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled", "refused", "idle_since", "cleaning", "gate", "scanned",
-                    "held_since", "claiming", "claiming_why")
+                    "held_since", "claiming", "claiming_why", "idle_state")
 API_HELD = ("key", "why", "since", "stage_title")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
 # workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)
@@ -1346,7 +1347,7 @@ API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last",
                                    "key", "source", "destination", "phase", "round", "stage_title", "check_speed", "active_seconds",
                                    "progress")
 # progress: {model, wait: {why, at}, files: {op, n, total, scanned, reused, found, at, rate}, bytes: {round, moved, total, traffic,
-# confirmed, speed, at, closed, bad}, body, lanes, outcome, sent, confirmed, active_seconds, average}; a total is present only when
+# confirmed, speed, at, closed, bad}, body, lanes, outcome, sent, confirmed, active_seconds, average, state, exempt}; null: no report yet; a total is present only when
 # fixed, at is the hub's arrival time, body says why no body bytes moved (XFER_BODIES, never with sent > 0), lanes counts the
 # directions that carried bytes, outcome is the caller's confirmed result. The other fields are projected from it for older pages.
 # ended: [API_ENDED_TRANSFER] newest end first, at most XFER_ENDED; state and rc: the job's, ended: when it ended

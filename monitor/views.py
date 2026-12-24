@@ -77,20 +77,24 @@ def task_line(doc, t, where=False):
     return f"    {w}{t['key']:<58} {'  '.join(bits)}".rstrip()
 
 
+_STATE = dict(stale="stale", unknown="state unknown", refusing="claims refused", drained="not taking work", partial="partly open",
+              unobserved="to confirm")
+
+
 def machine_head(doc, m):
-    """One API_MACHINE on a line."""
+    """One API_MACHINE on a line, from the hub's state, running count, capacity and each worker's claiming."""
     c = m["count"].get
-    run = sum(c(w, 0) for w in P.ACTIVE_WORDS)
-    uncertain = not doc["queue_ok"] or m["stale"] or c("unobserved") or c("stopping")
-    bits = [f"running {run}" if not uncertain else f"running ≥{run}" if run else "running unknown"]
-    if m.get("refusing"):
-        bits.append(f"claims refused: {reasons.text(m['refusing'])}")
-    elif m["free_slots"] is not None:
-        bits.append(f"free {m['free_slots']}/{m.get('open_slots') or m['slots']}")
-    elif m["slots"] is not None and m.get("open_slots") != 0:
-        bits.append("capacity unknown")
-    if m["jobs"] is not None and not m["stale"]:
-        bits.append(f"jobs {m['jobs']['running']} running, {m['jobs']['queued']} queued")
+    state = m.get("state")
+    bits = [f"claims refused: {reasons.text(m['refusing'])}" if state == "refusing" and m.get("refusing") else _STATE.get(state)]
+    bits.append("running unknown" if m.get("running_count") is None else f"running {m['running_count']}")
+    if cap := m.get("capacity"):
+        if cap.get("queued") is not None:
+            bits.append(f"jobs {cap['running']} running, {cap['queued']} queued")
+        elif cap["open"] != cap["slots"]:
+            bits.append(f"open {cap['open']}/{cap['slots']}" + (f", free {cap['free']}" if cap["free"] is not None else ""))
+        elif cap["free"] is not None:
+            bits.append(f"free {cap['free']}/{cap['open']}")
+    bits += [f"not claiming: {w['job']} ({w.get('claiming_why')})" for w in m.get("worker_stats") or () if w.get("claiming") is False]
     bits += [f"{word(doc, w)} {c(w)}" for w in ("ready", "sending", "back", "stopping", "unobserved") if c(w)]
     if m["paused"]:
         bits.append(f"{m.get('pause') or 'paused'}: {m['paused']}")
@@ -98,7 +102,7 @@ def machine_head(doc, m):
         reason = f" ({r['why']})" if r["why"] else ""
         end = f" until {when(r['until'], doc['now'])}" if r["until"] else ""
         bits.append(f"drain {r['target']}{reason}{end}")
-    return f"  {m['label']:<6} " + ", ".join(bits)
+    return f"  {m['label']:<6} " + ", ".join(b for b in bits if b)
 
 
 def summary(doc):

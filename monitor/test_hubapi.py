@@ -175,6 +175,10 @@ ok("claiming: the hub says whether each worker takes work now and why not; a hel
    "is not claiming, a busy one under a gate or one without a gate is, a worker with no report is unknown",
    [(x["claiming"], x["claiming_why"]) for x in _claims + claimed] == [(False, _gate), (False, _gate), (True, None), (True, None), (None, None)],
    _claims)
+_idle = HA.worker_stats("site-res", dict(time=NOW.timestamp(), worker_usage=[dict(usage, worker="site-res-gpu0", ends=None, tasks=[], idle_since=80)]), NOW)[0]
+ok("idle state: the hub says whether each worker is cleaning up, idle, busy or unknown",
+   [x["idle_state"] for x in (fresh[0], _idle, stats[0], claimed[0], _claims[1])] == ["cleaning", "idle", "busy", "busy", "unknown"],
+   (fresh, _idle, _claims))
 ok("an unreadable queue cannot advertise free slots",
    all(m["free_slots"] is None for m in HA.summary(NOW, dict(d, queue=None))["machines"]))
 env_snap = dict(environments={"ws-fixture": dict(state="ok", variant="cu128"), "legacy": "ok"})
@@ -602,6 +606,18 @@ update(6, dict(phase="waiting", channel="site-slurm", waiting="transfer", last=1
 waiting = HA.transfers(NOW, JD)
 ok("show a task waiting for a backup on the same machine", waiting["transfers"][-1]["waiting"] == "transfer"
    and waiting["transfers"][-1]["channel"] == "site-slurm" and waiting["backups"][0]["state"] == "running")
+ok("progress state: the hub says whether a transfer waits or has reported; one with no report has no progress",
+   [r["progress"] and (r["progress"]["state"], r["progress"]["exempt"]) for r in waiting["transfers"]]
+   == [("reported", None), ("reported", None), None, ("waiting", None)], waiting["transfers"])
+def _v(**kw):
+    return HA.progress(dict(dict(model=P.XFER_MODEL, files=None, bytes=None, wait=None, body="links", sent=0), **kw))
+
+
+
+ok("exempt: why no body bytes moved, only when none were sent and no byte total is known",
+   [(x["state"], x["exempt"]) for x in (_v(), _v(sent=5), _v(bytes=dict(total=3, at=1)), _v(body="other"), _v(body=None),
+                                        _v(wait=dict(why="transfer", at=1)))]
+   == [("reported", "links"), ("reported", None), ("reported", None), ("reported", None), ("reported", None), ("waiting", "links")])
 fake_job(7, "relay_stage", "site-res", "failed <file>\n", rc=1)
 fake_job(8, P.ENV_BUILD, "site-res", "building\n", rc=0)
 fake_job(9, P.BACKUP, "site-res", "stopped\n", rc=143)

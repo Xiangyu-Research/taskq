@@ -626,7 +626,8 @@
   function workerClaims(jobs, now) {
     const shown = jobs.filter(j => j.state === "RUNNING");
     return shown.length ? resourceTable(["作业","空闲","最常见的拒领"],shown.map(j => [j.job,
-      (j.cleaning || []).length ? "清理中 · " + j.cleaning.join(" ") : j.idle_since ? relative(j.idle_since,now) : (j.tasks || []).length ? "—" : blank("未知"),
+      j.idle_state === "cleaning" ? "清理中 · " + (j.cleaning || []).join(" ") : j.idle_state === "idle" ? relative(j.idle_since,now) :
+        j.idle_state === "busy" ? "—" : blank("未知"),
       j.claiming === false ? h("span", {title:j.claiming_why}, "暂不领取") : j.refused == null ? "未知" : j.refused.code ? (misfit[j.refused.code] || j.refused.code) + " · " + j.refused.n + " 个任务" : "无"]))
       : empty("没有运行中的作业");
   }
@@ -1199,7 +1200,7 @@
   function reading(x, d, mode) {
     const ended = mode !== "live", past = mode === "ended" || mode === "unavailable";
     const p = x.progress, f = p?.files, b = p?.bytes, unknown = p ? null : past ? "未记录" : "等待上报";
-    const hold = !ended && p?.wait ? waits[p.wait.why] || "等待中" : null;
+    const hold = !ended && p?.state === "waiting" ? waits[p.wait?.why] || "等待中" : null;
     const quiet = past ? "—" : hold ? "待开始" : "等待上报";
     const op = f?.op;
     const done = f && fixed(f.n,f.total);
@@ -1210,7 +1211,7 @@
       "已" + ({recheck:"复核",verify:"校验"}[op] || "核对") + " " + fmt(f.n) + " 项";
     const sized = b && b.total > 0 && fixed(b.moved,b.total);
     const stream = b && (sized ? size(b.moved) + " / " + size(b.total) : "已传 " + size(b.moved));
-    const exempt = !unknown && !(p.sent > 0) && !(b?.total > 0) && bodies[p.body];
+    const exempt = !unknown && bodies[p.exempt];
     const bytes = unknown || exempt || (past ? traffic(p) || stream || "无字节记录" : stream || traffic(p) || quiet);
     const live = !ended && !d.stale;
     const meterOn = live && b && !b.closed && sized && b.moved < b.total ? "bytes" : live && done && f.n < f.total ? "files" : null;
@@ -1245,7 +1246,7 @@
   function lead(x, d, r, note) {
     const [source, destination] = routeOf(x,d), end = (n, text) => n ? machineLink(n,text) : text;
     const name = x.key ? identity({key:x.key,title:x.title,stage_title:x.stage_title}) : jobTask(x) || jobType(x);
-    const wait = r.hold && (r.p.wait.why === "transfer" && x.channel ? r.hold + " · " + (d.labels?.[x.channel] || x.channel) : r.hold);
+    const wait = r.hold && (r.p.wait?.why === "transfer" && x.channel ? r.hold + " · " + (d.labels?.[x.channel] || x.channel) : r.hold);
     const retry = r.b?.round ? "第 " + r.b.round + " 次重试" : null;
     return [h("span",{class:"route-line"},end(x.source,source)," → ",end(x.destination,destination)),
       h("span",{class:"task-name"},name),
