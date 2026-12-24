@@ -41,7 +41,7 @@ if child == 0:
         time.sleep(0.05)
 os.close(fd)
 if mode.startswith("leave"):
-    os._exit(137)
+    os._exit(5 if "unconfirmed" in mode else 137)
 def term(*_):
     try:
         os.killpg(child, signal.SIGTERM)
@@ -182,6 +182,20 @@ def wrapper_left_writer(w):
        and sum("t/leave finally stopped" in m for m in said) == 1, said[-4:])
 
 
+def wrapper_unconfirmed(w):
+    tok = lease("t/unconfirmed")
+    r, out = launch(w, "t/unconfirmed", tok, "leave unconfirmed stubborn")
+    r.proc.wait()
+    w.reap(time.time())
+    ok("run_task.sh exits 5 (session not confirmed cleared) with training still writing: the lease is held, not called a signal kill",
+       claimed("t/unconfirmed") and grows(out) and r.detached and r.why != "signal" and not any("t/unconfirmed's run_task.sh was killed" in m for m in said),
+       said[-3:])
+    drive(w, lambda: r not in w.runs.values(), 10)
+    ok("once the session is cleared it is released as unreadable, not recorded as a failure",
+       C.session_state(r.sid) is False and not failed("t/unconfirmed") and not claimed("t/unconfirmed")
+       and "t/unconfirmed" in w.excl and any("t/unconfirmed" in m and "could not confirm" in m for m in said), said[-4:])
+
+
 def pid_reuse(w):
     orphan = subprocess.run(["bash", "-c", "sleep 30 > /dev/null 2>&1 & echo $!"], capture_output=True, text=True).stdout.strip()
     orphan = int(orphan)
@@ -314,7 +328,7 @@ def adopted_user_stop(w):
     w2.runs.clear()
 
 
-for case in (stop_is_a_request, failure_before_stop, wrapper_left_writer, pid_reuse, settle_once, replay_generation, lost_lease,
+for case in (stop_is_a_request, failure_before_stop, wrapper_left_writer, wrapper_unconfirmed, pid_reuse, settle_once, replay_generation, lost_lease,
              error_before_launch, term_before_launch, shutdown_unverified, shutdown_state_error, adopted_user_stop):
     with taskq.Lock():
         taskq.write_tasks([t for t in taskq.read_tasks() if claimed(t["key"])])

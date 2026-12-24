@@ -147,6 +147,17 @@ ok("a timed probe is killed once without waiting behind it or starting another w
    rc == again == expected and child.kill.call_count == 1 and child.wait.call_count == 1 and start.call_count == 1
    and child.wait.call_args.kwargs["timeout"] == .2 and blocked)
 w._queue_children = {}
+stuck, other = Mock(), Mock()
+stuck.wait.side_effect = TimeoutExpired("isolated fixture", .2)
+stuck.poll.return_value = None
+other.wait.return_value = 0
+with patch.object(C.subprocess, "Popen", side_effect=[stuck, other]) as start:
+    rc_stuck = C.Worker.tq(w, "beat", "a/b", quiet=True, token="exact", timeout=.2)
+    rc_other = C.Worker.tq(w, "beat", "a/c", quiet=True, token="other", timeout=.2)
+    rc_again = C.Worker.tq(w, "beat", "a/b", quiet=True, token="exact", timeout=.2)
+ok("one run's stuck heartbeat child does not stop another run's renewal; the stuck run is not started twice",
+   rc_stuck == rc_again == C.X["timeout"] and rc_other == 0 and start.call_count == 2, (rc_stuck, rc_other, rc_again, start.call_count))
+w._queue_children = {}
 w.tq = original
 r.lease_seen, r.lease_unknown = prev_seen, prev_unknown
 

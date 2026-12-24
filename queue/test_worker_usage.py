@@ -92,6 +92,16 @@ w.held_since = None
 w.slots = 4
 with patch.object(C.drain, "admit", lambda _w: None):
     fixture.ok("a settling result does not take a device slot", w.can_add() == (True, None))
+with patch.object(C.drain, "admit", lambda _w: "drained (fixture)"):
+    gate, why = w.admission()
+    shown = C.claiming(gate, why == "full", True)
+w.slots = 3
+with patch.object(C.drain, "admit", lambda _w: "drained (fixture)"):
+    gate3, why3 = w.admission()
+fixture.ok("claiming: a busy worker with a free slot refused by its drain does not claim and says why; only all slots held counts"
+           " as still claiming", shown == (False, "drained (fixture)") and why3 == "full"
+           and C.claiming(gate3, why3 == "full", True) == (True, None), (shown, gate3, why3))
+w.slots = 4
 w.runs, w.slots, w.usage_due, w.pending_exits = saved_runs, saved_slots, 0, {}
 
 with patch.object(taskq, "TQ", w.qdir):

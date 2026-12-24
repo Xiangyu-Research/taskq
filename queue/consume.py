@@ -270,10 +270,10 @@ class Run:
         self.kill_sent, self.lost, self.stop_first, self.unreadable = 0, "", False, False
 
 
-def claiming(gate, admit, busy):
+def claiming(gate, full, busy):
     """The worker's own verdict on whether it takes new work now → (flag, why not): a gate stops it unless the gate only says its
-    running work fills what it may add."""
-    return (True, None) if gate is None or admit and busy else (False, gate)
+    running work holds all its slots (full)."""
+    return (True, None) if gate is None or full and busy else (False, gate)
 
 
 class Worker:
@@ -418,11 +418,9 @@ class Worker:
                 timeout = min(timeout, getattr(self, "next_beat", float("inf")) - time.monotonic())
             if timeout <= 0:
                 return X["timeout"]
-        # Keep at most one stuck child per operation. A stalled settlement or
-        # next process must never prevent the other slots from renewing.
         pending = {p: op for p, op in getattr(self, "_queue_children", {}).items() if p.poll() is None}
         self._queue_children = pending
-        if c in pending.values():
+        if (c, key) in pending.values():
             return X["timeout"]
         try:
             p = subprocess.Popen(cmd, stdout=child_out, stdin=subprocess.PIPE if token else None)
@@ -440,7 +438,7 @@ class Worker:
                 except ProcessLookupError:
                     pass
                 if p.poll() is None:
-                    pending[p] = c
+                    pending[p] = c, key
                 return X["timeout"]
         except OSError:
             return X["refused"]
@@ -870,14 +868,24 @@ class Worker:
             self.mon_stop.wait(60)
 
     # ---------- starting training ----------
+    def full(self):
+        """What says every slot is held, else None."""
+        occ = self.occupancy()
+        if len(occ.held) < self.slots:
+            return None
+        return f"all {self.slots} slot{'s' if self.slots > 1 else ''} held" + (f" ({len(occ.cleaning)} still cleaning up)" if occ.cleaning else "")
+
+    def admission(self):
+        """→ (gate, kind): can_add's gate, kind None when another task can be claimed, "full" when only held slots stop it, else "admit"."""
+        ok, gate = self.can_add()
+        return gate, None if ok else "full" if gate == self.full() else "admit"
+
     def can_add(self):
         """→ (whether another task can be claimed, what blocks it)."""
-        occ = self.occupancy()
-        n = len(occ.held)
         if any(r.lease_unknown for r in self.runs.values()):
             why = "waiting for confirmation of an existing lease"
-        elif n >= self.slots:
-            why = f"all {self.slots} slot{'s' if self.slots > 1 else ''} held" + (f" ({len(occ.cleaning)} still cleaning up)" if occ.cleaning else "")
+        elif full := self.full():
+            why = full
         else:
             try:
                 why = self.setup_error or drain.admit(self)
@@ -1178,6 +1186,9 @@ class Worker:
         if r.rc is None:
             say(f"{r.key} ended during the code switch (exit code not received) but training is still running: stopping it and releasing once it stops (not a failure); this job will not claim it again")
             why = "killed"
+        elif r.rc == X["run_unreadable"]:
+            say(f"{r.key}: run_task.sh could not confirm its training session ended (exit code {r.rc}) and training is still running: stopping it and releasing once it stops (not a failure); this job will not claim it again")
+            why = "killed"
         else:
             say(f"{r.key}'s run_task.sh was killed ({signame(r.rc) or f'exit code {r.rc}'}), not by this worker, but training is still running: stopping it, then releasing and recording a failure; this job will not claim it again")
             why = "signal"
@@ -1218,6 +1229,8 @@ class Worker:
             say(f"{key} has missing inputs and did not start; releasing and recording missing inputs (not a failure, not claimed until they are there)")
             self.record_exit("missing", key, token=r.token)
             return
+        elif rc == X["run_unreadable"] and r.detached:
+            say(f"{stopped}; run_task.sh could not confirm its session ended: releasing (not a failure)")
         elif rc == X["run_unreadable"]:
             say(f"{key}: input or result check could not complete; releasing (not a training failure), this job can claim it again in {proto.span(proto.UNREADABLE_WAIT)}")
             self.later[key] = time.time() + proto.UNREADABLE_WAIT
@@ -1342,8 +1355,7 @@ class Worker:
                 elif self.own >= self.MAX_OWN_FAIL:
                     gate = "too many failures on this job"
                 else:
-                    ok, gate = self.can_add()
-                    why = None if ok else "admit"
+                    gate, why = self.admission()
                 if gate:
                     break
                 jt = f"{self.W}-{time.strftime('%Y%m%d%H%M%S')}" if self.tag_each else self.W
@@ -1369,7 +1381,7 @@ class Worker:
                 err_since = 0
             self.gate = gate
             occ = self.occupancy()
-            self.claim_state = claiming(gate, why == "admit", bool(occ.held))
+            self.claim_state = claiming(gate, why == "full", bool(occ.held))
             if occ.held and gate and gate != self.said_gate:
                 say(f"not adding more training: {gate}")
             self.said_gate = gate if occ.held else None
