@@ -1402,4 +1402,61 @@ check("one status observation reads each control record once, even when a record
       and loc["tasks"][0]["stopped"] == "2026-12-23 10:00:00 user" and not loc["tasks"][0].get("control_error")
       and prog["s/1"]["stopped"] == loc["tasks"][0]["stopped"])
 
+LQ = os.path.join(T, "lease_queue")
+LENV = dict(TASKQ_DIR=LQ, TASKQ_DATA=DATA, TASKQ_MACHINE="site-slurm", SLURM_JOB_ID="123", WORKER_DEVICE="gpu")
+LKEY = "lease/run"
+
+
+def lq(*args, stdin=""):
+    with patch.dict(os.environ, LENV), patch.object(taskq, "TQ", LQ), patch.object(taskq, "_DB", None), \
+            patch.object(sys, "stdin", io.StringIO(stdin)):
+        return taskq.run([str(a) for a in args])
+
+
+def lq_next(*args):
+    return lq("next", "--worker", "123", "--envs", "base", "--device", "gpu", *args)
+
+
+def lease_files():
+    out = {}
+    for base, _, files in os.walk(LQ):
+        for f in files:
+            p = os.path.join(base, f)
+            with open(p, "rb") as fh:
+                out[os.path.relpath(p, LQ)] = fh.read()
+    return out
+
+
+os.makedirs(os.path.join(DATA, LKEY), exist_ok=True)
+big = step(dict(key=LKEY, env="base", cmd="true", out=LKEY, done=["DONE"], res=dict(gpu_mem=48, mem="64G")))
+assert lq("add", "--nice", 3, "--frozen-stdin", stdin=json.dumps(S.sendable(big)))[0] == 0
+refused = lq_next("--gpu-mem", 24, "--mem-mb", 32768)[0]
+with patch.dict(os.environ, LENV), patch.object(taskq, "TQ", LQ), patch.object(taskq, "_DB", None):
+    check("case A: a task needing 64 GB RAM and 48 GB of card memory is not claimed with 32 GB and a 24 GB card",
+          refused == taskq.NOTHING and not taskq.claim_info(LKEY))
+rc, out, err = lq_next("--gpu-mem", 80, "--mem-mb", 131072)
+t1 = out.splitlines()[2]
+assert rc == 0 and out.startswith(LKEY + "\n"), (rc, out, err)
+assert lq("release", "--worker", "123", "--token", t1, LKEY)[0] == 0
+rc, out, err = lq_next("--gpu-mem", 80, "--mem-mb", 131072)
+t2 = out.splitlines()[2]
+assert rc == 0 and t2 != t1, (rc, out, err)
+with patch.dict(os.environ, LENV), patch.object(taskq, "TQ", LQ), patch.object(taskq, "_DB", None):
+    before = lease_files()
+    lq("release", "--worker", "123", "--token", t1, LKEY)
+    check("case C: a release with the previous token leaves the current lease and its files unchanged",
+          (taskq.claim_info(LKEY) or {}).get("token") == t2 and lease_files() == before)
+
+    def no_token_beat():
+        before = lease_files()
+        rc = lq("beat", "--strict", "--worker", "123", LKEY)[0]
+        assert rc != 0 and lease_files() == before, rc
+    fixture.pending(2, "case D: a strict beat without a token is refused and changes nothing", no_token_beat)
+
+    def no_token_release():
+        before = lease_files()
+        lq("release", "--worker", "123", LKEY)
+        assert (taskq.claim_info(LKEY) or {}).get("token") == t2 and lease_files() == before
+    fixture.pending(2, "case E: a release without a token leaves the current lease and its files unchanged", no_token_release)
+
 fixture.finish()

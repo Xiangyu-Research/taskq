@@ -70,4 +70,15 @@ with (patch.object(C.os, "waitpid", side_effect=ChildProcessError),
         w.stop_tree(c)
     fixture.ok("an orphaned session is still stopped across process groups",
                group.call_args.args == (104, signal.SIGTERM) and pkill.call_args.args[0][-2:] == ["-s", "104"])
+hroot = Path(fixture.tmpdir())
+henv = dict(TASKQ_DIR=str(hroot / "taskq"), TASKQ_DATA=str(hroot / "data"), TASKQ_MACHINE="site-slurm", SLURM_JOB_ID="123",
+            WORKER_DEVICE="gpu", TASKQ_HANDOFF=C.json.dumps(dict(v=C.proto.HANDOFF + 1, tasks=[dict(pid=123456, key="handoff/run")])))
+with patch.dict(C.os.environ, henv), patch.object(C, "say"), patch.object(C.C, "gpu_memory", return_value={"gpu": (0, 81920)}):
+    new = C.Worker()
+    new.gpu_gb, new.next_beat = None, C.time.monotonic() + 60
+
+    def refuses_new_work():
+        assert new.runs or not new.can_add()[0], (new.runs, new.can_add())
+    fixture.pending(6, "case F: a handoff the new code cannot read is not taken for an empty worker that claims again",
+                    refuses_new_work)
 fixture.finish()

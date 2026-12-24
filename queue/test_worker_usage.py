@@ -49,6 +49,23 @@ finally:
     busy.kill()
     busy.wait()
 
+left = C.Run(123456, "runs/b/linger", token="fixture")
+left.detached = True
+saved_runs, saved_slots, w.runs, w.slots, w.usage_due = w.runs, getattr(w, "slots", 1), {left.pid: left}, 1, 0
+with patch.object(w, "cpu_ticks", lambda: ({}, 0)):
+    w.report_usage()
+with open(w.usage_file()) as f:
+    lingering = json.load(f)
+
+
+def lingering_counts():
+    assert w.busy() == 1 and lingering["tasks"] == ["runs/b/linger"], (w.busy(), lingering["tasks"])
+
+
+fixture.pending(6, "case G: a session left after its wrapper exited holds its slot in the busy count and the usage report",
+                lingering_counts)
+w.runs, w.slots, w.usage_due = saved_runs, saved_slots, 0
+
 with patch.object(taskq, "TQ", w.qdir):
     fixture.ok("the status operation returns fresh reports", [x["worker"] for x in SO.worker_usage()] == ["4242"])
     old = dict(report, worker="old", sampled=int(time.time()) - C.proto.WORKER_USAGE_FRESH - 5)

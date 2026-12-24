@@ -135,6 +135,17 @@ def passed(what):
     print("PASS:" + what, flush=True)
 
 
+def pending(batch, what, check):
+    """A regression check a later batch turns on: until then it must still fail (SKIP: line); once it holds this raises."""
+    try:
+        check()
+    except AssertionError:
+        print(f"SKIP:{what} (pending batch {batch}: the old behaviour is still reproduced)", flush=True)
+        return
+    print(f"FAIL:{what} (holds now: batch {batch} must replace pending with the check)", flush=True)
+    raise AssertionError(f"pending check holds: {what}")
+
+
 def finish():
     """End of a test file using ok(): exit 1 when a check failed."""
     print("all passed" if not fails else f"{fails} failed", flush=True)

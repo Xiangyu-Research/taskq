@@ -598,4 +598,21 @@ done, failed = events.outcomes(db, t0 - 86400)
 got = [(c["key"], c["state"]) for c in done] + [(c["key"], "failed") for c in failed]
 ok("transitions: a claimed->done, c free->failed; b stays done, d's first record is not a change", got == [("a", "done"), ("c", "failed")])
 
+now = NOW.timestamp()
+gpu1 = SU.M.workers("site-res")[0]
+alone = {"a": dict(key="a", word=TS.RUNNING, worker=gpu1["id"], where="site-res", step="s"),
+         "b": dict(key="b", word=TS.PENDING, where=None, step="s", placement=dict(time=now, targets=["site-res"], kind="full"))}
+
+
+def running_only():
+    rows = [dict(key=k, state="claimed", assigned="site-slurm2", nice=5, order=1, since=1000.0, spec=dict(env="base", device="gpu"))
+            for k in "ab"]
+    got = SU.forecast(alone, rows, {}, [], {"a": 600, "b": 600},
+                      capacity={"site-res": {}}, now=now)[:2]
+    assert got == (600, 1), got
+
+
+fixture.pending(4, "case 6: with no worker able to take work, only the running task is estimated (no slot is borrowed from it)",
+                running_only)
+
 fixture.finish()

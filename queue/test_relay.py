@@ -2592,6 +2592,81 @@ def test_ws_waits():
        "yet over there is handed back with it; once the other is done it is staged")
 
 
+def test_dependency_before_capacity():
+    """Case 1: a frozen step whose upstream is not queued waits for it the same way with free room, a full executor or a
+    reserved slot of its own, and takes no place in the finish forecast."""
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
+    from datetime import datetime
+    import pipeline
+    import summary as SU
+    import taskstate as TSt
+    import ws as WS
+    X, K = NAME, "D1_x/tr/0"
+    a, b = os.path.join(T, "dep_cap", "a"), os.path.join(T, "dep_cap", "b")
+    for wdir, prefix in ((a, 'after = ["../b"]\n'), (b, "")):
+        write_bytes(os.path.join(wdir, proto.WS_FILE), (prefix + '[[step]]\ncommand = "true"\nenv = "base"\n[step.resources]\ngpu = true\n').encode())
+    for path, plan in pipeline.freeze_batch({p: pipeline.load(p, STORE) for p in (a, b)}, WS.saved).items():
+        HDB.set_meta(HDB.connect(create=True), WS.plan_key(path), plan)
+    ka = WS.key_of(os.path.realpath(a), 1)
+    now = time.time()
+    row = mtask(ka, "free", None, recipe=proto.WS_RECIPE, spec=WS.saved(a)["steps"][0], added=now - 1)
+    seen = {}
+    with sites_as({}), patch("mounted.export", return_value=(1000, {})):
+        for mode in ("space", "full", "pinned"):
+            s, ctx, placed = S0([row]), {X: dict(rs=RS(), st={})}, {}
+            if mode == "pinned":
+                s["moves"] = {ka: dict(to=X, restart=False, direct=True)}
+            if mode == "full":
+                s, ctx = S0([row, mtask(K, nice=1)]), {X: dict(rs=RS(rtask(K, "free")), st=keymap(K))}
+            with mpatch(X, ready=1), mpatch("site-slurm", ready=1), mpatch("site-res", ready=1):
+                assign(s, ctx, {}, placed)
+            obs = TSt.compute([row], {}, datetime.fromtimestamp(now), placement=dict(placed, t=now))
+            fc = SU.forecast(obs, [row], {}, [], {ka: 600}, capacity={X: {"gpu": [0]}}, now=now)
+            seen[mode] = (placed["tasks"][ka]["kind"], obs[ka]["word"], fc[:2])
+    assert seen["space"] == ("workspace", TSt.DEPENDENCIES, (0, 0)), seen
+
+    def same():
+        assert seen["full"] == seen["pinned"] == seen["space"], seen
+    fixture.pending(3, "case 1: a missing upstream waits the same with room, full or its own reserved slot, out of the forecast", same)
+
+
+def test_status_resources_without_ui():
+    """Case 3: the scheduler's card sizes come from the executor report whether or not the Web proxy is configured."""
+    Z = "site-res"
+    high = dict(device="gpu", env="base", res=dict(gpu_mem=48))
+
+    def status(n, op, query, **kw):
+        return RS(resources=dict(gpus=[dict(index=str(i), total=24576) for i in range(2)]) if query["resources"] else None)
+    seen = {}
+    for display in (True, False):
+        with mpatch(M.hub(), ui_proxy=display), patched(relay.RM, unreachable=lambda *a, **kw: None, op=status):
+            cap = relay.refill.capacity(Z, relay.remote_status(Z))
+            seen[display] = relay.refill.eligible(Z, high, capacity=cap)[0]
+    assert seen[True] == [], seen
+
+    def same():
+        assert seen[False] == seen[True], seen
+    fixture.pending(2, "case 3: 48 GB of card memory never matches 24 GB cards, with or without the Web proxy", same)
+
+
+def test_one_yield_one_source():
+    """Case 5: one replaceable copy on a full target is one opportunity: at most one task is directed out for it."""
+    Y = "site-slurm"
+    k1, k2, k3 = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0"
+    job = lambda j: [j, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
+    waiting = [mtask(k1, nice=2), mtask(k2, nice=3, order=2), mtask(k3, assigned=Y, nice=9)]
+    r1, r2, r3 = [dict(rtask(k, "free"), nice=n, order=n) for k, n in ((k1, 2), (k2, 3), (k3, 9))]
+    ctx = {NAME: dict(rs=RS(r1, r2, squeue=[]), st=keymap(k1, k2)), Y: dict(rs=RS(r3, squeue=[job("101")]), st=keymap(k3, name=Y))}
+    with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=1):
+        out, _ = assign(S0(waiting), ctx)
+    directed = [a["key"] for a in out[NAME] if a.get("direct") == Y]
+    assert directed, out
+
+    def once():
+        assert len(directed) == 1, out
+    fixture.pending(3, "case 5: one replaceable slot on a full target directs at most one task out", once)
+
+
 def test_outputs_used():
     """Status out_by_task: only the queued tasks' out dirs (hard links once, symlinks not counted); other results in the data dir,
     missing and bad paths are ignored."""
@@ -3535,6 +3610,9 @@ if __name__ == "__main__":
         test_ws_links()
     test_ws_waits()
     test_forecast_from_pass()
+    test_dependency_before_capacity()
+    test_status_resources_without_ui()
+    test_one_yield_one_source()
     test_outputs_used()
     test_env_remote()
     test_env_problem()
