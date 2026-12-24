@@ -145,9 +145,11 @@ def cards():
 
 
 def capacity(name, rs):
-    """{worker name: dict(gpu_mem=GB)} from the card totals in this report (cards): a card's memory is fixed hardware, while its
-    free memory is not evidence."""
+    """{worker name: dict(gpu_mem=GB, mem=MB)}: card totals in this report (cards), and the RAM its workers measured for their
+    claim scans (mem_limit of refill.reports, the largest when several): a card's memory and the host's RAM are fixed hardware,
+    while free memory is not evidence."""
     import common as C
+    import refill
     gpus = (rs or {}).get("cards")
     total = {str(g.get("index")): g["total"] for g in gpus if isinstance(g, dict) and type(g.get("total")) is int and g["total"] > 0} \
         if isinstance(gpus, list) else {}
@@ -156,6 +158,9 @@ def capacity(name, rs):
         cards = str(w["gpu"]).split(",")
         if all(c in total for c in cards):
             out[w["name"]] = dict(gpu_mem=C.gpu_gb(min(total[c] for c in cards)))
+    for w, rows in refill.reports(name, rs).items():
+        if mem := max((r["mem_limit"] for r in rows if type(r.get("mem_limit")) is int and r["mem_limit"] > 0), default=None):
+            out.setdefault(w, {})["mem"] = mem
     return out
 
 

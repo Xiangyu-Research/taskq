@@ -60,7 +60,7 @@ def text(reason):
     code = reason["code"]
     if code == "limits":
         units = {"mem": "MB memory", "gpu_mem": "GB GPU memory"}
-        return "; ".join(f"{worker}: {resource} needs {need} {units[resource]}, only {have}"
+        return "; ".join(f"{worker}: {resource} needs {need} {units[resource]}, {'not proven' if have is None else f'only {have}'}"
                          for worker, limits in reason["workers"].items() for resource, need, have in limits)
     if code in ("env_start", "env_building"):
         return _MESSAGES[code].format(env=", ".join(reason["envs"]))

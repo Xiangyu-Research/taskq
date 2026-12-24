@@ -36,11 +36,16 @@ class Why(NamedTuple):
 
 
 def worker_fit(w, sp, capacity=None):
-    """Only reject known shortfalls in the resources available per slot. capacity: what the executor type can prove about
-    this worker's hardware (executors.py capacity), {} or None when nothing is proven."""
+    """Only reject known shortfalls in the resources available per slot. capacity: what this worker is proven to offer
+    (refill.capacity: mem, gpu_mem; unproven: its workers keep refusing what they cannot prove), {} or None when nothing is."""
+    cap, res = capacity or {}, sp.get("res") or {}
     slots = w["slots"]
-    mb = C.memory_mb(w.get("mem"))
-    short, _ = S.compare(sp.get("res"), C.slot_memory_mb(mb or None, slots), (capacity or {}).get("gpu_mem"))
+    measured = C.slot_memory_mb(cap.get("mem"), slots)
+    mem = [m for m in (C.slot_memory_mb(C.memory_mb(w.get("mem")) or None, slots), measured) if m is not None]
+    short, _ = S.compare(res, min(mem, default=None), cap.get("gpu_mem"))
+    if cap.get("unproven"):
+        need = dict(mem=C.memory_mb(res.get("mem")), gpu_mem=res.get("gpu_mem"))
+        short += [(k, need[k], None) for k in S.compare(res, measured)[1] if k not in {x[0] for x in short}]
     return not short, short
 
 
@@ -79,10 +84,16 @@ def eligible(name, sp, *, base_of=None, capacity=None):
 
 
 def capacity(name, rs):
-    """What this executor's type proves about each worker's hardware from its report (sites/executors.py capacity)."""
+    """{worker name: what this pass proves it offers}: the hardware its executor type proves from the report (sites/executors.py
+    capacity), and unproven when its workers keep refusing tasks as unproven (unproven_stalls). The one input of worker_fit."""
     import executors as EX
+    if rs is None:
+        return {}
     read = getattr(EX.of(name), "capacity", None)
-    return read(name, rs) if read and rs is not None else {}
+    out = {w: dict(c) for w, c in (read(name, rs) if read else {}).items()}
+    for w in unproven_stalls(name, rs):
+        out.setdefault(w, {})["unproven"] = True
+    return out
 
 
 def static_options(sp, memo=None, *, base_of=None, capacity=None):
@@ -91,7 +102,7 @@ def static_options(sp, memo=None, *, base_of=None, capacity=None):
     capacity = capacity or {}
     if memo is not None:
         key = (kind_of(sp), tuple(S.envs_of(sp)), tuple(sorted((sp.get("res") or {}).items())),
-               tuple(sorted((n, tuple(sorted((w, c.get("gpu_mem")) for w, c in v.items()))) for n, v in capacity.items() if v)))
+               tuple(sorted((n, tuple(sorted((w, tuple(sorted(c.items()))) for w, c in v.items()))) for n, v in capacity.items() if v)))
         if key in memo:
             return memo[key]
     workers, rejected = {}, {}
@@ -269,12 +280,6 @@ class Site:
             return Why("worker", dict(code="no_worker", device=kind))
         if self.refusing:
             return Why("refusing", self.refusing)
-        if self.capacity:
-            templates = {w["name"]: w for w in M.workers(self.name, kind)}
-            short = {w: worker_fit(templates[w], sp, self.capacity.get(w))[1] for w in workers if w in templates}
-            workers = [w for w in workers if not short.get(w)]
-            if not workers:
-                return Why("worker", dict(code="limits", workers=short))
         if all(w in self.drained for w in workers):
             return Why("drained", dict(code="drained", device=kind, detail=self.drained[workers[0]]))
         if reason := self.refused.get(task["key"]):
@@ -614,28 +619,35 @@ def idle(name, rs, drains, now):
     return free_slots(name, jobs, rows, {w for w, at in openings(name, drains, now).items() if at is not None and at <= now})
 
 
-def unproven_stalls(name, rs):
-    """Worker names whose workers keep refusing tasks as unproven: a current report (proto.WORKER_USAGE_FRESH) whose latest
-    claim scans, over at least one report interval since it last ran out of tasks, refused most as unproven (consume.Worker
-    note_refused). A report goes to the template its job runs as the hub reads it (worker_jobs); a job the hub has not read
-    (its report is newer than the job listing, or the listing failed) can only go to every template of its device."""
+def reports(name, rs):
+    """{worker name: its workers' current usage reports}: at most proto.WORKER_USAGE_FRESH older than the executor's clock, with
+    their claim scan's result known (consume.Worker note_refused); a stale or unscanned report proves nothing. A report goes to
+    the template its job runs as the hub reads it (worker_jobs); a job the hub has not read (its report is newer than the job
+    listing, or the listing failed) can only go to every template of its device."""
     import executors as EX
-    at, ws, out = rs.get("now"), M.workers(name), set()
+    at, ws, out = (rs or {}).get("now"), M.workers(name), {}
     if not at:
         return out
     jobs = EX.of(name).worker_jobs(name, rs) or {}
     runs = {str(job): w for w, js in jobs.items() for job, _ in js}
     for r in rs.get("worker_usage") or ():
-        if not isinstance(r, dict) or (r.get("refused") or {}).get("code") != "unproven":
-            continue
-        sampled, since = r.get("sampled"), r.get("idle_since")
-        if not all(type(v) in (int, float) for v in (sampled, since)) or sampled < at - proto.WORKER_USAGE_FRESH \
-                or sampled - since < proto.WORKER_USAGE_EVERY:
+        if not isinstance(r, dict) or not isinstance(r.get("refused"), dict) or type(r.get("sampled")) not in (int, float) \
+                or r["sampled"] < at - proto.WORKER_USAGE_FRESH:
             continue
         job = str(r.get("worker"))
-        out.update([runs[job]] if job in runs else [w["name"] for w in ws if w["id"] == job]
-                   or [w["name"] for w in ws if w["kind"] == ("gpu" if r.get("gpus") else "cpu")])
+        for w in [runs[job]] if job in runs else [w["name"] for w in ws if w["id"] == job] \
+                or [w["name"] for w in ws if w["kind"] == ("gpu" if r.get("gpus") else "cpu")]:
+            out.setdefault(w, []).append(r)
     return out
+
+
+def unproven_stalls(name, rs):
+    """Worker names whose workers keep refusing tasks as unproven: a current report (reports) whose latest claim scans, over at
+    least one report interval since it last ran out of tasks, refused most as unproven."""
+    def stalled(r):
+        since = r.get("idle_since")
+        return r["refused"].get("code") == "unproven" and type(since) in (int, float) and r["sampled"] - since >= proto.WORKER_USAGE_EVERY
+    return {w for w, rows in reports(name, rs).items() if any(map(stalled, rows))}
 
 
 class Demand(NamedTuple):
@@ -659,18 +671,18 @@ class Demand(NamedTuple):
         return f"{n} staged {'' if w['kind'] == 'gpu' else w['kind'].upper() + ' '}task{'s' if n > 1 else ''} {proto.MISFIT[code]} {w['id']}"
 
 
-def task_fit(name, sp, w, *, markers=None, now=0, active=False, capacity=None, base_of=None, stalled=False):
+def task_fit(name, sp, w, *, markers=None, now=0, active=False, capacity=None, base_of=None):
     """Whether worker template w of executor name can claim sp → None, or the refusal code (proto.MISFIT); "device" for another
-    device. A running row only needs the device and resources (its successor needs the same worker). stalled: w's workers keep
-    refusing tasks as unproven (unproven_stalls), so a task needing figures they must prove is refused the same way."""
+    device. A running row only needs the device and the resources proven (its successor needs the same worker)."""
     if kind_of(sp) != w["kind"]:
         return "device"
-    if not worker_fit(w, sp, capacity)[0]:
-        return "limits"
+    if active:
+        capacity = {k: v for k, v in (capacity or {}).items() if k != "unproven"}
+    fits, short = worker_fit(w, sp, capacity)
+    if not fits:
+        return "unproven" if all(have is None for *_, have in short) else "limits"
     if active:
         return None
-    if stalled and S.compare(sp.get("res"))[1]:
-        return "unproven"
     if env_short(name, sp, base_of):
         return "env"
     if pins := sp.get("env_pins"):
@@ -683,7 +695,7 @@ def task_fit(name, sp, w, *, markers=None, now=0, active=False, capacity=None, b
 
 def demand(name, rs, *, drains, capacity=None, base_of=None):
     """Match each claimable or running row of rs's queue against each worker template of name once → Demand. drains: the
-    pass's (switches.Controls.drains); capacity: {worker name: proven hardware (executors.py capacity)}. Rows the Hub has not
+    pass's (switches.Controls.drains); capacity: {worker name: what it is proven to offer} (refill.capacity). Rows the Hub has not
     authorized are the caller's check."""
     waiting, active, refused = {}, {}, {}
     closed = worker_drains(name, drains)
@@ -692,7 +704,6 @@ def demand(name, rs, *, drains, capacity=None, base_of=None):
     tq = rs.get("taskq") or {}
     markers, now = rs.get("envs_st") or {}, rs.get("now") or 0
     workers = M.workers(name)
-    stalled = unproven_stalls(name, rs)
     base_of = base_of or cache(EV.base_of)
     for t in tq.get("tasks", ()):
         running = t["state"] == proto.S_CLAIMED and t.get("claim_confirmed", True)
@@ -703,7 +714,7 @@ def demand(name, rs, *, drains, capacity=None, base_of=None):
             if not running and w["name"] in closed:
                 continue
             code = task_fit(name, sp, w, markers=markers, now=now, active=running, capacity=(capacity or {}).get(w["name"]),
-                            base_of=base_of, stalled=w["name"] in stalled)
+                            base_of=base_of)
             if code is None:
                 (active if running else waiting).setdefault(w["name"], []).append(t.get("key"))
             elif code != "device" and not running:

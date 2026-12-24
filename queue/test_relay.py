@@ -2364,6 +2364,20 @@ def test_stranded():
         back, _ = run([vram], RS(rtask(K, "free"), cards=cards), name=R2)
         assert [x[:2] for x in back[R2]] == [("withdraw", K)] and "gpu_mem" in back[R2][0][2], back
         ok("stranded: a task sent while card memory was unproven is handed back once the executor's report proves its cards too small")
+        big = dict(res, spec=dict(res["spec"], res=dict(mem="64G")))
+
+        def usage(sampled=now, mem=32768, code="limits"):
+            return [dict(worker=w["id"], sampled=sampled, idle_since=now - 600, refused=dict(code=code, n=1), mem_limit=mem)
+                    for w in M.workers(R2, "gpu")]
+        assert run([big], RS(rtask(K, "free"), now=now), name=R2) == ({}, {})
+        back, _ = run([big], RS(rtask(K, "free"), now=now, worker_usage=usage()), name=R2)
+        assert [x[:2] for x in back[R2]] == [("withdraw", K)] and "mem needs 65536 MB memory, only 32768" in back[R2][0][2], back
+        assert run([big], RS(rtask(K, "free"), now=now, worker_usage=usage(sampled=now - proto.WORKER_USAGE_FRESH - 1)), name=R2) == ({}, {})
+        assert run([big], RS(rtask(K, "free"), now=now, worker_usage=usage()[:1]), name=R2) == ({}, {})
+        back, _ = run([big], RS(rtask(K, "free"), now=now, worker_usage=usage(mem=None, code="unproven")), name=R2)
+        assert [x[:2] for x in back[R2]] == [("withdraw", K)] and "not proven" in back[R2][0][2], back
+        ok("stranded: a task every worker of the executor refuses, measured too small in a fresh report or unproven past the stall"
+           " window, is handed back; a stale report or one worker's alone keeps it")
         young = dict(old, since=now - 60)
         for until in (None, now + H):
             SW.put("pause", NAME, "on", until=until, why_="maintenance", now=now - 60)

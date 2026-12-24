@@ -687,7 +687,7 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 | `workers(name, m)` | `mtab.workers` | worker list |
 | `read_status(A)`, `parse_status(name, raw)` | `site_ops status`, `relay.remote_status` | read scheduler state inside the executor bundle and parse it on the hub (`jobs`, `squeue`) |
 | `plan(name, rs, run, *, demand)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | choose workers given the queue and worker demand (with its drained workers), describe the plan and start workers |
-| `cards()`, `capacity(name, rs)` (optional) | `site_ops status`, `refill.capacity` | card totals read at every status; fixed hardware per worker (`gpu_mem`) they prove; never free memory or one node of many |
+| `cards()`, `capacity(name, rs)` (optional) | `site_ops status`, `refill.capacity` | card totals read at every status; fixed hardware per worker (`gpu_mem`, `mem`) they prove; never free memory or one node of many |
 | `job_ends(name, rs, known, run, now)` | `relay.job_fate` | report worker jobs that ended and the tasks they held |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
 | `worker_cmd(name, w)` | `taskq machines show` | the command that starts a worker, or None |
@@ -696,16 +696,20 @@ Worker demand is one match per pass (`refill.demand`, computed in `relay.topup` 
 task there is tried against each worker of the executor by the worker's own rules (device, one slot's CPU and memory against the
 task's needs, the environment and its pinned version); a task may match several workers and is bound to none, the worker still
 claims it with `taskq next`. On the hub a resource the worker does not declare is not a limit, and a GPU memory limit counts only
-where the type's `capacity` proves it from the card totals (`cards`) every status reading carries, with or without `ui_proxy`;
-otherwise the worker stays a candidate. At the claim the worker must prove each resource a task requires: it reads its memory
+where the type's `capacity` proves it from the card totals (`cards`) every status reading carries, with or without `ui_proxy`,
+and on a resident executor the memory its workers measured for their claim scans (`mem_limit` of a fresh usage report whose scan
+result is known, `refill.reports`) is a limit too; otherwise the worker stays a candidate. At the claim the worker must prove each resource a task requires: it reads its memory
 (the allocation, capped by every cgroup, divided by its slots) and its smallest card's total again at each claim, and skips a
 task whose requirement it cannot prove (`unproven`) or that is larger, then claims the next one. The proven limits of a pass also enter its eligibility answer
 (`refill.static_options`), so dispatch, `taskq move --to` and the return of stranded tasks all treat a proven shortfall as an
 executor the task cannot run on. `plan` starts workers only for a worker with matching tasks; when
 tasks wait that no worker matches, its reason names the most common mismatch (`proto.MISFIT`) and the count. The same codes come
 back from workers: `taskq next` prints the refusals of a pass that claimed nothing (`proto.NEXT_REFUSED`), and the worker writes the
-top one into its usage report, shown in the console's machine details. When a worker's fresh report keeps refusing as `unproven` (idle at least a report interval), the next match skips tasks that
-need proof for that worker's template, so `plan` starts no more workers for them there and its reason names the `unproven` count.
+top one into its usage report, shown in the console's machine details. When a worker's fresh report keeps refusing as `unproven` (idle at least a report interval),
+`refill.capacity` marks that worker's template unproven: a task needing a figure it has not proven fails `worker_fit` there like a
+shortfall, so the same eligibility answer keeps it off that executor once every worker of its device is measured too small or
+unproven, `stranded` hands back an idle copy sent there, directed moves count no free slot there for it, and `plan` starts no
+more workers for it (its reason names the `unproven` count). A stale report, or one without a known scan result, proves nothing.
 The template is the one the reporting job runs as the hub reads it (`worker_jobs`); a report from a job the hub has not read
 (its listing failed, or the job is newer than it) applies to every template of its device.
 

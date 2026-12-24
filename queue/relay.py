@@ -766,7 +766,7 @@ def site_for(name, c, s, now, entered=()):
     return refill.Site(name, slots, cached, envs, (disk_of(name, rs), rs.get("free", 0) / 1e9), conf["budget"][1],
                        busy=bool(reserved), reserved=sum(reserved.values()), refused=refused, drained=drained, ws=c["ws"],
                        writers=writers, refusing=refill.claim_refusal(rs), accepts=rs.get("accepts") or (),
-                       capacity=refill.capacity(name, rs))
+                       capacity=pass_capacity(s, {name: c})[name])
 
 
 def held_all(s, ctxs):
@@ -780,9 +780,11 @@ def pass_routes(s):
 
 def pass_capacity(s, ctxs):
     """{executor: proven worker hardware} from this pass's reports, part of the pass's one eligibility answer."""
-    if "capacity" not in s:
-        s["capacity"] = {n: refill.capacity(n, c.get("rs")) for n, c in ctxs.items()}
-    return s["capacity"]
+    memo = s.setdefault("capacity", {})
+    for n, c in ctxs.items():
+        if n not in memo:
+            memo[n] = refill.capacity(n, c.get("rs"))
+    return memo
 
 
 def arrivals(s):
