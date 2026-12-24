@@ -863,6 +863,7 @@ ENV["TASKQ_PREFLIGHT_FD"] = ("run", "private descriptor for the candidate launch
 ENV["TASKQ_HANDOFF_FD"] = ("run", "private descriptor holding the handoff the candidate launcher's probe dry-reads before a switch")
 ENV["TASKQ_HANDOFF_PID"] = ("run", "the switching worker's PID, which the candidate launcher's probe checks the handoff's runs against")
 ENV["TASKQ_CHECKED_WORKER_PY"] = ("run", "the interpreter selected by the Worker launcher preflight; consumed at exec")
+ENV["TASKQ_CONTROL_WORKER"] = ("run", "the worker's machine-table template id for next's drain check under the queue lock, given when it differs from --worker (a Slurm job)")
 ENV["TASKQ_ALLOC_END"] = ("run", "worker allocation end in epoch seconds for next; 0 for unknown, unset for no limit")
 ENV["TASKQ_SESSION_FD"] = ("run", "private pipe from the new training session to its worker; closed before running the task")
 ENV["TASKQ_LAUNCH_FD"] = ("run", "private unlinked file containing the worker lease to recheck immediately before running")

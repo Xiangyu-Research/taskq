@@ -979,7 +979,8 @@ class Worker:
         mem = C.slot_memory_mb(self.mem_mb, self.slots)
         res = [*(["--mem-mb", str(mem)] if mem is not None else []), *(["--gpu-mem", str(self.gpu_gb)] if self.gpu_gb else [])]
         # Pass the deadline privately, leaving worker-next arguments compatible with an older queue.
-        env = dict(os.environ, TASKQ_ALLOC_END=str(int(self.end))) if getattr(self, "get_end", None) else None
+        env = dict(os.environ, **({"TASKQ_ALLOC_END": str(int(self.end))} if getattr(self, "get_end", None) else {}),
+                   **({"TASKQ_CONTROL_WORKER": control} if (control := getattr(self, "control_worker_id", None)) else {}))
         cmd = [PY, TASKQ, "next", "--worker", self.W, *(["--log-tag", jt] if self.tag_each else []), "--envs", self.envs,
                "--device", self.device, *res, "--free-slots", "1", "--patience-until", str(self.t0 + self.PATIENCE),
                "--exclude", *self.excl, *self.later, *getattr(self, "pending_exits", {})]

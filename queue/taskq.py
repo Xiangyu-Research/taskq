@@ -693,7 +693,7 @@ def _claim(a, pick):
         return PAUSED, None
     with Lock():
         try:
-            if d := drained(a.worker):
+            if d := drained(a.worker, os.environ.get("TASKQ_CONTROL_WORKER") or None):
                 return _err(f"drained: {d.get('why') or 'taskq drain'}", PAUSED), None
         except (OSError, ValueError, RecursionError) as e:
             return _err(f"cannot read executor controls: {e}", PAUSED), None

@@ -166,6 +166,18 @@ with taskq.launch_lock():
         ok("unknown drain controls block launch without losing the lease", gate(token) == proto.EXIT["refused"])
         os.unlink(override_path)
         ok("launch can retry under that lease once controls are readable", gate(token) == 0)
+    tq(q, *toy(1))
+    beside = os.path.join(os.path.dirname(q[1]), proto.ROOT["overrides"])
+    os.makedirs(os.path.dirname(beside), exist_ok=True)
+    with open(beside, "w") as f:
+        json.dump({"drain": {"site-gpu": {"value": "soft"}}}, f)
+    nexts = []
+    for control in ("site-gpu", "site-cpu"):
+        with patch.dict(os.environ, {"TASKQ_CONTROL_WORKER": control}):
+            nexts.append(tq(q, "next", "--worker", "job-77", "--envs", "base")[0])
+    os.unlink(beside)
+    ok("next's check under the queue lock also applies a logical Slurm drain, named by the worker's template",
+       nexts == [proto.EXIT["paused"], 0], nexts)
 
 # ---- 2. half-made claim ----
 H = ("files", os.path.join(T, "q2"))

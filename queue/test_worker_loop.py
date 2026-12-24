@@ -87,6 +87,16 @@ with (patch.object(C.time, "monotonic", side_effect=[139.5, 139.5, 140, 140]), p
     child.terminate.assert_called_once()
     release.assert_called_once_with("release", "job/new", token="new-lease")
     fixture.passed("next gets TERM for cleanup and a simultaneous complete reply releases only the returned generation")
+child = Mock()
+child.communicate.return_value = ("", "")
+child.returncode = C.X["nothing"]
+w.control_worker_id = "site-gpu"
+with (patch.object(C.time, "monotonic", return_value=150), patch.object(C.subprocess, "Popen", return_value=child) as spawn,
+      patch.object(w, "runs", {}), patch.object(w, "termination_pending", False), patch.object(w, "_queue_children", {})):
+    w.claim("job")
+    assert spawn.call_args.kwargs["env"]["TASKQ_CONTROL_WORKER"] == "site-gpu", spawn.call_args
+    fixture.passed("next is told the worker's template id for its drain check, its arguments unchanged")
+del w.control_worker_id
 
 
 def interrupt(timeout):
