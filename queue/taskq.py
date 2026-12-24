@@ -848,21 +848,19 @@ def _unclaim(a):
 
 
 def owns(ci, a):
-    """Hub assignments require their exact token. Local workers can still release by worker id."""
-    if not ci:
-        return False
+    """The exact lease: the holder named by a, with the token its claim or assignment printed."""
     token = getattr(a, "token", None)
-    if ci.get("assigned"):
-        return bool(token) and ci["assigned"] == a.worker and ci.get("token") == token
-    return str(ci.get("worker")) == str(a.worker) and (not token or ci.get("token") == token)
+    return bool(ci and token and ci.get("token") == token and str(ci.get("assigned") or ci.get("worker")) == str(a.worker))
 
 
 class _RefusedLeaseEdit(Exception):
     """Carry an exit code out of a SQLite transaction so a rejected batch rolls back."""
 
 
-def _edit_leases(keys, effect, *, tries=None, timeout=None):
-    """Every effect sees its lease under the lock; SQLite batches commit only if all effects accept."""
+def _edit_leases(keys, token, effect, *, tries=None, timeout=None):
+    """Every effect sees its lease under the lock; SQLite batches commit only if all effects accept. Only a lease's own token edits it."""
+    if not token:
+        return _err("--token is required: give the token printed with this claim", REFUSED)
     lock = Lock() if tries is None else Lock(tries=tries, timeout=timeout)
     try:
         with lock:
@@ -948,7 +946,7 @@ def cmd_beat(a):
         else:
             unknown.append(key)
 
-    if rc := _edit_leases(a.keys, beat):
+    if rc := _edit_leases(a.keys, a.token, beat):
         return rc
     if a.strict and lost:
         print("\n".join(lost))
@@ -976,7 +974,7 @@ def cmd_release(a):
     if a.lock_wait is not None and (not math.isfinite(a.lock_wait) or a.lock_wait < 0):
         return _err("--lock-wait must be a finite, nonnegative number of seconds", 2)
     tries = math.ceil(min(a.lock_wait, sys.maxsize * LOCK_WAIT) / LOCK_WAIT) + 1 if a.lock_wait is not None else None
-    return _edit_leases(a.keys, lambda key, lease: _release(a, key, lease), tries=tries, timeout=a.lock_wait)
+    return _edit_leases(a.keys, a.token, lambda key, lease: _release(a, key, lease), tries=tries, timeout=a.lock_wait)
 
 
 def _finish_lease(key, worker, why):
@@ -1021,26 +1019,24 @@ def assignment_release_block(key):
 
 
 def _release(a, key, lease):
-    if getattr(a, "token", None) and _uncertain_lease(key, lease):
+    if _uncertain_lease(key, lease):
         return _err(f"{key}: cannot confirm the original claim; retry release", REFUSED)
-    owned = owns(lease, a)
-    if not owned and (getattr(a, "token", None) or (lease or {}).get("assigned")):
+    if not owns(lease, a):
         if lease is None and (a.failed or a.skip):
             print(f"{key}: this round's claim is gone (expired and claimed elsewhere, or already released); not recording failure / skip")
         return
-    if owned and lease.get("assigned") and (why := assignment_release_block(key)):
+    if lease.get("assigned") and (why := assignment_release_block(key)):
         return _err(why, REFUSED)
-    tail = _record_tail(key, lease, a) if owned and a.failed else None
+    tail = _record_tail(key, lease, a) if a.failed else None
     with _commit(key, lease):
         if a.skip:
             ST().add_line("skips", key, f"{time.strftime('%F %T')}\t{a.worker}\t{a.skip}")
-        if owned:
-            if tail:
-                if not write_fail_tail(key, tail):
-                    return _err(f"{key}: could not save failed run; the lease was not released", REFUSED)
-            else:
-                ST().drop("failtail", key)
-            _finish_lease(key, a.worker, "failed" if a.failed else "skip" if a.skip else "back")
+        if tail:
+            if not write_fail_tail(key, tail):
+                return _err(f"{key}: could not save failed run; the lease was not released", REFUSED)
+        else:
+            ST().drop("failtail", key)
+        _finish_lease(key, a.worker, "failed" if a.failed else "skip" if a.skip else "back")
 
 
 def _record_tail(key, ci, a):
@@ -1070,7 +1066,7 @@ def cmd_missing(a):
             ST().put("inputs", key, f"{time.time()}\t{a.worker}\t{why}\n")
             _finish_lease(key, a.worker, "missing")
 
-    return _edit_leases([a.key], missing)
+    return _edit_leases([a.key], a.token, missing)
 
 
 _MARK_EDITS = {
@@ -1999,7 +1995,7 @@ def _parser(alias):
     p.add_argument("--mem-mb", type=int, help="memory per task (MB); tasks with a larger res.mem are not claimed")
     p.add_argument("--gpu-mem", type=float, help="GPU memory (GB); tasks with a larger res.gpu_mem are not claimed")
     p.add_argument("--log-tag", help="job name in the part log (run_task.sh TASK_JOBTAG), given when it differs from --worker; recorded as log in the claim")
-    tok = "required to edit a Hub assignment; for workers, third line printed by next"
+    tok = "required: the token of this lease (third line printed by next, or the Hub assignment's)"
     for name, handler in (("beat", cmd_beat), ("release", cmd_release), ("missing", cmd_missing), ("take", cmd_take)):
         p = route(name, handler, hub=name == "take")
         p.add_argument("--worker", required=True)

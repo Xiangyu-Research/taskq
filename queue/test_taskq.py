@@ -44,8 +44,12 @@ with patch.object(taskq, "queue_host", return_value=None), patch.object(taskq, "
 
 def runner(base, out="joined"):
     """Exercise normal commands in process. Keep real CLI startup for installation and environment boundaries."""
-    def run(*args, stdin=None, env=None):
+    def run(*args, stdin=None, env=None, own=False):
         e = dict(base, **(env or {}))
+        if own:
+            store = taskq.qstore.FileStore(e["TASKQ_DIR"])
+            token = next((c["token"] for k in args if not k.startswith("-") and (c := store.claim(k)) and c.get("token")), None)
+            args = (args[0], "--token", token, *args[1:])
         if "TASKQ_DIR" in e:
             with patch.dict(os.environ, e, clear=True), patch.object(taskq, "TQ", e["TASKQ_DIR"]), patch.object(sys, "stdin", io.StringIO(stdin or "")):
                 rc, stdout, stderr = taskq.run(args)
@@ -168,28 +172,28 @@ for worker, description, good in [
     ("100", "beat updates", lambda rc: rc == 0 and time.time() - log_busy.read()["beat"] < 10),
     ("999", "another worker's beat does not change the record", lambda _: log_busy.read()["worker"] == "100"),
 ]:
-    check(description, good(tq("beat", "--worker", worker, key2)[0]))
-tq("release", "--worker", "999", key2)
+    check(description, good(tq("beat", "--worker", worker, key2, own=True)[0]))
+tq("release", "--worker", "999", key2, own=True)
 check("another worker cannot release", log_busy.exists())
-tq("release", "--worker", "100", key2, "--failed", "exit code 1")
+tq("release", "--worker", "100", key2, "--failed", "exit code 1", own=True)
 check("release --failed deletes the claim and writes the failure record", not log_busy.exists() and taskq.fail_tail(key2) is not None
       and json.load(open(os.path.join(TQ, "failtail", taskq.safe(key2))))["why"] == "exit code 1")
-tq("release", "--worker", "104", "D103_y/V_save/0", "--failed", "exit code 1")
+tq("release", "--worker", "104", "D103_y/V_save/0", "--failed", "exit code 1", own=True)
 for f in os.listdir(part("D121_x", "V_save", "2")):
     os.utime(os.path.join(part("D121_x", "V_save", "2"), f), (time.time() - 3600,) * 2)
 claim("110", 10, "failed tasks are not claimed and failures do not stop the queue")
 rc, out = tq("forget", key2)
 check("forget: removes the failure record", rc == 0 and "removed the failure record" in out and taskq.fail_tail(key2) is None)
 claim("106", key2, "without its failure record it is claimed again")
-tq("release", "--worker", "106", key2)
+tq("release", "--worker", "106", key2, own=True)
 claim("106", 10, "a task this job failed on (--exclude) is not claimed again", "--exclude", key2)
 
 # the log did not move after the release: claim again at once; the log moved after the release: someone outside the queue is training
 open(os.path.join(part("D121_x", "V_save", "2"), "train_log_y.txt"), "w").write("y")
 claim("120", key2, "freshly claimed (fresh log) is claimed as usual")
-tq("release", "--worker", "120", key2)
+tq("release", "--worker", "120", key2, own=True)
 claim("121", key2, "just released with a log update in the last 15 minutes: also claimable at once")
-tq("release", "--worker", "121", key2)
+tq("release", "--worker", "121", key2, own=True)
 rel = os.path.join(TQ, "released", taskq.safe(key2))
 check("release records the time (released/<key>)", taskq.released_info(key2) is not None)
 open(rel, "w").write(f"{time.time() - 10} 121\n")  # release recorded 10 seconds ago; the log updated after that
@@ -203,7 +207,7 @@ for worker, slots, patience, expected in (("130", 1, 600, 11), ("130", 3, 600, K
     claim(worker, expected, f"patience {patience}s with {slots} free slot(s) and one busy task ahead",
           "--free-slots", str(slots), "--patience-until", str(time.time() + patience))
     if expected == K103:
-        tq("release", "--worker", worker, K103)
+        tq("release", "--worker", worker, K103, own=True)
 os.remove(os.path.join(part("D121_x", "V_save", "1"), "train_log_x.txt"))
 
 for f in os.listdir(part("D121_x", "V_save", "2")):
@@ -239,6 +243,20 @@ check(f"set-nice: absent key exits {taskq.GONE}", rc == taskq.GONE)
 
 UM = "D101_alpha/V_m/0"
 SWK = "D101_alpha/V_s/0"
+
+
+def skip_as(worker, key, why):
+    """A worker that claimed key gives it up with --skip; the claim held before is put back."""
+    store = taskq.qstore.FileStore(TQ2)
+    prev = store.claim(key)
+    if not store.claim_new(key, dict(worker=worker, host="h", since=time.time(), beat=time.time(), token="skip")):
+        store.claim_put(key, dict(worker=worker, host="h", since=time.time(), beat=time.time(), token="skip"))
+    rc = tq2("release", "--worker", worker, "--token", "skip", key, "--skip", why)[0]
+    if prev:
+        store.claim_new(key, prev)
+    return rc
+
+
 rc, out = tq2("take", "--worker", "res-host", UM)
 assigned_lease = LeaseFixture(TQ2, UM)
 assignment = assigned_lease.read()
@@ -278,7 +296,7 @@ rc, out = tq2("next", "--worker", "502", "--envs", ALL)
 check("kind any: claims any kind (gets V_s)", rc == 0 and out.startswith("D101_alpha/V_s/0"))
 s2 = C.json_frame(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
 row = next(t for t in s2["tasks"] if t["key"] == UM)
-rc, _ = tq2("release", "--worker", "res-host", SWK, "--skip", "training job 5 Failed (1)")
+rc = skip_as("res-host", SWK, "training job 5 Failed (1)")
 s3 = C.json_frame(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
 row3 = next(t for t in s3["tasks"] if t["key"] == SWK)
 check("release --skip: recorded in skips/, not a failure; status --json has skipped_by and the 24-hour count",
@@ -289,15 +307,15 @@ check("status --json has worker, host, beat", row["worker"] == "501" and "host" 
 # the way workers call it (the arguments consume.py passes) does not change: a running worker calls the repo's taskq.py every time
 rc, out = tq2("next", "--worker", "503", "--envs", ALL, "--free-slots", "2", "--patience-until", str(time.time() + 1200))
 check("worker: next with --free-slots / --patience-until, exit code 10 when nothing can be claimed", rc == 10)
-rc, _ = tq2("beat", "--worker", "502", "D101_alpha/V_s/0")
+rc, _ = tq2("beat", "--worker", "502", "D101_alpha/V_s/0", own=True)
 check("worker: beat exits 0", rc == 0)
-rc, _ = tq2("release", "--worker", "502", "D101_alpha/V_s/0")
+rc, _ = tq2("release", "--worker", "502", "D101_alpha/V_s/0", own=True)
 check("worker: release exits 0 and deletes the record", rc == 0 and not os.path.exists(os.path.join(TQ2, "claims", taskq.safe("D101_alpha/V_s/0"))))
-rc, _ = tq2("release", "--worker", "501", UM, "--failed", "exit code 1")
+rc, _ = tq2("release", "--worker", "501", UM, "--failed", "exit code 1", own=True)
 check("worker: release --failed records a failure", rc == 0 and os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(UM))))
 rc, out = tq2("next", "--worker", "504", "--envs", ALL, "--exclude", UM)
 check("a task skipped by res-host (skips/) is still claimed by Slurm jobs", rc == 0 and out.startswith(SWK))
-tq2("release", "--worker", "other-host", SWK, "--skip", "does not fit")
+skip_as("other-host", SWK, "does not fit")
 
 
 def skipped_by(k):
@@ -312,8 +330,8 @@ check("retry: removes every skip record of the key and deletes the record file",
       sorted(sk0) == ["other-host", "res-host"] and rc1 == 0 and "2 skip(s)" in out1 and skipped_by(SWK) == []
       and not os.path.exists(os.path.join(TQ2, "skips", taskq.safe(SWK))))
 TQ1, taskq.TQ = taskq.TQ, TQ2
-tq2("release", "--worker", "site-a", SWK, "--skip", "A: does not fit")
-tq2("release", "--worker", "site-b", SWK, "--skip", "does not fit")
+skip_as("site-a", SWK, "A: does not fit")
+skip_as("site-b", SWK, "does not fit")
 row = status(ENV2, rows=True)[SWK]
 check("status --json: skipped_by (skips stay until taskq retry); retry_at empty for a task that did not fail on an executor",
       row["skipped_by"] == ["site-a", "site-b"] and row["retry_at"] == {} and taskq.skipped(SWK) == {"site-a", "site-b"})
@@ -325,18 +343,18 @@ rc, out = tq2("retry")
 check("retry with nothing to select: exit code gone", rc == taskq.GONE)
 tq2("retry", SWK)
 taskq.TQ = TQ1
-rc, out = tq2("beat", "--worker", "504", "--strict", SWK)
+rc, out = tq2("beat", "--worker", "504", "--strict", SWK, own=True)
 check("beat --strict: the claim is its own, exit code 0", rc == 0 and out == "")
-rc, out = tq2("beat", "--worker", "999", "--strict", SWK, "gone/x/0")
+rc, out = tq2("beat", "--worker", "999", "--strict", SWK, "gone/x/0", own=True)
 check("beat --strict: claims are someone else's or gone -> exit code 13, prints those keys", rc == 13 and out.split("\n") == [SWK, "gone/x/0"])
 os.makedirs(os.path.join(TQ2, "claims", taskq.safe("gone/x/0")))
-rc, out = tq2("beat", "--worker", "999", "--strict", "gone/x/0")
+rc, out = tq2("beat", "--worker", "999", "--strict", "gone/x/0", own=True)
 check("beat --strict: claim dir exists but the record is unreadable, so renewal is unconfirmed (not lost)", rc == taskq.REFUSED)
 os.rmdir(os.path.join(TQ2, "claims", taskq.safe("gone/x/0")))
 os.makedirs(os.path.join(TQ2, "lock"))
 open(os.path.join(TQ2, "lock", "owner"), "w").write(f"{socket.gethostname()}\t{os.getpid()}\tx\n")
 t0 = time.time()
-rc, _ = tq2("release", "--worker", "504", "--lock-wait", "1", SWK)
+rc, _ = tq2("release", "--worker", "504", "--lock-wait", "1", SWK, own=True)
 check("release --lock-wait 1: the lock is held, gives up after about 1 second (non-zero exit code) and does not release",
       rc != 0 and time.time() - t0 < 5 and os.path.exists(os.path.join(TQ2, "claims", taskq.safe(SWK), "info")))
 shutil.rmtree(os.path.join(TQ2, "lock"))
@@ -377,7 +395,7 @@ receive_cpu("-200", "key=toy/c", "cmd=true", "env=base", "out=toy/c", 'done=["DO
 rc, out, _ = tq3("next", "--worker", "712", "--envs", "base")
 check("next: without --device (GPU worker), device=cpu tasks are not claimed even when first", rc != 0 or not out.startswith("toy/c"))
 if rc == 0:
-    tq3("release", "--worker", "712", out.splitlines()[0])
+    tq3("release", "--worker", "712", out.splitlines()[0], own=True)
 rc, out, _ = tq3("next", "--worker", "713", "--envs", "base", "--device", "cpu")
 check("next --device cpu: claims only device=cpu", rc == 0 and out.startswith("toy/c\n") and '"device":"cpu"' in out)
 rc, out, _ = tq3("next", "--worker", "714", "--envs", "base", "--device", "cpu")
@@ -547,8 +565,8 @@ tqe = runner(ENVE)
 
 
 rc, out = tqe("next", "--worker", "963", "--envs", ALL)
-rc1, _ = tqe("missing", "--worker", "999", "--why", "x", kt7)
-rc2, _ = tqe("missing", "--worker", "963", "--why", "job 963 checked before starting", kt7)
+rc1, _ = tqe("missing", "--worker", "999", "--why", "x", kt7, own=True)
+rc2, _ = tqe("missing", "--worker", "963", "--why", "job 963 checked before starting", kt7, own=True)
 sb = status(ENVE, rows=True)
 check("missing inputs: cannot record for a task it does not hold; its own -> input, released, not a failure", rc == 0 and out.startswith(kt7 + "\n") and rc1 == 1 and rc2 == 0
       and sb[kt7]["state"] == "input" and "missing inputs" in sb[kt7]["note"] and not sb[kt7]["worker"] and sb[kt7]["failures"] == 0
@@ -733,6 +751,50 @@ check("old token: release --failed / --skip record no failure or skip, the claim
 rc, _ = tqr("release", "--worker", "W", "--token", tok2, kr, "--failed", "this round failed")
 check("this round's token: release --failed records once and releases", rc == 0 and not os.path.exists(pr)
       and os.path.exists(os.path.join(TQR, "failtail", taskq.safe(kr))))
+
+
+def tree(d):
+    out = {}
+    for dp, dirs, files in os.walk(d):
+        dirs[:] = [x for x in dirs if x != taskq.proto.QUEUE["lock"]]
+        for f in files:
+            with open(os.path.join(dp, f), "rb") as fh:
+                out[os.path.relpath(os.path.join(dp, f), d)] = fh.read()
+    return out
+
+
+TQL = os.path.join(T, "taskql")
+os.makedirs(TQL)
+kl = "r/lease"
+with open(os.path.join(TQL, "tasks.jsonl"), "w") as f:
+    f.write(json.dumps(cmdtask(1, kl)) + "\n")
+tql = runner(dict(ENV, TASKQ_DIR=TQL))
+lease_l = LeaseFixture(TQL, kl)
+rc, out = tql("next", "--worker", "W", "--envs", ALL)
+t1 = out.splitlines()[-1] if rc == 0 else None
+lease_l.age(1800)
+rc2, out2 = tql("next", "--worker", "W", "--envs", ALL)
+t2 = out2.splitlines()[-1] if rc2 == 0 else None
+check("same worker name, same task: two leases T1 then T2", rc == rc2 == 0 and t1 and t2 and t1 != t2 and lease_l.read()["token"] == t2)
+lease_l.age(600)
+before = tree(TQL)
+attempts = [("T1", ["--worker", "W", "--token", t1]), ("no token", ["--worker", "W"]), ("empty token", ["--worker", "W", "--token", ""]),
+            ("wrong token", ["--worker", "W", "--token", "not-" + t2]), ("other worker", ["--worker", "V", "--token", t2])]
+ops = [("beat", ["--strict"]), ("beat", []), ("release", []), ("release", ["--failed", "late"]), ("release", ["--skip", "no fit"]),
+       ("missing", ["--why", "gone"])]
+for name, who in attempts:
+    for op, extra in ops:
+        rc, out = tql(op, *who, *extra, kl)
+        refused = rc == taskq.REFUSED if name in ("no token", "empty token") else True
+        check(f"{name} {op} {' '.join(extra)}: no side effect on T2" + (", refused" if name in ("no token", "empty token") else ""),
+              refused and tree(TQL) == before, (rc, out))
+rc, _ = tql("beat", "--worker", "W", "--token", t2, "--strict", kl)
+check("T2 renews", rc == 0 and time.time() - lease_l.read()["beat"] < 10)
+rc, _ = tql("release", "--worker", "W", "--token", t2, "--failed", "this round failed", kl)
+after = tree(TQL)
+rc2, _ = tql("release", "--worker", "W", "--token", t2, "--failed", "this round failed", kl)
+check("T2 releases once; a replay after a lost reply records nothing more",
+      rc == rc2 == 0 and not lease_l.exists() and os.path.exists(os.path.join(TQL, "failtail", taskq.safe(kl))) and tree(TQL) == after)
 
 # a missing-input marker but someone holds it (re-claimed after the marker) -> claimed, not input (input tasks can be removed and restaged)
 tq_orig, taskq.TQ = taskq.TQ, TQR
@@ -1034,7 +1096,7 @@ for kind, payload in [("stopped", b"\xff"), ("inputs", b"\xff"), ("failtail", b"
     os.remove(mark)
 rc, _ = tql("next", "--worker", "fixture", "--envs", "stats", "--exclude", "l/a", "l/b")
 check("an absent control record does not block an otherwise eligible task", rc == 0)
-tql("release", "--worker", "fixture", "l/blocked")
+tql("release", "--worker", "fixture", "l/blocked", own=True)
 tql("remove", "l/blocked")
 rc, out = tql("status", "--json")
 lines = out.splitlines()
@@ -1121,8 +1183,8 @@ check("add: a new task records when it was added (added)", all(abs(rec[k].get("a
 got = [tqp("next", "--worker", f"r{i}", "--envs", "stats")[1].split("\n")[0] for i in range(2)]
 check("next: a redone task (log older than added) is not moved up; one run after it was added is", got == ["r/new", "r/old"])
 who = {k: f"r{i}" for i, k in enumerate(got)}
-tqp("release", "--worker", who.get("r/new", "r0"), "r/new")
-tqp("release", "--worker", who.get("r/old", "r1"), "--failed", "exit code 1", "r/old")
+tqp("release", "--worker", who.get("r/new", "r0"), "r/new", own=True)
+tqp("release", "--worker", who.get("r/old", "r1"), "--failed", "exit code 1", "r/old", own=True)
 
 
 def rel(k):
@@ -1138,8 +1200,8 @@ tqp("add", "--nice", "60", "--frozen-stdin", stdin=json.dumps([sspec("m/plain"),
 rc, out = tqp("next", "--worker", "m0", "--envs", "stats")
 rc2, out2 = tqp("next", "--worker", "m1", "--envs", "stats")
 slog("m/miss")
-tqp("missing", "--worker", "m1", "--why", "missing x", "m/miss")
-tqp("release", "--worker", "m0", "m/plain")
+tqp("missing", "--worker", "m1", "--why", "missing x", "m/miss", own=True)
+tqp("release", "--worker", "m0", "m/plain", own=True)
 tqp("input-ok", "m/miss")
 got = [tqp("next", "--worker", f"m{i}", "--envs", "stats")[1].split("\n")[0] for i in (2, 3)]
 check("missing: records reason missing; a missing-input release (with a log) is not half-done, so add order holds",
@@ -1449,11 +1511,10 @@ with patch.dict(os.environ, LENV), patch.object(taskq, "TQ", LQ), patch.object(t
 
     before = lease_files()
     rc = lq("beat", "--strict", "--worker", "123", LKEY)[0]
-    fixture.pending(2, "case D: a strict beat without a token is refused and changes nothing", (rc, lease_files() == before), (0, False),
-                    lambda g: g[0] != 0 and g[1])
+    check("case D: a strict beat without a token is refused and changes nothing", rc == taskq.REFUSED and lease_files() == before, rc)
     before = lease_files()
-    lq("release", "--worker", "123", LKEY)
-    fixture.pending(2, "case E: a release without a token leaves the current lease and its files unchanged",
-                    ((taskq.claim_info(LKEY) or {}).get("token") == t2, lease_files() == before), (False, False), (True, True))
+    rc = lq("release", "--worker", "123", LKEY)[0]
+    check("case E: a release without a token is refused and leaves the current lease and its files unchanged",
+          rc == taskq.REFUSED and (taskq.claim_info(LKEY) or {}).get("token") == t2 and lease_files() == before, rc)
 
 fixture.finish()

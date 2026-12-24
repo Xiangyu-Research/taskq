@@ -390,7 +390,9 @@ The executor returns a structured receipt per key. A later edit checks the origi
 the queue lock. An unknown outcome keeps the assignment until a fresh observation resolves it.
 
 A Hub assignment names its executor in `assigned` and keeps its claim token until release.
-Local workers keep their distinct `worker`, `host` and heartbeat fields. A worker that still holds
+Local workers keep their distinct `worker`, `host` and heartbeat fields. Every `beat`, `release` and `missing` must carry the token of the lease it edits (the third line
+`next` printed, or the assignment's token): a call without one is refused, and an earlier round's or another worker's token
+changes nothing. A worker that still holds
 the task can be writing results. Missing, stale or mismatched observations show as `unobserved`.
 Only a fresh executor report with no entry for the task can confirm that it is still being sent: a row there of another
 submission, or one the Hub has no placement for, is `unobserved` with cause `unmatched`.

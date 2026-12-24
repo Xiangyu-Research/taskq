@@ -307,11 +307,12 @@ def test_in_bundle(T, bid, path):
     assert changed.returncode == proto.EXIT["refused"] and proto.VERIFY_REFUSED in changed.stderr, changed
     assert open(os.path.join(R, "queue", "tasks.jsonl"), "rb").read() == original
     assert run(tq + ["next", "--worker", "124", "--envs", "base", "--device", "gpu"], env).returncode == 10
-    assert run(tq + ["beat", "--worker", "123", key], env).returncode == 0
+    assert run(tq + ["beat", "--worker", "123", key], env).returncode == proto.EXIT["refused"]
+    assert run(tq + ["beat", "--worker", "123", "--token", lines[2], key], env).returncode == 0
     assert run(tq + ["stop", key], env).returncode == 0
     assert os.path.exists(os.path.join(R, "queue", "stopped", key.replace("/", "__")))
     assert status()["tasks"][0]["state"] == "stopped"
-    assert run(tq + ["release", "--worker", "123", key], env).returncode == 0
+    assert run(tq + ["release", "--worker", "123", "--token", lines[2], key], env).returncode == 0
     assert run(tq + ["resume", key], env).returncode == 0
     assert run(tq + ["remove", key], env).returncode == 0
     assert run(receive + ["--verify-only"], env, input=sp).returncode == proto.EXIT["refused"]

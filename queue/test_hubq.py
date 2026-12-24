@@ -470,7 +470,8 @@ try:
     assert tq(private, *toy(0))[0] == 0
     key = status(private)["tasks"][0]["key"]
     assert tq(private, "take", "--worker", "site-A", key)[0] == 0
-    assert tq(private, "beat", "--worker", "site-A", key)[0] == 0
+    token = taskq.qstore.FileStore(private_root).claim(key)["token"]
+    assert tq(private, "beat", "--worker", "site-A", "--token", token, key)[0] == 0
     assert tq(private, "stop", "--why", "normal pause", key)[0] == 0
     files = taskq.qstore.FileStore(private_root)
     files.add_line("skips", key, "synthetic")

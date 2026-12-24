@@ -39,8 +39,8 @@ Pending for 1B and 1C (stop work, bring results back, then stop contact): every 
 | `relay.slot_components` deciding whether `ws_waits` runs (`relay.candidates`) | one eligibility pass before capacity | `relay.candidates`, `relay.assign` | case 1 | 3 |
 | `relay.reserve_pinned`, `relay.movers`, `refill.choose.direct` each calling `Site.fit` / `Site.check` | one read-only trial plus one commit | `relay.assign` | case 5 | 3 |
 | `relay.Ready` (built once in `relay.prepare_pass`) | kept; fed by the single eligibility pass | `relay.prepare_pass` | `test_relay.py` | 3 |
-| `taskq.owns` (a same-named local worker without a token counts as owner) | token-checked identity | `taskq._release`, `taskq.cmd_beat`, `taskq.cmd_missing`, `taskq.cmd_launch_check`, `taskq._edit_leases` | cases D, E | 2 |
-| `taskq._release` / `taskq.cmd_beat` / `taskq.cmd_missing` | same entries, owner check through the single identity | `consume.Worker`, `bin/taskq worker` | `test_taskq.py`, `test_compat.py` | 2 |
+| `taskq.owns` (a same-named local worker without a token counted as owner): deleted | `taskq.owns`, exact holder and token only | `taskq._release`, `taskq.cmd_beat`, `taskq.cmd_missing`, `taskq.cmd_launch_check`, `taskq._edit_leases` (refuses an empty token, exit 3) | cases D, E; `test_taskq.py` lease block (old, missing, empty, wrong and another worker's token) | 2, done |
+| `taskq._release` / `taskq.cmd_beat` / `taskq.cmd_missing`: the optional-token path and the unowned skip write in `_release` deleted | same entries, authorization first through `owns` | `consume.Worker` (already always sends its token), `bin/taskq worker`, the tests in `test_taskq.py`, `test_hubq.py`, `test_relay_bundle.py`, `test_compat.py` | `test_taskq.py`, `test_compat.py` (tokenless refused with no side effect) | 2, done |
 | resource veto with unknown machine facts (`spec.fits`, `common`, `consume.Worker.can_add`, `gpu_share.admit`) | one resource constraint | `consume.Worker.claim`, `relay.remote_status` / `refill.capacity` | cases 3, 4 and B | 2 |
 | `resident.idle` counting a drained live worker as idle | one opening projection (jobs, use, can take now, opens at) | `resident`, `slurm`, `refill.demand` | case 7 | 4 |
 | `summary.forecast` adding a slot for a running task and reading `M.paused` again | `telemetry.worker_opening` result reused | `summary.credible_capacity`, `summary.forecast`, `telemetry.worker_opening` | case 6 | 4 |
@@ -65,7 +65,7 @@ A pending check (`fixture.pending(batch, what, got, old, fixed)`) compares the o
 | 7 drained live worker counted idle | `sites/test_adapters.py:idle_slots` | simulated site report | 4 |
 | A a task needing 64 GB RAM and 48 GB card memory is not claimed with 32 GB and a 24 GB card | `queue/test_taskq.py` | real file queue | control, passes |
 | C a release with the previous token leaves the current lease | `queue/test_taskq.py` | real file queue | control, passes |
-| D, E a strict beat or a release without a token changes the current lease | `queue/test_taskq.py` | real file queue | 2 |
+| D, E a strict beat or a release without a token changes the current lease | `queue/test_taskq.py` | real file queue | 2 (plain assertion) |
 | F unsupported handoff version accepted | `queue/test_worker_process.py` | real `Worker` object, no child process | 6 |
 | G admission and busy count disagree for a session left after its wrapper | `queue/test_worker_usage.py` | real `Worker` object and usage file | 6 |
 

@@ -55,7 +55,7 @@ COLLECT_TOP = ("version", "tasks", "seglogs")  # always there; "stuck" and "erro
 COLLECT_TASK = ("runs", "final", "metrics", "debug")
 REMOVED = {2: dict(COLLECT_FIELDS={"resume"}, COLLECT_TASK={"resumable"}, spec={"place", "hours", "resume", "resumable"})}  # version -> what it removed
 SEGLOG = ("name", "first", "trained")
-WORKER_RC = dict(next_ok=0, nothing=10, wait=11, paused=12, lost=13)  # taskq worker next; beat --strict (lost)
+WORKER_RC = dict(next_ok=0, nothing=10, wait=11, paused=12, lost=13, refused=3)  # taskq worker next; beat --strict (lost); a lease edit without its token (refused)
 MISSING_NOT_OURS = 1  # taskq worker missing on a claim that is not ours
 LAUNCHER = "scripts/taskq/queue/worker_start.sh"  # queued Slurm jobs start <root>/code/current/<this>
 HANDOFF_V = 1  # the handoff an old consumer gives the new one on a bundle switch
@@ -265,11 +265,17 @@ ok(f"worker next with no task for these envs: exit {WORKER_RC['nothing']}, print
    r.returncode == WORKER_RC["nothing"] and r.stdout == "")
 rcs = [worker("beat", "--worker", "pw", "--token", tb, "--strict", "--", "pin/b").returncode,
        worker("beat", "--worker", "pw", "--token", tb, "pin/b", "--strict").returncode,
-       worker("beat", "--worker", "pw", "pin/b").returncode]
-ok("worker beat: --strict before or after the key, with and without --token: exit 0", rcs == [0, 0, 0])
-r = worker("beat", "--worker", "other", "--strict", "--", "pin/b")
+       worker("beat", "--worker", "pw", "--token", tb, "pin/b").returncode]
+ok("worker beat: --strict before or after the key, or left out: exit 0", rcs == [0, 0, 0])
+r = worker("beat", "--worker", "other", "--token", tb, "--strict", "--", "pin/b")
 ok(f"worker beat --strict on a claim that is not ours: exit {WORKER_RC['lost']}, prints the key",
    r.returncode == WORKER_RC["lost"] and r.stdout.split() == ["pin/b"])
+before = status(CORE, QP, DP)[1]["pin/b"]
+rcs = [worker(op, "--worker", "pw", *token, *extra, "--", "pin/b").returncode
+       for token in ([], ["--token", ""]) for op, extra in (("beat", ["--strict"]), ("release", ["--failed", "x"]), ("release", ["--skip", "x"]),
+                                                            ("missing", ["--why", "x"]))]
+ok(f"worker beat / release / missing without a token or with an empty one: refused (exit {WORKER_RC['refused']}) with no side effect",
+   set(rcs) == {WORKER_RC["refused"]} and status(CORE, QP, DP)[1]["pin/b"] == before, rcs)
 r = worker("release", "--worker", "pw", "--token", ta, "--lock-wait", "5", "--", "pin/a")
 _, st = status(CORE, QP, DP)
 ok("worker release --lock-wait: exit 0, the claim is gone", r.returncode == 0 and st["pin/a"]["worker"] is None)
@@ -300,7 +306,7 @@ r = worker("release", "--worker", "pw", "--token", t2, "--skip", "needs more mem
 _, st = status(CORE, QP, DP)
 ok("worker release --skip (key before the option): exit 0, skipped by this worker", r.returncode == 0 and st[k2]["skipped_by"] == ["pw"])
 k3, t3 = claim_one()
-r0 = worker("missing", "--worker", "other", "--why", "x", "--", k3)
+r0 = worker("missing", "--worker", "other", "--token", t3, "--why", "x", "--", k3)
 r = worker("missing", "--worker", "pw", "--token", t3, "--why", "job pw checked before start", "--", k3)
 _, st = status(CORE, QP, DP)
 ok(f"worker missing: not our claim -> exit {MISSING_NOT_OURS}; ours -> exit 0, inputs recorded missing, claim gone",
