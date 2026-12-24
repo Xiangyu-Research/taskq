@@ -112,7 +112,7 @@ import hubstate  # noqa: E402
 with patch.object(hubstate, "site", lambda n: None):
     ok("move to a host without proven card memory: allowed", I._target(dict(key="c/2", spec=_vram), "site-res", True) is None)
 with patch.object(hubstate, "site",
-                  lambda n: dict(resources=dict(gpus=[dict(index=0, total=24576), dict(index=1, total=24576)]))):
+                  lambda n: dict(cards=[dict(index=0, total=24576), dict(index=1, total=24576)])):
     why = I._target(dict(key="c/2", spec=_vram), "site-res", True) or ""
     ok("move to a host whose proven 24 GB cards are too small for 48 GB: refused with the shortfall",
        why.startswith("c/2 cannot go to site-res:") and "gpu_mem" in why and "24" in why, why)

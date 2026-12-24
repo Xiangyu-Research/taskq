@@ -40,7 +40,8 @@ def worker_fit(w, sp, capacity=None):
     this worker's hardware (executors.py capacity), {} or None when nothing is proven."""
     slots = w["slots"]
     mb = C.memory_mb(w.get("mem"))
-    return S.fits(sp.get("res"), C.slot_memory_mb(mb or None, slots), (capacity or {}).get("gpu_mem"))
+    short, _ = S.compare(sp.get("res"), C.slot_memory_mb(mb or None, slots), (capacity or {}).get("gpu_mem"))
+    return not short, short
 
 
 def env_short(name, sp, base_of=None):

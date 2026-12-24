@@ -33,7 +33,9 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
 A resident type also provides stop_worker(name, run, w) -> (ok, output): stop worker w for a drain (relay.push_switches), and
 jobs_cmd(name, sub, *args) -> the shell form of queue/jobs.py <sub> on its jobs dir there (relay, monitor/health.py).
 A type may provide capacity(name, rs) -> {worker name: dict(gpu_mem=GB)}: hardware its report proves for each worker, a hard limit
-that rules a task out at dispatch and worker start (only fixed hardware, never free memory or one node of many); and owns_jobtag(name, tag) -> whether a job tag in the task logs (proto.ENV jobtag)
+that rules a task out at dispatch and worker start (only fixed hardware, never free memory or one node of many), read from
+what its cards() -> [dict(index, total MiB)] or None returned inside site_ops status, which every status reading runs whether
+or not the hub serves the console; and owns_jobtag(name, tag) -> whether a job tag in the task logs (proto.ENV jobtag)
 came from one of machine name's workers (mtab.machine_of_jobtag, for display), and job_usage() -> {job id: dict(left, cpus,
 mem_limit, cpu_time, mem_used)} for its running jobs, run on the executor inside site_ops status (seconds, MiB; what cannot be read
 is left out), so the console shows what jobs of workers that do not report their own use (older bundles) use.

@@ -1456,7 +1456,7 @@ def write_status(name, rs, st, *, view=None, rt=None, observed=None):
     at = observed if observed is not None else time.time()
     HS.put_site(name, dict(time=at, tasks=out, unmatched=sorted(k for k in rt if k not in out), seglogs=segs, tails=tails, job_usage=job_cpu(name, rs.get("job_usage"), at),
                            tail_clipped=sorted(k for k in (rs.get("tail_clipped") or ()) if k in out), squeue=rs.get("squeue"),
-                           resources=rs.get("resources"), free=rs.get("free"), worker_jobs=workers,
+                           resources=rs.get("resources"), cards=rs.get("cards"), free=rs.get("free"), worker_jobs=workers,
                            environments=rs.get("environments"), worker_usage=rs.get("worker_usage"),
                            bundle=rs.get("bundle"), held=RT.refused(st, name, bundle=rs.get("bundle"))))
 

@@ -163,7 +163,7 @@ class Worker:
         self.data = cfg.data_dir()
         os.environ["TASKQ_DATA"] = self.data
         self.envs = ""
-        self.mem_mb = None
+        self.mem_mb = self.mem_alloc = self.gpu_gb = None
         self.slots = 1
         self.end, self.end_text, self.get_end = 0, "none", None
         cards = C.gpu_ids(os.environ.get("CUDA_VISIBLE_DEVICES", ""))
@@ -819,6 +819,7 @@ class Worker:
                 return X["paused"], "", ""
         now = time.time()
         self.later = {k: t for k, t in self.later.items() if t > now}
+        self.mem_mb = C.memory_limit_mb(self.mem_alloc)
         mem = C.slot_memory_mb(self.mem_mb, self.slots)
         res = [*(["--mem-mb", str(mem)] if mem is not None else []), *(["--gpu-mem", str(self.gpu_gb)] if self.gpu_gb else [])]
         # Pass the deadline privately, leaving worker-next arguments compatible with an older queue.
@@ -1133,7 +1134,6 @@ class Worker:
         signal.signal(signal.SIGTERM, self.on_signal)
         signal.signal(signal.SIGINT, self.on_signal)
         self.next_beat = float("-inf")  # renew adopted leases before any slow probes
-        self.gpu_gb = None
         first = True
         err_since = 0
         self.idle_since = self.idle_since or int(time.time())
@@ -1156,7 +1156,7 @@ class Worker:
                 first = False
                 lim = time.strftime("%F %T", time.localtime(self.end)) if self.end else self.end_text
                 say(f"task queue worker ({self.device}): job {self.W} @ {self.host}, at most {self.slots} at once, CPU {self.ncpu}, "
-                    f"memory {f'{self.mem_mb}M' if self.mem_mb is not None else 'unknown'} ({self.task_cpus} CPUs per training), envs {self.envs}, time limit {lim}, code {self.commit}")
+                    f"memory {f'{self.mem_alloc}M allocated' if self.mem_alloc else 'of the host'}, read at each claim ({self.task_cpus} CPUs per training), envs {self.envs}, time limit {lim}, code {self.commit}")
                 if self.device == "gpu":
                     threading.Thread(target=self.monitor, daemon=True).start()
             head = self.bundle_cur()

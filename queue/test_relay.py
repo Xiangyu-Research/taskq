@@ -1992,9 +1992,9 @@ def test_stranded():
         ok("stranded: also when the executor has no worker of the task's kind, or every worker of that kind is drained one by one; one"
            " drained worker among several is not enough")
         vram = dict(res, spec=dict(res["spec"], res=dict(gpu_mem=48)))
-        cards = dict(gpus=[dict(index=0, total=24576), dict(index=1, total=24576)])
+        cards = [dict(index=0, total=24576), dict(index=1, total=24576)]
         assert run([vram], RS(rtask(K, "free")), name=R2) == ({}, {})
-        back, _ = run([vram], RS(rtask(K, "free"), resources=cards), name=R2)
+        back, _ = run([vram], RS(rtask(K, "free"), cards=cards), name=R2)
         assert [x[:2] for x in back[R2]] == [("withdraw", K)] and "gpu_mem" in back[R2][0][2], back
         ok("stranded: a task sent while card memory was unproven is handed back once the executor's report proves its cards too small")
         young = mtask("D1_y/tr/0", since=now - 60, claim_token="tok2")
@@ -2182,6 +2182,27 @@ def test_tilde_root():
         assert "R=~/pq;" in w and '"~' not in w, w
         assert RM.root(NAME) == "~/st/t 123"
     ok("root ~/...: the ~ is unquoted in commands (expanded remotely), including job submission and worker start commands")
+
+
+def test_capacity_without_display():
+    """Case 3: the hardware the dispatch rules on arrives with every status reading, whether or not the hub serves the web console."""
+    out = "0, NVIDIA A, 3, 1000, 24576, 40\n1, NVIDIA B, 0, 0, 24576, 35\n"
+    sp = dict(device="gpu", res=dict(gpu_mem=48))
+
+    def status(name, what, args, timeout):
+        with patch("subprocess.check_output", return_value=out), \
+                patch.object(relay.C, "gpu_query", lambda *q, **kw: [["0", "24576"], ["1", "24576"]]):
+            return dict(taskq=dict(tasks=[]), sched_raw=None, cards=SO.cards(args),
+                        resources=SO.executor_type(args["sched"]).resources() if args["resources"] else None)
+    seen = {}
+    for proxy in (("127.0.0.1",), None):
+        with patch.dict(M.MACHINES["hub"], ui_proxy=proxy), patched(RM, unreachable=lambda n: None, op=status):
+            rs = relay.remote_status("site-res")
+        cap = relay.refill.capacity("site-res", rs)
+        seen[proxy] = cap, relay.refill.static_options(sp, capacity={"site-res": cap})[0].get("site-res")
+    on, off = seen.values()
+    assert on == off and on[0] == {"gpu1": dict(gpu_mem=24), "gpu0": dict(gpu_mem=24)} and on[1] is None, seen
+    ok("card memory proves the same capacity with the web console on or off: 48 GB tasks are kept off 24 GB cards either way")
 
 
 def test_restricted_nodes():
@@ -2646,24 +2667,6 @@ def test_dependency_before_capacity():
     fixture.pending(3, "case 1: a missing upstream waits the same with room, full or its own reserved slot, out of the forecast",
                     seen, {"space": ("workspace", TSt.DEPENDENCIES, (0, 0)), "full": ("mixed", TSt.PENDING, (600, 1)),
                                  "pinned": ("take", TSt.PENDING, (600, 1))}, lambda g: g["full"] == g["pinned"] == g["space"])
-
-
-def test_status_resources_without_ui():
-    """Case 3: the scheduler's card sizes come from the executor report whether or not the Web proxy is configured."""
-    Z = "site-res"
-    high = dict(device="gpu", env="base", res=dict(gpu_mem=48))
-
-    def status(n, op, query, **kw):
-        return RS(resources=dict(gpus=[dict(index=str(i), total=24576) for i in range(2)]) if query["resources"] else None)
-    seen = {}
-    for display in (True, False):
-        with mpatch(M.hub(), ui_proxy=display), patched(relay.RM, unreachable=lambda *a, **kw: None, op=status):
-            cap = relay.refill.capacity(Z, relay.remote_status(Z))
-            seen[display] = relay.refill.eligible(Z, high, capacity=cap)[0]
-    assert seen[True] == [], seen
-
-    fixture.pending(2, "case 3: 48 GB of card memory never matches 24 GB cards, with or without the Web proxy",
-                    seen, {True: [], False: ["gpu1", "gpu0"]}, lambda g: g[False] == g[True])
 
 
 def test_one_yield_one_source():
@@ -3616,6 +3619,7 @@ if __name__ == "__main__":
     test_slurm_topup_ready()
     test_tilde_root()
     test_restricted_nodes()
+    test_capacity_without_display()
     test_adapters_in_relay()
     test_stream_progress()
     test_err_tail()
@@ -3627,7 +3631,6 @@ if __name__ == "__main__":
     test_ws_waits()
     test_forecast_from_pass()
     test_dependency_before_capacity()
-    test_status_resources_without_ui()
     test_one_yield_one_source()
     test_outputs_used()
     test_env_remote()

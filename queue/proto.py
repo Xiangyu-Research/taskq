@@ -159,7 +159,7 @@ WORKER_USAGE = ("worker", "host", "gpus", "tasks", "sampled", "ends", "gpu_util"
                 "mem_used", "mem_limit", "refused", "idle_since")
 # why a worker template cannot claim a task of its device, in the words "<n> staged tasks <words> <worker>": the Hub's match
 # (refill.demand) and the worker's claim scan (taskq next) use the same codes
-MISFIT = dict(limits="need more memory than one slot of", env="need an environment missing on",
+MISFIT = dict(limits="need more memory than one slot of", unproven="need memory not yet proven on", env="need an environment missing on",
               env_version="wait for their pinned environment version on", time="need more time than is left on")
 NEXT_REFUSED = "refused: "  # taskq next exiting with nothing to claim while it refused tasks: one stderr line, this then JSON {MISFIT code: tasks}
 WORKER_USAGE_EVERY = 60

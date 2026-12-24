@@ -76,9 +76,11 @@ for field, cases in invalid.items():
         override = {field: value}
         ok(f"invalid {field}={str(value)[:50]!r} is rejected both on submit and receipt",
            raises(lambda: step({**G, **override})) and raises(lambda: S.from_sent({**S.sendable(g), **override})))
-ok("fits: unstated items are not checked; memory or GPU memory over the limit -> not claimed", S.fits({"mem": "200G", "gpu_mem": 90})[0]
-   and not S.fits({"mem": "200G"}, mem_mb=64 * 1024)[0]
-   and not S.fits({"gpu_mem": 40}, gpu_mem=32)[0] and S.fits({"mem": "32G", "gpu_mem": 20}, 64 * 1024, 80)[0]
+ok("compare: a requirement against unproven capacity is unproven, one above it a shortfall, one within it neither",
+   S.compare({"mem": "200G", "gpu_mem": 90}) == ([], ["mem", "gpu_mem"]) and S.compare({}) == ([], [])
+   and S.compare({"mem": "200G"}, mem_mb=64 * 1024) == ([("mem", 200 * 1024, 64 * 1024)], [])
+   and S.compare({"gpu_mem": 40}, gpu_mem=32)[0] and S.compare({"mem": "32G", "gpu_mem": 20}, 64 * 1024, 80) == ([], [])
+   and S.compare({"gpu_mem": 40}, mem_mb=1) == ([], ["gpu_mem"])
    and C.memory_mb("2T") == 2 * 1024 ** 2)
 for removed in ("wait_gpu", "gpus"):
     bad = {removed: 1}

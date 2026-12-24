@@ -447,6 +447,15 @@ def worker_usage(data=None):
     return out
 
 
+def cards(A):
+    """The card totals the executor type reads for its capacity (sites/executors.py cards), or None."""
+    try:
+        read = getattr(executor_type(A.get("sched")), "cards", None)
+        return read() if read else None
+    except Exception:  # an optional probe must not invalidate the status
+        return None
+
+
 def job_usage(A):
     """What the executor type reads about its own jobs' use (sites/executors.py job_usage), or None."""
     try:
@@ -612,7 +621,7 @@ def op_status(A):
                 overrides_digest=C.observed_controls(os.path.join(R, proto.ROOT["overrides"])),
                 envs_st=envs_st, now=int(time.time()), out_by_task=outputs_used(data, sp),
                 bundle=executing_bundle(), accepts=list(proto.ADD_FEATURES), worker_usage=worker_usage(data),
-                job_usage=job_usage(A))
+                job_usage=job_usage(A), cards=cards(A))
 
 
 # ---------------- cleanup ----------------

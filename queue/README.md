@@ -612,7 +612,7 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 | `workers(name, m)` | `mtab.workers` | worker list |
 | `read_status(A)`, `parse_status(name, raw)` | `site_ops status`, `relay.remote_status` | read scheduler state inside the executor bundle and parse it on the hub (`jobs`, `squeue`) |
 | `plan(name, rs, run, *, drains, demand)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | choose workers given the queue, drain controls and worker demand, describe the plan and start workers |
-| `capacity(name, rs)` (optional) | `refill.capacity` | fixed hardware per worker (`gpu_mem`) proven by the report; never free memory or one node of many |
+| `cards()`, `capacity(name, rs)` (optional) | `site_ops status`, `refill.capacity` | card totals read at every status; fixed hardware per worker (`gpu_mem`) they prove; never free memory or one node of many |
 | `job_ends(name, rs, known, run, now)` | `relay.job_fate` | report worker jobs that ended and the tasks they held |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
 | `worker_cmd(name, w)` | `taskq machines show` | the command that starts a worker, or None |
@@ -620,9 +620,11 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 Worker demand is one match per pass (`refill.demand`, computed in `relay.topup` and passed to `plan`): each staged unclaimed
 task there is tried against each worker of the executor by the worker's own rules (device, one slot's CPU and memory against the
 task's needs, the environment and its pinned version); a task may match several workers and is bound to none, the worker still
-claims it with `taskq next`. A resource the worker does not declare is not a limit, and a worker that cannot read its memory or GPU memory claims with that
-limit unknown. A GPU memory limit counts only where the type's
-`capacity` proves it; otherwise the worker stays a candidate. The proven limits of a pass also enter its eligibility answer
+claims it with `taskq next`. On the hub a resource the worker does not declare is not a limit, and a GPU memory limit counts only
+where the type's `capacity` proves it from the card totals (`cards`) every status reading carries, with or without `ui_proxy`;
+otherwise the worker stays a candidate. At the claim the worker must prove each resource a task requires: it reads its memory
+(the allocation, capped by every cgroup, divided by its slots) and its smallest card's total again at each claim, and skips a
+task whose requirement it cannot prove (`unproven`) or that is larger, then claims the next one. The proven limits of a pass also enter its eligibility answer
 (`refill.static_options`), so dispatch, `taskq move --to` and the hand-back of stranded tasks all treat a proven shortfall as an
 executor the task cannot run on. `plan` starts workers only for a worker with matching tasks; when
 tasks wait that no worker matches, its reason names the most common mismatch (`proto.MISFIT`) and the count. The same codes come

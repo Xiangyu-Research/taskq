@@ -81,6 +81,9 @@ w.W, w.device, w.envs = os.environ["COMPAT_WORKER"], "cpu", "base,alt"
 w.task_cpus, w.mem_mb, w.slots, w.gpu_gb, w.tag_each, w.PATIENCE = 2, 4096, 2, 8.0, True, 0
 if os.environ.get("COMPAT_UNKNOWN"):
     w.mem_mb = w.gpu_gb = None
+w.mem_alloc, limit = None, w.mem_mb
+if hasattr(C, "C"):
+    C.C.memory_limit_mb = lambda allocated=None: limit
 w.tok, w.later, w.excl, w.fail_at, w.runs, w.zomb, w.plugins, w.bad = {}, {}, [], [], {}, {}, [], set()
 w.pending_missing, w.missing_retry_at = {}, 0
 w.idle_since, w.own, w.FAIL_RETRY, w.EARLY_FAIL, w.FAIL_WINDOW, w.MAX_OWN_FAIL = 0, 0, 1800, 600, 3600, 2
@@ -286,8 +289,9 @@ QH, DH = new_queue("heavy")
 add(CORE, QH, DH, "hv/a", extra=HEAVY)
 known = drive(CORE, CORE, QH, DH, "hk", [["claim", "hk-1"]])
 unknown = drive(CORE, CORE, QH, DH, "hu", [["claim", "hu-1"]], COMPAT_UNKNOWN="1")
-ok("a worker with known memory refuses a task needing more; one that cannot read its memory or GPU memory leaves them unknown and"
-   " claims it", known[0][0] == WORKER_RC["nothing"] and unknown[0][:2] == [0, "hv/a"], (known, unknown))
+ok("a worker with known memory refuses a task needing more; one that cannot read its memory or GPU memory refuses it too, as"
+   " unproven", known[0][0] == WORKER_RC["nothing"] and unknown[0][0] == WORKER_RC["nothing"] and '"unproven": 1' in unknown[0][2],
+   (known, unknown))
 
 
 def claim_one():
@@ -407,7 +411,7 @@ def old_core_tests(OLDC):
     old = drive(OLDC, CORE, q, d, "oh", [["claim", "oh-1"]])
     new = drive(CORE, OLDC, q, d, "nh", [["claim", "nh-1"]], COMPAT_UNKNOWN="1")
     ok("unknown worker limits: the old worker's stated limits still refuse a larger task on the current taskq.py; the current worker"
-       " with unknown limits omits them and the old taskq.py lets it claim", old[0][0] == WORKER_RC["nothing"] and new[0][:2] == [0, "oh/a"],
+       " with unknown limits omits them, and only the old taskq.py still lets it claim (its own bundle until it switches)", old[0][0] == WORKER_RC["nothing"] and new[0][:2] == [0, "oh/a"],
        (old, new))
 
     # --- the old worker with its own taskq.py on a queue the current taskq.py writes and reads

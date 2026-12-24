@@ -128,9 +128,9 @@ ok("prior training cannot contribute samples", gpu_share.utilization(samples, {"
 worker.runs.clear()
 worker.nvsel = ["-i", "1"]
 with patch.object(C, "gpu_query", side_effect=[None, [b]]):
-    ok("a failed probe keeps the card memory measured before; the next probe reads it again", worker.gpu_gb == 16
-       and gpu_share.admit(worker, resident=False) is None and worker.gpu_gb == 16 and gpu_share.admit(worker, resident=False) is None
-       and worker.gpu_gb == 16)
+    ok("a failed probe forgets the card memory measured before (the cards may have changed); the next probe reads it again",
+       worker.gpu_gb == 16 and gpu_share.admit(worker, resident=False) is None and worker.gpu_gb is None
+       and gpu_share.admit(worker, resident=False) is None and worker.gpu_gb == 16)
 worker.gpu_gb = None
 with patch.object(C, "gpu_query", side_effect=[None, [b]]):
     ok("never measured: a failed probe leaves it unknown, then the next one reads it", gpu_share.admit(worker, resident=False) is None

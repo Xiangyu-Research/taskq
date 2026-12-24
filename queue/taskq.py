@@ -793,8 +793,10 @@ def cmd_next(a):
             why[t["key"]] = "env"
         elif not allocation_fits(deadline, min_left):
             why[t["key"]] = "time"
-        elif not S.fits(s.get("res"), a.mem_mb, a.gpu_mem)[0]:
+        elif (fit := S.compare(s.get("res"), a.mem_mb, a.gpu_mem))[0]:
             why[t["key"]] = "limits"
+        elif fit[1]:
+            why[t["key"]] = "unproven"
         elif s.get("env_pins") and not ready(tuple(names), tuple(s["env_pins"].items())):
             why[t["key"]] = "env_version"
         else:
@@ -1992,8 +1994,8 @@ def _parser(alias):
     p.add_argument("--envs", required=True, help="envs available on this machine, comma separated (machines.py in the config dir)")
     p.add_argument("--device", default="gpu", choices=["gpu", "cpu"], help="claim only tasks whose spec has this device")
     p.add_argument("--cpus", type=int, help="accepted from older workers, not checked")
-    p.add_argument("--mem-mb", type=int, help="memory per task (MB); tasks with a larger res.mem are not claimed")
-    p.add_argument("--gpu-mem", type=float, help="GPU memory (GB); tasks with a larger res.gpu_mem are not claimed")
+    p.add_argument("--mem-mb", type=int, help="proven memory per task (MB); tasks with a larger res.mem, or with one when this is not given, are not claimed")
+    p.add_argument("--gpu-mem", type=float, help="proven GPU memory (GB); tasks with a larger res.gpu_mem, or with one when this is not given, are not claimed")
     p.add_argument("--log-tag", help="job name in the part log (run_task.sh TASK_JOBTAG), given when it differs from --worker; recorded as log in the claim")
     tok = "required: the token of this lease (third line printed by next, or the Hub assignment's)"
     for name, handler in (("beat", cmd_beat), ("release", cmd_release), ("missing", cmd_missing), ("take", cmd_take)):

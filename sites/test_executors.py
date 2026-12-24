@@ -155,7 +155,12 @@ def resources():
         assert probe.call_args.args[0][2:6] == ["-u", "alice", "-t", "RUNNING"]
     with patch("subprocess.check_output", side_effect=OSError()):
         assert SL.resources()["nodes"] is None and RS.resources()["gpus"] is None
-    ok("resource reports include all cards and nodes and tolerate missing utilities")
+    import common
+    with patch.object(common, "gpu_query", return_value=[["0", "24576"], ["1", "[N/A]"]]) as query:
+        assert RS.cards() == [dict(index="0", total=24576)] and query.call_args.args[0] == "--query-gpu=index,memory.total"
+    with patch.object(common, "gpu_query", return_value=None):
+        assert RS.cards() is None
+    ok("resource reports include all cards and nodes and tolerate missing utilities; the card probe reads only fixed totals")
 
 
 def jobtags():

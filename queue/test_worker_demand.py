@@ -53,13 +53,13 @@ ok("F Slurm: one waiting task fills the QOS up to its limit minus the reserve", 
 big = rs_of(row("b/0", res=dict(gpu_mem=48)))
 ok("G: without proven card memory a 48 GB task stays a candidate on both resident workers and Slurm",
    sorted(refill.demand(RES, big).waiting) == ["gpu0", "gpu1"] and slurm_plan(big)[0])
-cards = dict(resources=dict(gpus=[dict(index=0, total=24576), dict(index=1, total=24576)]))
+cards = dict(cards=[dict(index=0, total=24576), dict(index=1, total=24576)])
 cap = RS.capacity(RES, dict(big, **cards))
 ok("resident capacity reads fixed card memory from the report", cap == dict(gpu1=dict(gpu_mem=24), gpu0=dict(gpu_mem=24)), cap)
 subs, why, _ = res_plan(dict(big, **cards), cap)
 ok("G resident: proven 24 GB cards exclude the task early and the reason names it",
    not subs and "1 staged task need more memory than one slot of site-res-gpu1" in why, why)
-ok("G: a card without a total proves nothing", RS.capacity(RES, dict(resources=dict(gpus=[dict(index=0, total=None)]))) == {})
+ok("G: a card without a total proves nothing", RS.capacity(RES, dict(cards=[dict(index=0, total=None)])) == {})
 site = refill.Site(RES, {"gpu": 2}, capacity=cap)
 why = site.check(big["taskq"]["tasks"][0], ["gpu1", "gpu0"], set(), None, None, None)
 ok("G: dispatch refuses the same task on that executor for its limits", why and why.reason["code"] == "limits", why)

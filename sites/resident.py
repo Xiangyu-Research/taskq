@@ -139,11 +139,18 @@ def startable(name, rs, w, drained):
     return True, f"{last_run}; restart {len(done) + 1} of {tries}", "", {}
 
 
-def capacity(name, rs):
-    """{worker name: dict(gpu_mem=GB)} from the card totals in this report: a card's memory is fixed hardware, while its free
-    memory is not evidence."""
+def cards():
+    """[dict(index, total MiB)] of every card on the host, None when nvidia-smi cannot tell: read at each status."""
     import common as C
-    gpus = ((rs or {}).get("resources") or {}).get("gpus")
+    rows = C.gpu_query("--query-gpu=index,memory.total", "--format=csv,noheader,nounits", timeout=3)
+    return None if rows is None else [dict(index=r[0], total=int(r[1])) for r in rows if len(r) == 2 and r[1].isdecimal()]
+
+
+def capacity(name, rs):
+    """{worker name: dict(gpu_mem=GB)} from the card totals in this report (cards): a card's memory is fixed hardware, while its
+    free memory is not evidence."""
+    import common as C
+    gpus = (rs or {}).get("cards")
     total = {str(g.get("index")): g["total"] for g in gpus if isinstance(g, dict) and type(g.get("total")) is int and g["total"] > 0} \
         if isinstance(gpus, list) else {}
     out = {}

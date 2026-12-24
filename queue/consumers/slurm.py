@@ -6,8 +6,6 @@ import re
 import subprocess
 import time
 
-import common as C
-
 
 def setup(w):
     e = os.environ
@@ -26,7 +24,7 @@ def setup(w):
     mb = int(e.get("SLURM_MEM_PER_NODE") or 0) or int(e.get("SLURM_MEM_PER_CPU") or 0) * cpus
     if cpus <= 0 or mb < 0:
         raise ValueError("invalid Slurm CPU or memory allocation")
-    w.ncpu, w.mem_mb = cpus, C.memory_limit_mb(mb or None)
+    w.ncpu, w.mem_alloc = cpus, mb or None
 
 
 def end_time(w):

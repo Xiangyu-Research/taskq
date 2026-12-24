@@ -193,12 +193,12 @@ def envs_of(s):
     return names
 
 
-def fits(res, mem_mb=None, gpu_mem=None):
-    """The task's res fits what the worker offers (an item the worker does not state is not checked) -> (fits, shortfall)."""
+def compare(res, mem_mb=None, gpu_mem=None):
+    """Each item the task's res requires against what is proven to be offered (None: not proven) -> (shortfall [(item, need,
+    have)], unproven [item]). The hub rules out only a shortfall; a worker claims only with neither."""
     res = res or {}
     need = [("mem", _C.memory_mb(res.get("mem")), mem_mb), ("gpu_mem", res.get("gpu_mem"), gpu_mem)]
-    short = [(k, n, h) for k, n, h in need if n is not None and h is not None and n > h]
-    return not short, short
+    return [(k, n, h) for k, n, h in need if n is not None and h is not None and n > h], [k for k, n, h in need if n is not None and h is None]
 
 
 def time_fits(left, min_left=P.MIN_LEFT):
