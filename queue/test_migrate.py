@@ -262,7 +262,7 @@ ok("only snapshots of the current submission inherit its added time",
    list(c.execute("SELECT t,added FROM progress ORDER BY t")) == [(9, None), (10, None), (11, 10)])
 c.close()
 
-# Schema 16: retired task fields leave Hub tasks and frozen plans; placements keep theirs, so one that has them stops the step.
+# Schema 16: retired task fields leave Hub tasks and frozen plans; placements keep theirs, so one with a constraining value stops the step.
 import frozen  # noqa: E402
 c = sqlite3.connect(":memory:", isolation_level=None)
 c.executescript(D.SCHEMA)
@@ -274,7 +274,7 @@ task = dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, params=params, spec=spe
 c.execute("INSERT INTO task VALUES(?,?,?,?,?,?)", ("w/1", 1, 0, json.dumps(params), frozen.task_json(task), 5.0))
 c.execute("INSERT INTO task VALUES('w/2',2,0,'{}',NULL,6.0)")
 D.set_meta(c, "ws:/w", dict(steps=[dict(spec, plan_id="v1")], needs={}))
-for held in (dict(hours=None), dict(res=dict(cpus=2))):
+for held in (dict(hours=4), dict(place=["gpu1"]), dict(resumable=True), dict(res=dict(cpus=2))):
     c.execute("DELETE FROM placed")
     c.execute("INSERT INTO placed VALUES('s','w/2',?)", (json.dumps(dict(frozen=dict(version=1, store=dict(key="w/2", **held)))),))
     before = list(c.iterdump())
@@ -296,8 +296,19 @@ ok("schema 16 refusal in the listing: says it cannot apply yet and why, changes 
    and rc2 == 1 and "w/2 on s" in out2 + err2 and D.user_version(lc) == 15 and list(lc.iterdump()) == before, (out, out2, err2))
 lc.close()
 c.execute("DELETE FROM placed")
+spec3 = dict(key="w/3", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(ws="/w", step="s3", n=1), res=dict(mem="4G"), **old)
+task3 = dict(key="w/3", recipe=proto.WS_RECIPE, exp=None, params=spec3["params"], spec=spec3)
+c.execute("INSERT INTO task VALUES(?,?,?,?,?,?)", ("w/3", 3, 0, json.dumps(spec3["params"]), frozen.task_json(task3), 7.0))
+inert = json.dumps(dict(claim_token="lease", frozen=dict(version=1, store=spec3, worker={k: v for k, v in spec3.items() if k != "place"})))
 c.execute("INSERT INTO placed VALUES('s','w/2',?)", (json.dumps(dict(frozen=dict(version=1, store=dict(key="w/2")))),))
-MG.upgrade_db(c, print)
+c.execute("INSERT INTO placed VALUES('s','w/3',?)", (inert,))
+task3_before = c.execute("SELECT params,spec FROM task WHERE key='w/3'").fetchone()
+said = []
+MG.upgrade_db(c, said.append)
+ok("schema 16 lets placements whose retired fields are only null or false through, leaving the placement and its Hub task as they were",
+   c.execute("SELECT body FROM placed WHERE key='w/3'").fetchone() == (inert,)
+   and c.execute("SELECT params,spec FROM task WHERE key='w/3'").fetchone() == task3_before
+   and any("1 placed" in m for m in said), said)
 params2, raw = c.execute("SELECT params,spec FROM task WHERE key='w/1'").fetchone()
 got = frozen.unpack_task(dict(task, params=json.loads(params2)), json.loads(raw))
 step = D.get_meta(c, "ws:/w")["steps"][0]

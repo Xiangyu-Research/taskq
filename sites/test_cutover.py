@@ -43,6 +43,8 @@ CTL = os.path.join(E.T, "ctl")
 os.makedirs(CTL)
 E.wb(os.path.join(E.SD, "cut", "code", "train.py"), open(sys.argv[3]).read())
 import pipeline, ws
+plain = pipeline.execution_spec
+pipeline.execution_spec = lambda *a: dict(plain(*a), place=None, hours=None, resume=None, resumable=False)
 def prog(name):
     try:
         return int(open(os.path.join(CTL, f"progress_{name}")).read())
@@ -264,6 +266,13 @@ try:
     ok("before the cutover the task holds one hub claim and runs on the production bundle",
        len(claims0) == 1 and claims0[0][0] == KA and alive(TPID), claims0)
 
+    placed0 = ro_db("SELECT body FROM placed WHERE key=?", (KA,))
+    fz = json.loads(placed0[0][0])["frozen"] if placed0 else {}
+    nulls = dict(place=None, hours=None, resume=None, resumable=False)
+    fw = fz.get("worker", {k: v for k, v in fz.get("store", {}).items() if k not in ("archive", "place", "plan_id", "names", "exp")})
+    ok("the production placement carries the live hub's null retired fields (store: place, hours, resume, resumable; worker: no place)",
+       all(fz.get("store", {}).get(k, 0) == v for k, v in nulls.items()) and "place" not in fw
+       and all(fw.get(k, 0) == v for k, v in nulls.items() if k != "place"), fz)
     r = subprocess.run([os.path.join(CORE, "bin", "taskq"), "self", "migrate", "--apply"], capture_output=True, text=True, timeout=300)
     print("seen: self migrate --apply:", (r.stdout + r.stderr).strip()[-1500:])
     claims1 = ro_db("SELECT * FROM claim")
@@ -272,6 +281,7 @@ try:
        r.returncode)
     ok("the running task's claim is preserved by the migration", claims1 == claims0, (claims0, claims1))
     ok("the task kept running during the migration", alive(TPID), TPID)
+    ok("the placement's frozen definition is unchanged by the migration", ro_db("SELECT body FROM placed WHERE key=?", (KA,)) == placed0)
 
     idx = os.path.join(W, "index")
     shutil.copy(os.path.join(CORE, subprocess.run(["git", "-C", CORE, "rev-parse", "--git-path", "index"], capture_output=True,

@@ -254,6 +254,20 @@ def db_15(db, say, dry):
 
 
 RETIRED_FIELDS = ("place", "hours", "resume", "resumable")
+INERT = (None, False, "", [], {})
+
+
+def live_retired(s):
+    """Retired fields of one definition whose value still constrains something -> {field: value}."""
+    if not isinstance(s, dict):
+        return {}
+    out = {k: s[k] for k in RETIRED_FIELDS if s.get(k) not in INERT}
+    for d in (s, s.get("params")):
+        if isinstance(d, dict) and isinstance(d.get("res"), dict) and d["res"].get("cpus") not in INERT:
+            out["res.cpus"] = d["res"]["cpus"]
+    if isinstance(s.get("params"), dict) and s["params"].get("place") not in INERT:
+        out["params.place"] = s["params"]["place"]
+    return out
 
 
 def _retire(s):
@@ -275,20 +289,25 @@ def _retire(s):
 
 
 def db_16(db, say, dry):
-    """A placement keeps its frozen definition (its executor copy and placement identity depend on it): recall it first."""
+    """A placement keeps its frozen definition (its executor copy and placement identity depend on it): one with a retired value
+    that constrains something is recalled first; one with only null values keeps them, and so does its Hub task."""
     import copy
     import db as D
     import frozen
-    held = []
+    held, kept = [], set()
     for site, key, raw in db.execute("SELECT site,key,body FROM placed"):
-        kept = json.loads(raw).get("frozen") or {}
-        if any(_retire(copy.deepcopy(kept.get(x))) for x in ("store", "worker")):
+        copies = [(json.loads(raw).get("frozen") or {}).get(x) for x in ("store", "worker")]
+        if any(live_retired(s) for s in copies):
             held.append(f"{key} on {site}")
+        elif any(_retire(copy.deepcopy(s)) for s in copies):
+            kept.add(key)
     if held:
-        raise Stop(f"{len(held)} placements still carry place, hours, resume or res.cpus fields ({', '.join(sorted(held)[:5])}): "
+        raise Stop(f"{len(held)} placements still carry place, hours, resume or res.cpus values ({', '.join(sorted(held)[:5])}): "
                    "move them back to the Hub or let them finish, then migrate")
     count = 0
     for key, params, raw in db.execute("SELECT key,params,spec FROM task").fetchall():
+        if key in kept:
+            continue
         t = dict(key=key, recipe=proto.WS_RECIPE, exp=None, params=json.loads(params))
         s = None if raw is None else frozen.unpack_task(t, json.loads(raw))
         if _retire(t["params"]) | _retire(s):
@@ -305,7 +324,8 @@ def db_16(db, say, dry):
                 plans += 1
                 if not dry:
                     D.set_meta(db, k, plan)
-    say(f"remove place, hours, resume and res.cpus fields from {count} Hub tasks and {plans} frozen plans")
+    say(f"remove place, hours, resume and res.cpus fields from {count} Hub tasks and {plans} frozen plans; {len(kept)} placed tasks"
+        " keep their null ones, as frozen in their placements")
 
 
 def db_17(db, say, dry):
