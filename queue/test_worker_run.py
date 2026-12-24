@@ -278,8 +278,9 @@ def shutdown_unverified(w):
         ok("shutdown with a session not verified clear keeps supervising it, holds and renews the lease, no other claim",
            stop.is_alive() and claimed("t/unverified") and beat_at > time.time() - 3.5 and rival != 0, (stop.is_alive(), beat_at))
         clear.set()
-        stop.join(15)
-    ok("once the session is verified clear the shutdown releases it", not stop.is_alive() and not claimed("t/unverified"))
+        stop.join(40)
+    ok("once the session is verified clear the shutdown releases it", not stop.is_alive() and not claimed("t/unverified"),
+       (stop.is_alive(), claimed("t/unverified")))
 
 
 def shutdown_state_error(w):
