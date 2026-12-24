@@ -15,8 +15,17 @@ import proto  # noqa: E402
 ES = proto.ENV_STATE
 
 
+def sealed(name):
+    """Why no environment build may start on name now (its pause, or unreadable controls), else None."""
+    why = E.M.pausing(name)
+    return why and f"{E.M.machine(name)['label']} is pausing or paused ({why}): no environment build starts there"
+
+
 def submit(name, envs, variant=None, *, add=None, previous=()):
-    """One build job per machine. Automatic retries wait a pass after an unsuccessful batch."""
+    """One build job per machine, none on a pausing machine (PermissionError). Automatic retries wait a pass after an unsuccessful
+    batch."""
+    if why := sealed(name):
+        raise PermissionError(why)
     last = next((j for j in reversed(previous or ()) if j.get("name") == f"{proto.ENV_BUILD}:{name}"), None)
     if last and last["state"] in ("failed", "stopped", "lost") and set(envs).intersection(last.get("envs") or ()):
         if time.time() - (last.get("ended") or last.get("started") or 0) < proto.PASS_EVERY:
@@ -33,6 +42,9 @@ def start(name, envs, variant, say):
     except jobs.Busy as e:
         say(f"an env build for {name} is running already ({e}); see taskq jobs")
         return proto.EXIT["job_busy"]
+    except PermissionError as e:
+        say(e)
+        return proto.EXIT["paused"]
     print(f"started the build on {name}: {E.M.hub()} job {jid}. Follow it with taskq jobs (output: taskq jobs log {jid}); "
           f"states: taskq site env {name}")
     return 0
@@ -40,6 +52,9 @@ def start(name, envs, variant, say):
 
 def wait(name, envs, variant, say):
     """Build here, one env after another (a base env must be ok before an env built on it) → exit code (the first failure's)."""
+    if why := sealed(name):
+        say(why)
+        return proto.EXIT["paused"]
     st = E.states(name)
     if st is None:
         say(f"cannot reach {name}")

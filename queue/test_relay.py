@@ -126,7 +126,7 @@ def paused_as(*names):
     """Machines names count as paused (taskq pause, complete: no regular contact), in direct reads and in a pass's controls."""
     import switches
     reason = lambda n, t=None: "test" if n in names else None  # noqa: E731
-    state = lambda self, n: dict(state=proto.PAUSE_STATE["stopped"], why="test", t=0.0) if n in names else None  # noqa: E731
+    state = lambda self, n: dict(state=proto.PAUSE_STATE[proto.PAUSE_DONE], why="test", t=0.0) if n in names else None  # noqa: E731
     with patched(M, paused=reason, pausing=reason), patched(switches.Controls, contact=lambda self, n: reason(n), pause=state):
         yield
 
@@ -1263,7 +1263,7 @@ def test_drop_refused():
             assert (NAME in unavailable) == (status == "unknown")
         with patch.object(RM, "edit", return_value=RM.Edit("absent")), patch.object(RM, "op", return_value=False):
             msgs = relay.execute(NAME, acts, snapshot)
-        release.assert_called_once_with(NAME, K, "current")
+        release.assert_called_once_with(NAME, K, "current", keep_failure=False)
         assert any("will retry next pass" in m for m in msgs), msgs
         assert st["keys"][NAME][K].get("dropped"), st
         acts2, _ = fixture.relay_plan(S0([]), NAME, RS(), st)
@@ -1583,7 +1583,7 @@ def test_claim_lost():
     def claim(key):
         return dict(assigned=NAME, token="held" if key == keys[1] else "successor")
 
-    with patched(relay.taskq, claim_info=claim, release_assignment=lambda *a: calls.append(a)), \
+    with patched(relay.taskq, claim_info=claim, release_assignment=lambda *a, **kw: calls.append(a)), \
             patched(RT, drop_remote=lambda name, k, **kw: removed.append(k)):
         msgs = relay.execute(NAME, acts, snapshot)
     assert removed == [keys[1]] and calls == [(NAME, keys[1], "held")], (removed, calls)
@@ -1954,10 +1954,122 @@ def test_windows():
        " dry only says so; a bad window is a problem relay:window and the pass goes on")
 
 
+def test_pause_return():
+    """Every task on a pausing executor comes back through real plan output: plan starts nothing new there or anywhere through a
+    paused Store; stranded withdraws an unstarted, input or resumed-but-stopped copy and holds one with progress; assign
+    withdraws an unsent claim; a failed copy returns rw mounts first, then is released with its failure kept and never retried
+    there; wind_down counts returns from relay events and waits by role and by a backup's recorded sources."""
+    SW, K, H = relay.switches, "D1_x/tr/0", M.store()
+    now = time.time()
+    tail = dict(time="2026-11-27 08:00:00", occurred=1795766400.0, job="w9", log="x.log", machine=None,
+                lines=["step 1", "RuntimeError: CUDA out of memory", "2026-11-27 08:00:00 " + proto.LOG_ENDED_FMT % (1, "after 3 s")])
+    quiet = dict(retry_log=rlog([]), failures=lambda site, since: {})
+    t = mtask(K, since=now - 60)
+    st = keymap(K)
+
+    def returned(rs, st, hub=t):
+        s = S0([hub])
+        acts, _ = fixture.relay_plan(s, NAME, rs, st)
+        back, _ = relay.stranded(relay.index_queue(s), {NAME: context(NAME, dict(rs=rs, st=st, acts=acts))}, now)
+        return acts, [a["op"] for a in back.get(NAME, [])]
+    resumed = dict(rtask(K, "stopped"), stopped="2026-12-01 10:00:00 user")
+    rf = dict(rtask(K, "failed"), fail_tail=tail)
+    with patched(relay.events, **quiet):
+        assert fixture.relay_plan(S0([dict(t, fail_tail=dict(tail, machine=NAME))]), NAME, RS(rf), st)[0][-1]["op"] == "forget"
+        SW.put("pause", NAME, "on", why_="maint", now=now - 30)
+        try:
+            for rs, kst, want in [(RS(), {}, ["withdraw"]), (RS(rtask(K, "input")), st, ["withdraw"]),
+                                  (RS(rtask(K, "stopped")), st, ["withdraw"]), (RS(resumed), st, ["withdraw"]),
+                                  (RS(dict(rtask(K, "input"), worker="w1")), st, [])]:
+                acts, back = returned(rs, kst)
+                assert acts == [] and back == want, (rs, acts, back)
+            with patched(relay.refill, site_progress=lambda v: True):
+                assert returned(RS(rtask(K, "stopped")), st)[1] == ["rhold"]
+            s = S0([t])
+            acts, _ = fixture.relay_plan(s, NAME, RS(), {})
+            with sites_as({}), patch.object(relay.RM, "store_op", lambda what, data, **kw: {}):
+                out, _ = assign(s, {NAME: dict(rs=RS(), st={}, acts=acts)}, {}, {})
+            assert [(a["op"], a["key"]) for a in out.get(NAME, [])] == [("withdraw", K)], out
+            assert ops(fixture.relay_plan(S0([t]), NAME, RS(rf), st)[0]) == [("failtail", K)]
+            failed = dict(t, fail_tail=dict(tail, machine=NAME))
+            acts = fixture.relay_plan(S0([failed]), NAME, RS(rf), st)[0]
+            assert [(a["op"], a["keep_failure"]) for a in acts] == [("drop", True)] and "failure kept" in acts[0]["release"], acts
+            with patched(relay.events, retry_log=rlog([], asked=[dict(tail, machine=NAME)])):
+                acts = fixture.relay_plan(S0([failed]), NAME, RS(rf), st)[0]
+            assert [(a["op"], a["keep_failure"]) for a in acts] == [("drop", False)], acts
+            acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, RS(rtask(K, "stopped")), st)[0]
+            assert [(a["op"], a["keep_failure"]) for a in acts] == [("drop", False)] and "stopped" in acts[0]["release"], acts
+            rw = keymap(K)
+            rw["keys"][NAME][K]["frozen"] = SA.frozen(K, mounted=dict(virtual=False, mounts=[dict(mode="rw", target="/rw", source="/d")]))
+            acts = fixture.relay_plan(S0([failed]), NAME, RS(rf), rw)[0]
+            assert ops(acts) == [("fetch", K)] and acts[0]["partial"], acts
+            rw["keys"][NAME][K]["synced_failure"] = acts[0]["partial"]
+            assert ops(fixture.relay_plan(S0([failed]), NAME, RS(rf), rw)[0]) == [("drop", K)]
+            SW.drop("pause", NAME)
+            SW.put("pause", H, "on", why_="disk", now=now - 30)
+            assert fixture.relay_plan(S0([t]), NAME, RS(), {})[0] == []
+        finally:
+            SW.drop("pause", NAME)
+            SW.drop("pause", H)
+
+    def hj(step, to, key=K, **kw):
+        return dict(hjob(step, key, "running"), to=to, **kw)
+    SW.put("pause", NAME, "on", why_="maint", now=now - 30)
+    SW.put("pause", H, "on", why_="disk", now=now - 30)
+    rs = dict(RS(), overrides_digest=relay.C.controls_digest(SW.site_doc(NAME, {w["name"]: w["id"] for w in M.workers(NAME)})))
+
+    def wd(name, jl, s=None, dry=True):
+        with patched(relay.jobs, jobs=lambda *a, **kw: jl):
+            return relay.wind_down(s or S0([]), name, rs if name == NAME else None, {}, dry=dry)
+    try:
+        assert wd(NAME, [hj(proto.BACKUP, "site-slurm", sources=[NAME])])[0].endswith("1 backups running")
+        assert wd(NAME, [hj(proto.BACKUP, "site-slurm")])[0].endswith("1 backups running")
+        assert "would be paused" in wd(NAME, [hj(proto.BACKUP, "site-slurm", sources=["site-res"])])[0]
+        assert wd(NAME, [hj(proto.ENV_BUILD, NAME, key="base")])[0].endswith("1 environment builds running")
+        assert wd(H, [])[0].endswith("1 machines still pausing that return through the Store")
+        assert "1 Store transfers of other machines running" in wd(H, [hj(relay.FETCH.step, "site-res")])[0]
+        relay.events.add("relay", f"released {K}", key=K, site=NAME, kind=proto.EV_RETURNED)
+        assert wd(NAME, [])[0].endswith("all 1 tasks recovered")
+        assert wd(NAME, [], s=S0([mtask(K, assigned="site-res")]))[0].endswith("all 1 tasks recovered")
+        ten = [f"D{i}_t/tr/0" for i in range(10)]
+        for k in ten[:9] + ten[:9]:
+            relay.events.add("relay", f"released {k}", key=k, site=NAME, kind=proto.EV_RETURNED)
+        hub = S0([mtask(k, since=now, assigned="site-res" if k in ten[:4] else None) for k in ten[:9]] + [mtask(ten[9], since=now)])
+        msg, al = wd(NAME, [], s=hub)
+        assert msg.startswith(f"{M.label(NAME)} pausing: recovered 10/11"), msg
+        assert al[proto.alert_id("site", NAME, "pausing")]["data"]["waits"] == {"check": [ten[9]]}, al
+        restarted = dict(S0([mtask(ten[9], since=now)]), controls=SW.Controls.read())
+        assert "recovered 10/11" in wd(NAME, [], s=restarted)[0]
+        relay.events.add("relay", f"released {ten[9]}", key=ten[9], site=NAME, kind=proto.EV_RETURNED)
+        assert wd(NAME, [], s=S0([]))[0].endswith("all 11 tasks recovered")
+        SW.drop("pause", NAME)
+        msg, _ = wd(H, [], dry=False)
+        assert msg.startswith(f"{M.label(H)} paused") and SW.pause(H)["state"] == proto.PAUSE_STATE[proto.PAUSE_DONE], msg
+        SW.drop("pause", H)
+        SW.put("pause", NAME, "on", why_="old")
+        db = HDB.connect(create=True)
+        with HDB.tx(db):
+            db.execute("UPDATE switch SET value=? WHERE name='pause'", (proto.PAUSE_KEPT,))
+        db.close()
+        msg, al = wd(NAME, [])
+        kept = al[proto.alert_id("site", NAME, "pausing")]
+        assert msg is None and kept["data"]["state"] == proto.PAUSE_STATE[proto.PAUSE_KEPT] and f"taskq pause {NAME} --clear" in kept["msg"], al
+    finally:
+        SW.drop("pause", NAME)
+        SW.drop("pause", H)
+    ok("pausing: plan starts nothing there or through a paused Store; an unsent claim, an input copy, a stopped or a resumed-but-stopped"
+       " copy is withdrawn, one with progress held for its return, an input copy a worker holds left alone; a failed copy returns its"
+       " rw mounts first, is released with its failure kept (no automatic retry there), after taskq retry released plainly; a"
+       " stopped one is released stopped; wind_down counts returns from relay events (a task taken elsewhere still counts), waits for"
+       " backups by recorded sources (none recorded counts), environment builds, and for a Store pause other pauses and transfers;"
+       " a pure Store pause completes; ten returns with one stuck count once each across a hub restart and replayed records")
+
+
 def test_stranded():
     """A task claimed for an executor where no worker can run it (every worker of its kind drained with no end time, none of its
     kind) for proto.STRANDED_WAIT: handed back when it waits there with no progress, else a problem naming the move command;
-    drains with an end time wait for it. A paused executor keeps its tasks."""
+    drains with an end time wait for it. On a pausing executor every task comes back: withdrawn when it never ran, held for its
+    partial return otherwise."""
     SW, K, H = relay.switches, "D1_x/tr/0", 3600
     now = time.time()
     W = proto.STRANDED_WAIT
@@ -2047,7 +2159,13 @@ def test_stranded():
             assert [x[:2] for x in back[NAME]] == [("rhold", K)], back
             back, _ = run([young], RS(rtask(K, proto.S_STALE)))
             assert [x[:2] for x in back[NAME]] == [("rhold", K)], back
-            assert run([young], RS(rtask(K, "stopped"))) == ({}, {})
+            for state in (proto.S_STOPPED, proto.S_INPUT):
+                back, _ = run([young], RS(rtask(K, state)))
+                assert [x[:2] for x in back[NAME]] == [("withdraw", K)], (state, back)
+                back, _ = run([young], RS(rtask(K, state), tasks={K: dict(runs=[dict(epochs_done=1)])}))
+                assert [x[:2] for x in back[NAME]] == [("rhold", K)], (state, back)
+            assert run([young], RS(dict(rtask(K, "stopped"), stopped=f"1 {proto.READY_HOLD}"))) == ({}, {})
+            assert run([young], RS(rtask(K, proto.S_INPUT, "1"))) == ({}, {})
             assert run([young], RS(rtask(K, "claimed", "1"))) == ({}, {})
             back, _ = run([dict(young, claim_token="unpublished")], RS(), {})
             assert [x[:2] for x in back[NAME]] == [("withdraw", K)], back
@@ -2062,7 +2180,7 @@ def test_stranded():
         SW.drop("pause", NAME)
         ok("stranded: on a pausing executor (timed or not) every task comes back at once by the one return path: unstarted ones withdrawn,"
            " half-done or interrupted copies held for a partial fetch (rhold), an unpublished claim withdrawn unstaged; not a copy a"
-           " worker still runs, one the user stopped (kept there), one being fetched, or one on an executor not read this pass")
+           " worker still runs or holds, one being fetched, or one on an executor not read this pass")
         drain(NAME, W + H)
         with patched(relay.RM, store_op=lambda what, data, **kw: {}):
             out, _ = assign(S0([old]), {NAME: dict(rs=RS(rtask(K, "free")), st=keymap(K, claim_token="tok"))}, {}, {})
@@ -2119,9 +2237,8 @@ def test_decision_safety():
         msgs = relay.execute(NAME, acts[:1], S0([planned]))
         SW.drop("pause", NAME)
         assert not sent and "paus" in msgs[0], msgs
-        import envs_cli
         SW.put("pause", NAME, "on", why_="away")
-        with patched(envs_cli, submit=lambda *a, **kw: 1 / 0):
+        with patched(relay.jobs, add=lambda *a, **kw: 1 / 0):
             msgs = relay.execute(NAME, [dict(op="envbuild", key="env base", envs=["base"])], S0([planned]))
         SW.drop("pause", NAME)
         assert "did not start the build" in msgs[0] and "away" in msgs[0], msgs
@@ -3465,7 +3582,7 @@ def test_displace_transfer():
         with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: records})), \
                 patched(relay.RT, check_claim=lambda *a: None), \
                 patched(relay.taskq, assignment_release_block=lambda k: None, claim_info=lambda k: dict(assigned=NAME, token=token),
-                        release_assignment=lambda n, k, t: released.append(k)):
+                        release_assignment=lambda n, k, t, **kw: released.append(k)):
             return relay.finish(S0([mtask(K)]), NAME, c, [action], "", False)[0]
 
     def start():
@@ -3591,7 +3708,7 @@ def test_directed_move():
         with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: {}})), \
                 patched(relay.RT, check_claim=lambda *a: None), patched(intents, direct=lambda *a: recorded.append(a[1:3]) or True), \
                 patched(relay.taskq, assignment_release_block=lambda k: None if ok_release else "a transfer runs",
-                        claim_info=lambda k: dict(assigned=NAME, token="tok"), release_assignment=lambda n, k, t: released.append(k)):
+                        claim_info=lambda k: dict(assigned=NAME, token="tok"), release_assignment=lambda n, k, t, **kw: released.append(k)):
             msgs = [str(m) for m in relay.finish(S0([mtask(A)]), NAME, c, [action], "", False)[0]]
         assert recorded == ([(NAME, Y)] if ok_release else []), (ok_release, recorded, msgs)
     ok("the directed move is recorded only once its copy was withdrawn; a kept copy records nothing")
@@ -3663,6 +3780,7 @@ if __name__ == "__main__":
     test_paused()
     test_pause_one_writer()
     test_windows()
+    test_pause_return()
     test_stranded()
     test_decision_safety()
     test_nobody()

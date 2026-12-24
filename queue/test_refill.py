@@ -259,7 +259,7 @@ stored = {"site-res": {"tasks": {"h/e": {"ran": True}}}, "site-slurm": {"tasks":
           "hub": {"tasks": {"h/f": {"ran": True}}}}
 fresh = {"site-res": {"h/c": {"ran": True}}, "site-slurm2": {"h/a": {"runs": [{"epochs_done": 3}]}}}
 held = R.holders(fresh, (stored, {}))
-ok("holders: executors with progress (a paused one keeps its tasks; the hub is not an executor); this pass's views replace the last pass's",
+ok("holders: executors with progress (a paused one's stored report counts; the hub is not an executor); this pass's views replace the last pass's",
    held == {"h/c": ["site-res"], "h/b": ["site-slurm"], "h/a": ["site-slurm2"]})
 try:
     R.holders(fresh, (stored, {"site-slurm": "site snapshot cannot be decoded"}))

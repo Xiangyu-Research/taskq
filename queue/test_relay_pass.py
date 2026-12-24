@@ -88,3 +88,21 @@ with (patch.object(R.M, "executors", return_value=sites),
     assert problems and snapshot["unread"] == sites and not choose.called and not finish.called
     assert [call.args[:2] for call in push.call_args_list] == [(name, None) for name in sites]
     fixture.passed("failed Hub snapshot preserves hard-stop fallback and suppresses scheduling")
+
+with (patch.object(R.M, "executors", return_value=sites),
+      patch.object(R.switches, "window_drains", return_value=[]),
+      patch.object(R, "bundle", return_value=None),
+      patch.object(R, "cleanup", return_value=([], False)),
+      patch.object(R, "observe_envs", return_value=({}, {}, {})),
+      patch.object(R, "remote_status", side_effect=lambda n, *a, **kw: reports[n]),
+      patch.object(R, "finish", return_value=([], {})),
+      patch.object(R, "push_switches", return_value=([], {})),
+      patch.object(R, "assign", return_value=({}, {})),
+      patch.object(R, "wind_down", wraps=R.wind_down) as wd):
+    store = R.M.store()
+    R.switches.put("pause", store, "on", why_="disk")
+    R.run_all(dict(snapshot, taskq={"hub": dict(enabled=True, tasks=[])}))
+    assert [c.args[1:3] for c in wd.call_args_list if c.args[1] == store] == [(store, None)], wd.call_args_list
+    assert R.switches.pause(store)["state"] == R.proto.PAUSE_STATE[R.proto.PAUSE_DONE], R.switches.pause(store)
+    R.switches.drop("pause", store)
+    fixture.passed("a pass winds down a pausing machine it does not read (a pure Store) and completes its pause")

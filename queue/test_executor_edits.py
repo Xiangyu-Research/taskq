@@ -89,6 +89,18 @@ stop = taskq.stopped_info(key)
 assert RM.edit(site, "remove-held", key, added=added, stopped=stop).status == "ok"
 fixture.passed("return cleanup requires the same submission and exact capacity stop")
 
+added = RM.edit(site, "add", key, spec=sp, nice=6).added
+assert RM.edit(site, "stop", key, added=added).status == "ok"
+assert RM.edit(site, "hold", key, idle=(added, "free")).status == "refused"
+assert RM.edit(site, "hold", key, idle=(added, "stopped")).status == "ok"
+held = taskq.stopped_info(key)
+assert held.endswith(" " + taskq.proto.READY_HOLD) and RM.edit(site, "remove-held", key, added=added, stopped=held).status == "ok"
+added = RM.edit(site, "add", key, spec=sp, nice=6).added
+store.put("inputs", key, "1234.5\tworker\tinput missing\n")
+assert site_ops.local_status()["tasks"][0]["state"] == "input"
+assert RM.edit(site, "remove", key, idle=(added, "input")).status == "ok" and not taskq.find_task(key)
+fixture.passed("a pause's return: a stopped copy is held (its stop becomes the capacity stop) and an input copy removed while idle")
+
 later = spec("test/later")
 assert RM.edit(site, "add", "test/other", spec=other, nice=6).status == "ok"
 assert RM.edit(site, "add", "test/later", spec=later, nice=6).status == "ok"

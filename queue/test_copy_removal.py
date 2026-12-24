@@ -55,6 +55,11 @@ for bad in (dict(deleting, drop_pending="other"), dict(deleting, drop_if_idle=[4
     (acts, stuck), _ = plan("stopped")
     ok("an inconsistent removal is only reported", G.record(k, bad) is None and not acts and bool(stuck))
 
+for idle in ("input", "stopped"):
+    put(dict(deleting, drop_if_idle=[123.0, idle]))
+    (acts, stuck), _ = plan("stopped")
+    ok(f"an idle removal confirmed for a resting {idle} copy (a pause's withdraw) is carried on",
+       [a["op"] for a in acts] == ["drop"] and not stuck, (acts, stuck))
 put(deleting)
 for state in ("free", "stopped", "done"):
     (acts, stuck), st = plan(state)

@@ -988,8 +988,9 @@ def _finish_lease(key, worker, why):
     ST().claim_drop(key)
 
 
-def release_assignment(site, key, token):
-    """Release only this Hub assignment. A stale or missing token cannot release it."""
+def release_assignment(site, key, token, *, keep_failure=False):
+    """Release only this Hub assignment. A stale or missing token cannot release it. keep_failure: its failure record stays (the
+    task shows failed until taskq retry)."""
     try:
         with Lock():
             lease = claim_info(key)
@@ -998,7 +999,8 @@ def release_assignment(site, key, token):
             if why := ST().check_keys([key]) or assignment_release_block(key):
                 return why
             with _commit(key, lease):
-                ST().drop("failtail", key)
+                if not keep_failure:
+                    ST().drop("failtail", key)
                 _finish_lease(key, site, "back")
     except SystemExit as e:
         return str(e)
@@ -1450,7 +1452,7 @@ def executor_edits(action, requests):
 
 def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=None, stopped=None, input_since=None):
     if idle is not None:
-        if action not in ("remove", "hold") or len(idle) != 2 or idle[1] not in proto.UNCLAIMED:
+        if action not in ("remove", "hold") or len(idle) != 2 or idle[1] not in proto.RESTING:
             raise ValueError("invalid idle check")
         added = idle[0]
     if not proto.valid_stamp(added):
@@ -1571,7 +1573,7 @@ def cmd_remove(a):
         added = float(added)
     except ValueError:
         added = 0
-    if (_DB or not cfg.on_executor() or len(a.keys) != 1 or expected not in proto.UNCLAIMED
+    if (_DB or not cfg.on_executor() or len(a.keys) != 1 or expected not in proto.RESTING
             or not proto.valid_stamp(added)):
         return _err("invalid executor idle check", REFUSED)
     try:

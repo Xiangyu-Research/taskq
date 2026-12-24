@@ -14,17 +14,28 @@ Done in 1B and 1C: one request, two states (`proto.PAUSE_STATE`: value `on` = pa
 |---|---|---|
 | `switches.Controls.pause` / `.contact` / `.drains`, `switches.pause`, `switches.site_doc`, `mtab.paused` (complete only), `mtab.pausing` (any state) | the single reading: state per request (`t`), a whole-machine `*` hard drain with no local end (`switches.pause_drain`, by `proto.PAUSE_BY`), strictest entry per key (`proto.strictest_drain`) | 1B, done |
 | `switches.put` (pause again) / `switches.settle_pause` | a repeated pause keeps the request; completion is a conditional write of that `t` while still pausing, in the hub queue lock, with event `paused` | 1B, done |
-| `switches.assignment_block` (take, stage, resume, retry, move) | refuses for any pause state, naming it | 1B, done |
-| `relay.execute` (`envbuild`) | rechecks `mtab.pausing` before starting a build | 1B, done |
+| `switches.assignment_block` (take, stage, resume, retry, move) | refuses for any pause state of the machine or of the Store, naming it | 1B, review fixes done |
+| `relay.plan` | no Candidate (stage, restage, resume, automatic retry) on a pausing or paused executor or through a pausing Store; a failed copy returns rw mounts first, then is released with its failure kept (`release_assignment(keep_failure=True)`), a hub-stopped copy released stopped; each release logs event `returned` | review fixes done |
+| `sites/envs_cli` (`submit`, `start`, `wait`; the pass's `envbuild` and `taskq site env --build`) | refuses a build on a pausing or paused machine (`EXIT["paused"]`); the separate check in `relay.execute` is deleted | review fixes done |
 | `taskq._claim` (`worker next`, inside the lock), `taskq.cmd_launch_check` | both read the executor drain through `taskq.drained` → `consumers/drain.entry` | 1B, done |
 | `relay.run_all` (`s["unread"]`), `relay_remote.unreachable`, `relay_remote.store_op`, `relay_transfer.list_results`, `relay.update_code`, `relay.enforce_drains`, `health.*` | skip only a complete pause (`M.paused`, `Controls.contact`): a pausing machine is read, drained, gets the new bundle and stays watched | 1B, done |
 | `relay.push_switches`, `resident.plan`, `slurm.plan`, `refill.worker_drains` | the pause's hard drain stops resident workers and starts no worker or job; queued Slurm jobs read it at start and exit | 1B, done |
-| `relay.stranded` | every assignment on a pausing executor read this pass comes back by the one return path: `withdraw` (unstaged, or with its input transfer), `rhold` for a copy with progress; not a running or user-stopped copy | 1C, done |
-| `relay.wind_down` (from `relay.finish`, and `relay.run_all` for one not read) | progress line and `site:<machine>:pausing` after `PAUSE_WAIT` (cannot verify when unread); completion once nothing is left, the drain digest is confirmed and claims reread under the lock agree; never in a dry run | 1C, done |
+| `relay.stranded` | every assignment on a pausing executor read this pass comes back by the one return path: `withdraw` (unstaged, or with its input transfer), `rhold` for a copy with progress; not a running copy or an input copy a worker holds; stopped, input and resumed-but-stopped copies come back too (`proto.RESTING` is the idle check on both sides); only state pausing counts (unknown no longer pulls back) | 1C, review fixes done |
+| `relay.wind_down` (from `relay.finish`, and `relay.run_all` for one not read) | progress line and `site:<machine>:pausing` after `PAUSE_WAIT` (cannot verify when unread); by role (executor: rows and drain digest; any machine: hub jobs, backups by recorded `sources`; Store: other transfers and other pauses); recovered count from `returned` events; completion once nothing is left and claims reread under the lock agree, in one transaction path; never in a dry run; a `kept` pause gets only its notice | 1C, review fixes done |
 | `backup.plan`, `summary.forecast` | wait for / leave out any pause state (`M.pausing`) | 1C, done |
 | `summary.build`, `views`, `cli_json.machine_json`, `switches.show` / `--json`, `relay.status_cmd`, `sync/ui/app.js` | show pausing, paused or unknown (`pause` field, `state` field in `SWITCH_JSON`) | 1C, done |
 | `telemetry.worker_opening` | any pause row still closes the worker | unchanged, then 4 |
 | `intents._step` (stop, rm, move of a task on a pausing machine) | goes through the executor, which a pausing machine still is | 1B, done |
+
+Cutover (hub schema 17, `migrate.db_17`): every live pause row with value `on` becomes `kept` (`proto.PAUSE_KEPT`, state `kept`):
+no contact and no pull-back, notice `site:<machine>:pausing` until `taskq pause <machine>` starts a new request (new `t`) or
+`--clear` lifts it. `proto.FORMAT` stays 7: only the hub database changes, executor roots and running workers are untouched (a FORMAT
+bump would make every executor refuse until restamped). Rollback refuses: an older taskq opens a schema 17 database with
+"newer than this code's". Order: stop `taskq hub run`, push, `taskq migrate --apply`, start the hub, then re-issue or clear each
+listed pause.
+
+Left for batch 5 and 7: scenarios 1 and 2, full two-site runs with real workers, and the parts of scenario 4 that need the
+worker's single stop path (a stop racing a claim, a worker killed mid-return).
 
 ## Other decisions
 

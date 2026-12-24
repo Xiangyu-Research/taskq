@@ -302,11 +302,26 @@ params2, raw = c.execute("SELECT params,spec FROM task WHERE key='w/1'").fetchon
 got = frozen.unpack_task(dict(task, params=json.loads(params2)), json.loads(raw))
 step = D.get_meta(c, "ws:/w")["steps"][0]
 ok("schema 16 strips place, hours, resume and res.cpus fields from Hub tasks, their parameters and frozen plans",
-   D.user_version(c) == 16 and json.loads(params2) == dict(ws="/w", step="s1", n=1)
+   D.user_version(c) == D.VERSION and json.loads(params2) == dict(ws="/w", step="s1", n=1)
    and got == dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(ws="/w", step="s1", n=1), res=dict(mem="4G"))
    and step == dict(key="w/1", recipe=proto.WS_RECIPE, exp=None, ws="/w", cmd="true", params=dict(ws="/w", step="s1", n=1), res=dict(mem="4G"),
                    plan_id="v1")
    and c.execute("SELECT spec FROM task WHERE key='w/2'").fetchone() == (None,))
+c.close()
+
+# Schema 17: a pause row from before it (value on: the older meaning, no contact and no hand-back) is kept as it was.
+c = sqlite3.connect(":memory:", isolation_level=None)
+c.executescript(D.SCHEMA)
+c.execute("PRAGMA user_version=16")
+c.executemany("INSERT INTO switch VALUES(?,?,?,?,?,?,?)", [("pause", "site-res", "on", 5.0, None, "maint", "u"),
+                                                           ("drain", "site-res", "on", 6.0, None, "", "u")])
+said = []
+MG.DB_STEPS[17][1](c, said.append, True)
+ok("schema 17 listing names the earlier pauses and changes nothing",
+   "1 earlier pauses kept" in said[0] and "site-res" in said[0] and c.execute("SELECT value FROM switch WHERE name='pause'").fetchone() == ("on",), said)
+MG.upgrade_db(c, print)
+ok("schema 17 keeps an earlier pause as it was (kept: no contact, no hand-back), with its time and reason; a drain is untouched",
+   D.user_version(c) == 17 and sorted(c.execute("SELECT name,value,t,why FROM switch")) == [("drain", "on", 6.0, ""), ("pause", "kept", 5.0, "maint")])
 c.close()
 
 ENVX = {k: v for k, v in os.environ.items() if k not in ("TASKQ_DIR", "TASKQ_STATE", "TASKQ_DATA", "TASKQ_ROOT", "TASKQ_MACHINE")}

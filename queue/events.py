@@ -80,16 +80,17 @@ def add(source, msg, db=None, **kw):
 class KeyedLine(str):
     """A printable execution message carrying its exact task identity into the event log."""
 
-    def __new__(cls, text, key):
+    def __new__(cls, text, key, kind=None):
         obj = super().__new__(cls, text)
-        obj.key = key
+        obj.key, obj.kind = key, kind
         return obj
 
 
 def lines(source, msgs, db=None, **kw):
     """Several lines of text from one source at the same moment."""
     now = time.time()
-    add_many([_row(source, m, t=now, **(dict(kw, key=m.key) if isinstance(m, KeyedLine) else kw)) for m in msgs], db)
+    add_many([_row(source, m, t=now, **(dict(kw, key=m.key, **({"kind": m.kind} if m.kind else {})) if isinstance(m, KeyedLine) else kw))
+              for m in msgs], db)
 
 
 def flush(db):

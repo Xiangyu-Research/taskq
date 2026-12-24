@@ -146,8 +146,8 @@ def site_progress(f):
 def holders(fresh, stored):
     """Half-done tasks on each executor -> {key: [executors]}: per-executor task views {executor: {key: site_view item}}
     read this pass (fresh), and what relay read at the last pass for the rest (stored: hubstate.site_records(); a stored
-    record that cannot be decoded stops the judgment unless fresh replaces it). A paused executor keeps its tasks; machines
-    no longer executors do not count (their tasks are opened up to others to start over)."""
+    record that cannot be decoded stops the judgment unless fresh replaces it). A paused executor's stored report still
+    counts until its tasks are back; machines no longer executors do not count (their tasks are opened up to others to start over)."""
     records, errors = stored
     if bad := sorted(set(errors) - fresh.keys()):
         raise ValueError(f"stored executor records cannot be read: {', '.join(bad)}")

@@ -150,8 +150,31 @@ with patch.object(SW, "rows", side_effect=OSError("fixture db")):
        SW.pause("site-slurm")["state"] == proto.PAUSE_UNKNOWN and M.pausing("site-slurm"))
 SW.put("drain", "site-slurm/gpu", "soft", why_="one card")
 ok("a worker's soft drain does not hide the pause's whole-machine hard drain", SW.drained("site-slurm", "gpu")["value"] == "on")
-SW.drop("drain", "site-slurm/gpu")
 SW.drop("pause", "site-slurm")
+ok("clearing the pause keeps that worker's own soft drain", SW.drained("site-slurm", "gpu")["value"] == "soft"
+   and SW.Controls.read().contact("site-slurm") is None)
+SW.drop("drain", "site-slurm/gpu")
+SW.put("pause", "site-slurm", "on", why_="old", now=now - 50)
+c = SW.D.connect(create=True)
+with SW.D.tx(c):
+    c.execute("UPDATE switch SET value=? WHERE name='pause'", (proto.PAUSE_KEPT,))
+c.close()
+ok("a pause kept from an earlier release: no contact, nothing comes back", SW.pause("site-slurm")["state"] == proto.PAUSE_STATE[proto.PAUSE_KEPT]
+   and SW.Controls.read().contact("site-slurm") and M.pausing("site-slurm"))
+renewed = SW.put("pause", "site-slurm", "on", why_="again")
+ok("taskq pause on a kept pause starts a new request that brings tasks back", SW.pause("site-slurm")["state"] == "pausing"
+   and renewed["t"] > now - 50 and renewed["why"] == "again")
+SW.drop("pause", "site-slurm")
+store = M.store()
+c = SW.D.connect(create=True)
+SW.put("pause", store, "on", why_="disk")
+try:
+    why = SW.assignment_block(c, "site-res", dict(device="gpu"), fit=None)
+    ok("a pausing Store refuses every assignment, saying the tasks reach the executor through it",
+       store in (why or "") and "through it" in why, why)
+finally:
+    SW.drop("pause", store)
+    c.close()
 
 # 2. other readers
 import qstore  # noqa: E402

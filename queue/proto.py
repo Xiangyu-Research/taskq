@@ -544,6 +544,7 @@ S_STOPPING, S_UNOBSERVED = "stopping", "unobserved"
 S_FAILED, S_INPUT, S_STOPPED, S_BAD, S_DONE = "failed", "input", "stopped", "bad", "done"
 assert {S_FREE, S_CLAIMED, S_BUSY, S_STALE, S_FAILED, S_INPUT, S_STOPPED, S_BAD, S_DONE} == set(STATES)
 UNCLAIMED = (S_FREE, S_STALE)  # unclaimed and claimable
+RESTING = UNCLAIMED + (S_INPUT, S_STOPPED)  # states an idle hold or idle removal may confirm (no worker holds the copy)
 TERMINAL = (S_DONE, S_STOPPED, S_BAD)  # no worker may start it
 READY_HOLD = "waiting-for-ready-capacity"  # executor-only stop preserving a released task's progress
 
@@ -626,7 +627,8 @@ MSHOW_TOP = ("version", "hub", "machines", "specs")
 MSHOW_MACHINE = ("name", "label", "scheduler", "roles", "executor", "paused", "kinds", "workers", "worker_cmds", "root",
                  "root_q", "manual_envs", "activate")
 # workers: mtab.workers list; worker_cmds: {worker id: command that starts it} (resident executors);
-# paused: current pause reason in PAUSE or null; manual_envs: envs usable without a built marker
+# paused: why nothing new starts there for a pause (pausing, paused, a kept older pause, or Hub switches that cannot be read), null
+# otherwise (the pause's state: taskq switches --json); manual_envs: envs usable without a built marker
 MSHOW_SPEC = ("hash", "base", "torch", "error")  # torch: {variant: index_url}; error: why the description is unreadable, null when fine
 
 
@@ -928,12 +930,14 @@ SWITCHES = dict(
     queue=dict(scope=None, values=("off",), help="nothing is assigned or sent; running tasks keep running"),
     drain=dict(scope="worker", values=("on", "soft"), help="stop workers and release their tasks on the next pass; "
                "with --soft let running tasks finish. Drained workers take no new tasks"),
-    pause=dict(scope="machine", values=("on", "stopped"), help="nothing new starts there; its workers stop at once and each of its tasks"
+    pause=dict(scope="machine", values=("on", "stopped", "kept"), help="nothing new starts there; its workers stop at once and each of its tasks"
                " comes back (progress returned to the store) to run elsewhere; once all are back the hub stops contacting it"),
 )
 # A pause row's value: "on" while it winds down (pausing), "stopped" once the hub confirmed that request complete (paused); only the
-# hub's confirmation writes "stopped" (switches.settle_pause), a repeated taskq pause keeps the request.
-PAUSE_STATE = dict(on="pausing", stopped="paused")
+# hub's confirmation writes "stopped" (switches.settle_pause), a repeated taskq pause keeps the request. "kept": a pause from before
+# hub schema 17 (self migrate): no contact and nothing pulled back until taskq pause renews it as a new request or --clear removes it.
+PAUSE_ON, PAUSE_DONE, PAUSE_KEPT = "on", "stopped", "kept"
+PAUSE_STATE = {PAUSE_ON: "pausing", PAUSE_DONE: "paused", PAUSE_KEPT: "kept"}
 PAUSE_UNKNOWN = "unknown"
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")
 SWITCH_JSON = SWITCH_FIELDS + ("state",)  # taskq switches --json rows; state: PAUSE_STATE for a pause, else the value
@@ -1151,6 +1155,8 @@ EV_ADVANCED = "advanced"  # event kind (source taskq): advance queued a workspac
 EV_FAILED = "failed"  # event kind: a task failed on an executor (the relay copied its failure record; data: why, cls)
 EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted resident worker; site: the executor)
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here
+EV_PAUSED = "paused"  # event kind (source switch): the hub confirmed a pause request complete (site; data: t, the request's time)
+EV_RETURNED = "returned"  # event kind (source relay): an assignment handed back to the hub queue (site: the executor it left; key)
 EV_INTENT = "intent"  # event kind: an operation that takes more than one pass (queue/intents.py) was made or changed state
 EV_PUSH = "push"  # event kind (source notify): a push to the phone by the hub (msg: the problem names and the text's first line; data: problems, title, priority)
 EV_JOB_END = "job_end"  # event kind: a worker job of an executor ended (site: the executor; data: job, state, why, started, keys, cut)

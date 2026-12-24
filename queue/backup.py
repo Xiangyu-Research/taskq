@@ -51,7 +51,7 @@ def plan(s, now=None):
         sources, errors = schema.backup_paths(M.machine(n)["backup_paths"], M.MACHINES, n)
         if errors:
             stuck[P.alert_id("backup", "start", n)] = P.alert("; ".join(errors)[:300], machine=n)
-        elif not any(M.pausing(k) or (s.get("ok") or {}).get(k) is False for k in [n, *sources]):
+        elif not any(M.pausing(k) or (s.get("ok") or {}).get(k) is False for k in [n, M.store(), *sources]):
             due.append(n)
     return due, stuck
 
@@ -65,12 +65,13 @@ def run_due(s, dry=False):
     msgs = []
     for n in due:
         doing = what(M, n)
+        sources = sorted(schema.backup_paths(M.machine(n)["backup_paths"], M.MACHINES, n)[0])
         if dry:
             msgs.append(f"would start the {doing}")
             continue
         cmd = f"python3 -u {shlex.quote(cfg.local('queue', 'backup.py'))} run {shlex.quote(n)}"
         try:
-            jid = jobs.add(P.BACKUP, n, cmd, n, doing)
+            jid = jobs.add(P.BACKUP, n, cmd, n, doing, sources=sources)
         except jobs.Busy:
             continue
         except Exception as e:  # noqa: BLE001

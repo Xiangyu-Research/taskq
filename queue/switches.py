@@ -85,7 +85,7 @@ class Controls:
     def contact(self, machine):
         """Why the hub makes no regular contact with machine now (its pause is complete, or controls are unknown), else None."""
         p = self.pause(machine)
-        return p["why"] if p and p["state"] != proto.PAUSE_STATE["on"] else None
+        return p["why"] if p and p["state"] != proto.PAUSE_STATE[proto.PAUSE_ON] else None
 
     def drains(self):
         """Drains in force, a paused machine's whole-machine hard drain (pause_drain) in place of a softer one of its own."""
@@ -162,8 +162,11 @@ def assignment_block(db, machine, spec, fit=None):
     active = _active(db=db)
     if r := active.get(("queue", "")):
         return f"hub queue is off ({why(r)})"
-    if r := active.get(("pause", machine)):
-        return f"{machine} is {state(r)} ({why(r)})"
+    import cfg
+    M = cfg.mtab()
+    for (n, m), r in sorted(active.items(), key=lambda i: i[0][1] != machine):
+        if n == "pause" and (m == machine or m in M.MACHINES and "store" in M.roles(m)):
+            return f"{m} is {state(r)} ({why(r)})" + (f"; tasks reach {machine} through it" if m != machine else "")
     if r := active.get(("drain", machine)):
         return f"{machine} is drained ({why(r)})"
     if any(name == "drain" and target.startswith(machine + "/") for name, target in active):
@@ -243,7 +246,7 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
         with D.tx(c):
             if name == "pause":
                 got = c.execute("SELECT value, t, until FROM switch WHERE name=? AND target=?", (name, target)).fetchone()
-                if got and proto.switch_live(name, dict(value=got[0], until=got[2]), now):
+                if got and got[0] != proto.PAUSE_KEPT and proto.switch_live(name, dict(value=got[0], until=got[2]), now):
                     r.update(value=got[0], t=got[1])  # the same request goes on; only its end and reason change
             if automatic:
                 rows = c.execute("SELECT until FROM switch WHERE name=? AND target IN (?,?)",
@@ -262,9 +265,10 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
 def settle_pause(db, machine, t, done):
     """Mark the pause request set at t complete, in the caller's transaction (the hub queue lock): a confirmation for an earlier
     request, one already cleared, or a later one, changes nothing → whether it was marked."""
-    if not db.execute("UPDATE switch SET value='stopped' WHERE name='pause' AND target=? AND t=? AND value='on'", (machine, t)).rowcount:
+    if not db.execute("UPDATE switch SET value=? WHERE name='pause' AND target=? AND t=? AND value=?",
+                      (proto.PAUSE_DONE, machine, t, proto.PAUSE_ON)).rowcount:
         return False
-    events.record(db, [events._row("switch", f"pause {machine} complete: {done}", kind="paused", site=machine,
+    events.record(db, [events._row("switch", f"pause {machine} complete: {done}", kind=proto.EV_PAUSED, site=machine,
                                    data=dict(t=t), t=time.time())])
     return True
 
@@ -475,7 +479,7 @@ def main(argv):
         if cmd == "drain":
             print(f"the hub pushes this to {target.partition('/')[0]} at its next pass")
         if cmd == "pause":
-            print(f"{target} is paused already: the hub does not contact it" if r["value"] == "stopped" else
+            print(f"{target} is paused already: the hub does not contact it" if r["value"] == proto.PAUSE_DONE else
                   f"accepted, not yet paused: nothing new starts on {target}; at its next passes the hub stops its workers and brings"
                   f" each task back to run elsewhere, then stops contacting it (taskq switches shows paused)")
         return 0

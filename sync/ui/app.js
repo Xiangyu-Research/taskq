@@ -395,8 +395,19 @@
       x.value==="soft" ? "完成当前任务后停止" : "停止接收新任务",x.until ? "至 "+full(x.until) : null].filter(Boolean).join(" · "));
   }
 
+  function pauseBadge(m) {
+    return {pausing: badge("lost","暂停中"), paused: badge("stopped","已暂停"), kept: badge("stopped","旧暂停（保持原样）")}[m.pause]
+      || badge("unknown","暂停状态无法确认");
+  }
+
+  function pauseNote(m) {
+    return {pausing: "暂停中：不再开新任务，正在停掉作业并逐个收回任务", paused: "已暂停：任务已全部收回，调度中心不再联系它",
+      kept: "升级前设下的暂停，保持原样：调度中心不联系它，也不收回任务；重新执行 taskq pause 开始收回，或 --clear 解除"}[m.pause]
+      || "无法确认调度中心的开关（" + m.paused + "）：这里不开新任务，进度未知";
+  }
+
   function machineStatus(m, known) {
-    if (m.paused) return m.pause==="pausing" ? badge("lost","暂停中") : badge("stopped","已暂停");
+    if (m.paused) return pauseBadge(m);
     if (m.stale) return badge("lost","数据已过期");
     if (!known || (m.slots && m.open_slots === null)) return badge("unknown","状态未知");
     if (m.open_slots === 0 || m.drains?.some(x => x.target === m.name)) return badge("stopped","停止接单");
@@ -539,7 +550,7 @@
     const warnings = (m.environments || []).filter(e=>!["ok","not spec-built","building"].includes(e.state));
     const scroll = dialog.scrollTop;
     dialog.replaceChildren(...[closeBar(m.label,dialog),
-      ...[m.paused && (m.pause==="pausing" ? "暂停中：不再开新任务，正在停掉作业并逐个收回任务" : "已暂停：任务已全部收回，调度中心不再联系它"), ...drains(m), m.stale && (m.read ? ["数据已过期，上次读取 ",time(m.read,d.now)] : "暂无报告"),
+      ...[m.paused && pauseNote(m), ...drains(m), m.stale && (m.read ? ["数据已过期，上次读取 ",time(m.read,d.now)] : "暂无报告"),
         m.count.unobserved && "部分任务状态待确认",m.count.stopping && "有任务正在停止",
         ...warnings.map(e=>e.name+" · "+said(e.state))].filter(Boolean).map(t=>notice(t)),
       ...m.held.map(t=>notice(["暂缓执行 · ",taskRef(t)," · ",taskText(alertText(t.why),t)])),
@@ -595,7 +606,7 @@
   function gpuUse(m) {
     const gpus = m.resources?.gpus;
     return gpus?.length ? resourceTable(["GPU","调度","型号","显存","GPU 利用率","温度"],gpus.map(g => ["GPU " + g.index,
-      m.stale ? badge("unknown","未知") : m.paused ? (m.pause==="pausing" ? badge("lost","暂停中") : badge("stopped","已暂停")) : g.enabled == null ? "—" : g.enabled ? badge("ok","开放") : badge("stopped","未开放"),g.name,
+      m.stale ? badge("unknown","未知") : m.paused ? pauseBadge(m) : g.enabled == null ? "—" : g.enabled ? badge("ok","开放") : badge("stopped","未开放"),g.name,
       g.used != null ? [gib(g.used)," / ",gib(g.total)," GiB"] : "—",percent(g.util),
       g.temperature != null ? g.temperature + " °C" : "—"])) : empty(gpus ? "这台机器没有 GPU" : "暂无 GPU 信息");
   }

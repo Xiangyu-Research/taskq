@@ -441,6 +441,10 @@ def build(d, now, *, tasks=None):
         controls = None
         attention.append(dict(id="switches", text="Cannot confirm Hub switches", since=None, more=[]))
     pauses, states, drains = {}, {}, defaultdict(list)
+    quiet = (P.PAUSE_STATE[P.PAUSE_DONE], P.PAUSE_STATE[P.PAUSE_KEPT])
+    if controls is None:
+        pauses = dict.fromkeys(M.MACHINES, "cannot confirm Hub switches")
+        states = dict.fromkeys(M.MACHINES, P.PAUSE_UNKNOWN)
     for r in controls or ():
         if r["name"] == "pause":
             pauses[r["target"]], states[r["target"]] = switches.why(r), switches.state(r)
@@ -448,7 +452,7 @@ def build(d, now, *, tasks=None):
             drains[r["target"].partition("/")[0]].append(dict(
                 target=r["target"], why=r["why"], until=r["until"], value=r["value"], scheduled=r.get("by") == P.WINDOW_BY))
     for n, reason in sorted(site_errors.items()):
-        if n in M.MACHINES and states.get(n) != P.PAUSE_STATE["stopped"]:
+        if n in M.MACHINES and states.get(n) not in quiet:
             attention.append(dict(id=f"siteview:{n}", text=f"{M.label(n)}: {reason}", since=None, more=[]))
     if q and "store_at" in q:
         at = q["store_at"]
@@ -492,7 +496,7 @@ def build(d, now, *, tasks=None):
         open_slots, free_slots = capacity(n, enabled, running, known)
         resources = r.get("resources") if isinstance(r.get("resources"), dict) else None
         gpu = None
-        if not stale and states.get(n) != P.PAUSE_STATE["stopped"] and controls is not None:
+        if not stale and states.get(n) not in quiet and controls is not None:
             _, gpu, cards = telemetry.usage(n, r, enabled or [])
             if cards:
                 resources = dict(resources or {}, gpus=cards)
@@ -503,7 +507,7 @@ def build(d, now, *, tasks=None):
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None,
                              held=[dict(key=k, why=held_why(h, now), since=h.get("since")) for k, h in sorted(held.items())],
                              running=running))
-        if r and age >= P.SITE_FRESH and states.get(n) != P.PAUSE_STATE["stopped"]:
+        if r and age >= P.SITE_FRESH and states.get(n) not in quiet:
             attention.append(dict(id=f"stale:{n}", since=None,
                                   text=f"no news from {M.label(n)} for {views.ago(age)} (last recorded {views.when(r['time'], now.timestamp())})"))
     steps = defaultdict(Counter)

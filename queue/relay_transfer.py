@@ -758,7 +758,7 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
             if held_stop is not None or not isinstance(idle, (list, tuple)) or len(idle) != 2:
                 return "invalid idle check"
             added, state = idle
-            if state not in proto.UNCLAIMED:
+            if state not in proto.RESTING:
                 return "cannot confirm the idle executor task"
         original = current.remote_added
         if added is not None and original is not None and not proto.same_stamp(original, added):

@@ -169,7 +169,7 @@ force; `proto.SWITCHES` lists the kinds:
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
-| `pause` (`taskq pause`) | machine | one request, in two states (`proto.PAUSE_STATE`; `taskq switches` and `--json` `state`). **pausing** (value `on`): nothing new starts there (takes, sends, resumes, retries, moves, new workers or jobs, environment builds, backups), its whole machine is hard-drained, and the hub keeps contacting it only to stop its workers and bring each task back; **paused** (value `stopped`): every task is back and the hub makes no regular contact. Unreadable controls count as `unknown`: nothing new starts and the machine is not contacted |
+| `pause` (`taskq pause`) | machine | one request, in three states (`proto.PAUSE_STATE`; `taskq switches` and `--json` `state`). **pausing** (value `on`): nothing new starts there (takes, sends, resumes, retries, moves, new workers or jobs, environment builds, backups), its whole machine is hard-drained, and the hub keeps contacting it only to stop its workers and bring each task back; **paused** (value `stopped`): every task is back and the hub makes no regular contact; **kept** (value `kept`): a pause from before hub schema 17, no contact until renewed or cleared. While a machine or the Store pauses, no assignment reaches it. Unreadable controls count as `unknown`: nothing new starts and the machine is not contacted |
 
 Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
 (`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time, reason and who set it); a
@@ -187,12 +187,20 @@ each reads the drain when it starts and exits.
 
 Each pass winds a pausing machine down by the one return path (below) and `relay.wind_down` reports it: "<machine> pausing:
 recovered <back>/<total>" and what it still waits for (still running, waiting to fetch, being sent, copies being removed, to
-check, the drain not confirmed yet, workers still running), as `site:<machine>:pausing` after `PAUSE_WAIT`; a machine it cannot read is "cannot verify".
-When nothing there can start or write a task, no hub job serves it, its executor confirms the pushed controls (`overrides_digest`)
-and the hub claims, read again under the hub queue lock, hold none there beyond failed or user-stopped copies (kept there, they do
-not block), the request is marked complete in the same lock (`switches.settle_pause`: only the request with that `t` still
-pausing, so a late confirmation never ends a newer request; event `paused`). Pausing a pausing or paused machine again keeps the
-request. `taskq pause --clear` or the end time removes the request: no further take-back starts; returns already begun (a held
+check, environment builds, backups, other hub jobs; for the Store also other machines' transfers and other pauses that return
+through it; the drain not confirmed yet, workers still running), as `site:<machine>:pausing` after `PAUSE_WAIT`; an executor it
+cannot read, or unreadable controls, is "cannot verify". `<back>` counts the releases relay recorded since the request (event
+`returned`), so a task taken elsewhere afterwards still counts. Waits follow the machine's roles: an executor until nothing there
+can start or write a task and it confirms the pushed controls (`overrides_digest`); any machine until no hub job reads from or
+writes to it (a backup by the sources and target it recorded; one with no recorded sources counts); the Store also as above. A
+failed copy returns its writable mounts first, then is released with its failure record kept (it shows failed until `taskq
+retry`; no automatic retry starts on the sealed machine), a copy stopped on the hub is released stopped; from then on `taskq
+retry`, `stop`, `rm` and `move` act on the hub alone. When the hub claims, read again under the hub queue lock, hold none there,
+the request is marked complete in the same lock (`switches.settle_pause`: only the request with that `t` still pausing, so a late
+confirmation never ends a newer request; event `paused`). Pausing a pausing or paused machine again keeps the request. A pause
+kept from before hub schema 17 (state `kept`) starts no contact and brings nothing back; `site:<machine>:pausing` says so until
+`taskq pause <machine>` starts a request that brings each task back, or `--clear` lifts it. `taskq pause --clear` or the end time
+removes the request: no further take-back starts; returns already begun (a held
 copy, a fetch, a removal) finish by their own conditions, since their records are the placement and hold, not the pause.
 A resident worker with a `window` (`WORKER_FIELDS`) is drained by each pass, before anything is sent, while the hub's clock is outside
 it (`switches.window_drains`): `on`, by `proto.WINDOW_BY`, until the window next starts, so its own end time lifts it; a worker or
@@ -801,7 +809,7 @@ window, waits for its end. On a pausing executor `relay.stranded` hands back eve
 there can write it: an unstarted or unpublished one by `withdraw` (an input transfer under way is stopped first), a half-done or
 interrupted copy by `rhold` (held ready, partially fetched to the store, dropped, then released), so it keeps its key, `added`,
 `nice`, order and verified store progress and runs elsewhere by the usual choice. A copy a worker still runs waits for the hard
-drain to stop it; one the user stopped stays there. `relay.stranded` only acts on an executor read this pass, so an executor
+drain to stop it; an input copy a worker holds waits for it to let go. `relay.stranded` only acts on an executor read this pass, so an executor
 not read keeps its Hub assignments: its workers may still run them, and only that executor holds the claim. When an executor is read again,
 the claim generation decides: a copy whose Hub claim is gone or has moved is stopped if it runs and then removed (`orphan`
 in `relay.plan`), and no new worker starts there while it could still claim such a copy (`unsafe_worker_targets`). A copy

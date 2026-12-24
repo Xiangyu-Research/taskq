@@ -58,6 +58,11 @@ def keys():
     return [t["key"] for t in taskq.read_tasks()]
 
 
+def state_of(key):
+    t = taskq.find_task(key)
+    return taskq.state(t, taskq.facts([t])[key])[0]
+
+
 def it_of(key, kind):
     rs = I.rows(everything=True, key=key, kind=kind)
     return rs[-1] if rs else None
@@ -436,6 +441,23 @@ for roles, me, expected in [((), "hub", "none"), (("hub", "site-res"), "hub", "e
         rc = cli("rm", key)
     ok("ambiguous or unrecognized Hub refuses to select Hub removal semantics", rc != 0 and expected in err.getvalue() and key in keys())
 ok("a uniquely confirmed Hub still handles deletion normally", cli("rm", key) == 0 and key not in keys())
+
+for k in ("fixture/kept-rm", "fixture/kept-move", "fixture/kept-retry"):
+    sample.enqueue(k, 0, done="OK")
+    tq("take", "--worker", "site-res", k)
+    taskq.write_fail_tail(k, dict(time="2026-12-01 10:00:00", occurred=1.0, job="w1", lines=["boom"], machine="site-res"))
+    ok(f"released with its failure kept ({k}): unassigned and failed in the hub queue",
+       taskq.release_assignment("site-res", k, "fixture", keep_failure=True) is None and not taskq.claim_info(k)
+       and taskq.fail_tail(k) and state_of(k) == proto.S_FAILED, state_of(k))
+contacted.clear()
+ok("rm of a failed task kept on the hub: removed at once, no executor contacted", cli("rm", "fixture/kept-rm") == 0
+   and "fixture/kept-rm" not in keys() and not contacted)
+cli("move", "fixture/kept-move", "--to", "site-slurm")
+ok("move of a failed task kept on the hub: an intent for the target only, no executor contacted",
+   it_of("fixture/kept-move", "move") and not taskq.claim_info("fixture/kept-move") and not contacted)
+ok("retry of a failed task kept on the hub: its failure record cleared, free again, no executor contacted",
+   not tq("retry", "fixture/kept-retry")[0] and not taskq.fail_tail("fixture/kept-retry")
+   and state_of("fixture/kept-retry") == proto.S_FREE and not contacted)
 
 pending = I.rows()
 with patch.object(taskq, "_DB", None), patch.object(taskq, "TQ", fixture.tmpdir()):

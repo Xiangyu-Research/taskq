@@ -100,7 +100,7 @@ class Copy:
             idle, held = rec.get("drop_if_idle"), rec.get("drop_if_held")
             if "drop_if_idle" in rec:
                 if ("drop_if_held" in rec or not isinstance(idle, (list, tuple)) or len(idle) != 2
-                        or not proto.same_stamp(idle[0], remote) or idle[1] not in proto.UNCLAIMED):
+                        or not proto.same_stamp(idle[0], remote) or idle[1] not in proto.RESTING):
                     return None
             elif "drop_if_held" in rec and (not isinstance(held, str) or not proto.ready_held(held)):
                 return None
