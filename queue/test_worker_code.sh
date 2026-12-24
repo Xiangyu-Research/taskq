@@ -288,12 +288,22 @@ rc=$?
 check "handoff: launcher origin keys, settlement deferral, and a handoff with any invalid identity or unsettled exit adopted not at all" '[[ $rc == 0 ]]'
 
 # Probe using the actual candidate core and the activated interpreter; it must not launch the Worker.
-probe="$(TASKQ_CONFIG=$T/cfg-none TASKQ_MACHINE=ws TASKQ_PREFLIGHT_FD=3 bash "$HERE/worker_start.sh" --probe \
-    3>"$T/probe-private.json" 2>"$T/probe.log")"
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import consume, json
+w = consume.Worker.__new__(consume.Worker)
+w.t0 = w.changed = 1
+w.excl, w.later, w.fail_at, w.idle_since, w.runs = [], {}, [], 0, {}
+print(json.dumps(w.handoff()))' "$HERE" > "$T/probe-handoff.json"
+probe="$(TASKQ_CONFIG=$T/cfg-none TASKQ_MACHINE=ws TASKQ_PREFLIGHT_FD=3 TASKQ_HANDOFF_FD=4 TASKQ_HANDOFF_PID=$$ bash "$HERE/worker_start.sh" --probe \
+    3>"$T/probe-private.json" 4<"$T/probe-handoff.json" 2>"$T/probe.log")"
 rc=$?
 if [[ $rc != 0 ]]; then cat "$T/probe.log" >&2; fi
-check "worker preflight verifies the real queue imports and supplies the checked interpreter" \
-      '[[ $rc == 0 && $probe == "worker preflight ready" && -s "$T/probe-private.json" && $(cat "$T/probe.log") == *"selftest passed"* ]]'
+check "worker preflight verifies the real queue imports, dry-reads the handoff once (no separate selftest) and supplies the checked interpreter" \
+      '[[ $rc == 0 && $probe == "worker preflight ready" && $(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))[\"handoff\"][\"n\"])" "$T/probe-private.json") == 0 ]] && ! grep -q selftest "$T/probe.log"'
+copy_core "$T/badrun"
+echo 'if then' >> "$T/badrun/queue/run_task.sh"
+TASKQ_CONFIG=$T/cfg-none TASKQ_MACHINE=ws TASKQ_PREFLIGHT_FD=3 bash "$T/badrun/queue/worker_start.sh" --probe 3>"$T/badrun.json" > "$T/badrun.log" 2>&1
+rc=$?
+check "candidate preflight rejects a bundle whose run_task.sh does not parse" '[[ $rc != 0 ]] && ! grep -q "worker preflight ready" "$T/badrun.log"'
 mkdir -p "$T/badpython/bin" "$T/cfg-badpython"
 printf '#!/bin/bash\nexit 71\n' > "$T/badpython/bin/python3"
 chmod +x "$T/badpython/bin/python3"

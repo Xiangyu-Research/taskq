@@ -3,7 +3,9 @@
 Slurm and resident workers share the drain, GPU admission and pad policies in queue/consumers/.
 
     python3 consume.py              (worker_start.sh → here)
-    python3 consume.py --selftest   run in a new bundle before switching: exit 0 when imports, script syntax and the handoff format are fine
+    python3 consume.py --selftest   the check a worker whose launcher predates the probe (no preflight marker it knows) runs in a new
+                                    bundle before switching: exit 0 when imports, script syntax and the handoff format are fine
+    python3 consume.py --dry-read PID   worker_start.sh --probe: this bundle's verdict on the handoff on stdin
 """
 from collections import namedtuple
 from contextlib import contextmanager

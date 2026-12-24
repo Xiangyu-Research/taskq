@@ -46,7 +46,7 @@ TASKQ_DATA=$(python3 "$CORE/queue/cfg.py" data) || { [[ $_pref != --probe ]] || 
 export TASKQ_DATA
 if [[ $_pref == --probe ]]; then
     [[ -n $TASKQ_DATA ]] && python3 "$CORE/sites/mtab.py" get . root >/dev/null 2>&1 || exit 1
-    python3 "$HERE/consume.py" --selftest >&2 || exit 1
+    bash -n "$HERE/run_task.sh" || exit 1
     # Import the same queue CLI, configuration and Python library versions used by the new worker.
     exec python3 - "$HERE" <<'PY2'
 import json, os, subprocess, sys
