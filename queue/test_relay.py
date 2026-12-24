@@ -2173,6 +2173,12 @@ def test_release_clears_failure():
         SW.put("pause", NAME, "on", why_="maint", now=time.time() - 30)
         assert tq.write_fail_tail(key, dict(tail, machine="site-res"))
         assert tq.release_assignment(NAME, key, tok) is None and tq.fail_tail(key) is None
+        SW.drop("pause", NAME)
+        failed()
+        SW.put("pause", NAME, "on", why_="maint", now=time.time() - 30)
+        assert not tq.run(["release", "--worker", NAME, "--token", tok, key])[0]
+        assert not tq.claim_info(key) and tq.fail_tail(key) == dict(tail, why=None), tq.fail_tail(key)
+        ok("the CLI release of a Hub assignment keeps a failure copied from that machine while its pause is in force, as the pass does")
     finally:
         SW.drop("pause", NAME)
         SW.drop("pause", other)

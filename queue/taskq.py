@@ -983,12 +983,22 @@ def _finish_lease(key, worker, why):
     ST().claim_drop(key)
 
 
-def release_assignment(site, key, token, note=None):
-    """Release only this Hub assignment. A stale or missing token cannot release it. A failure record the Hub copied from site stays
-    while site has a pause in force, unless a taskq retry named it (the task shows failed until taskq retry); any other release
-    clears it. note: the proto.EV_RETURNED event, written in the same transaction."""
+def keeps_failure(key, site):
+    """Under the queue lock: whether a release from site keeps the task's failure record. Only one the Hub copied from site stays,
+    while site has a pause in force and no taskq retry named it (the task shows failed until taskq retry)."""
     import events
     import switches
+    tail = fail_tail(key)
+    return (tail is not None and tail.get("machine") == site and _DB is not None
+            and switches.Controls.read(db=_DB.conn()).pause(site) is not None
+            and not any(same_failure(site, tail, a) for a in events.retry_log(
+                {key: site}, added={key: (find_task(key) or {}).get("added")})[key]["asked"]))
+
+
+def release_assignment(site, key, token, note=None):
+    """Release only this Hub assignment. A stale or missing token cannot release it. Its failure record goes unless keeps_failure.
+    note: the proto.EV_RETURNED event, written in the same transaction."""
+    import events
     try:
         with Lock():
             lease = claim_info(key)
@@ -996,11 +1006,7 @@ def release_assignment(site, key, token, note=None):
                 return "the original assignment is no longer current"
             if why := ST().check_keys([key]) or assignment_release_block(key):
                 return why
-            tail = fail_tail(key)
-            keep = (tail is not None and tail.get("machine") == site and _DB is not None
-                    and switches.Controls.read(db=_DB.conn()).pause(site) is not None
-                    and not any(same_failure(site, tail, a) for a in events.retry_log(
-                        {key: site}, added={key: (find_task(key) or {}).get("added")})[key]["asked"]))
+            keep = keeps_failure(key, site)
             with _commit(key, lease):
                 if not keep:
                     ST().drop("failtail", key)
@@ -1045,11 +1051,12 @@ def _release(a, key, lease):
     if lease.get("assigned") and (why := assignment_release_block(key)):
         return _err(why, REFUSED)
     tail = _record_tail(key, lease, a) if a.failed else None
+    keep = not tail and lease.get("assigned") and keeps_failure(key, a.worker)
     with _commit(key, lease):
         if tail:
             if not write_fail_tail(key, tail):
                 return _err(f"{key}: could not save failed run; the lease was not released", REFUSED)
-        else:
+        elif not keep:
             ST().drop("failtail", key)
         if a.skip:
             why = a.skip.replace("\t", " ").replace("\n", " ")
