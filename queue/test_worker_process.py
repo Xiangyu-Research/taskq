@@ -121,13 +121,16 @@ try:
            "a duplicate field": C.json.dumps(good()).replace('"v": 1', '"v": 1, "v": 1'),
            "unsettled exits": C.json.dumps(good(pending_missing={"handoff/run": "secret-tok-9"})),
            "a wrapper that is not this worker's child": C.json.dumps(good(tasks=[dict(good()["tasks"][0], pid=C.os.getppid())],
-                                                                         lease_seen={str(C.os.getppid()): seen})),
-           "a birth without a session": C.json.dumps(good(tasks=[dict(good()["tasks"][0], sid=None)]))}
+                                                                         lease_seen={str(C.os.getppid()): seen}))}
     for name, text in bad.items():
         new, can, rc, claimed, said = receive(text)
         fixture.ok(f"case F, {name}: nothing adopted, no claim, the worker exits nonzero and says why without the token",
                    not new.runs and rc == 1 and not claimed and any("cannot take over" in m for m in said)
                    and not any("secret-tok-9" in m for m in said), (name, said))
+    new, can, rc, claimed, said = receive(C.json.dumps(good(tasks=[dict(good()["tasks"][0], sid=None)])))
+    lone = new.runs.get(wrapper.pid)
+    fixture.ok("a handoff whose session was dropped but kept its start time (any worker before the fix): adopted, no session, no start",
+               lone is not None and (lone.sid, lone.session_start) == (None, None) and not new.handoff_error, said)
     wrapper2 = C.subprocess.Popen(["sleep", "60"])
     stranger = C.subprocess.Popen(["sleep", "60"], start_new_session=True)
     second = dict(good()["tasks"][0], pid=wrapper2.pid, key="handoff/other", token="tok-2", sid=stranger.pid, session_start=None)

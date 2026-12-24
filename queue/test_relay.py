@@ -2026,7 +2026,8 @@ def test_pause_return():
                 assert ops(acts) == [("fetch", K)] and acts[0]["partial"] == "return-" + stop, (stop, acts)
                 kst["keys"][NAME][K]["synced_failure"] = acts[0]["partial"]
                 acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, copy, kst)[0]
-                assert ops(acts) == [("drop", K)] and acts[0]["held_stop"] == stop and acts[0]["release"], (stop, acts)
+                capacity = proto.ready_held(stop)
+                assert ops(acts) == [("drop", K)] and acts[0].get("held_stop") == (stop if capacity else None) and acts[0]["release"], (stop, acts)
             rw = keymap(K)
             rw["keys"][NAME][K]["frozen"] = SA.frozen(K, mounted=dict(virtual=False, mounts=[dict(mode="rw", target="/rw", source="/d")]))
             acts = fixture.relay_plan(S0([failed]), NAME, RS(rf), rw)[0]

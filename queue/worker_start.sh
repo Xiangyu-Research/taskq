@@ -51,18 +51,21 @@ if [[ $_pref == --probe ]]; then
     exec python3 - "$HERE" <<'PY2'
 import json, os, subprocess, sys
 sys.path.insert(0, sys.argv[1])
-import consume, taskq
+import taskq
 fd, hand = os.environ.pop("TASKQ_PREFLIGHT_FD", None), os.environ.pop("TASKQ_HANDOFF_FD", None)
 sender = os.environ.pop("TASKQ_HANDOFF_PID", "")
 out = {"python": sys.executable, "env": dict(os.environ)}
+try:
+    with (os.fdopen(int(hand)) if hand is not None else open(os.devnull)) as f:
+        r = subprocess.run([sys.executable, os.path.join(sys.argv[1], "consume.py"), "--dry-read", sender or "0"],
+                           stdin=f, capture_output=True, text=True, timeout=10)
+    verdict = json.loads(r.stdout) if r.returncode == 0 else None
+except (OSError, ValueError, subprocess.SubprocessError):
+    verdict = None
+if not isinstance(verdict, dict):
+    sys.exit(1)
 if hand is not None:
-    try:
-        with os.fdopen(int(hand)) as f:
-            r = subprocess.run([sys.executable, os.path.join(sys.argv[1], "consume.py"), "--dry-read", sender],
-                               stdin=f, capture_output=True, text=True, timeout=10)
-        out["handoff"] = json.loads(r.stdout) if r.returncode == 0 else {"error": "the dry read failed"}
-    except (OSError, ValueError, subprocess.SubprocessError) as e:
-        out["handoff"] = {"error": f"the dry read failed ({type(e).__name__})"}
+    out["handoff"] = verdict
 if fd is not None:
     with os.fdopen(int(fd), "w") as private:
         json.dump(out, private)

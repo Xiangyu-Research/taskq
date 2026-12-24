@@ -204,7 +204,7 @@ def decode_handoff(text):
                         ("started", _num(t["started"], 1e-9, now)), ("stalled", t["stalled"] is None or _num(t["stalled"], 1e-9, now)),
                         ("outdir", isinstance(t["outdir"], str)), ("safe", isinstance(t["safe"], str)), ("jtag", isinstance(t["jtag"], str)),
                         ("why", t["why"] in WHYS), ("sid", t["sid"] is None or (_pid(t["sid"]) and t["sid"] not in sids)),
-                        ("session_start", t["session_start"] is None or t["sid"] is not None and isinstance(t["session_start"], str)),
+                        ("session_start", t["session_start"] is None or isinstance(t["session_start"], str)),
                         ("zomb", type(t["zomb"]) is bool), ("ended", type(t["ended"]) is bool and (t["zomb"] or not t["ended"])),
                         ("ooms", t["ooms"] is None or (type(t["ooms"]) is int and t["ooms"] >= 0)),
                         ("quiet", t["quiet"] in (None, False) or _num(t["quiet"]))):
@@ -591,7 +591,7 @@ class Worker:
             if st and first and int(st[3]) == r.sid:
                 r.session_start = st[19]
             elif st and (int(st[3]) != r.sid or r.session_start != st[19]):
-                r.sid = None
+                r.sid = r.session_start = None
 
     def state(self, r):
         """The one reading of exit evidence: True while run_task.sh runs or its session lives, False once both are verified gone,
@@ -873,12 +873,15 @@ class Worker:
         occ = self.occupancy()
         if len(occ.held) < self.slots:
             return None
-        return f"all {self.slots} slot{'s' if self.slots > 1 else ''} held" + (f" ({len(occ.cleaning)} still cleaning up)" if occ.cleaning else "")
+        return self.held_text() + (f" ({len(occ.cleaning)} still cleaning up)" if occ.cleaning else "")
+
+    def held_text(self):
+        return f"all {self.slots} slot{'s' if self.slots > 1 else ''} held"
 
     def admission(self):
         """→ (gate, kind): can_add's gate, kind None when another task can be claimed, "full" when only held slots stop it, else "admit"."""
         ok, gate = self.can_add()
-        return gate, None if ok else "full" if gate == self.full() else "admit"
+        return gate, None if ok else "full" if gate.startswith(self.held_text()) else "admit"
 
     def can_add(self):
         """→ (whether another task can be claimed, what blocks it)."""
@@ -1063,7 +1066,7 @@ class Worker:
         for t in d["tasks"]:
             fields = {k: t[k] for k in proto.HANDOFF_TASK if k not in ("pid", "key", "zomb", "ended", "stalled", "session_start")}
             r = Run(t["pid"], t["key"], stop_requested_at=t["stalled"], **fields)
-            r.session_start, r.ended, r.detached = t["session_start"], t["ended"], t["zomb"]
+            r.session_start, r.ended, r.detached = t["session_start"] if t["sid"] is not None else None, t["ended"], t["zomb"]
             if r.why in ("lost", "lease-unconfirmed"):
                 r.lost = r.why
             if r.stop_requested_at:

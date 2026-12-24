@@ -433,7 +433,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                 elif phase is Phase.STUCK:
                     complaint(FETCH, job, key)
                 return steps
-            if held:
+            if held and proto.ready_held(a["stopped"]):
                 return steps + [act("drop", key, held_stop=a["stopped"], release="progress returned to Store")]
         if retire:
             kept = "failure kept" if ast == proto.S_FAILED and not asked else "stopped" if ast == proto.S_STOPPED else "taskq retry"
@@ -782,9 +782,9 @@ def pass_capacity(s, ctxs):
     """{executor: proven worker hardware} from this pass's reports, part of the pass's one eligibility answer."""
     memo = s.setdefault("capacity", {})
     for n, c in ctxs.items():
-        if n not in memo:
-            memo[n] = refill.capacity(n, c.get("rs"))
-    return memo
+        if n not in memo and c.get("rs") is not None:
+            memo[n] = refill.capacity(n, c["rs"])
+    return {n: memo[n] if n in memo else refill.capacity(n, None) for n in set(memo) | set(ctxs)}
 
 
 def arrivals(s):
