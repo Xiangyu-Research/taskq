@@ -258,16 +258,16 @@ ok("only a refusal or unreadable rows count", R.claim_refusal(dict(taskq=dict(un
 stored = {"site-res": {"tasks": {"h/e": {"ran": True}}}, "site-slurm": {"tasks": {"h/b": {"runs": [{"epochs_done": 1}]}, "h/d": {"ran": False}}},
           "hub": {"tasks": {"h/f": {"ran": True}}}}
 fresh = {"site-res": {"h/c": {"ran": True}}, "site-slurm2": {"h/a": {"runs": [{"epochs_done": 3}]}}}
-held = R.holders(fresh, (stored, {}), lambda n: "test" if n == "site-slurm2" else None)
-ok("holders: executors with progress that are usable now (not paused, not the hub); this pass's views replace the last pass's",
-   held == {"h/c": ["site-res"], "h/b": ["site-slurm"]})
+held = R.holders(fresh, (stored, {}))
+ok("holders: executors with progress (a paused one keeps its tasks; the hub is not an executor); this pass's views replace the last pass's",
+   held == {"h/c": ["site-res"], "h/b": ["site-slurm"], "h/a": ["site-slurm2"]})
 try:
-    R.holders(fresh, (stored, {"site-slurm": "site snapshot cannot be decoded"}), lambda n: None)
+    R.holders(fresh, (stored, {"site-slurm": "site snapshot cannot be decoded"}))
     unreadable = False
 except ValueError:
     unreadable = True
 ok("holders: a stored record that cannot be read stops the judgment, unless this pass read that executor afresh",
-   unreadable and R.holders(fresh, ({}, {"site-res": "bad"}), lambda n: None) == {"h/c": ["site-res"], "h/a": ["site-slurm2"]})
+   unreadable and R.holders(fresh, ({}, {"site-res": "bad"})) == {"h/c": ["site-res"], "h/a": ["site-slurm2"]})
 ok("site_progress: ran counts as progress, empty does not", R.site_progress({"ran": True}) and not R.site_progress({}) and not R.site_progress(None))
 
 ok("missing Store observation and collection failure block a fresh assignment",

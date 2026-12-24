@@ -260,7 +260,7 @@ SECTIONS = {
                      sub("switches")),
         "drain": Cmd("stop a machine's or one worker's tasks now and start none (--soft: let them finish; --for / --until: ends by itself; --clear)",
                      sub("switches")),
-        "pause": Cmd("cut a machine off: no connections or sends, its tasks start over elsewhere (--for / --until, --why; --clear)", sub("switches")),
+        "pause": Cmd("no connections or sends to a machine; its tasks stay assigned there (--for / --until, --why; --clear)", sub("switches")),
     },
     "executors": {
         "site": Group("executors", {

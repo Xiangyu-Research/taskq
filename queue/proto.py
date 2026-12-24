@@ -921,7 +921,7 @@ SWITCHES = dict(
     queue=dict(scope=None, values=("off",), help="nothing is assigned or sent; running tasks keep running"),
     drain=dict(scope="worker", values=("on", "soft"), help="stop workers and release their tasks on the next pass; "
                "with --soft let running tasks finish. Drained workers take no new tasks"),
-    pause=dict(scope="machine", values=("on",), help="no connections or sends to that machine; its tasks start over elsewhere"),
+    pause=dict(scope="machine", values=("on",), help="no connections or sends to that machine; its tasks stay assigned there"),
 )
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")

@@ -169,7 +169,7 @@ force; `proto.SWITCHES` lists the kinds:
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
-| `pause` (`taskq pause`) | machine | cut off: no connections or sends, and every task assigned there (not started, half done or running) goes back to the hub queue at the next pass and starts over elsewhere; its progress there is not used. To keep progress, `taskq drain` the machine first and pause it once it is empty. Scheduled backups involving a paused machine wait |
+| `pause` (`taskq pause`) | machine | no connections or sends. Every task assigned there (not started, half done or running) keeps its Hub claim and is sent to no other executor while the pause lasts; `relay.stranded` and `refill.holders` treat it like any other executor not read this pass. Scheduled backups involving a paused machine wait |
 
 Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
 (`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time, reason and who set it); a
@@ -774,12 +774,11 @@ If an executor no longer matches the spec or all matching workers are drained in
 there is no progress on the executor or store and no transfer or other edit is pending. An existing executor copy
 must pass the same idle check as a capacity withdrawal. A task with progress stays there and `site:<executor>:stranded:<key>`
 suggests how to clear the drain or use `taskq move <key> --to <executor> --restart`. A timed drain, such as a worker
-window, waits for its end. A paused executor is not stranded but cut off: `relay.stranded` releases each of its Hub
-assignments at once (a hub-only release; a task with a running transfer waits for it), whether the pause is timed or
-not, and the tasks are sent elsewhere from scratch. Its workers may still run the old copies while the hub cannot reach
-them. When the pause ends, the claim generation decides: a copy whose Hub claim is gone or has moved is stopped if it
-runs and then removed (`orphan` in `relay.plan`), and no new worker starts there while it could still claim such a copy
-(`unsafe_worker_targets`). A copy that finished meanwhile keeps its results until checked, as for any copy whose claim has moved.
+window, waits for its end. `relay.stranded` only acts on an executor read this pass, so a paused executor keeps its
+Hub assignments: its workers may still run them, and only that executor holds the claim. When an executor is read again,
+the claim generation decides: a copy whose Hub claim is gone or has moved is stopped if it runs and then removed (`orphan`
+in `relay.plan`), and no new worker starts there while it could still claim such a copy (`unsafe_worker_targets`). A copy
+that finished meanwhile keeps its results until checked, as for any copy whose claim has moved.
 
 Alert when a machine is unreachable for more than `SITE_FRESH`. Tasks assigned to a
 name that is not an executor are reported by `relay.py`.

@@ -755,8 +755,7 @@ def site_for(name, c, s, now, entered=()):
 
 
 def held_all(s, ctxs):
-    return refill.holders({n: c["view"] for n, c in ctxs.items() if c.get("rs") is not None}, stored_sites(s),
-                          pass_controls(s).paused)
+    return refill.holders({n: c["view"] for n, c in ctxs.items() if c.get("rs") is not None}, stored_sites(s))
 
 
 def slot_components(tasks, possible):
@@ -1016,8 +1015,6 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
                     out[n].append(dict(op="rhold" if old["hold"] else "withdraw", key=old["key"], why=why_))
     back, problems = stranded(s, ctxs, now)
     stuck.update(problems)
-    for n in back.keys() - sites.keys():
-        out[n] = back[n]
     for n, site in sites.items():
         out[n].extend(back.get(n, ()))
         if n in builds:
@@ -1039,8 +1036,7 @@ def reserve_pinned(s, sites, moves):
 
 
 def stranded(s, ctxs, now=None):
-    """Hand back every assignment of a paused executor, and otherwise only idle, unstarted assignments with a lasting eligibility
-    problem."""
+    """Hand back only idle, unstarted assignments with a lasting eligibility problem on an executor read this pass."""
     now = now or time.time()
     s = index_queue(s)
     back, stuck, (routes, base_of) = {}, {}, pass_routes(s)
@@ -1050,14 +1046,10 @@ def stranded(s, ctxs, now=None):
         mine = [t for t in s["assigned"].get(n, {}).values() if t["state"] == proto.S_CLAIMED and t.get("spec")]
         if not mine:
             continue
-        L, p = M.label(n), controls.get("pause", n)
-        if p:
-            back[n] = [dict(op="release", key=t["key"], why=f"{L} is paused ({switches.why(p)}): handed back to the hub queue to start over elsewhere")
-                       for t in mine if t["key"] not in s["moving"] and not t.get("control_error")]
-            continue
         c = ctxs.get(n) or {}
         if c.get("rs") is None:
             continue
+        L = M.label(n)
         keys, view = ST.keys_of(c["st"], n), c["view"]
         for t in mine:
             key = t["key"]
@@ -1619,19 +1611,10 @@ def run_all(s, dry=False, times=None):
         events += ev
         stuck.update(st_)
         lap(f"finish:{name}")
-    for name in more.keys() - ctxs.keys():
-        events += hand_back(s, name, more[name], stuck, dry)
     if s.get("intent_bad"):
         import intents
         stuck.update(intents.malformed(s["intent_bad"]))
     return events, stuck
-
-
-def hand_back(s, name, acts, stuck, dry):
-    """Release the Hub assignments of an executor the hub does not contact this pass (paused)."""
-    if dry:
-        return [f"{M.label(name)}: would release {a['key']} ({a['why']})" for a in acts]
-    return execute(name, acts, s, stuck=stuck)
 
 
 def read_progress(name, requested, deadline):
