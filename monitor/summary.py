@@ -341,8 +341,9 @@ def display_rows(d, now):
     return estimates(rows, d["queue"]["tasks"], now, runs)[0]
 
 
-def finish(tasks, runs, now, queue, moves, *, capacity, timing=None, paused=()):
-    """Use the same remaining work as the task rows, plus slot and transfer scheduling."""
+def finish(tasks, runs, now, queue, moves, *, capacity, timing=None, paused=(), queue_ok=True):
+    """Use the same remaining work as the task rows, plus slot and transfer scheduling; an unreadable hub queue (queue_ok false)
+    leaves the state unknown."""
     t0 = now.timestamp()
     groups, speeds, durations = timing or estimates(tasks, queue, now, runs=runs)[1]
     busy = 0.0
@@ -363,7 +364,7 @@ def finish(tasks, runs, now, queue, moves, *, capacity, timing=None, paused=()):
                               paused=paused)
     return dict(eta=t0 + delay if delay else None, work=round(work),
                 pace=round(busy * 86400 / P.SUMMARY_PACE), over=P.SUMMARY_PACE, tasks=n, unknown=left - n, stuck=stuck,
-                state="unknown" if left else "stuck" if stuck else "done", partial=bool(n and (left - n or stuck)))
+                state="unknown" if left or not queue_ok else "stuck" if stuck else "done", partial=bool(n and (left - n or stuck)))
 
 
 def capacity(site, enabled, known):
@@ -378,10 +379,12 @@ def capacity(site, enabled, known):
     return opened, sum(len(idle.get(w["name"]) or ()) for w in enabled)
 
 
-def machine_state(n, *, paused, stale, queue_ok, slots, open_slots, refusing, drains, count, held):
+def machine_state(n, *, paused, pause, stale, queue_ok, slots, open_slots, refusing, drains, count, held):
     """One of proto.MACHINE_STATES for machine n's row: whether it takes work, from the pass's own facts (refill's drain projection
-    and claim refusal, the open slots)."""
+    and claim refusal, the open slots); unreadable switches (pause proto.PAUSE_UNKNOWN) leave it unknown."""
     import refill
+    if pause == P.PAUSE_UNKNOWN:
+        return "unknown"
     if paused:
         return "paused"
     if stale:
@@ -411,7 +414,8 @@ def machine_figures(*, paused, stale, queue_ok, jobs, open_slots, slots, free_sl
         resources = dict(resources, gpus=[dict(g, state="stale" if stale else "paused" if paused else None if g.get("enabled") is None
                                                else "ok" if g["enabled"] else "drained") if isinstance(g, dict) else g
                                           for g in resources["gpus"]])
-    return dict(running_count=len(running) if known else None, ready_count=count[TS.READY] if known else None, capacity=cap,
+    return dict(running_count=len(running) if known else None, running_partial=bool(count[TS.UNOBSERVED] or count[TS.STOPPING]) if known else None,
+                ready_count=count[TS.READY] if known else None, capacity=cap,
                 needs_check=bool(paused or stale or held), resources=resources)
 
 
@@ -540,7 +544,7 @@ def build(d, now, *, tasks=None):
             if cards:
                 resources = dict(resources or {}, gpus=cards)
         refusing = None if stale else r.get("refusing")
-        state = machine_state(n, paused=n in pauses, stale=stale, queue_ok=queue_ok, slots=slots, open_slots=open_slots,
+        state = machine_state(n, paused=n in pauses, pause=states.get(n), stale=stale, queue_ok=queue_ok, slots=slots, open_slots=open_slots,
                               refusing=refusing, drains=closing, count=count, held=held)
         jobs = (jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None
         figures = machine_figures(paused=n in pauses, stale=stale, queue_ok=queue_ok, jobs=jobs, open_slots=open_slots, slots=slots,
@@ -573,7 +577,7 @@ def build(d, now, *, tasks=None):
                 controls_until=min((r["until"] for r in controls or () if r["until"]), default=None),
                 tasks=tasks, steps=steps, soon=soon, completed=completed, done=len(completed), failed=len(failed),
                 finish=finish(tasks, d.get("runs") or [], now, (q or {}).get("tasks") or [], d.get("moves") or [], capacity=pools, timing=timing,
-                              paused=set(states)))
+                              paused=set(states), queue_ok=queue_ok))
 
 
 def main(argv):

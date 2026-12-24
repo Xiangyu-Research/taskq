@@ -176,6 +176,15 @@ ok("claiming: the worker's own claiming flag and reason pass through, never infe
    "without the field, or a worker with no report, is unknown",
    [(x["claiming"], x["claiming_why"]) for x in _claims + claimed] == [(True, None), (False, _gate), (None, None), (None, None)],
    _claims)
+_idle = dict(usage, worker="site-res-gpu0", ends=None, tasks=[], idle_since=int(NOW.timestamp()) - 600)
+_held = {RUN: dict(state="busy", worker="site-res-gpu0")}
+_old = [HA.worker_stats("site-res", dict(snap, tasks=_held), NOW)[0]["idle_state"] for snap in (
+    dict(time=NOW.timestamp(), worker_usage=[dict(_idle, sampled=int(NOW.timestamp()) - P.WORKER_USAGE_FRESH - 60)]),
+    dict(time=NOW.timestamp(), worker_usage=[{k: v for k, v in _idle.items() if k != "sampled"}]),
+    dict(worker_usage=[_idle]))]
+_new = HA.worker_stats("site-res", dict(time=NOW.timestamp(), worker_usage=[_idle]), NOW)[0]["idle_state"]
+ok("idle state: an idle report that is old, has no sample time or comes with no observation time does not hide the tasks the"
+   " hub's snapshot shows the worker holding; a fresh one is read", _old == ["busy"] * 3 and _new == "idle", (_old, _new))
 ok("an unreadable queue cannot advertise free slots",
    all(m["free_slots"] is None for m in HA.summary(NOW, dict(d, queue=None))["machines"]))
 env_snap = dict(environments={"ws-fixture": dict(state="ok", variant="cu128"), "legacy": "ok"})

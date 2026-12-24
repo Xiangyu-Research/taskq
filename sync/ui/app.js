@@ -444,7 +444,7 @@
       const status = machineStatus(m), gpu = m.gpu;
       const util = percent(gpu?.util);
       return gridRow(m.label,[["机器",machineLink(m.name,m.label),"lead"],["状态",status],
-        ["运行中",m.running_count != null ? fmt(m.running_count) : "—"],
+        ["运行中",m.running_count != null ? (m.running_partial ? "≥" : "") + fmt(m.running_count) : "—"],
         ["已就绪",m.ready_count != null ? fmt(m.ready_count) : "—"],
         ["容量",capacity(m.capacity)],
         ["GPU 利用率",util],

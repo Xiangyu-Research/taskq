@@ -35,7 +35,8 @@ def enabled_workers(name, controls, at, *, windows=True):
 
 
 def worker_reports(site):
-    """Use the executor's observation time to check the age of each worker sample."""
+    """The reports fresh at the executor's observation time (proto.WORKER_USAGE_FRESH): a report without a sample time, or an
+    observation without one, proves nothing."""
     at = site.get("time")
     reports = {}
     usage = site.get("worker_usage")
@@ -45,7 +46,7 @@ def worker_reports(site):
         if not isinstance(r, dict) or not isinstance(r.get("worker"), (str, int)):
             continue
         sampled = r.get("sampled")
-        if type(sampled) in (int, float) and type(at) in (int, float) and sampled < at - P.WORKER_USAGE_FRESH:
+        if type(sampled) not in (int, float) or type(at) not in (int, float) or sampled < at - P.WORKER_USAGE_FRESH:
             continue
         reports[str(r["worker"])] = r
     return reports

@@ -229,6 +229,9 @@ function seed(f) {
     /运行中1已就绪0容量开放 1 \/ 2 · 空闲 0GPU 利用率99%/);
   assert.match(table({running_count:null,ready_count:null,capacity:{open:2,slots:2,free:1}}),/运行中—已就绪—容量空闲 1 \/ 2/);
   assert.match(table({capacity:{open:2,slots:2,free:null}}),/容量—/);
+  assert.match(table({running_count:2,running_partial:true}),/运行中≥2已就绪/);
+  assert.match(table({running_count:2,running_partial:false}),/运行中2已就绪/);
+  assert.equal(badgeOf({state:"unknown",paused:"cannot confirm Hub switches",pause:"unknown"}),"状态未知");
 
   const panels = f.machineTable({now:1,queue_ok:false,machines:[
     {name:"one",label:"fixture",running:[],slots:3,count:{},held:[]},

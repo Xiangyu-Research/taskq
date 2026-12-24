@@ -188,7 +188,7 @@ _SW.put("drain", "site-res/gpu0", "on", why_="maintenance")
 try:
     partial = dict(relay["site-res"], resources=dict(gpus=[
         dict(index="0", util=100, used=32000, total=32768), dict(index="1", util=0, used=4096, total=32768)]),
-        worker_usage=[dict(worker="site-res-gpu1", gpu_util=92, gpu_used=6000, gpu_total=32768)])
+        worker_usage=[dict(worker="site-res-gpu1", gpu_util=92, gpu_used=6000, gpu_total=32768, sampled=relay["site-res"]["time"])])
     for card, free in (("0", 2), ("1", 1)):
         partial["tasks"] = {**relay["site-res"]["tasks"], RUN:dict(relay["site-res"]["tasks"][RUN], worker="site-res-gpu"+card)}
         partial["idle"] = {w: [] if w == "gpu" + card else [None] for w in ("gpu0", "gpu1", "cpu")}
@@ -272,6 +272,21 @@ ok("machine head: the hub's state, running count, capacity and claiming, nothing
    and "jobs 4 running, 5 queued" in V.machine_head(S, dict(_mh, state="ok", capacity=dict(running=4, queued=5)))
    and "free 1/3" in V.machine_head(S, dict(_mh, capacity=dict(open=3, slots=3, free=1)))
    and "capacity" not in V.machine_head(S, dict(_mh, capacity=None)), _mt)
+from collections import Counter as _Counter  # noqa: E402
+_fig = dict(paused=False, stale=False, queue_ok=True, jobs=None, open_slots=3, slots=3, free_slots=1, refusing=None,
+            running=[{}], held={}, resources=None)
+ok("running count: a lower bound while some tasks are unobserved or stopping, exact otherwise, unknown with it",
+   [SU.machine_figures(**_fig, count=_Counter(c))["running_partial"] for c in ({}, {TS.UNOBSERVED: 1}, {TS.STOPPING: 1})] == [False, True, True]
+   and SU.machine_figures(**dict(_fig, queue_ok=False), count=_Counter())["running_partial"] is None)
+ok("machine head: a lower-bound running count is shown as one",
+   "running ≥2" in V.machine_head(S, dict(_mh, running_count=2, running_partial=True))
+   and "running 2" in V.machine_head(S, dict(_mh, running_count=2, running_partial=False)))
+with patch.object(SU.switches, "rows", side_effect=OSError("fixture")):
+    _nosw = HA.summary(NOW, d)
+_nosw_txt = V.summary(_nosw)
+ok("switches unreadable: every machine's state is unknown, not paused, and the status text says so",
+   {m["state"] for m in _nosw["machines"]} == {"unknown"} and "paused" not in _nosw_txt
+   and all("state unknown" in V.machine_head(_nosw, m) for m in _nosw["machines"]), _nosw_txt)
 ok("progress lines: done / all and the words of the rest", any(x.startswith("  toy ") and " 1 / " in x and all(w in x for w in ("1 running", "1 overdue", "1 failed", "1 done, coming back"))
                                                              for x in txt.splitlines()), txt)
 _one = [dict(step=n, total=1, count=c) for n, c in (("a1", {"done": 1}), ("a2", {"done": 1}), ("a3", {"done": 1}),
@@ -376,8 +391,9 @@ ok("forecast: a stopped submission is excluded until restored",
    SU.finish(restored, samples, NOW, grouped, [], capacity=OPEN)["stuck"] == 1)
 ok("finish state: the hub says whether the rest is estimated, blocked or done (estimated in part: the full finish check below)",
    [(f["state"], f["partial"]) for f in (SU.finish(mixed, samples, NOW, grouped, [], capacity=OPEN), SU.finish(restored, samples, NOW, grouped, [], capacity=OPEN),
-                                         SU.finish({}, [], NOW, [], [], capacity=OPEN))]
-   == [("unknown", False), ("stuck", False), ("done", False)])
+                                         SU.finish({}, [], NOW, [], [], capacity=OPEN), SU.finish({}, [], NOW, [], [], capacity=OPEN, queue_ok=False))]
+   == [("unknown", False), ("stuck", False), ("done", False), ("unknown", False)])
+ok("finish state: an unreadable hub queue is unknown, not done", HA.summary(NOW, dict(d, queue=None))["finish"]["state"] == "unknown")
 historical = dict(samples[0], family=SU.workload.family(grouped[0]["spec"],"old"))
 estimate = SU.finish({"pending":mixed["pending"]}, [historical], NOW, grouped[-1:], [], capacity=OPEN)
 ok("forecast: a retired workspace can still supply a measured duration", estimate["work"] == 8*H)
