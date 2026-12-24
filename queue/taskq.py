@@ -2014,7 +2014,7 @@ def _parser(alias):
     p.add_argument("--mem-mb", type=int, help="proven memory per task (MB); tasks with a larger res.mem, or with one when this is not given, are not claimed")
     p.add_argument("--gpu-mem", type=float, help="proven GPU memory (GB); tasks with a larger res.gpu_mem, or with one when this is not given, are not claimed")
     p.add_argument("--log-tag", help="job name in the part log (run_task.sh TASK_JOBTAG), given when it differs from --worker; recorded as log in the claim")
-    tok = "required: the token of this lease (third line printed by next, or the Hub assignment's); - reads it from the first line of stdin"
+    tok = "required: the token of this lease (the `token` of next's JSON line, or the Hub assignment's); - reads it from the first line of stdin"
     for name, handler in (("beat", cmd_beat), ("release", cmd_release), ("missing", cmd_missing), ("take", cmd_take)):
         p = route(name, handler, hub=name == "take")
         p.add_argument("--worker", required=True)

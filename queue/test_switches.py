@@ -308,6 +308,16 @@ with patch.object(RM, "unreachable", return_value=None):
     sent.clear()
 
 
+_until = 1_900_000_000
+with patch.object(RM, "unreachable", return_value=None), \
+        patch.object(SW, "site_doc", return_value={"drain": {"*": dict(value="on", until=_until, why="", by="")}}):
+    ok("an unread executor whose only hard drain has expired by the pass clock is not stopped or rewritten",
+       relay.push_switches("site-res", None, dry=False, run=run, at=_until + 1) == ([], {}) and not sent, sent)
+    relay.push_switches("site-res", None, dry=False, run=run, at=_until - 1)
+    ok("the same drain before its end, by the pass clock, still stops the worker", any(" stop " in c for c, _ in sent), sent)
+    sent.clear()
+
+
 # A failed switch read never authorizes connections, launches or removal of previous controls.
 with patch.object(D, "connect", return_value=None):
     rc, out = cli("switches", "--json")

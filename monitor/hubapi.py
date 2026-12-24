@@ -181,10 +181,8 @@ def worker_stats(name, snapshot, now):
         if type(ends) not in (int, float):
             ends = read + left if type(left) in (int, float) else None
         mine = sorted(held.get(job, ())) or [k for k in r.get("tasks") or () if isinstance(k, str)]
-        claiming = None if not r else not (r.get("gate") and (r.get("held_since") is not None or not mine))
         idle = "cleaning" if r.get("cleaning") else "idle" if r.get("idle_since") else "busy" if mine else "unknown"
-        return dict(gpu=r.get("gpus") or gpu, tasks=mine, claiming=claiming, claiming_why=r.get("gate") if claiming is False else None,
-                    idle_state=idle,
+        return dict(gpu=r.get("gpus") or gpu, tasks=mine, claiming=r.get("claiming"), claiming_why=r.get("claiming_why"), idle_state=idle,
                     left=max(0, int(ends - t)) if ends is not None else None,
                     **{k: r.get(k) for k in ("gpu_util", "gpu_used", "gpu_total", "sampled", "refused", "idle_since", "cleaning", "gate", "scanned", "held_since")},
                     **{k: r.get(k) if r.get(k) is not None else u.get(k) for k in ("cpu", "cpus", "mem_used", "mem_limit")})

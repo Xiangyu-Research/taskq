@@ -309,7 +309,7 @@ ok("schema 16 strips place, hours, resume and res.cpus fields from Hub tasks, th
    and c.execute("SELECT spec FROM task WHERE key='w/2'").fetchone() == (None,))
 c.close()
 
-# Schema 17: a pause row from before it (value on: the older meaning, no contact and no hand-back) is kept as it was.
+# Schema 17: a pause row from before it (value on: the older meaning, its tasks already handed back and no contact) is kept as it was.
 c = sqlite3.connect(":memory:", isolation_level=None)
 c.executescript(D.SCHEMA)
 c.execute("PRAGMA user_version=16")
@@ -320,7 +320,7 @@ MG.DB_STEPS[17][1](c, said.append, True)
 ok("schema 17 listing names the earlier pauses and changes nothing",
    "1 earlier pauses kept" in said[0] and "site-res" in said[0] and c.execute("SELECT value FROM switch WHERE name='pause'").fetchone() == ("on",), said)
 MG.upgrade_db(c, print)
-ok("schema 17 keeps an earlier pause as it was (kept: no contact, no hand-back), with its time and reason; a drain is untouched",
+ok("schema 17 keeps an earlier pause as it was (kept: no contact, nothing brought back), with its time and reason; a drain is untouched",
    D.user_version(c) == 17 and sorted(c.execute("SELECT name,value,t,why FROM switch")) == [("drain", "on", 6.0, ""), ("pause", "kept", 5.0, "maint")])
 c.close()
 

@@ -206,7 +206,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | command | what it does |
 |---|---|
 | `taskq switches` | switches in force: drains, pauses, queue off, with reason and end ([--json]) |
-| `taskq queue` | the hub queue's master switch: off (nothing is assigned or sent, and the hub fetches, stops and brings back nothing on executors; running tasks keep running) \| --clear |
+| `taskq queue` | the hub queue's master switch: off (nothing is assigned or sent, and no task is fetched, stopped, removed or brought back; running tasks keep running, but drains and pauses are still pushed, so a hard drain still stops its resident workers) \| --clear |
 | `taskq drain` | stop a machine's or one worker's tasks now and start none (`machine[/worker]`; --soft: let them finish; --for / --until: ends by itself; --why; --clear) |
 | `taskq pause` | take a machine out: nothing new starts there, its workers stop at once and each of its tasks comes back one by one to run elsewhere, bringing what its `rw` mounts and logs hold on disk (what was only in memory is lost: the command resumes from its own checkpoints); `taskq switches` shows pausing, then paused once all are back and the hub stops contacting it; a failed task comes back still failed and runs again only after `taskq retry`; a pause carried over by `taskq self migrate` shows as kept until it is issued again or cleared (--for / --until, --why; --clear) |
 

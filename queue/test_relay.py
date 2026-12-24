@@ -2206,7 +2206,7 @@ def test_pause_store_transfer():
         with patch.object(M, "store", return_value=P), patched(relay.jobs, jobs=lambda *a, **kw: list(hub_jobs)), \
                 patched(relay, prepare=prepared, reconcile=lambda s, n, c, *a: c, project_report=lambda *a: None,
                         pass_blocking=lambda *a: {}, assign=lambda s, ctxs, stuck, placed, dry: ({}, {}),
-                        push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kw: ([], {}),
+                        push_switches=lambda *a, **kw: ([], {}), job_fate=lambda *a, **kw: ([], {}),
                         plan_worker_start=lambda *a, **kw: ([], "", {}), submit=lambda *a: ([], {}), execute=execute):
             lines, _ = relay.run_all(dict(ok={M.hub(): True}, taskq={Q: dict(enabled=True, tasks=[])}), dry=True)
             assert f"{M.label(P)} would be paused: all 0 tasks recovered" in lines and not order, lines
@@ -3507,7 +3507,7 @@ def test_env_problem():
         K = "exp/pinned"
         task = mtask(K)
         action = dict(op="stage", key=K, nice=5)
-        with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kwargs: ([], {}),
+        with patched(relay, push_switches=lambda *a, **kw: ([], {}), job_fate=lambda *a, **kwargs: ([], {}),
                      plan_worker_start=lambda *a, **kw: ([], "", {}),
                      log=lambda *a: None), patch.object(relay, "execute", return_value=[]) as run:
             with patch.object(EV, "resolve", side_effect=AssertionError("re-resolved a selected version")):
@@ -3973,7 +3973,7 @@ def test_worker_start_authorization():
     def run(rs, actions=(), refreshed=None, state=current, master=None):
         calls.clear()
         starts.clear()
-        with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kwargs: ([], {}),
+        with patched(relay, push_switches=lambda *a, **kw: ([], {}), job_fate=lambda *a, **kwargs: ([], {}),
                      execute=lambda *a, **kwargs: [], remote_status=lambda n, wse: (calls.append(n), refreshed)[1],
                      topup=lambda n, body, **kwargs: ([["started"]] if body["taskq"]["tasks"][0]["state"] == "free" else [], "", {}),
                      submit=lambda n, workers: (starts.extend(workers) or [], {}), log=lambda *a: None), \
@@ -4117,7 +4117,7 @@ def test_displace_transfer():
     K = "D9_t/tr/0"
     d = cfg.state(proto.JOBS)
     released = []
-    common = dict(push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kw: ([], {}), remote_status=lambda *a: None,
+    common = dict(push_switches=lambda *a, **kw: ([], {}), job_fate=lambda *a, **kw: ([], {}), remote_status=lambda *a: None,
                   plan_worker_start=lambda *a, **kw: ([], "", {}), submit=lambda *a: ([], {}), log=lambda *a: None)
 
     def run(records, jid, token="tok", **jobs_):
@@ -4257,7 +4257,7 @@ def test_directed_move():
         ok("the target's free ready slot stays kept for the directed task, also against a more urgent new task")
     import intents
     recorded, released = [], []
-    common = dict(push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kw: ([], {}), remote_status=lambda *a: None,
+    common = dict(push_switches=lambda *a, **kw: ([], {}), job_fate=lambda *a, **kw: ([], {}), remote_status=lambda *a: None,
                   plan_worker_start=lambda *a, **kw: ([], "", {}), submit=lambda *a: ([], {}), log=lambda *a: None)
     V = "D7_v/tr/0"
     live = {A: mtask(A, nice=2), V: mtask(V, assigned=Y, nice=9), ("claim", A): dict(assigned=NAME, token="tok"),

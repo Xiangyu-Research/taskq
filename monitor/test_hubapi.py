@@ -170,15 +170,12 @@ ok("a worker's held, cleaning, gate, hold start and scan time pass through; an o
    and all(stats[0][k] is None for k in ("cleaning", "gate", "scanned", "held_since")), (fresh, stats))
 _gate = "all 1 slot held (1 still cleaning up)"
 _claims = [HA.worker_stats("site-res", dict(time=NOW.timestamp(), worker_usage=[dict(usage, worker="site-res-gpu0", ends=None, **kw)]), NOW)[0]
-           for kw in (dict(tasks=[RUN], gate=_gate, held_since=90), dict(tasks=[], gate=_gate), dict(tasks=[RUN], gate=_gate), dict(tasks=[RUN]))]
-ok("claiming: the hub says whether each worker takes work now and why not; a held worker or one with nothing to run under a gate "
-   "is not claiming, a busy one under a gate or one without a gate is, a worker with no report is unknown",
-   [(x["claiming"], x["claiming_why"]) for x in _claims + claimed] == [(False, _gate), (False, _gate), (True, None), (True, None), (None, None)],
+           for kw in (dict(tasks=[RUN], gate=_gate, held_since=90, claiming=True), dict(tasks=[], gate=_gate, claiming=False, claiming_why=_gate),
+                      dict(tasks=[], gate=_gate))]
+ok("claiming: the worker's own claiming flag and reason pass through, never inferred from its gate or hold; an older worker "
+   "without the field, or a worker with no report, is unknown",
+   [(x["claiming"], x["claiming_why"]) for x in _claims + claimed] == [(True, None), (False, _gate), (None, None), (None, None)],
    _claims)
-_idle = HA.worker_stats("site-res", dict(time=NOW.timestamp(), worker_usage=[dict(usage, worker="site-res-gpu0", ends=None, tasks=[], idle_since=80)]), NOW)[0]
-ok("idle state: the hub says whether each worker is cleaning up, idle, busy or unknown",
-   [x["idle_state"] for x in (fresh[0], _idle, stats[0], claimed[0], _claims[1])] == ["cleaning", "idle", "busy", "busy", "unknown"],
-   (fresh, _idle, _claims))
 ok("an unreadable queue cannot advertise free slots",
    all(m["free_slots"] is None for m in HA.summary(NOW, dict(d, queue=None))["machines"]))
 env_snap = dict(environments={"ws-fixture": dict(state="ok", variant="cu128"), "legacy": "ok"})

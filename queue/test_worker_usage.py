@@ -44,6 +44,8 @@ try:
                tuple(report) == C.proto.WORKER_USAGE and report["tasks"] == ["runs/a/train"] and report["ends"] == w.end
                and report["gpu_util"] == 70 and (report["gpu_used"], report["gpu_total"]) == (3000, 16000)
                and report["mem_limit"] == 4096 and report["cpus"] == 2, report)
+    fixture.ok("a worker that has not run a claim round yet reports its claiming as unknown",
+               (report["claiming"], report["claiming_why"]) == (None, None), report)
     fixture.ok("CPU use counts the task's session, as a share of the worker's cpus",
                report["cpu"] is not None and 20 <= report["cpu"] <= 100 and report["mem_used"] > 0, report)
 finally:
@@ -151,3 +153,16 @@ with patch.object(C, "say", said.append):
     w.refused = dict(code="env", n=2)
     w.note_refused(X["paused"], "")
     fixture.ok("a claim not attempted (a queue command still running) leaves the scan result as it was", w.refused == dict(code="env", n=2))
+
+fixture.ok("claiming: the worker's own verdict; no gate claims, a busy worker whose slots are taken still claims, a gate that is not "
+           "about adding to running work, or an admit gate with nothing running, does not",
+           [C.claiming(None, False, False), C.claiming("all 1 slot held", True, True), C.claiming("all 1 slot held", True, False),
+            C.claiming("less than 30 minutes left", False, True), C.claiming("the queue refuses claims", False, False)]
+           == [(True, None), (True, None), (False, "all 1 slot held"), (False, "less than 30 minutes left"),
+               (False, "the queue refuses claims")])
+w.claim_state, w.usage_due = (False, "fixture gate"), 0
+with patch.object(w, "cpu_ticks", lambda: ({}, 0)):
+    w.report_usage()
+with open(w.usage_file()) as f:
+    gated = json.load(f)
+fixture.ok("the usage report carries the worker's claiming flag and reason", (gated["claiming"], gated["claiming_why"]) == (False, "fixture gate"), gated)

@@ -176,6 +176,13 @@ for target, mode in (("site-res/gpu0", "soft"), ("site-res", "on")):
     ok("machine state: a drain on one worker leaves it partly open, a whole-machine drain stops it taking work",
        machine["state"] == ("partial" if target.endswith("gpu0") else "drained"), machine["state"])
     _SW.drop("drain", target)
+_each = [w["name"] for w in SU.M.workers("site-res")]
+for _w in _each:
+    _SW.put("drain", f"site-res/{_w}", "on", why_="maintenance")
+ok("machine state: every worker of a resident machine drained one by one stops it taking work",
+   len(_each) > 1 and next(m for m in HA.summary(NOW, d)["machines"] if m["name"] == "site-res")["state"] == "drained", _each)
+for _w in _each:
+    _SW.drop("drain", f"site-res/{_w}")
 _SW.put("drain", "site-res/gpu0", "on", why_="maintenance")
 try:
     partial = dict(relay["site-res"], resources=dict(gpus=[
@@ -495,7 +502,10 @@ ok("finish: no matching durations -> no estimate; nothing left -> none counted",
 _S = HA.summary(NOW, dict(d, runs=[run(RUN, -DAY, -DAY + 10 * H), run(FREE, -DAY, None)]))
 ok("summary: the finish estimate with its eta in seconds, and a line under the last hours",
    tuple(_S["finish"]) == TS.P.API_FINISH and isinstance(_S["finish"]["eta"], int)
-   and "Finish: " in V.summary(_S) and "Finish: nothing left to run" in V.finish_line(dict(_S, finish=dict(_S["finish"], tasks=0, unknown=0, stuck=0))), _S["finish"])
+   and "Finish: " in V.summary(_S) and "Finish: nothing left to run" in V.finish_line(dict(_S, finish=dict(_S["finish"], tasks=0, unknown=0, stuck=0, state="done"))), _S["finish"])
+ok("finish line: the hub's finish state alone says whether anything is left",
+   "nothing left" not in V.finish_line(dict(_S, finish=dict(_S["finish"], tasks=0, unknown=0, stuck=0, state="unknown")))
+   and "nothing left" in V.finish_line(dict(_S, finish=dict(_S["finish"], state="done"))))
 _f = dict(eta=int(t0 + 13 * DAY), work=0, pace=160 * H, over=7 * DAY, tasks=117, unknown=2, stuck=3)
 _line = V.finish_line(dict(now=t0, finish=_f))
 ok("finish forecast distinguishes covered, not estimated, blocked, and observed throughput",

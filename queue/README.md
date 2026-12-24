@@ -184,7 +184,7 @@ force; `proto.SWITCHES` lists the kinds:
 
 | switch | target | what it does |
 |---|---|---|
-| `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent and no executor action runs (`relay.plan` plans no fetch, stop, removal or pause return); running tasks keep running and workers are still started for tasks already there; alerts `tqoff` with the reason |
+| `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent and no task is fetched, stopped, removed or brought back (`relay.plan` plans none of these); running tasks keep running and workers are still started for tasks already there; drains (a pause as a whole-machine hard drain) are still pushed (`relay.push_switches` from `relay.finish` and `relay.enforce_drains`), so a hard drain still stops its resident workers (SIGTERM); alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
 | `pause` (`taskq pause`) | machine | one request, in three states (`proto.PAUSE_STATE`; `taskq switches` and `--json` `state`). **pausing** (value `on`): nothing new starts there (takes, sends, resumes, retries, moves, new workers or jobs, environment builds, backups), its whole machine is hard-drained, and the hub keeps contacting it only to stop its workers and bring each task back; **paused** (value `stopped`): every task is back and the hub makes no regular contact; **kept** (value `kept`): a pause carried over by `taskq self migrate`, no contact until issued again or cleared. While a machine or the Store pauses, no assignment reaches it. Unreadable controls count as `unknown`: nothing new starts and the machine is not contacted |
 
@@ -415,7 +415,8 @@ arrival `order`, key, frozen `spec`, workspace metadata in `params`, and timesta
 there are records for failures, skips, missing inputs, releases and stops. Each running worker also rewrites `usage/<worker>.json`
 every `WORKER_USAGE_EVERY` seconds (`proto.WORKER_USAGE`: its tasks, its job's end, GPU, CPU and memory use, since when it is
 idle, the tasks still only cleaning up (`cleaning`, each still holding its slot), why it is not claiming now (`gate`, empty when its
-last pass did ask), when it last asked (`scanned`), and the most common reason its last `taskq next` left tasks unclaimed with their
+last pass did ask), whether it takes new work now and why not (`claiming`, `claiming_why`: a gate stops it unless the gate only
+says its running work fills what it may add), when it last asked (`scanned`), and the most common reason its last `taskq next` left tasks unclaimed with their
 count, a code from `proto.MISFIT`; a report without a field shows it as unknown) and removes it when it ends; the status operation hands the fresh ones to the hub, and the console's machine details join them with the Slurm job list.
 Task states are in `proto.STATES`. The hub keeps the same
 records in its database `taskq.db` instead of files (`queue/qstore.py`, tables `task`, `claim`, `mark`, `switch`, `intent`), each

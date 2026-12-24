@@ -309,9 +309,10 @@ def db_16(db, say, dry):
 
 
 def db_17(db, say, dry):
-    """A pause from before this schema meant no contact and no hand-back; it stays so (kept) until a person renews or clears it."""
+    """A pause from before this schema already handed its tasks back to the Hub and stopped contact; kept keeps only the no-contact
+    part and brings nothing back, until a person renews or clears it."""
     rows = db.execute("SELECT target FROM switch WHERE name='pause' AND value=?", (proto.PAUSE_ON,)).fetchall()
-    say(f"{len(rows)} earlier pauses kept as they were, with no contact and no hand-back until taskq pause renews or --clear lifts"
+    say(f"{len(rows)} earlier pauses kept as they were, with no contact and nothing brought back until taskq pause renews or --clear lifts"
         f" them" + (f" ({', '.join(t for t, in rows)})" if rows else ""))
     if dry:
         return

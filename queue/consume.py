@@ -268,8 +268,15 @@ class Run:
         self.kill_sent, self.lost, self.stop_first, self.unreadable = 0, "", False, False
 
 
+def claiming(gate, admit, busy):
+    """The worker's own verdict on whether it takes new work now → (flag, why not): a gate stops it unless the gate only says its
+    running work fills what it may add."""
+    return (True, None) if gate is None or admit and busy else (False, gate)
+
+
 class Worker:
     deferring = termination_pending = False
+    claim_state = (None, None)
 
     def __init__(self):
         self.t0 = int(time.time())
@@ -690,6 +697,7 @@ class Worker:
                       gpu_used=self.gpu_mem[0] if self.gpu_mem else None, gpu_total=self.gpu_mem[1] if self.gpu_mem else None,
                       cpu=cpu, cpus=self.ncpu, mem_used=None if rss is None else rss // 2**20, mem_limit=C.memory_limit_mb(self.mem_alloc) or None,
                       refused=self.refused, idle_since=None if occ.held else self.idle_since or None, held_since=self.held_since,
+                      claiming=self.claim_state[0], claiming_why=self.claim_state[1],
                       stopping_since=min((r.stop_requested_at for r in self.runs.values() if r.stop_mono is not None and r.stop_requested_at),
                                          default=None))
         path = self.usage_file()
@@ -1358,6 +1366,7 @@ class Worker:
                 err_since = 0
             self.gate = gate
             occ = self.occupancy()
+            self.claim_state = claiming(gate, why == "admit", bool(occ.held))
             if occ.held and gate and gate != self.said_gate:
                 say(f"not adding more training: {gate}")
             self.said_gate = gate if occ.held else None

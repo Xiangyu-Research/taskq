@@ -151,7 +151,7 @@ def finish_line(doc):
     """API_SUMMARY's finish -> one line: when every task left is expected done, and what that leaves out."""
     f, now = doc["finish"], doc["now"]
     n, unknown, blocked = f["tasks"], f["unknown"], f["stuck"]
-    if not (n or unknown or blocked):
+    if f.get("state") == "done":
         return "Finish: nothing left to run"
     counts = [f"{n} covered by the planning model"] if n else []
     if unknown:

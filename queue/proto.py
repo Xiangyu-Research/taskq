@@ -159,12 +159,13 @@ QUEUE = dict(
 # worker); scanned: when that scan ran; gate: what kept this pass from scanning or claiming (null: it scanned); idle_since:
 # when it last ran out of tasks (null while it runs one); stopping_since: when the oldest stop of a run whose session is not yet
 # verified clear was requested (null: none, or an older worker); held_since: when a failed check of the new bundle began holding
-# it off new claims (null: not held, or an older worker)
+# it off new claims (null: not held, or an older worker); claiming: whether the worker takes new work now, claiming_why: its gate
+# when not (consume.claiming; null: before its first claim round, or an older worker)
 # taskq worker next's reply on stdout (spec.claim_reply / spec.read_claim): one JSON line, read only by the worker of the same bundle
 CLAIM_REPLY = ("key", "token", "spec")
 WORKER_USAGE = ("worker", "host", "gpus", "tasks", "sampled", "ends", "gpu_util", "gpu_used", "gpu_total", "cpu", "cpus",
                 "mem_used", "mem_limit", "refused", "idle_since", "stopping_since", "cleaning", "gate", "scanned",
-                "held_since")
+                "held_since", "claiming", "claiming_why")
 # why a worker template cannot claim a task of its device, in the words "<n> staged tasks <words> <worker>": the Hub's match
 # (refill.demand) and the worker's claim scan (taskq next) use the same codes
 MISFIT = dict(limits="need more memory than one slot of", unproven="need memory not yet proven on", env="need an environment missing on",
@@ -939,7 +940,7 @@ AUTO_SWITCHES = {  # the [auto] table of .taskq.toml
 }
 # Day-to-day switches. The first value is the default. Worker scope also accepts an entire machine.
 SWITCHES = dict(
-    queue=dict(scope=None, values=("off",), help="nothing is assigned or sent and nothing fetched, stopped or brought back; running tasks keep running"),
+    queue=dict(scope=None, values=("off",), help="nothing is assigned or sent and no task is fetched, stopped, removed or brought back; running tasks keep running and drains are still pushed"),
     drain=dict(scope="worker", values=("on", "soft"), help="stop workers and release their tasks on the next pass; "
                "with --soft let running tasks finish. Drained workers take no new tasks"),
     pause=dict(scope="machine", values=("on", "stopped", "kept"), help="nothing new starts there; its workers stop at once and each of its tasks"
@@ -1302,8 +1303,7 @@ MACHINE_STATES = ("paused", "stale", "unknown", "refusing", "drained", "partial"
 # runs; elapsed / left: seconds run / until its time limit; reason: why it waits; start_eta: predicted start of a pending job
 # (taskq site eta), null when unknown; usage from WORKER_USAGE, the scheduler and recent GPU logs, null when unavailable
 # (refused, cleaning, gate, scanned, held_since null: unknown or its report predates the field); claiming: whether it takes new work
-# now (false: held, or gated with nothing running; null: no report), claiming_why: its gate when not
-# claiming; idle_state: cleaning, idle (since idle_since), busy (holds tasks) or unknown
+# now and claiming_why why not, the worker's own (WORKER_USAGE; null: no report, or an older worker); idle_state: cleaning, idle (since idle_since), busy (holds tasks) or unknown
 API_WORKER_STATS = ("job", "state", "node", "elapsed", "left", "reason", "start_eta", "gpu", "tasks", "gpu_util", "gpu_used",
                     "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled", "refused", "idle_since", "cleaning", "gate", "scanned",
                     "held_since", "claiming", "claiming_why", "idle_state")

@@ -93,7 +93,7 @@ for target, value, t, until, why in db.execute("SELECT target,value,t,until,why 
 ## 3. 用旧版真正支持的开关收住新分配
 
 - **禁止用旧版的 `taskq pause`。** 旧版暂停会把执行器上每个已领的任务直接交回 Hub，让它到别处从头再跑，而原来那份拷贝可能还在跑，于是出现两个写者，暂停的机器也不再被联系。
-- **`taskq queue off` 不行。** 新旧两版都是这样：队列关闭时，`relay.plan` 不安排任何执行器动作（回传、停止、删除、失败日志、重试都没有），`assign` 提前返回，所以也不处理滞留任务；但 Worker 和 Slurm 作业仍然会为已经在执行器上的任务启动。也就是说，它冻住了收尾，却没冻住执行。
+- **`taskq queue off` 不行。** 新旧两版都是这样：队列关闭时，`relay.plan` 不安排任何任务动作（回传、停止、删除、失败日志、重试都没有），但 drain 和暂停仍会推送，硬 drain 仍会停掉常驻 Worker，`assign` 提前返回，所以也不处理滞留任务；但 Worker 和 Slurm 作业仍然会为已经在执行器上的任务启动。也就是说，它冻住了收尾，却没冻住执行。
 - **该用的是对每台执行器 `taskq drain <机器> --soft --why 切换`，队列保持开着。** 旧版里这样做的效果：
   - 不再向它发任务（`Site.drained`）；
   - 不再启动新 Worker 或新作业（`resident.plan` / `slurm.plan`）；

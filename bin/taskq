@@ -256,7 +256,7 @@ SECTIONS = {
     },
     "switches": {
         "switches": Cmd("switches in force: drains, pauses, queue off, with reason and end ([--json])", sub("switches")),
-        "queue": Cmd("the hub queue's master switch: off (nothing is assigned or sent, nothing fetched, stopped or brought back; running tasks keep running) | --clear",
+        "queue": Cmd("the hub queue's master switch: off (nothing is assigned or sent, no task fetched, stopped, removed or brought back; running tasks keep running, drains are still pushed) | --clear",
                      sub("switches")),
         "drain": Cmd("stop a machine's or one worker's tasks now and start none (--soft: let them finish; --for / --until: ends by itself; --clear)",
                      sub("switches")),

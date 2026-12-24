@@ -1622,7 +1622,7 @@ def prepare_pass(s, dry, stuck, lap):
     return s, ctxs
 
 
-def enforce_drains(names=None, dry=False):
+def enforce_drains(names=None, dry=False, at=None):
     """Honor existing hard stops independently of dispatch and job inventory."""
     events, stuck = [], {}
     if names is None:
@@ -1631,7 +1631,7 @@ def enforce_drains(names=None, dry=False):
     # assigns work or clears controls based on an unknown executor state.
     for name in names:
         try:
-            lines, problems = push_switches(name, None, dry)
+            lines, problems = push_switches(name, None, dry, at=at)
             events += lines
             stuck.update(problems)
             if lines and not dry:
@@ -1670,7 +1670,7 @@ def run_all(s, dry=False, times=None):
             ready = False
             stuck[alert_id("relay", "snapshot")] = f"cannot read Hub scheduling state: {type(e).__name__}: {e}"[:300]
     s["unread"][:] = [n for n in s["unread"] if (ctxs.get(n) or {}).get("rs") is None]
-    lines, errors = enforce_drains(s["unread"], dry)
+    lines, errors = enforce_drains(s["unread"], dry, controls.now)
     events.extend(lines)
     stuck.update(errors)
     if not ready:
@@ -1896,27 +1896,27 @@ def cleanup(name, rs):
     return [f"{L} cleanup: removed {len(g['removed'])} unused input paths, freed {g['freed'] / 1e9:.0f} GB, {g['free'] / 1e9:.0f} GB free"], True
 
 
-def push_switches(name, rs, dry, now=False, run=None):
+def push_switches(name, rs, dry, now=False, run=None, at=None):
     """Bring machine name's copy of its switches up to date: switches.site_doc → ROOT["overrides"] (read by consumers/drain.py),
     and stop the resident workers a drain "on" covers that still run (SIGTERM: they release their tasks and
     exit 0; a Slurm worker stops on reading the file). Compare with actual controls in this pass's remote state, or None
     (now=True: right after an automatic drain; otherwise only enforce hard drains when status is missing).
-    → (lines, {problem id: alert}); dry: the lines only."""
+    at: the pass clock. → (lines, {problem id: alert}); dry: the lines only."""
+    at = time.time() if at is None else at
     m = M.machine(name)
     L = m["label"]
     ws = M.workers(name)
     aid = alert_id("site", name, "switches")
     try:
-        doc = switches.site_doc(name, {w["name"]: w["id"] for w in ws})
+        doc = switches.site_doc(name, {w["name"]: w["id"] for w in ws}, now=at)
     except Exception:  # noqa: BLE001
         return [], {aid: alert(f"cannot read Hub switches for {L}; existing executor restrictions were not changed", after=60)}
     drains = doc.get("drain", {})
     fallback = rs is None and not now
-    if fallback and not any(d.get("value") == "on" for d in drains.values()):
+    if fallback and not any((proto.applied_drain(drains, (w["id"],), at) or {}).get("value") == "on" for w in ws):
         return [], {}
     live = (rs or {}).get("jobs")
     live = None if live is None else {j["name"] for j in live if j["state"] == "running"}
-    at = time.time()
     kill = [w for w in ws if (proto.applied_drain(drains, (w["id"],), at) or {}).get("value") == "on" and EX.of(name).RESIDENT
             and (live is None or w["id"] in live)]
     # Without a report we can apply a drain, but must not blindly clear an existing one.
@@ -2216,7 +2216,7 @@ def finish(s, name, c, more, why, dry):
     """Carry out prepare's actions and assign's tasks, push switches, then top up workers → (messages, stuck)."""
     L, rs, stuck, notes = M.label(name), c["rs"], c["stuck"], c["notes"]
     acts = [a for a in c["acts"] if not isinstance(a, Candidate)]
-    sw, sst = push_switches(name, rs, dry) if rs is not None else ([], {})
+    sw, sst = push_switches(name, rs, dry, at=getattr(s.get("controls"), "now", None)) if rs is not None else ([], {})
     stuck.update(sst)
     s = index_queue(s)
     jl, jst = job_fate(s, name, rs, c.get("st") or {}, dry, view=c.get("view"))
