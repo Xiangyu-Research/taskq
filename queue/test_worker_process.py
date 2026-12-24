@@ -153,7 +153,7 @@ def sender(mode, runs=True, marker="v2", on_probe=None, exec_fails=False):
     s = C.Worker.__new__(C.Worker)
     s.t0 = s.changed = int(C.time.time()) - 10
     s.excl, s.later, s.fail_at, s.idle_since, s.pending_exits, s.commit = [], {}, [], 0, {}, "old"
-    s.hold_until, s.held = {}, None
+    s.hold_until, s.held, s.held_since = {}, None, None
     s.termination_pending = s.deferring = False
     s.term_rc, s.term_why = 143, "test"
     s.runs = {}

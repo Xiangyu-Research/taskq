@@ -303,7 +303,7 @@ class Worker:
         self.own = 0
         self.err = ""
         self.stopping = False
-        self.hold_until, self.held = {}, None
+        self.hold_until, self.held, self.held_since = {}, None, None
         self.mon_stop = threading.Event()
         self.backend = slurm if os.environ.get("SLURM_JOB_ID") else resident
         self.setup_error = None
@@ -689,7 +689,7 @@ class Worker:
                       gpu_util=round(sum(recent.values()) / len(recent)) if recent else None,
                       gpu_used=self.gpu_mem[0] if self.gpu_mem else None, gpu_total=self.gpu_mem[1] if self.gpu_mem else None,
                       cpu=cpu, cpus=self.ncpu, mem_used=None if rss is None else rss // 2**20, mem_limit=C.memory_limit_mb(self.mem_alloc) or None,
-                      refused=self.refused, idle_since=None if occ.held else self.idle_since or None,
+                      refused=self.refused, idle_since=None if occ.held else self.idle_since or None, held_since=self.held_since,
                       stopping_since=min((r.stop_requested_at for r in self.runs.values() if r.stop_mono is not None and r.stop_requested_at),
                                          default=None))
         path = self.usage_file()
@@ -1103,6 +1103,7 @@ class Worker:
     def hold(self, target, why):
         """Keep supervising and renewing here, claim nothing new, and try the switch again later; say each reason once."""
         self.hold_until[target] = time.monotonic() + 30, set(self.runs)
+        self.held_since = self.held_since or int(time.time())
         if why != self.held:
             self.held = why
             say(f"{why}; staying on {self.commit}, finishing what runs here and claiming nothing new")
@@ -1313,13 +1314,18 @@ class Worker:
             if changed and (len(occ.held) == len(occ.cleaning) or len(occ.held) < self.slots):
                 self.switch(head)
                 changed = self.code_changed(head)
+            if not (changed and self.held and head in self.hold_until):
+                self.held = self.held_since = None
+            elif not occ.held and not occ.settling:
+                say("new bundle unusable; ending")
+                break
             why, gate = None, None
             self.own_fails()
             # A veto (e.g. pad timeout) can outlast another task's cooldown.
             # Never retry without making progress on filling this round's slots.
             while True:
                 if changed:
-                    gate = self.held if self.held and head in self.hold_until else "waiting to switch to new code"
+                    gate = self.held or "waiting to switch to new code"
                 elif self.left() <= self.MIN_LEFT:
                     gate = f"less than {int(self.MIN_LEFT // 60)} minutes left"
                 elif self.own >= self.MAX_OWN_FAIL:

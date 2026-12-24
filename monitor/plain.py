@@ -99,6 +99,9 @@ def problem(pid, p):
             if sub == "stopping":
                 return (f"Worker {key} on {site} cannot confirm that a stopped task's training has exited (likely stuck in I/O); it keeps "
                         f"the slot and the claim until it does. To give up, kill that worker with SIGKILL; its claims then expire and run again")
+            if sub == "held":
+                return (f"Worker {key} on {site} stays on its old code and claims nothing new: the new code fails its checks there. It "
+                        f"finishes its running tasks and then ends; check the new bundle (taskq problems, its worker log) before more workers start on it")
             if sub == "drained":
                 return f"{site} was drained automatically after several different tasks failed there; check it, then taskq drain {part[1]} --clear"
             if sub == "stagelock" and "hours" in d:

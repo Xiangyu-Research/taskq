@@ -655,8 +655,10 @@ when the new side accepts the very same handoff (its digest) and nothing changed
 the new worker checks it again and adopts the tasks without restarting them, then checks each session's start time before it
 signals or counts it. A target whose launcher cannot read a handoff (an older marker in `worker_start.sh`) is taken only when idle.
 Any failed check of the new bundle (its environment, its probe, a refused or unreadable dry read, the exec) holds the worker: it
-keeps supervising and renewing what runs, claims nothing new, gives the reason as its gate (said once, again only when it changes),
-and tries again after a short wait; the hold ends when `current` names a bundle it can switch to or its own again.
+keeps supervising and renewing what runs, claims nothing new, gives the reason as its gate (said once, again only when it changes)
+and reports `held_since`, and tries again after a short wait; the hold ends when `current` names a bundle it can switch to or its
+own again. A held worker with nothing running or being delivered ends ("new bundle unusable; ending") instead of waiting to idle
+out. Held with tasks running past `ERR_MAX`, it is the problem `site:<machine>:held:<worker>`.
 A worker started with a handoff it cannot read adopts nothing, claims nothing and exits once nothing runs.
 
 | Policy | Responsibility |

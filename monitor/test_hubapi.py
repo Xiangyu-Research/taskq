@@ -163,11 +163,11 @@ ok("resident workers: one row per usage report, with its GPUs and tasks; nothing
    [(x["job"], x["gpu"], x["tasks"], x["left"]) for x in resident_stats] == [("site-res/gpu0", "0", [LATE], None)]
    and HA.worker_stats("site-res", dict(time=NOW.timestamp()), NOW) is None)
 fresh = HA.worker_stats("site-res", dict(time=NOW.timestamp(), worker_usage=[
-    dict(usage, worker="site-res-gpu0", ends=None, tasks=[RUN], cleaning=[RUN], gate="all 1 slot held (1 still cleaning up)", scanned=100)]), NOW)
-ok("a worker's held, cleaning, gate and scan time pass through; an older report without those fields shows them unknown (null)",
-   {k: fresh[0][k] for k in ("tasks", "cleaning", "gate", "scanned")}
-   == dict(tasks=[RUN], cleaning=[RUN], gate="all 1 slot held (1 still cleaning up)", scanned=100)
-   and all(stats[0][k] is None for k in ("cleaning", "gate", "scanned")), (fresh, stats))
+    dict(usage, worker="site-res-gpu0", ends=None, tasks=[RUN], cleaning=[RUN], gate="all 1 slot held (1 still cleaning up)", scanned=100, held_since=90)]), NOW)
+ok("a worker's held, cleaning, gate, hold start and scan time pass through; an older report without those fields shows them unknown (null)",
+   {k: fresh[0][k] for k in ("tasks", "cleaning", "gate", "scanned", "held_since")}
+   == dict(tasks=[RUN], cleaning=[RUN], gate="all 1 slot held (1 still cleaning up)", scanned=100, held_since=90)
+   and all(stats[0][k] is None for k in ("cleaning", "gate", "scanned", "held_since")), (fresh, stats))
 ok("an unreadable queue cannot advertise free slots",
    all(m["free_slots"] is None for m in HA.summary(NOW, dict(d, queue=None))["machines"]))
 env_snap = dict(environments={"ws-fixture": dict(state="ok", variant="cu128"), "legacy": "ok"})

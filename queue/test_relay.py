@@ -3455,7 +3455,16 @@ def test_stopping_worker():
     pid = next(iter(got))
     assert "w1" in plain.problem(pid, got[pid]) and "SIGKILL" in plain.problem(pid, got[pid]), plain.problem(pid, got[pid])
     assert relay.stopping_problem(NAME, dict(worker_usage=None)) == {}
-    ok("a worker stuck waiting for a session to clear past GIVEUP is a site problem naming the worker")
+    held = proto.WORK_LIMITS["ERR_MAX"]
+    rows = [dict(worker="h1", sampled=now, held_since=now - held - 1, tasks=["a"]), dict(worker="h2", sampled=now, held_since=now - 5, tasks=["b"]),
+            dict(worker="h3", sampled=now, held_since=now - held - 1, tasks=[]),
+            dict(worker="h4", sampled=now, held_since=now - held - 1, stopping_since=now - give - 1, tasks=["c"])]
+    got = relay.stopping_problem(NAME, dict(worker_usage=rows))
+    assert sorted(got) == sorted([proto.alert_id("site", NAME, "held", "h1"), proto.alert_id("site", NAME, "held", "h4"),
+                                  proto.alert_id("site", NAME, "stopping", "h4")]), got
+    pid = proto.alert_id("site", NAME, "held", "h1")
+    assert "h1" in plain.problem(pid, got[pid]) and "new code" in plain.problem(pid, got[pid]), plain.problem(pid, got[pid])
+    ok("a worker stuck waiting for a session to clear past GIVEUP, or held off new code past ERR_MAX with tasks running, is a site problem naming the worker")
 
 
 def test_env_problem():

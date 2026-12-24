@@ -1561,14 +1561,21 @@ def env_problem(name, states, ws=None):
 
 
 def stopping_problem(name, rs):
-    """Workers whose stop has waited past GIVEUP for a session to be verified clear -> {site:<machine>:stopping:<worker>: alert}."""
-    out, give = {}, proto.WORK_LIMITS["GIVEUP"]
+    """Workers stuck with tasks -> {site:<machine>:<sub>:<worker>: alert}: a stop waiting past GIVEUP for a session to be verified
+    clear (stopping), or a failed check of the new bundle holding it past ERR_MAX while its tasks run (held)."""
+    out, lim = {}, proto.WORK_LIMITS
+    what = dict(stopping=("stopping_since", lim["GIVEUP"], "for a task's training to stop"),
+                held=("held_since", lim["ERR_MAX"], "on its old code, holding off new claims, because the new code fails its checks"))
     for u in rs.get("worker_usage") or ():
-        since, at = u.get("stopping_since"), u.get("sampled")
-        if isinstance(since, (int, float)) and isinstance(at, (int, float)) and at - since >= give:
-            out[alert_id("site", name, "stopping", u.get("worker"))] = alert(
-                f"worker {u.get('worker')} on {M.label(name)} has waited {int(at - since) // 60} min for a task's training to stop",
-                machine=name, sub="stopping", worker=u.get("worker"), since=since)
+        at = u.get("sampled")
+        for sub, (field, limit, words) in what.items():
+            since = u.get(field)
+            if sub == "held" and not u.get("tasks"):
+                continue
+            if isinstance(since, (int, float)) and isinstance(at, (int, float)) and at - since >= limit:
+                out[alert_id("site", name, sub, u.get("worker"))] = alert(
+                    f"worker {u.get('worker')} on {M.label(name)} has waited {int(at - since) // 60} min {words}",
+                    machine=name, sub=sub, worker=u.get("worker"), since=since)
     return out
 
 

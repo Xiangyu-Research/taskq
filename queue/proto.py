@@ -158,11 +158,13 @@ QUEUE = dict(
 # refusal, {code (MISFIT), n: tasks}, {} when that scan refused none (null: unknown, the queue could not be scanned or an older
 # worker); scanned: when that scan ran; gate: what kept this pass from scanning or claiming (null: it scanned); idle_since:
 # when it last ran out of tasks (null while it runs one); stopping_since: when the oldest stop of a run whose session is not yet
-# verified clear was requested (null: none, or an older worker)
+# verified clear was requested (null: none, or an older worker); held_since: when a failed check of the new bundle began holding
+# it off new claims (null: not held, or an older worker)
 # taskq worker next's reply on stdout (spec.claim_reply / spec.read_claim): one JSON line, read only by the worker of the same bundle
 CLAIM_REPLY = ("key", "token", "spec")
 WORKER_USAGE = ("worker", "host", "gpus", "tasks", "sampled", "ends", "gpu_util", "gpu_used", "gpu_total", "cpu", "cpus",
-                "mem_used", "mem_limit", "refused", "idle_since", "stopping_since", "cleaning", "gate", "scanned")
+                "mem_used", "mem_limit", "refused", "idle_since", "stopping_since", "cleaning", "gate", "scanned",
+                "held_since")
 # why a worker template cannot claim a task of its device, in the words "<n> staged tasks <words> <worker>": the Hub's match
 # (refill.demand) and the worker's claim scan (taskq next) use the same codes
 MISFIT = dict(limits="need more memory than one slot of", unproven="need memory not yet proven on", env="need an environment missing on",
@@ -1286,9 +1288,10 @@ API_MACHINE = ("name", "label", "paused", "pause", "drains", "read", "stale", "c
 # that reported or holds tasks; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it
 # runs; elapsed / left: seconds run / until its time limit; reason: why it waits; start_eta: predicted start of a pending job
 # (taskq site eta), null when unknown; usage from WORKER_USAGE, the scheduler and recent GPU logs, null when unavailable
-# (refused, cleaning, gate, scanned null: unknown or its report predates the field)
+# (refused, cleaning, gate, scanned, held_since null: unknown or its report predates the field)
 API_WORKER_STATS = ("job", "state", "node", "elapsed", "left", "reason", "start_eta", "gpu", "tasks", "gpu_util", "gpu_used",
-                    "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled", "refused", "idle_since", "cleaning", "gate", "scanned")
+                    "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled", "refused", "idle_since", "cleaning", "gate", "scanned",
+                    "held_since")
 API_HELD = ("key", "why", "since", "stage_title")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
 # workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)

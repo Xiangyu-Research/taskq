@@ -635,7 +635,7 @@
     const shown = jobs.filter(j => j.state === "RUNNING");
     return shown.length ? resourceTable(["作业","空闲","最常见的拒领"],shown.map(j => [j.job,
       (j.cleaning || []).length ? "清理中 · " + j.cleaning.join(" ") : j.idle_since ? relative(j.idle_since,now) : (j.tasks || []).length ? "—" : blank("未知"),
-      j.gate && !(j.tasks || []).length ? h("span", {title:j.gate}, "暂不领取") : j.refused == null ? "未知" : j.refused.code ? (misfit[j.refused.code] || j.refused.code) + " · " + j.refused.n + " 个任务" : "无"]))
+      j.gate && (j.held_since != null || !(j.tasks || []).length) ? h("span", {title:j.gate}, "暂不领取") : j.refused == null ? "未知" : j.refused.code ? (misfit[j.refused.code] || j.refused.code) + " · " + j.refused.n + " 个任务" : "无"]))
       : empty("没有运行中的作业");
   }
 

@@ -19,7 +19,7 @@ w.qdir = fixture.tmpdir()
 w.W, w.host, w.ncpu, w.mem_alloc, w.end = "4242", "n1", 2, 4096, int(time.time()) + 3600
 w.gpu_samples, w.gpu_mem = ((int(time.time()), {"u0": 80, "u1": 60}),), [3000, 16000]
 w.usage_due, w.usage_ticks, w.usage_at = 0, {}, None
-w.refused, w.idle_since, w.scanned, w.gate, w.pending_exits = None, 0, None, None, {}
+w.refused, w.idle_since, w.scanned, w.gate, w.pending_exits, w.held_since = None, 0, None, None, {}, None
 busy = subprocess.Popen([sys.executable, "-c", "while True: pass"], start_new_session=True)
 try:
     r = C.Run(busy.pid, "runs/a/train", token="t")
@@ -79,6 +79,14 @@ fixture.ok("several runs, one of them stuck after its wrapper: all three hold sl
            " still being delivered holds no slot but stays excluded",
            several["tasks"] == ["runs/b/linger", "runs/c/train", "runs/d/train"] and several["cleaning"] == ["runs/b/linger"]
            and w.occupancy().settling == ["runs/e/done"] and not full[0] and "all 3 slots held" in full[1], (several, full))
+w.held_since, w.usage_due = 1_700_000_000, 0
+with patch.object(w, "cpu_ticks", lambda: ({}, 0)):
+    w.report_usage()
+with open(w.usage_file()) as f:
+    held = json.load(f)
+fixture.ok("a held worker's report carries when the hold began, and none otherwise",
+           held["held_since"] == 1_700_000_000 and several["held_since"] is None, (held, several))
+w.held_since = None
 w.slots = 4
 with patch.object(C.drain, "admit", lambda _w: None):
     fixture.ok("a settling result does not take a device slot", w.can_add() == (True, None))
