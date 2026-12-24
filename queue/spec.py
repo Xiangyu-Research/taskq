@@ -908,17 +908,37 @@ def main(argv):
 DISK_RC = P.EXIT["done_unreadable"]  # spec.py done cannot read the disk (all exit codes live in proto.EXIT)
 
 
-def stdin_args():
-    """--stdin: the arguments on stdin, one JSON list of strings, or a resolved spec (a JSON object, as --spec <JSON>) -> list."""
+def claim_reply(key, frozen, token):
+    """taskq worker next's reply, the one place it is written: the key, --spec and the frozen task as one shell-quoted JSON
+    word, the claim's token; one per line."""
+    return "\n".join((key, "--spec " + shlex.quote(json.dumps(frozen, ensure_ascii=False, separators=(",", ":"))), token))
+
+
+def read_claim(text):
+    """next's reply -> (key, token, frozen task: a JSON object naming key, or None when that line is unusable); SpecError when
+    it is not one whole reply. Errors quote nothing from the reply."""
+    lines = text[:-1].split("\n") if text.endswith("\n") else []
+    if len(lines) != 3 or bad_key(lines[0]) or not re.fullmatch(r"[!-~]+", lines[2]):
+        raise SpecError("incomplete claim from next")
+    try:
+        words = shlex.split(lines[1])
+        frozen = json.loads(words[1]) if len(words) == 2 and words[0] == "--spec" else None
+    except (ValueError, IndexError):
+        frozen = None
+    if not isinstance(frozen, dict) or frozen.get("key") != lines[0]:
+        frozen = None
+    return lines[0], lines[2], frozen
+
+
+def stdin_spec():
+    """--stdin: the frozen task on stdin, one JSON object."""
     try:
         got = json.loads(sys.stdin.read())
     except ValueError as e:
         raise SpecError(f"--stdin takes JSON: {e}") from None
-    if isinstance(got, dict):
-        return ["--spec", json.dumps(got, ensure_ascii=False)]
-    if isinstance(got, list) and got and all(isinstance(x, str) for x in got):
-        return got
-    raise SpecError("--stdin takes a JSON list of arguments or a spec (a JSON object)")
+    if not isinstance(got, dict):
+        raise SpecError("--stdin takes a spec (a JSON object)")
+    return got
 
 
 def _main(cmd, args):
@@ -927,11 +947,12 @@ def _main(cmd, args):
     if cmd != "shell" and cmd not in MARKER_COMMANDS:
         print(f"spec.py: unknown command {cmd}", file=sys.stderr)
         return 2
-    if args[:1] == ["--stdin"]:
-        args = stdin_args() + args[1:]
-    if args[:1] != ["--spec"] or len(args) < 2:
-        raise SpecError(f"{cmd} needs arguments")
-    s = from_sent(args[1])
+    if args == ["--stdin"]:
+        s = from_sent(stdin_spec())
+    elif args[:1] == ["--spec"] and len(args) == 2:
+        s = from_sent(args[1])
+    else:
+        raise SpecError(f"{cmd} needs --spec <JSON> or --stdin")
     data = local_data()
     if cmd in MARKER_COMMANDS and not data:
         raise SpecError("cannot tell this machine's data dir (TASKQ_DATA or machines.py data)")

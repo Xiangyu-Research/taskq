@@ -415,18 +415,19 @@ def _sp_run(*a, inp=None, **kw):
 
 
 _want = _sp_run("shell", "--spec", json.dumps(_ss))
-_got = [_sp_run("shell", "--stdin", inp=json.dumps(["--spec", json.dumps(_ss)])), _sp_run("shell", "--stdin", inp=json.dumps(_ss))]
-ok("spec.py shell --stdin: a JSON list of the arguments (either form) or a spec object on stdin, same shell lines as on the command line",
+_got = [_sp_run("shell", "--stdin", inp=json.dumps(_ss))]
+ok("spec.py shell --stdin: the spec object on stdin, same shell lines as on the command line",
    _want.returncode == 0 and "s3cr3t" in _want.stdout and all((x.returncode, x.stdout) == (0, _want.stdout) for x in _got))
 _gd = fixture.tmpdir()
-_dn = [_sp_run("done", "--stdin", inp=json.dumps(["--spec", json.dumps(_ss)]), env=dict(os.environ, TASKQ_DATA=_gd))]
+_dn = [_sp_run("done", "--stdin", inp=json.dumps(_ss), env=dict(os.environ, TASKQ_DATA=_gd))]
 os.makedirs(os.path.join(_gd, "guest/x"))
 open(os.path.join(_gd, "guest/x/DONE"), "w").close()
 _dn.append(_sp_run("done", "--stdin", inp=json.dumps(_ss), env=dict(os.environ, TASKQ_DATA=_gd)))
 ok("spec.py done --stdin: same answers as with --spec", [x.returncode for x in _dn] == [1, 0])
-ok("spec.py shell --stdin: not JSON, an empty list or a list of non-strings -> exit 2, no traceback",
+ok("spec.py shell --stdin: not JSON, or an argument list instead of the spec -> exit 2, no traceback",
    all(r.returncode == 2 and "Traceback" not in r.stderr and not r.stdout
-       for r in (_sp_run("shell", "--stdin", inp="nope"), _sp_run("shell", "--stdin", inp="[]"), _sp_run("shell", "--stdin", inp="[1]"))))
+       for r in (_sp_run("shell", "--stdin", inp="nope"), _sp_run("shell", "--stdin", inp="[]"),
+                 _sp_run("shell", "--stdin", inp=json.dumps(["--spec", json.dumps(_ss)])))))
 
 
 # Model-specific readers live in the plugin's readers/: present in the tables after load
@@ -519,5 +520,26 @@ ok("spec.py collect --json: stdin spec and data dir -> one @@JSON line with vers
 _r = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "collect"], capture_output=True, text=True, input="{}")
 _r2 = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "collect", "--json"], capture_output=True, text=True, input="[1]")
 ok("spec.py collect: without --json, bad input -> exit 2", _r.returncode == 2 and _r2.returncode == 2)
+
+_odd = dict(key="ü/x'y", cmd="echo 'a b' \"$HOME\" `id` $(id); printf '%s\\n' \\ \n done", out="ü/x'y", vars={"TOKEN": "s3cr3t ünï"})
+_reply = S.claim_reply(_odd["key"], _odd, "f00d") + "\n"
+ok("claim reply: quotes, $, backticks, backslashes, newlines and non-ASCII come back as the same object, in three lines",
+   S.read_claim(_reply) == (_odd["key"], "f00d", _odd) and _reply.count("\n") == 3)
+_bad = {"truncated (no final newline)": _reply[:-1], "cut inside the spec": _reply[:len(_reply) // 2] + "\n",
+        "a key starting with a dash": S.claim_reply("-x/y", dict(_odd, key="-x/y"), "f00d") + "\n",
+        "no token": S.claim_reply(_odd["key"], _odd, "") + "\n", "a token with a space": S.claim_reply(_odd["key"], _odd, "a b") + "\n",
+        "an extra line": _reply + "more\n", "empty": ""}
+_errs = {}
+for _what, _text in _bad.items():
+    try:
+        S.read_claim(_text)
+    except S.SpecError as e:
+        _errs[_what] = str(e)
+ok("claim reply: a truncated or malformed reply is refused as a whole, and the error quotes nothing from it",
+   set(_errs) == set(_bad) and not any("s3cr3t" in e or "f00d" in e for e in _errs.values()), _errs)
+_k, _t, _f = S.read_claim(_odd["key"] + "\n--spec 'not json\n" + "f00d\n")
+_k2, _t2, _f2 = S.read_claim(_odd["key"] + "\n" + S.claim_reply("other/key", dict(_odd, key="other/key"), "x").split("\n")[1] + "\nf00d\n")
+ok("claim reply: an unusable task line or one naming another key keeps the key and token (to release) without a task",
+   (_k, _t, _f) == (_odd["key"], "f00d", None) and (_k2, _t2, _f2) == (_odd["key"], "f00d", None))
 
 fixture.finish()

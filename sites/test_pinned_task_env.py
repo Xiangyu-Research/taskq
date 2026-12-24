@@ -57,7 +57,7 @@ def main():
         assert missed.returncode == proto.EXIT["nothing"], missed
         fixture.passed("a task waiting for an older version is skipped before claiming it")
         launch = ["bash", str(CORE / "queue" / "run_task.sh"), "--stdin"]
-        inp = json.dumps(["--spec", json.dumps(spec)])
+        inp = json.dumps(spec)
 
         def run(extra=None):
             return subprocess.run(launch, env=env | (extra or {}), input=inp, capture_output=True, text=True, timeout=20)

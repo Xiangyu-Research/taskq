@@ -751,11 +751,6 @@ def has_progress(t, f, m=None):
     return m.fail is None and not m.broken("failtail")
 
 
-def run_args(t):
-    """Workers execute only the JSON frozen by the Hub."""
-    return ["--spec", json.dumps(t["spec"], ensure_ascii=False, separators=(",", ":"))]
-
-
 def allocation_fits(deadline, min_left=0):
     """No limit on resident workers or an unknown Slurm limit; otherwise more than min_left must remain."""
     return S.time_fits(deadline - time.time() if deadline else None, min_left)
@@ -805,7 +800,7 @@ def cmd_next(a):
         elif s.get("env_pins") and not ready(tuple(names), tuple(s["env_pins"].items())):
             why[t["key"]] = "env_version"
         else:
-            return t["key"] + "\n" + " ".join(shlex.quote(x) for x in run_args(t))
+            return t
         return None
     a.refused = set()
     sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -817,7 +812,7 @@ def cmd_next(a):
     try:
         rc, out = _claim(a, pick)
         if rc == 0:
-            print(out + "\n" + a.token)  # third line: the token for this claim (beat, release --token)
+            print(S.claim_reply(out["key"], out["spec"], a.token))
             sys.stdout.flush()
             printed = True
         elif rc == NOTHING and (counts := collections.Counter(why[k] for k in a.refused if k in why)):
@@ -1756,7 +1751,7 @@ def cmd_show(a):
     except DiskError as e:
         st, note = "?", str(e)
     print(f"{t['key']}: nice {t['nice']}, {st} {note}")
-    print(f"  run_task.sh {' '.join(shlex.quote(x) for x in run_args(t))}")
+    print(f"  run_task.sh --spec {shlex.quote(json.dumps(t['spec'], ensure_ascii=False, separators=(',', ':')))}")
     if s:
         import ws
         if ws.title(t):

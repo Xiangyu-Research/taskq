@@ -55,7 +55,7 @@ mkdir -p "$T/spy"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> %q\nexec %q "$@"\n' "$T/spy.log" "$(command -v python3)" > "$T/spy/python3"; chmod +x "$T/spy/python3"
 SPS=$(python3 "$HERE/testdata/sample.py" spec key=toy/st 'cmd=printf %s "$TOKEN" > {data}/toy/st.txt; touch {data}/toy/st/DONE' env=base out=toy/st \
       'done=["DONE"]' 'vars={"TOKEN": "s3cr3t-st"}')
-python3 -c 'import json, sys; print(json.dumps(["--spec", sys.argv[1]]))' "$SPS" > "$T/st.json"
+printf '%s' "$SPS" > "$T/st.json"
 : > "$T/spy.log"; PATH=$T/spy:$PATH $R --stdin < "$T/st.json" > /dev/null; rc=$?
 check "--stdin: runs the spec from stdin, the command gets its vars" "(( rc == 0 )) && [[ \$(cat $T/toy/st.txt) == s3cr3t-st && -e $T/toy/st/DONE ]]"
 check "--stdin: spec.py shell and done get the spec on stdin, no python3 command line holds it" \
@@ -67,7 +67,7 @@ check "old argument list is refused" "(( rc == 2 ))"
 SPS3=$(python3 -c 'import json, sys; s = json.loads(sys.argv[1]); s.update(key="toy/st3", out="toy/st3", cmd="touch {data}/toy/st3/DONE"); print(json.dumps(s))' "$SPS")
 : > "$T/spy.log"; PATH=$T/spy:$PATH $R --spec "$SPS3" > /dev/null; rc=$?
 check "--spec <JSON> by hand: spec.py still gets it on stdin" "(( rc == 0 )) && [[ -e $T/toy/st3/DONE ]] && grep -q 'spec.py shell --stdin' $T/spy.log && ! grep -q s3cr3t $T/spy.log"
-echo '["--spec", "{\"key\": \"st4\"}"]' | $R --stdin > /dev/null 2>&1; rc=$?
+echo '{"key": "st4"}' | $R --stdin > /dev/null 2>&1; rc=$?
 check "--stdin with a bad spec: exit 2, the reason in the part log of the key it names" "(( rc == 2 )) && grep -q 'not started: bad task spec: .' $T/logs/tasks/st4__test-1_part1.log"
 $R --stdin extra < "$T/st.json" > /dev/null 2>&1; rc=$?
 check "--stdin with more arguments: usage, exit 2" "(( rc == 2 ))"

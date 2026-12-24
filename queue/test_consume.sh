@@ -204,7 +204,7 @@ fi
 #   it is on no command line (every user of the node can read those), and the worker log names only the task
 if want secret; then
 env -u PYTHONOPTIMIZE python3 - "$HERE" << 'EOT' > "$T/secret_unit.out" 2>&1
-import json, os, shlex, stat, sys
+import json, os, stat, sys
 sys.path.insert(0, sys.argv[1])
 import consume
 said, calls = [], {}
@@ -223,13 +223,13 @@ consume.subprocess.Popen = popen
 w = consume.Worker.__new__(consume.Worker)
 w.data, w.get_end, w.pad_base, w.task_cpus, w.runs = "/d", None, None, 1, {}
 w.W = "fixture-worker"
-args = ["--spec", json.dumps(dict(key="t/x", cmd="true", out="out", done=["done"], inputs=[], res={}, vars={"TOKEN": "s3cr3t"}))]
+frozen = dict(key="t/x", cmd="true", out="out", done=["done"], inputs=[], res={}, vars={"TOKEN": "s3cr3t"})
 w.claim_started = 0
-w.start(w.claimed(0, "t/x\n" + " ".join(shlex.quote(a) for a in args) + "\ntok1", "", "job-1")[1])
+w.start(w.claimed(0, consume.spec.claim_reply("t/x", frozen, "tok1") + "\n", "", "job-1")[1])
 w.sid_of(w.runs[4242])
 assert w.runs[4242].sid == 9001 and w.runs[4242].sid_fd is None
 cmd, data, mode, nlink, key = calls["popen"]
-assert cmd == ["bash", consume.RUN_TASK, "--stdin"] and json.loads(data) == args and key == "t/x", calls["popen"]
+assert cmd == ["bash", consume.RUN_TASK, "--stdin"] and json.loads(data) == frozen and key == "t/x", calls["popen"]
 assert mode == 0o600 and nlink == 0, (oct(mode), nlink)  # readable only by this account, no name in any directory
 assert said == ["started t/x (pid 4242)"], said
 assert (w.runs[4242].outdir, w.runs[4242].safe, w.runs[4242].token) == ("/d/out", "t__x", "tok1"), vars(w.runs[4242])

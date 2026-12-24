@@ -195,7 +195,7 @@ fixture.ok("equal length does not imply the same prerequisite, cycles through sa
 def run_step(command):
     sp = spec.sendable(dict(step, cmd=command))
     return subprocess.run(["bash", str(Path(__file__).with_name("run_task.sh")), "--stdin"], env=dict(os.environ, TASK_JOBTAG="fixture"),
-                          input=json.dumps(["--spec", json.dumps(sp)]), text=True, capture_output=True)
+                          input=json.dumps(sp), text=True, capture_output=True)
 
 
 copy = data / step["out"]
@@ -227,7 +227,7 @@ fixture.ok("the worker runs literal commands and previously staged copies, only 
 
 def marker(cmd, launch=""):
     run = subprocess.run(["python3", str(Path(__file__).with_name("spec.py")), cmd, "--stdin"], text=True, capture_output=True,
-                         input=json.dumps(["--spec", json.dumps(spec.sendable(step))]), env=dict(os.environ, TASKQ_LAUNCH_ID=launch))
+                         input=json.dumps(spec.sendable(step)), env=dict(os.environ, TASKQ_LAUNCH_ID=launch))
     return run.returncode, run.stdout.strip()
 
 

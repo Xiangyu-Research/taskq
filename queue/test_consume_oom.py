@@ -6,7 +6,6 @@ fails, turns the failure reason into one the hub classes as out of memory (autom
 """
 import json
 import os
-import shlex
 import sys
 from subprocess import TimeoutExpired
 from unittest.mock import Mock, patch
@@ -210,7 +209,7 @@ ok("handoff keeps separate generations while retaining the old detached flag",
 def claim(key, token, jt):
     spec = dict(key=key, cmd="true", out="out", done=["done"], res={}, inputs=[], vars={})
     w.claim_started = C.time.monotonic()
-    return w.claimed(0, "\n".join([key, shlex.join(["--spec", json.dumps(spec)]), token]), "", jt)[1]
+    return w.claimed(0, C.spec.claim_reply(key, spec, token) + "\n", "", jt)[1]
 
 
 w.later, w.POLL, w.termination_pending, w.get_end = {}, 10, False, None

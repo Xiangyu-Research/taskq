@@ -11,7 +11,6 @@ import hashlib
 import json
 import math
 import os
-import shlex
 import signal
 import socket
 import subprocess
@@ -264,7 +263,7 @@ class Run:
         self.activity, self.sampled, self.idle_since = None, 0, None
         self.active_at = self.started
         self.lease_seen, self.lease_unknown = time.monotonic(), False
-        self.raw, self.unstarted, self.settled = None, None, False
+        self.frozen, self.unstarted, self.settled = None, None, False
         self.stop_mono = self.kill_at = self.signalled = None
         self.kill_sent, self.lost, self.stop_first, self.unreadable = 0, "", False, False
 
@@ -901,12 +900,7 @@ class Worker:
         V = proto.RUN_VARS
         env = dict(os.environ, **{V["key"]: key, V["jobtag"]: r.jtag, V["part"]: "1", V["cpus"]: str(self.task_cpus)})
         try:
-            args = shlex.split(r.raw)
-            if len(args) != 2 or args[0] != "--spec":
-                raise ValueError
-            s = spec.from_sent(args[1], stored=True)
-            if s["key"] != key:
-                raise ValueError
+            s = spec.from_sent(r.frozen, stored=True)
             outdir = os.path.join(self.data, spec.expand(s["out"], self.data))
             quiet = s.get("quiet_min") and s["quiet_min"] * 60
             launch = dict(worker=self.W, token=tok)
@@ -914,7 +908,7 @@ class Worker:
                 launch["control_worker_id"] = control
             if self.get_end:
                 launch.update(alloc_end=int(self.end))
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, spec.SpecError):
             # Never include a parser error in the log or failure record: it may quote secrets in the spec.
             r.unstarted = "invalid frozen task from next"
             self.close_run(r, time.time())
@@ -924,7 +918,7 @@ class Worker:
         try:
             # Both inputs are private, already unlinked files. The command and token stay off the process list.
             with tempfile.TemporaryFile("w+", encoding="utf-8") as f, tempfile.TemporaryFile("w+", encoding="utf-8") as permit:
-                json.dump(args, f, ensure_ascii=False)
+                json.dump(r.frozen, f, ensure_ascii=False)
                 f.seek(0)
                 json.dump(launch, permit)
                 permit.seek(0)
@@ -959,12 +953,13 @@ class Worker:
         """A complete reply from next becomes a registered Run holding the lease and token before there is a process."""
         if rc != X["next_ok"]:
             return rc, None, err
-        lines = out.rstrip("\n").split("\n")
-        if len(lines) != 3 or spec.bad_key(lines[0]) or not lines[2]:
+        try:
+            key, token, frozen = spec.read_claim(out)
+        except spec.SpecError:
             say("!! incomplete claim from next; no safe token to release")
             return rc, None, err
-        r = Run(None, lines[0], jtag=jt, token=lines[2])
-        r.raw, r.lease_seen = lines[1], self.claim_started
+        r = Run(None, key, jtag=jt, token=token)
+        r.frozen, r.lease_seen = frozen, self.claim_started
         self.runs[("claim", r.key)] = r
         return rc, r, err
 
