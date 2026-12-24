@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import signal
+import subprocess
 import sys
 import time
 
@@ -80,9 +81,17 @@ def run_pass(adv=True):
         msgs += [f"advance: {x}" for x in did]
         stuck.update(st)
         s["taskq"][E.HUB] = taskq.local_status()
+        import intents
+        lines, edited, st = intents.run()
+        msgs += lines
+        stuck.update(st)
+        if edited:
+            s["taskq"][E.HUB] = taskq.local_status()
     more, st = relay.run_all(s, False)
     msgs += more
     stuck.update(st)
+    if adv and s["taskq"][E.HUB] is not None:
+        stuck.update(intents.run(kinds=("rm",))[2])
     E.LOG.extend(msgs)
     return msgs, stuck
 
@@ -209,6 +218,9 @@ def scenario_pause(H, L, F):
     wait_pass(lambda: hub(H).get("assigned") != LAB and hub(L).get("assigned") != LAB, 120, "H and L leave the lab")
     ok("the Store has H's checkpoints up to the last round the old writer wrote", store_rounds("H")[-1:] == [last],
        (store_rounds("H")[-3:], last))
+    held = [x for x in E.LOG if x.startswith(f"held {H} ")]
+    ok("the hold message says the task is being handed back, the release says it was", held and all("being handed back" in x for x in held)
+       and any(x.startswith(f"res released {H}") for x in E.LOG), held)
     ok("nothing of H or L is left on the lab", H not in E.keys(LAB) and L not in E.keys(LAB) and H not in rtasks(LAB), E.keys(LAB))
     ok("H's lab Hub claim was replaced", hub(H).get("claim_token") != lease["claim_token"], hub(H))
     return last
@@ -302,6 +314,12 @@ def scenario_ten():
     ok("the Store unreachable while pausing: R is not released without its progress at the Store",
        hub(R).get("assigned") == LAB and SW.pause(LAB)["state"] == "pausing", hub(R))
     STUCK.discard(R)
+    n0 = len(log_rows(R))
+    r = subprocess.run([sys.executable, os.path.join(E.CORE, "monitor", "health.py"), "--why", "hub restart (test)"],
+                       capture_output=True, text=True, timeout=300)
+    new = log_rows(R)[n0:]
+    ok("a pass in a new hub process (no state carried over from this one) runs and takes up R's fetch", r.returncode == 0
+       and any("syncing incomplete" in m for m in new), (r.returncode, new, r.stdout[-1500:], r.stderr[-1500:]))
     wait_pass(lambda: SW.pause(LAB)["state"] == "paused", 120, "the pause completes once R is back")
     ok("R's progress reached the Store before its release", store_rounds("R") and hub(R).get("assigned") != LAB, store_rounds("R")[-1:])
     seen, _ = contacts()
@@ -315,6 +333,173 @@ def scenario_ten():
     wait_pass(lambda: all(hub(k)["state"] == "done" for k in [R, *ks[:8]]), 240, "all recovered tasks done")
     M.MACHINES[LAB]["ready"] = 2
     E.central(["rm", ks[8]])
+
+
+def log_rows(key):
+    import db
+    c = db.connect()
+    try:
+        return [m for (m,) in c.execute("SELECT msg FROM log WHERE key=? ORDER BY rowid", (key,))]
+    finally:
+        c.close()
+
+
+FAULTS, FIRED = {}, []
+_edits = E.RM._edits
+
+
+def edits(name, action, requests):
+    out = _edits(name, action, requests)
+    if name == LAB and FAULTS.get(action):
+        FAULTS[action] -= 1
+        FIRED.append((action, list(requests)))
+        return dict.fromkeys(requests, E.RM.Edit("unknown", "connection lost (test)"))
+    return out
+
+
+E.RM._edits = edits
+_push = relay.push_switches
+
+
+def push_switches(name, rs, dry, now=False, run=None):
+    real = run or (lambda c, i=None: C.run_on(name, c, timeout=300, input=i))
+
+    def run_(c, i=None):
+        mode = FAULTS.pop("write", None) if name == LAB and "overrides" in c else None
+        if mode:
+            FIRED.append(("write", mode))
+        if mode == "fail":
+            return 1, "", "No space left on device (test)"
+        res = real(c, i)
+        return (255, "", "connection lost (test)") if mode == "lost" else res
+    return _push(name, rs, dry, now, run_)
+
+
+relay.push_switches = push_switches
+_prepare = relay.prepare
+
+
+def prepare(s, name, dry, wanted=None):
+    c = _prepare(s, name, dry, wanted)
+    if name == LAB and FAULTS.pop("stale", None):
+        FIRED.append(("stale", c["observed"]))
+        c["observed"] -= proto.SITE_FRESH + 60
+    return c
+
+
+relay.prepare = prepare
+
+
+def tq(*args):
+    rc, out, err = taskq.run(list(args))
+    return rc, out + err
+
+
+def scenario_faults():
+    """4: lost receipts, a failed control write, rm, move, a same-name submission and a bundle switch during one pause."""
+    assert SW.main(["drain", TWO]) == 0
+    M.MACHINES[LAB]["ready"] = 4
+    P = submit("P", 4, 4000)
+    wait_pass(lambda: out_progress(LAB, P) >= 2, 120, "P runs on the lab")
+    Q = [submit(f"Q{i}", 30, 3) for i in range(3)]
+    wait_pass(lambda: all(k in rtasks(LAB) for k in Q), 60, "three more wait on the lab")
+    kept = {}
+
+    def rp():
+        n = len(FIRED)
+        out = run_pass()
+        for a, ks in FIRED[n:]:
+            if a in ("hold", "remove"):
+                kept[a, ks[0]] = (hub(ks[0]).get("assigned"), counts(ks[0]).get(proto.EV_RETURNED, 0))
+        return out
+    FAULTS.update(write="fail", remove=1, hold=1)
+    assert SW.main(["pause", LAB]) == 0
+    rc, out = tq("rm", Q[1])
+    E.LOG.append(f"rm during pause: {rc} {out}")
+    ok("rm of a task the pausing lab still claims is refused, naming stop first", rc and "stop it first" in out
+       and hub(Q[1]).get("assigned") == LAB, out)
+    rc, out = tq("stop", "--why", "test", Q[1])
+    ok("stop of that task is accepted", rc == 0, out)
+    import intents
+    rc, o, e = E.fixture.capture(intents.main, ["move", Q[2], "--to", TWO], exit_code=True)
+    out = o + e
+    ok("move of a task on the pausing lab is accepted", rc == 0, out)
+    msgs, stuck = rp()
+    ok("a failed control write: reported, the lab has no pause drain yet, the pause is still pausing",
+       ("write", "fail") in FIRED and proto.alert_id("site", LAB, "switches") in stuck and "*" not in overrides(LAB)
+       and SW.pause(LAB)["state"] == "pausing", (FIRED, list(stuck), overrides(LAB)))
+    FAULTS["write"] = "lost"
+    msgs, stuck = rp()
+    ok("a control sent whose receipt is lost: the drain is there; the next pass sees it and does not write again",
+       ("write", "lost") in FIRED and "*" in overrides(LAB), (FIRED, overrides(LAB)))
+    msgs, _ = rp()
+    ok("…no second write", not any("pushed switches" in m for m in msgs), msgs)
+    FAULTS["stale"] = 1
+    before = {k: hub(k).get("claim_token") for k in (P, *Q)}
+    msgs, stuck = rp()
+    ok("a lab report older than the freshness limit: the pass takes no action there (no hold, release or drop) and keeps every claim",
+       FIRED[-1][0] == "stale" and hub(P).get("assigned") == LAB and {k: hub(k).get("claim_token") for k in (P, *Q)} == before
+       and not any(m.startswith(("held ", "res released", "dropped ")) for m in msgs), (msgs, stuck.keys()))
+    m2, _ = rp()
+    ok("…and the next pass, with a fresh report, takes P up again", any(P in m for m in m2), m2)
+    with open(os.path.join(E.CONF, "machines.py"), "a") as f:
+        f.write("\n# bundle switch during a pause\n")
+    nbid = E.register_bundle(E.RB.build(None)[0])
+    seen = []
+    for _ in range(40):
+        rp()
+        seen.append({k: hub(k).get("assigned") for k in (P, *Q)})
+        if SW.pause(LAB)["state"] == "paused":
+            break
+        time.sleep(0.5)
+    ok("the pause completes through lost hold and removal receipts, a manual rm and a move and a bundle switch",
+       SW.pause(LAB)["state"] == "paused" and not FAULTS.get("hold") and not FAULTS.get("remove"), (FAULTS, FIRED, seen[-3:]))
+    ok("right after each lost receipt the Hub still holds the lab's claim (no release on an unconfirmed edit)",
+       len(kept) == 2 and all(v[0] == LAB for v in kept.values()), kept)
+    ok("a later pass confirmed each and released it once", all(counts(k).get(proto.EV_RETURNED, 0) == r0 + 1 or hub(k).get("state") is None
+                                                               for (a, k), (_, r0) in kept.items()), {k: counts(k) for _, k in kept})
+    ok("P's progress reached the Store; nothing of these is left on the lab",
+       store_rounds("P") and not set(E.keys(LAB)) & {P, *Q} and not set(rtasks(LAB)) & {P, *Q}, (E.keys(LAB), store_rounds("P")[-1:]))
+    cur = os.path.basename(os.path.realpath(os.path.join(M.MACHINES[LAB]["root"], proto.ROOT["current"])))
+    ok("the lab switched to the new bundle during the pause", f"res switched to code {nbid}" in E.LOG and cur == nbid, (cur, nbid))
+    for k in (P, Q[0]):
+        c = counts(k)
+        ok(f"{k}: one submission, one release, no failure", c.get(proto.EV_SUBMITTED) == 1 and c.get(proto.EV_RETURNED) == 1
+           and not c.get(proto.EV_FAILED), c)
+    import pipeline
+    before = {k: v for k, v in E.hub_tasks().items() if "/Q0@" in k}
+    rc, o, e = E.fixture.capture(lambda: pipeline.execute(pipeline.parse(["--nice", "30", os.path.join(SD, "two", "Q0")])), exit_code=True)
+    after = {k: v for k, v in E.hub_tasks().items() if "/Q0@" in k}
+    run_pass()
+    ok("a same-name submission during the pause is refused as already queued; the queued one is unchanged and stays off the lab",
+       rc and "already queued" in o + e and after == before and not set(E.keys(LAB)) & set(after), (rc, o + e, after))
+    rc, out = tq("rm", Q[1])
+    ok("once the pause released it the stopped task stays stopped and rm removes it", rc == 0 and not hub(Q[1]), (rc, out, hub(Q[1])))
+    assert SW.main(["pause", LAB, "--clear"]) == 0
+    SW.drop("drain", TWO)
+    open(os.path.join(CTL, "finish_out_P"), "w").close()
+    wait_pass(lambda: all(hub(k).get("state") == "done" for k in (P, Q[0], Q[2])), 120, "all done after the pause")
+    ok("the moved task ran on site-two", counts(Q[2]).get(proto.EV_RETURNED) and hub(Q[2])["state"] == "done", hub(Q[2]))
+    M.MACHINES[LAB]["ready"] = 2
+
+
+def scenario_window():
+    """Resume keeps a GPU's time-window drain (and its end)."""
+    if SW.drained(LAB, "gpu0"):
+        assert SW.main(["drain", f"{LAB}/gpu0", "--clear"]) == 0
+    lt = time.localtime(time.time() + 7200)
+    M.MACHINES[LAB]["workers"][0]["window"] = (f"{lt.tm_hour:02d}:00", f"{(lt.tm_hour + 1) % 24:02d}:00")
+    run_pass()
+    w0 = SW.drained(LAB, "gpu0")
+    ok("outside its window the GPU is drained until the window opens", w0 and w0["value"] == "on" and w0["until"] and w0.get("by") == proto.WINDOW_BY, w0)
+    assert SW.main(["pause", LAB]) == 0
+    wait_pass(lambda: SW.pause(LAB)["state"] == "paused", 60, "pause with nothing running")
+    assert SW.main(["pause", LAB, "--clear"]) == 0
+    contacts()
+    w1, d = SW.drained(LAB, "gpu0"), overrides(LAB).get(wid(LAB, "gpu0"), {})
+    ok("after the pause is cleared the window drain and its end are unchanged, also on the lab",
+       w1 and w1["until"] == w0["until"] and w1.get("by") == proto.WINDOW_BY and d.get("until") == w0["until"] and "*" not in overrides(LAB), (w0, w1, d))
+    del M.MACHINES[LAB]["workers"][0]["window"]
 
 
 def scenario_gpu():
@@ -405,7 +590,9 @@ def main():
     ok("H's downstream marker exists once it is done", os.path.exists(done_marker("H")))
     wait_pass(lambda: SW.pause(LAB)["state"] == "paused", 60, "the first pause completes")
     scenario_ten()
+    scenario_faults()
     scenario_gpu()
+    scenario_window()
 
 
 if __name__ == "__main__":
