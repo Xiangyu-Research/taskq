@@ -1997,7 +1997,7 @@ def test_pause_return():
         try:
             for rs, kst, want in [(RS(), {}, ["withdraw"]), (RS(rtask(K, "input")), st, ["withdraw"]),
                                   (RS(rtask(K, "stopped")), st, ["withdraw"]), (RS(resumed), st, ["withdraw"]),
-                                  (RS(dict(rtask(K, "input"), worker="w1")), st, [])]:
+                                  (RS(dict(rtask(K, "input"), worker="w1")), st, []), (RS(), st, ["abandon"])]:
                 acts, back = returned(rs, kst)
                 assert acts == [] and back == want, (rs, acts, back)
             with patched(relay.refill, site_progress=lambda v: True):
@@ -2019,6 +2019,14 @@ def test_pause_return():
             assert ops(acts) == [("drop", K)] and "taskq retry" in acts[0]["release"], acts
             acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, RS(rtask(K, "stopped")), st)[0]
             assert ops(acts) == [("drop", K)] and "stopped" in acts[0]["release"], acts
+            ran = dict(tasks={K: dict(runs=[dict(epochs_done=3)])})
+            for stop in ("2026-12-01 10:00:00 user", "2026-12-01 10:00:00 " + proto.READY_HOLD):
+                copy, kst = RS(dict(rtask(K, "stopped"), stopped=stop), **ran), keymap(K)
+                acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, copy, kst)[0]
+                assert ops(acts) == [("fetch", K)] and acts[0]["partial"] == "return-" + stop, (stop, acts)
+                kst["keys"][NAME][K]["synced_failure"] = acts[0]["partial"]
+                acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, copy, kst)[0]
+                assert ops(acts) == [("drop", K)] and acts[0]["held_stop"] == stop and acts[0]["release"], (stop, acts)
             rw = keymap(K)
             rw["keys"][NAME][K]["frozen"] = SA.frozen(K, mounted=dict(virtual=False, mounts=[dict(mode="rw", target="/rw", source="/d")]))
             acts = fixture.relay_plan(S0([failed]), NAME, RS(rf), rw)[0]
@@ -2058,6 +2066,7 @@ def test_pause_return():
         msg, al = wd(NAME, [], s=hub)
         assert msg.startswith(f"{M.label(NAME)} pausing: recovered 10/11"), msg
         assert al[proto.alert_id("site", NAME, "pausing")]["data"]["waits"] == {"check": [ten[9]]}, al
+        assert "--restart" not in al[proto.alert_id("site", NAME, "pausing")]["msg"], al
         restarted = dict(S0([mtask(ten[9], since=now)]), controls=SW.Controls.read())
         assert "recovered 10/11" in wd(NAME, [], s=restarted)[0]
         relay.events.add("relay", f"released {ten[9]}", key=ten[9], site=NAME, kind=proto.EV_RETURNED)
@@ -2083,6 +2092,26 @@ def test_pause_return():
        " stopped one is released stopped; wind_down counts returns from relay events (a task taken elsewhere still counts), waits for"
        " backups by recorded sources (none recorded counts), environment builds, and for a Store pause other pauses and transfers;"
        " a pure Store pause completes; ten returns with one stuck count once each across a hub restart and replayed records")
+
+
+def test_pause_store_blocker():
+    """A pause whose copies must return through a Store that is paused itself names the Store's pause as what it waits for."""
+    SW, K, H = relay.switches, "D1_x/tr/0", M.store()
+    now = time.time()
+    try:
+        SW.put("pause", H, "on", why_="disk", now=now - 30)
+        with patched(relay.jobs, jobs=lambda *a, **kw: []):
+            assert relay.wind_down(S0([]), H, None, {})[0].startswith(f"{M.label(H)} paused")
+            SW.put("pause", NAME, "on", why_="maint", now=now - 20)
+            rs = dict(RS(dict(rtask(K, "stopped"), stopped="1 " + proto.READY_HOLD)),
+                      overrides_digest=relay.C.controls_digest(SW.site_doc(NAME, {w["name"]: w["id"] for w in M.workers(NAME)})))
+            msg, al = relay.wind_down(S0([mtask(K)]), NAME, rs, keymap(K), dry=True)
+        problem = al[proto.alert_id("site", NAME, "pausing")]
+        assert f"taskq pause {H} --clear" in msg and problem["data"]["blocked_by"] == H, (msg, problem)
+    finally:
+        SW.drop("pause", NAME)
+        SW.drop("pause", H)
+    ok("a pause waiting to return copies through a paused Store names the Store's pause as its blocker")
 
 
 def test_pause_failure_survives_release():
@@ -4358,6 +4387,7 @@ if __name__ == "__main__":
     test_pause_one_writer()
     test_windows()
     test_pause_return()
+    test_pause_store_blocker()
     test_pause_failure_survives_release()
     test_release_clears_failure()
     test_pause_store_transfer()

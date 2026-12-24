@@ -418,7 +418,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
         # Keep partial output acknowledgements separate from successful publication.
         # A failed step retains its original claim; never let a retry race the pull.
         mounted = (k or {}).get("frozen", {}).get("store", {}).get("params", {}).get("mounted")
-        held = ast == proto.S_STOPPED and tstate == proto.S_CLAIMED and proto.ready_held(a.get("stopped"))
+        held = ast == proto.S_STOPPED and (tstate == proto.S_CLAIMED and proto.ready_held(a.get("stopped")) or winding
+                                           and tstate == proto.S_STOPPED and ran_there(view.get(key), a))
         retire = winding and (ast == proto.S_STOPPED and tstate == proto.S_STOPPED or ast == proto.S_FAILED and (
             asked or t.get("fail_tail") and not newer_tail(name, a.get("fail_tail"), t.get("fail_tail"))))
         if held or (mounted and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"])):
@@ -664,6 +665,12 @@ def fail_group(t):
     """Count failed steps of one pipeline once for auto_drain. Other keys count individually."""
     w = ws.parse_key(t["key"])
     return w[0] if w else t["key"]
+
+
+def ran_there(v, a):
+    """A copy on a pausing executor that may hold progress, so it returns through a partial fetch before it is removed."""
+    v = v or {}
+    return bool(refill.site_progress(v) or v.get("runs") or a["state"] == proto.S_STALE or proto.ready_held(a.get("stopped")))
 
 
 def retractable(t, c, name, now):
@@ -1053,7 +1060,7 @@ def reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks, inputs):
 def stranded(s, ctxs, now=None):
     """Hand back assignments that cannot go on where they are, each as soon as nothing can write it, by the one return path
     (withdraw; or hold, partial fetch, drop, release): on a pausing executor every one, a copy with progress held for its
-    return, an input transfer stopped; elsewhere only idle, unstarted ones with a lasting eligibility problem. Only executors read
+    return, an input transfer stopped, a placement its executor lists no row for retired once a fresh read confirms the row absent; elsewhere only idle, unstarted ones with a lasting eligibility problem. Only executors read
     this pass."""
     now = now or time.time()
     s = index_queue(s)
@@ -1085,11 +1092,17 @@ def stranded(s, ctxs, now=None):
             if unstaged:
                 if not t.get("claim_token") or c["rs"]["taskq"].get("unreadable_rows"):
                     continue
+            elif pause and key not in c["rt"]:
+                rec = keys[key]
+                if (t.get("claim_token") and not c["rs"]["taskq"].get("unreadable_rows") and ST.record(key, rec) is not None
+                        and not rec.get("drop_pending") and rec.get("claim_token") == t["claim_token"]):
+                    back.setdefault(n, []).append(dict(op="abandon", key=key, placement=Placement.of(rec), token=t["claim_token"],
+                                                       release=f"{L} is pausing ({pause['why']}); never queued there, handed back to the hub queue"))
+                continue
             elif not retractable(t, c, n, now):
                 continue
             if pause:
-                v = view.get(key) or {}
-                half = not unstaged and bool(refill.site_progress(v) or v.get("runs") or c["rt"][key]["state"] == proto.S_STALE)
+                half = not unstaged and ran_there(view.get(key), c["rt"][key])
                 back.setdefault(n, []).append(dict(op="rhold" if half else "withdraw", key=key, unstaged=unstaged, token=t.get("claim_token"),
                                                    why=f"{L} is pausing ({pause['why']}); {'being handed' if half else 'handed'} back to the hub queue"))
                 continue
@@ -2184,11 +2197,17 @@ def wind_down(s, name, rs, st, dry=False, now=None):
         parts.append("its drain not confirmed yet")
     if live:
         parts.append(f"{len(live)} worker{'s' if len(live) > 1 else ''} still running")
+    blocker = None
+    if not store and (waits.get("fetch") or held & rt.keys()) and (why := controls.contact(M.store())):
+        blocker = M.store()
+        parts.append(f"returns wait for the Store, {M.label(blocker)}, which is paused ({why}): taskq pause {blocker} --clear lets them go on")
     if left or parts:
         msg = f"{L} pausing: recovered {back}/{back + len(held)}" + (f", {', '.join(parts)}" if parts else "")
-        return msg, {aid: alert(msg + "; nothing new starts there. To give up a copy's progress instead: taskq move <task> --restart",
+        copies = rt.keys() & ({k for ks in waits.values() for k in ks} | held)
+        return msg, {aid: alert(msg + "; nothing new starts there" + (". To give up a copy's progress instead: taskq move <task> --restart"
+                                                                      if copies else ""),
                                 after=proto.PAUSE_WAIT, machine=name, state=proto.PAUSE_STATE[proto.PAUSE_ON], recovered=back,
-                                left=left, waits={k: sorted(set(v)) for k, v in waits.items()})}
+                                left=left, waits={k: sorted(set(v)) for k, v in waits.items()}, **({"blocked_by": blocker} if blocker else {}))}
     done = f"all {back} tasks recovered"
     if dry:
         return f"{L} would be paused: {done}", {}
