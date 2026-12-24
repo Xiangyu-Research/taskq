@@ -629,6 +629,12 @@ The runner checks the staged workspace and read-only inputs, then rechecks the l
 time remaining and pinned environment before starting the command. A missing private workspace or an
 uncertain disk check defers the task. Only a confirmed missing input requests restaging.
 A successful command can publish completion only after the training session is confirmed empty.
+Each claim becomes one run as soon as the reply holds its token, before any process starts, and every way it ends (a veto,
+a stop before launch, a launch error, an exit) settles it once. A stop is only a request: the worker records the first reason
+and its time, signals every stopping run at once, and escalates each by its own deadline while the others keep their heartbeats.
+It signals only a session whose start time still matches, and keeps supervising (and heartbeating) a run until its session is
+verified clear, also when it shuts down. A failure the runner reported before a stop stays a failure. `spec.py begin` prints the
+identity of the completion reservation it made; only the launch holding that identity may complete or fail it.
 The worker settles each result against its original claim token. It retries uncertain writes for a limited
 time without renewing finished tasks. It defers a code switch until pending launches and settlements clear.
 

@@ -55,6 +55,50 @@ worker's single stop path (a stop racing a claim, a worker killed mid-return).
 
 `jobs.stop_all` (hub jobs, called by `relay.execute` and `relay._jobs`) is a different function from `Worker.stop_all` and is not part of these rows.
 
+## Worker run lifecycle (batch 5)
+
+Inventory at `ff18ea36` of every caller in `queue/consume.py` that creates a process, sends a signal, releases, fails, records
+missing inputs, renews or leads to a marker write (markers are written by `run_task.sh` through `spec.py begin / complete / failed`).
+
+| kind | caller (enclosing function) | what it did at `ff18ea36` |
+|---|---|---|
+| process | `Worker.start` | `Popen(run_task.sh --stdin)` with the private spec and permit files and the session pipe |
+| process | `Worker.claim` | `Popen(taskq.py next)`, bounded by the next renewal; `p.terminate()` on TERM or deadline |
+| process | `Worker.tq` (beat, release, missing) | `Popen(taskq.py <cmd>)`, at most one stuck child per command, `p.kill()` on timeout |
+| process | `out_of` (`check_activity`: `nvidia-smi pmon`), `Worker.monitor` (`gpu_query`), `slurm.end_time` (`squeue`) | read-only probes with timeouts |
+| process | `Worker.selftest`, `Worker.prepare_launcher`, `Worker.switch` (`execvpe`) | bundle switch |
+| signal | `Worker.stop_tree` (`killpg`, `pkill -s`, `kill` along `tree`) | the only signal sender, called by `terminate`, `watch_runs`, `reap`, `detach`, `beat` |
+| signal | `Worker.terminate` (from `stop_all`, `check_stops`) | TERM, a blocking wait, KILL, a blocking wait |
+| signal | `Worker.check_stops` (from `loop`, `nap`) | blocking stop of the requested runs (up to `STOP_WAIT` + 1 s) |
+| signal | `Worker.watch_runs` | KILL at `GIVEUP // 3` after a stop request, follow at `GIVEUP` |
+| signal | `Worker.reap` | repeated KILL for a followed run after `STOP_WAIT` |
+| signal | `Worker.detach` (from `reap`) | TERM for a session left after its wrapper |
+| signal | `Worker.beat` | TERM on a lost or unconfirmed lease |
+| release | `Worker.start` | pad not confirmed or TERM before launch: `record_exit("release")` by name and token |
+| release | `Worker.claim` | a complete reply that raced TERM or the deadline: `record_exit("release")` |
+| release | `Worker.settle` (from `close_run`, called by `reap`, `check_stops`, `stop_all`) | release, failure or missing by exit code |
+| release | `Worker.retry_exits` (from `loop`, `nap`, `stop_all`) | replays `pending_exits` with the original token |
+| fail | `Worker.fail` (from `start`: invalid frozen task, launch error; from `settle`) | `release --failed` plus own-failure counting |
+| missing | `Worker.settle` (`run_missing`); `Worker.adopt_exits` (handoff `pending_missing`) | `missing` with the original token |
+| renew | `Worker.beat` | `beat --strict` per run, bounded by each lease's stop margin |
+| marker | `run_task.sh` (`spec_py begin` after `launch-check`, `marker complete / failed` after the session is clear, `on_term`'s `spec_py failed`) | reservation `<marker>.tmp` written empty: any launch could complete another's reservation |
+
+After batch 5:
+
+| kind | caller | what it does now |
+|---|---|---|
+| run | `Worker.claimed` (from `claim`) | a complete claim reply becomes a `Run` with key, token and lease time before any PID; an incomplete reply has no token and writes nothing |
+| settle | `Worker.close_run` -> `Worker.settle` | the only way a run ends, for every early exit too (veto, TERM before launch, invalid frozen task, launch error, a reply that raced TERM): once per run (`settled`), with its own token |
+| stop | `Worker.request_stop` (from `check_stops`, `stop_all`, `beat`, `detach`) | records the first reason and a monotonic time and sets a deadline; never waits, never signals |
+| signal | `Worker.supervise` (from `loop`, `nap`, `check_stops`, `beat`, `stop_all`) | TERM to every newly stopping run, then KILL per run past its own deadline, follow at `GIVEUP`; `stop_tree` is still the only sender and checks the session's start time |
+| exit | `Worker.state` | one reading: wrapper alive, else session pipe, else `session_state`; a run whose session is not verified clear stays supervised (also in `stop_all`, which no longer gives up) |
+| result | `Run.raw` / `Run.stop_first` | a failure the wrapper reported before any stop is kept as a failure; a stop that came first releases |
+| lost | `Run.lost` (from `beat`) | a lost or unconfirmed lease stops the run and writes nothing back, retries included |
+| marker | `spec.py begin` prints the reservation's identity (device, inode, ctime); `run_task.sh` passes it as `TASKQ_LAUNCH_ID`; `complete` / `failed` refuse another launch's reservation; `on_term` fails the reservation only after `stop_session` confirms the session is gone |
+
+Deleted: `Worker.terminate`, `run_state`, `alive`, the blocking wait in `check_stops`, the give-up path in `stop_all`, KILL in
+`watch_runs`, the direct `record_exit("release")` in `claim` and `start`.
+
 ## Regression cases
 
 A pending check (`fixture.pending(batch, what, got, old, fixed)`) compares the observed value with the baseline's wrong value: while it is unchanged it prints a `SKIP:` line naming that value; once the fix holds it fails so that the batch replaces it with a plain assertion; any other value fails too, so a new wrong behaviour is not hidden.
@@ -74,6 +118,7 @@ A pending check (`fixture.pending(batch, what, got, old, fixed)`) compares the o
 | D, E a strict beat or a release without a token changes the current lease | `queue/test_taskq.py` | real file queue | 2 (plain assertion) |
 | F unsupported handoff version accepted | `queue/test_worker_process.py` | real `Worker` object, no child process | 6 |
 | G admission and busy count disagree for a session left after its wrapper | `queue/test_worker_usage.py` | real `Worker` object and usage file | 6 |
+| batch 5 one run per claim: a stop does not block other runs' heartbeats; a failure before a stop stays a failure; a session left after its wrapper is supervised; a reused PID is not signalled; one settlement per run; no write after a generation change or a lost lease; early exits settle once; shutdown waits for an unverified session | `queue/test_worker_run.py`; older launch's reservation in `queue/test_pipeline.py` | real `run_task` child processes (`testdata/wrapper.py`), real file queue | 5 (plain assertions) |
 
 `sync/test_ui.cjs` uses the current limit codes (`gpu_mem`, no `cpus`) and the partial-forecast metric text; it passes in Chromium. The WebKit run needs system libraries the build box lacks and is left to CI.
 
@@ -92,5 +137,8 @@ These changes need the hub and every executor bundle on the new code at once; a 
 | the worker passes its token as `--token -` on stdin | none within a bundle (the worker runs the `taskq.py` of its own bundle); a new `taskq.py` still accepts an old worker's `--token T` |
 | batch 4: the adapter interface (`worker_jobs` replaces `idle`, `plan` takes no `drains`), `Demand.closed`, `refill.openings` and the forecast | hub-only, inside one core version; no executor protocol, JSON field or worker call changes. Visible change: a drained live resident worker no longer counts as a free slot, a worker under a timed drain counts from its end, and a forecast with no open slot covers only running tasks |
 | batch 3: withdrawals and holds carry the copy's claim token, `by` its own token, a directed one `victim` | hub-only (planned and carried out by the same hub pass); the executor `hold` edit is unchanged (submission entry time and idle state), so no executor protocol change |
+| batch 5: worker shutdown waits until every session is verified clear | a resident or Slurm worker given TERM whose training ignores TERM and KILL (stuck in I/O) stays, heartbeating, instead of exiting after `GIVEUP`; a Slurm job then ends only at its time limit |
+| batch 5: `spec.py begin` prints the reservation identity, `complete` / `failed` require it in `TASKQ_LAUNCH_ID` | `run_task.sh` and `spec.py` ship in one bundle, so no mixed pair runs; a run started by an old bundle's `run_task.sh` and finishing after a code switch uses its own old `spec.py` (paths inside its bundle) |
+| batch 5: claim, start and settle inside the worker | internal only; worker calls, exit codes and the handoff fields are unchanged (`test_compat.py`) |
 
 Recommendation: switch the hub and all bundles together in one cutover, with `taskq hub run` stopped, rather than letting bundles follow one by one.
