@@ -2114,7 +2114,7 @@ def test_pause_failure_survives_release():
         with patched(relay.events, **quiet):
             acts, _ = fixture.relay_plan(s, NAME, RS(), {})
             back, _ = relay.stranded(relay.index_queue(s), {NAME: context(NAME, dict(rs=RS(), st={}, acts=acts))}, now)
-        assert [(a["op"], a.get("unstaged")) for a in back[NAME]] == [("withdraw", True)], back
+        assert [(a["op"], a.get("unstaged"), a.get("token")) for a in back[NAME]] == [("withdraw", True, tok)], back
         relay.execute(NAME, back[NAME], s)
         assert relay.taskq.claim_info(key) is None and relay.taskq.fail_tail(key) == dict(tail, why=None)
         claimed()
@@ -3102,6 +3102,85 @@ def test_one_yield_one_source():
     ok("two replaceable copies on the target let two tasks go")
 
 
+def test_promise_across_passes():
+    """Case 5 across passes: a directed move keeps its promised copy on the target until it is back at the Hub, however many
+    passes its return takes (a held copy whose progress is still coming back, a stopped input transfer); no other source gets
+    it meanwhile, and once back it displaces it."""
+    import intents
+    Y = "site-slurm"
+    k1, k2, k3 = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0"
+    job = lambda j: [j, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
+    r1, r2, r3 = [dict(rtask(k, "free"), nice=n, order=n) for k, n in ((k1, 2), (k2, 3), (k3, 9))]
+    held = dict(rtask(k1, "stopped"), nice=2, order=2, stopped=f"1 {proto.READY_HOLD}")
+    rows = [mtask(k1, nice=2, added=1.0), mtask(k2, nice=3, order=2, added=2.0), mtask(k3, assigned=Y, nice=9, added=3.0)]
+    back = [mtask(k1, "free", None, nice=2, added=1.0)] + rows[1:]
+
+    raw = []
+
+    def run(rows, here):
+        ctx = {NAME: dict(rs=RS(*here, squeue=[]), st=keymap(*(r["key"] for r in here))),
+               Y: dict(rs=RS(r3, squeue=[job("101")]), st=keymap(k3, name=Y))}
+        placed = {}
+        with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=1):
+            out, _ = assign(S0(rows), ctx, {}, placed)
+        raw[:] = [a for v in out.values() for a in v]
+        return {n: [(a["op"], a["key"], a.get("direct")) for a in v] for n, v in out.items() if v}
+    for how, slow in (("held, progress still coming back", [held, r2]), ("input transfer stopped", [r2])):
+        db = relay.taskq.ST().conn()
+        with HDB.tx(db):
+            db.execute("DELETE FROM intent")
+        assert run(rows, [r1, r2]) == {NAME: [("withdraw", k1, Y)]} and raw[0]["victim"] == dict(key=k3, token="tok"), raw
+        assert intents.direct(rows[0], NAME, Y, "test")
+        for _ in range(2):
+            out = run(rows, slow)
+            assert not any(d == Y for v in out.values() for _, _, d in v) and Y not in out, (how, out)
+        out = run(back, [r2])
+        assert out.get(Y) == [("withdraw", k3, None)] and NAME not in out, (how, out)
+    ok("case 5 across passes: a directed move's promised copy stays its own until it is back, then it displaces it")
+
+
+def test_pass_cost():
+    """A large queue of workspace steps costs one plan read and at most one done-marker scan per step, one input inventory per
+    task that reaches placement, one keys state read and no remote call or Hub queue read in a dry plan and assign."""
+    import ws as WS
+    N, C = 40, 8
+    paths = {}
+    for i in range(N):
+        os.makedirs(f"{STORE}/cost{i % 10}", exist_ok=True)
+        mount = f'[[mounts]]\nsource = "{STORE}/cost{i % 10}"\ntarget = "m"\nmode = "{"rw" if i % 3 == 0 else "ro"}"\n'
+        paths.update(ws_plans("pass_cost", {f"w{i}": (f'after = ["../w{i - 1}"]\n' if i % 4 else "") + mount + GPU_STEP}))
+    rows = []
+    for i in range(N):
+        k, sp = WS.key_of(os.path.realpath(paths[f"w{i}"]), 1), WS.saved(paths[f"w{i}"])["steps"][0]
+        rows.append(mtask(k, recipe=proto.WS_RECIPE, spec=sp, nice=i % 7) if i < C
+                    else mtask(k, "free", None, recipe=proto.WS_RECIPE, spec=sp, nice=i % 7, order=i))
+    rows += [mtask(f"D{i}_p/tr/0", "free", None, nice=i % 9, order=i) for i in range(20)]
+    for ready in (4, N):
+        counts = dict.fromkeys(("saved", "done", "export", "procs", "queue", "state"), 0)
+
+        def counted(name, real, value=None):
+            def f(*a, **kw):
+                counts[name] += 1
+                return real(*a, **kw) if value is None else value
+            return f
+        with sites_as({}), mpatch(NAME, ready=ready), patch.object(WS, "saved", counted("saved", WS.saved)), \
+                patch.object(WS, "done_steps", counted("done", WS.done_steps)), patch.object(subprocess, "run", counted("procs", subprocess.run)), \
+                patch.object(relay.taskq, "read_tasks", counted("queue", relay.taskq.read_tasks)), \
+                patch.object(ST, "load_state", counted("state", ST.load_state)), patch("mounted.export", counted("export", None, (1000, {}))):
+            s = relay.index_queue(S0(rows))
+            s["st"] = ST.load_state("keys")
+            ctxs = {NAME: context(NAME, dict(rs=RS(), st={}))}
+            s["blocking"] = relay.pass_blocking(s, {n: dict(c, observed=time.time()) for n, c in ctxs.items()}, time.time())
+            c = ctxs[NAME]
+            relay.plan(s, NAME, c["rs"], s["st"], view=c["view"], rt=c["rt"], blocking=s["blocking"])
+            placed = {}
+            relay.assign(s, ctxs, {}, placed, dry=True)
+        tried = sum(1 for d in placed["tasks"].values() if d.get("kind") != "workspace")
+        assert (counts["saved"] <= N and counts["done"] <= N and counts["export"] <= tried and counts["state"] <= 1
+                and counts["procs"] == counts["queue"] == 0), (ready, counts, tried)
+    ok("a large queue costs one plan read and one done scan per step, one inventory per placed task, no remote call or queue read")
+
+
 def test_direct_revoked():
     """An automatic directed move whose target no longer fits (drained, paused, no longer taking first) is dropped and the task
     competes for every executor again; a user's move keeps its target and waits with the reason."""
@@ -3162,7 +3241,7 @@ def test_yield_identity():
     def run(action, live):
         released.clear()
         with patched(relay.RT, check_claim=lambda *a: None), \
-                patched(relay.taskq, assignment_release_block=lambda k: None, claim_info=lambda k: live.get(("claim", k)),
+                patched(relay.taskq, assignment_release_block=lambda k: None, claim_info=lambda k: live.get(("claim", k), dict(assigned=Y, token="tok") if k == L else None),
                         find_task=lambda k: live.get(k), release_assignment=lambda n, k, t, note=None: released.append(k)):
             return [str(m) for m in relay.execute(Y, [dict(action, unstaged=True)], S0(rows))]
     live = {U: rows[0], L: rows[1]}
@@ -3171,13 +3250,33 @@ def test_yield_identity():
     for change, live_ in (("removed", {L: rows[1]}), ("resubmitted", {U: dict(rows[0], added=11.0), L: rows[1]}),
                           ("reniced", {U: dict(rows[0], nice=9), L: rows[1]}),
                           ("claimed", {U: rows[0], L: rows[1], ("claim", U): dict(assigned=NAME, token="x")}),
-                          ("victim reniced", {U: rows[0], L: dict(rows[1], nice=1)})):
+                          ("victim reniced", {U: rows[0], L: dict(rows[1], nice=1)}),
+                          ("victim claimed again", {U: rows[0], L: rows[1], ("claim", L): dict(assigned=Y, token="new")})):
         msgs = run(act, live_)
         assert released == [] and any("kept " + L in m for m in msgs), (change, msgs)
     ok("a withdrawal for a task that left, was resubmitted, reniced or claimed meanwhile, or whose copy became as urgent, is dropped")
     msgs = run(dict(act, by=None), {L: rows[1]})
     assert released == [L], msgs
     ok("a withdrawal over a lowered ready limit needs no task it is for")
+    for planned in (dict(act, by=None, token=None), {k: v for k, v in act.items() if k not in ("by", "token")}):
+        msgs = run(planned, {L: rows[1]})
+        assert released == [] and any("kept " + L in m for m in msgs), msgs
+    ok("a withdrawal or hold without the identity of its copy is never carried out")
+    R = "D5_r/tr/0"
+    crows = [mtask(L, assigned=Y, nice=60, added=20.0), mtask(R, assigned=Y, nice=39, added=30.0, claim_token="ctok")]
+    site = dict(rs=RS(dict(rtask(L, "free"), nice=60), dict(rtask(R, "stopped"), nice=39)), st=keymap(L, R, name=Y),
+                acts=[relay.Candidate(Y, None, op="rresume", key=R)])
+    with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=1):
+        out, _ = assign(S0(crows), {Y: site})
+    act = next(a for a in out[Y] if a["key"] == L)
+    assert act["by"]["key"] == R and act["by"]["token"] == "ctok", act
+    live = {L: crows[0], R: crows[1], ("claim", R): dict(assigned=Y, token="ctok")}
+    msgs = run(act, live)
+    assert released == [L], msgs
+    for change, claim in (("claimed elsewhere", dict(assigned=NAME, token="ctok")), ("claimed again", dict(assigned=Y, token="new"))):
+        msgs = run(act, {**live, ("claim", R): claim})
+        assert released == [] and any("kept " + L in m for m in msgs), (change, msgs)
+    ok("an existing copy resuming at its executor displaces there under its own claim; a changed claim drops the withdrawal")
 
 
 def test_outputs_used():
@@ -3893,14 +3992,14 @@ def test_displace_transfer():
     common = dict(push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kw: ([], {}), remote_status=lambda *a: None,
                   plan_worker_start=lambda *a, **kw: ([], "", {}), submit=lambda *a: ([], {}), log=lambda *a: None)
 
-    def run(records, jid, token="tok"):
+    def run(records, jid, token="tok", **jobs_):
         released.clear()
         c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={})
-        action = dict(op="withdraw", key=K, why="X (nice 1) takes its gpu ready slot", transfer=jid, unstaged=True)
+        action = dict(op="withdraw", key=K, why="X (nice 1) takes its gpu ready slot", transfer=jid, unstaged=True, token="tok")
         with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: records})), \
-                patched(relay.RT, check_claim=lambda *a: None), \
+                patched(relay.RT, check_claim=lambda *a: None), patched(relay.jobs, **(jobs_ or dict(get=relay.jobs.get))), \
                 patched(relay.taskq, assignment_release_block=lambda k: None, claim_info=lambda k: dict(assigned=NAME, token=token),
-                        release_assignment=lambda n, k, t, note=None: released.append(k)):
+                        find_task=lambda k: mtask(K), release_assignment=lambda n, k, t, note=None: released.append(k)):
             return relay.finish(S0([mtask(K)]), NAME, c, [action], "", False)[0]
 
     def start():
@@ -3919,6 +4018,19 @@ def test_displace_transfer():
     relay.jobs.stop_all(d, jid)
     ok("a displaced input transfer is stopped and its job record dropped; the claim goes back to the hub queue only when no copy"
        " was recorded, and a transfer that is no longer the planned one is left alone")
+    jid = start()
+    msgs = [str(m) for m in run({}, jid, remove=lambda *a, **kw: False)]
+    assert released == [] and any("has not ended yet" in m for m in msgs), msgs
+    msgs = [str(m) for m in run({}, jid)]
+    assert released == [] and any("no longer the one planned" in m for m in msgs), msgs
+    relay.jobs.remove(d, jid)
+    ok("a stopped transfer whose job record could not be dropped (lost receipt) keeps the claim; the next pass finds no running"
+       " transfer and does not release on a stale plan")
+    jid = start()
+    msgs = [str(m) for m in run({}, jid, token="other")]
+    assert released == [] and relay.jobs.get(d, jid)["state"] == "running" and any("claim changed" in m for m in msgs), msgs
+    relay.jobs.stop_all(d, jid)
+    ok("a withdrawal whose claim was cancelled or replaced before it ran stops nothing")
 
 
 def test_directed_move():
@@ -4019,17 +4131,30 @@ def test_directed_move():
     recorded, released = [], []
     common = dict(push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kw: ([], {}), remote_status=lambda *a: None,
                   plan_worker_start=lambda *a, **kw: ([], "", {}), submit=lambda *a: ([], {}), log=lambda *a: None)
-    for ok_release in (True, False):
+    V = "D7_v/tr/0"
+    live = {A: mtask(A, nice=2), V: mtask(V, assigned=Y, nice=9), ("claim", A): dict(assigned=NAME, token="tok"),
+            ("claim", V): dict(assigned=Y, token="vtok")}
+    plain = dict(op="withdraw", key=A, why="moves", unstaged=True, direct=Y, token="tok")
+    promised = dict(plain, victim=dict(key=V, token="vtok"))
+    for ok_release, action, changed in ((True, plain, {}), (False, plain, {}), (True, promised, {}),
+                                        (False, promised, {("claim", V): dict(assigned=Y, token="new")}),
+                                        (False, promised, {V: mtask(V, assigned=Y, nice=1)}),
+                                        (False, promised, {("claim", A): dict(assigned=NAME, token="new")}),
+                                        (False, plain, {"block": f"{Y} is pausing"})):
         recorded.clear()
+        now_ = {**live, **changed}
         c = dict(rs=RS(), acts=[], stuck={}, notes=[], st={}, rt={})
-        action = dict(op="withdraw", key=A, why="moves", unstaged=True, direct=Y)
         with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: {}})), \
                 patched(relay.RT, check_claim=lambda *a: None), patched(intents, direct=lambda *a: recorded.append(a[1:3]) or True), \
-                patched(relay.taskq, assignment_release_block=lambda k: None if ok_release else "a transfer runs",
-                        claim_info=lambda k: dict(assigned=NAME, token="tok"), release_assignment=lambda n, k, t, note=None: released.append(k)):
-            msgs = [str(m) for m in relay.finish(S0([mtask(A)]), NAME, c, [action], "", False)[0]]
-        assert recorded == ([(NAME, Y)] if ok_release else []), (ok_release, recorded, msgs)
+                patched(relay.taskq, assignment_release_block=lambda k: None if ok_release or changed else "a transfer runs",
+                        find_task=lambda k: now_.get(k), claim_info=lambda k: now_.get(("claim", k)),
+                        assignment_block=lambda n, sp: now_.get("block"),
+                        release_assignment=lambda n, k, t, note=None: released.append(k)):
+            msgs = [str(m) for m in relay.finish(S0([mtask(A, nice=2), mtask(V, assigned=Y, nice=9)]), NAME, c, [action], "", False)[0]]
+        assert recorded == ([(NAME, Y)] if ok_release else []), (ok_release, action, changed, recorded, msgs)
     ok("the directed move is recorded only once its copy was withdrawn; a kept copy records nothing")
+    ok("a directed move is dropped when its copy was claimed again, its target changed (pausing), or the copy promised on the"
+       " target changed claim or is no longer less urgent")
     with sites_as({}), patched(relay.events, retry_log=rlog([]), failures=lambda site, since: {}):
         for came, flag in ((set(), None), ({A}, True)):
             acts, _ = fixture.relay_plan(dict(S0([mtask(A)]), arrived=came), NAME, RS(), {})
@@ -4132,6 +4257,8 @@ if __name__ == "__main__":
     test_dependency_before_capacity()
     test_mount_order()
     test_one_yield_one_source()
+    test_promise_across_passes()
+    test_pass_cost()
     test_direct_revoked()
     test_yield_identity()
     test_outputs_used()

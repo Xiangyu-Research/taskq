@@ -94,7 +94,7 @@ ok("dispatch lists no candidate", R.candidates(s2, {site: dict(rt=R.remote_rows(
 successor = dict(key=ws.key_of(str(root.relative_to(Path(os.environ["DEMO_DATA_DIR"]))), 2), recipe=P.WS_RECIPE)
 blocked = ws.blocking_keys([t], [], G.load_state("keys"))
 ok("an already queued successor stays held by the same guard",
-   ws.wait_reasons([successor["key"]], [t, successor], blocked).get(successor["key"]) is not None)
+   ws.Facts([t, successor], blocked).waits(successor["key"]) is not None)
 other = root.parent / "other"
 other.mkdir()
 (Path(os.environ["DEMO_DATA_DIR"]) / "cache").mkdir()
@@ -102,8 +102,8 @@ other.mkdir()
 assert pipeline.execute(pipeline.parse([str(other)])) == 0
 peer = next(x for x in Q.local_status()["tasks"] if x["key"] != key)
 rw = dict(params=dict(t["spec"]["params"], mounted=peer["spec"]["params"]["mounted"]))
-why = ws.wait_reasons([peer["key"]], [dict(t, spec=dict(t["spec"], **rw)), peer], blocked)
-ok("another workspace writing the same mount waits for the held copy", why.get(peer["key"], {}).get("code") == "mount", why)
+why = ws.Facts([dict(t, spec=dict(t["spec"], **rw)), peer], blocked).waits(peer["key"]) or {}
+ok("another workspace writing the same mount waits for the held copy", why.get("code") == "mount", why)
 R.write_status(site, dict(taskq=dict(tasks=[]), tasks={}), G.load_state("keys"))
 queued, _ = A.run(s)
 ok("once the protection lifts advance queues the successor exactly once",

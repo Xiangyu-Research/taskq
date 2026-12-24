@@ -56,7 +56,7 @@ done = dict(taskq.find_task(successor), assigned=site, claim_token="current", st
 fetch = dict(to=site, step="relay_fetch", state="failed", started=101, key=successor, claim_token="current")
 for token, held in (("current", True), ("other", False)):
     jobs = [dict(fetch, claim_token=token)]
-    assert bool(ws.wait_reasons([dep["key"]], [done, dep], ws.blocking_keys([done, dep], jobs, {}))) == held
+    assert bool(ws.Facts([done, dep], ws.blocking_keys([done, dep], jobs, {})).waits(dep["key"])) == held
     with patch.object(relay.jobs, "jobs", return_value=jobs):
         assert RT.waiting(dep["key"]) == held
 store.claim_drop(successor)

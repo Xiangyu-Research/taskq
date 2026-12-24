@@ -68,7 +68,7 @@ submit(root)
 tasks = taskq.read_tasks()
 assert len(tasks) == 3, tasks
 key = ws.key_of(str(two), 1)
-assert ws.wait_reasons([key], tasks, set())[key] == dict(code="dependencies", items=[dict(code="waiting", path=str(one), done=0, total=2)])
+assert ws.Facts(tasks, set()).waits(key) == dict(code="dependencies", items=[dict(code="waiting", path=str(one), done=0, total=2)])
 plan = ws.saved(str(one))
 assert plan["steps"][0]["res"] == {"mem": "16G", "gpu_mem": 8}
 assert plan["steps"][1]["device"] == "cpu"
@@ -187,7 +187,7 @@ fixture.ok("a symlink or directory cannot stand in for a published completion ma
 changed = dict(plan, steps=[dict(s, plan_id="different") for s in plan["steps"]])
 child = ws.saved(str(two))
 with patch.object(ws, "saved", side_effect=lambda p: changed if p == str(one) else child):
-    assert "changed prerequisite" in ws.wait_reasons([key], tasks, set())[key]["detail"]
+    assert "changed prerequisite" in ws.Facts(tasks, set()).waits(key)["detail"]
 with raises(ws.WsError, "cycle"):
     pipeline.freeze_batch({"A": dict(after={"B": 0}), "C": dict(after={"A": 0})}, lambda p: dict(needs={"C": "old"}))
 fixture.ok("equal length does not imply the same prerequisite, cycles through saved plans are rejected", True)
@@ -246,7 +246,7 @@ ordered = pipeline.freeze_batch({a: first, c: third, b: second}, lambda _: None)
 check = [dict(s, state="claimed" if p == a else "free", spec=s)
          for p in (a, c) for s in ordered[p]["steps"]]
 with patch.object(ws, "saved", side_effect=ordered.get), patch.object(ws, "left", return_value=None):
-    assert ws.wait_reasons([check[1]["key"]], check, set())[check[1]["key"]]["code"] == "mount"
+    assert ws.Facts(check, set()).waits(check[1]["key"])["code"] == "mount"
 fixture.ok("direct and transitive dependencies order writers, occupied sources block dispatch", True)
 
 first = create(data / "transaction" / "one", script.replace("../../outputs/one", str(source)))

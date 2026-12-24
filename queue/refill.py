@@ -300,18 +300,18 @@ class Site:
         return victim, quote, build
 
     def commit(self, task, offer, disk, *, candidate=None):
-        """Carry out a trial's offer: request its build, or withdraw its victim and wait for that slot charging nothing yet, or
-        take one ready slot and charge the disk what this choice adds (a new task its inputs and outputs, an existing copy only
-        the inputs it still has to send)."""
+        """Carry out a trial's offer: request its build, or charge the disk what this choice adds (a new task its inputs and
+        outputs, an existing copy only the inputs it still has to send) and then withdraw its victim and wait for that slot, or
+        take one ready slot."""
         victim, quote, build = offer
         slots = self.slots[kind_of(task["spec"])]
         if build:
             return build
+        if quote is not None:
+            disk.reserve(quote, self.cached)
         if victim is not None:
             slots.displace(victim, task["key"])
             return Why("displacing", dict(code="displacing", key=victim["key"], site=self.name, device=slots.device))
-        if quote is not None:
-            disk.reserve(quote, self.cached)
         slots.chosen.append(task["key"])
         if candidate is not None:
             return dict(op="admit", site=self.name, action=candidate)
@@ -373,8 +373,8 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     movers: {key: dict(frm, ahead, free, progress, entry)}, copies that cannot start soon where they are (frm; ahead: the
     keys of copies there claimed before it; free: worker slots there that fit it; entry: its retractable Ready entry, None for a
     claim never sent): each takes a slot on another executor that can start it sooner (directed move, op "direct"; on a full one
-    it is promised one less urgent copy there (Ready.promise), no other source or candidate gets that copy this pass, and it
-    displaces it only once it is back at the Hub and placed there), and a copy
+    it is promised one less urgent copy there (Ready.promise; relay.reserve_pinned renews it each pass until the task is back),
+    no other source or candidate gets that copy, and it displaces it only once it is back at the Hub and placed there), and a copy
     that has none gets no decision (a never-sent one is then placed like any candidate). starts(name, task, progress) -> (free worker slots there that fit it, copies there
     claimed before it if it arrived first in that queue). exclusive: the pass's ws.Exclusive; a workspace step free at the Hub
     gets its dir and Store sources when placed or waiting for room on an executor (ROOM), and one that conflicts waits."""
@@ -426,12 +426,14 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
                 continue
             if offer[0] is not None:
                 site.slots[kind].promise(offer[0], task["key"])
+                if offer[1] is not None:
+                    disks[site.root[0]].reserve(offer[1], site.cached)
             else:
                 site.commit(task, offer, disks[site.root[0]])
             if entry is not None:
                 here.pool.remove(entry)
             moved.add(task["key"])
-            return dict(op="direct", site=n, frm=frm, targets=[n],
+            return dict(op="direct", site=n, frm=frm, targets=[n], **({"victim": offer[0]["key"]} if offer[0] is not None else {}),
                         why=dict(code="direct_first" if later else "direct_idle", frm=frm, site=n, device=kind))
         return None
 

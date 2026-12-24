@@ -270,7 +270,7 @@ saved = ws.saved(old)
 with taskq.Lock():
     db.execute("DELETE FROM meta WHERE k=?", (ws.plan_key(old),))
 ok("a missing frozen plan cannot fall back to the editable file for scheduling",
-   "missing submitted plan" in ws.wait_reasons([old1], [], set())[old1]["detail"])
+   "missing submitted plan" in ws.Facts([], set()).waits(old1)["detail"])
 mark(old, 1)
 did, stuck = advance.run(snap())
 ok("missing plan fails closed without adopting new commands", not did and "missing submitted plan" in str(stuck), stuck)

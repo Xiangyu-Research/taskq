@@ -191,6 +191,24 @@ again = sp_.trial(ctq("hi/5", nice=10), ["gpu0"], set(), disk, lambda: (0, {}), 
 ok("a promised copy is offered to one task only, and stays until that task displaces it",
    isinstance(again, R.Why) and again.kind == "full" and not sp_.slots["gpu"].excess
    and [x["by"] for x in sp_.slots["gpu"].promised] == ["hi/4"] and sp_.slots["gpu"].free == 0, again)
+shared = (("fake", "dev1"), 50.0)
+with patch("mounted.export", return_value=(20e9, {})):
+    full = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/9", nice=90, out=0)]}, root=shared, keep=15)
+    free = site("site-slurm", dict(gpu=1), root=shared, keep=15)
+    got, res = pick([ctq("d/1", nice=10, plan_id="p", to="site-res"), ctq("d/2", nice=20, order=2, plan_id="p")], [full, free])
+    ok("two executors on one disk: a displacing task keeps its share of the disk, so a less urgent one on the other executor"
+       " does not take it", not got and res["d/1"]["kind"] == "displacing" and res["d/2"]["op"] == "wait"
+       and "no room" in summary(res["d/2"]), res)
+    full = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/9", nice=90, out=0)]}, root=shared, keep=15, accepts=("first",))
+    free = site("site-slurm", dict(gpu=1), root=shared, keep=15)
+    frm = site("site-slurm2", dict(gpu=0))
+    tasks = [ctq("m/1", nice=10, plan_id="p"), ctq("d/3", nice=20, order=2, plan_id="p")]
+    res = R.choose(tasks, {x.name: x for x in (full, free, frm)},
+                   movers={"m/1": dict(frm="site-slurm2", ahead={"busy/1"}, free=0, progress=None, entry=None)},
+                   starts=lambda n, task, progress: (1, 0) if n == "site-res" else (0, 1))
+    ok("two executors on one disk: a directed move promised a copy keeps its share of the disk the same way",
+       res["m/1"]["op"] == "direct" and res["m/1"]["victim"] == "low/9" and res["d/3"]["op"] == "wait"
+       and [x["by"] for x in full.slots["gpu"].promised] == ["m/1"], res)
 for cap in range(5):
     for count in range(5):
         existing = [dict(key=f"old/{i}", nice=v, hold=i % 2, out=0) for i, v in enumerate([60, 25, 80, 39][:count])]

@@ -236,18 +236,6 @@ class Exclusive:
         self.sources.add(key, self.facts.spec(key))
 
 
-def wait_reasons(keys, tasks, relay, failed=()):
-    """Workspace steps (task keys) -> {key: why it is not sent}, ownership granted in the order given (Facts)."""
-    facts = Facts(tasks, relay, failed)
-    granted, out = facts.exclusive(), {}
-    for key in keys:
-        if why := facts.waits(key) or granted.conflict(key):
-            out[key] = why
-        else:
-            granted.grant(key)
-    return out
-
-
 def mounted_copy(key):
     return f"{P.WS_COPIES}/{hashlib.sha256(key.encode()).hexdigest()}"
 

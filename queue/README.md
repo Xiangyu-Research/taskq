@@ -91,10 +91,14 @@ them (equal `nice` never displaces): the least urgent first, then the newest. A 
 to the Hub queue; one with progress first returns its results (below); an input transfer is stopped, and its claim goes back to the Hub
 queue when no copy was recorded (a recorded one is checked in the next pass like any other). Its reason names the task that
 takes its slot; the waiting task's says `displacing <key> on <executor>`, and it takes the slot only in a pass after the
-withdrawal is confirmed. A running copy keeps its claim and its slot. A withdrawal carries the claim token of the copy and the
-selection facts of the task it makes room for (`by`: key, submission time, nice, plan, move; none for a lowered limit); before
-acting, the pass that carries it out drops it when the copy's claim changed, or that task left, was resubmitted, reniced,
-claimed, or is no longer strictly more urgent than the copy.
+withdrawal is confirmed. A running copy keeps its claim and its slot. While it waits, the displacing task keeps its share of the disk, also against
+another executor on the same disk. Every withdrawal and hold (displacement, lowered limit, pause, lasting ineligibility,
+directed move) carries the claim token of the copy, and a displacement also the selection facts of the task it makes room for
+(`by`: key, submission time, nice, plan, move, and its own claim token when it is an existing copy resuming or retried there;
+none for a lowered limit); before acting, the pass that carries it out drops it when the copy's claim changed, or that task
+left, was resubmitted, reniced, claimed (other than by that same claim on that executor), or is no longer strictly more urgent
+than the copy. A hold goes to the executor only for the placement the pass planned it for (claim token and staging time,
+checked in the Hub transaction), and the executor checks the submission's entry time and idle state again.
 When the limit shrinks, the same order picks the waiting copies that yield. Unstarted excess tasks return to the Hub. For
 excess or displaced copies with progress the executor first records a capacity stop. The Hub returns writable outputs and part
 logs to the Store. Only after the Store verifies and acknowledges that stop can the executor remove the matching copy and the Hub
@@ -117,8 +121,11 @@ worker when it claims, so the hub counts such a slot as free. Another executor t
 behind there, or when nothing there would go before it while the copy has something before it where it is; idle executors
 first, then machine order; copies of the same `nice` on the target never yield to it. When that executor is full, the move is
 decided only if one of its copies would yield by the displacement rule above; that copy is promised to this one move
-(`refill.Ready.promise`): no other moving task and no other candidate of that executor gets it in the same pass, and it is
-withdrawn only once the moving task is back at the Hub and placed there. The copy is withdrawn from its executor (or its input transfer stopped), or, with progress, held
+(`refill.Ready.promise`, with the move's share of the disk): no other moving task and no other candidate of that executor gets
+it, and it is withdrawn only once the moving task is back at the Hub and placed there. Each pass renews the promise from the
+active directed move until then (`relay.reserve_pinned`: a free slot if the target has one, else the least urgent copy that
+would yield), however many passes the return takes. The withdrawal names the promised copy (`victim`) and is dropped when that
+copy's claim changed or it is no longer less urgent. The copy is withdrawn from its executor (or its input transfer stopped), or, with progress, held
 and returned to the Store as above, and only after that is confirmed is the claim released; the copy's slot there is filled again
 in the normal order (the next pass, as for displacement). The move is recorded as a `direct` intent naming both executors: from
 then on only the target takes the task (`intents.only`, also checked by the take), and it goes ahead of the target's queue order
