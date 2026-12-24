@@ -35,7 +35,7 @@ const summary = { ...base, attention: [], running, machines: running.map(t => ({
   recent:[tasks[3],tasks[4]],completions:[0,0,0,0,0,0,0,0,0,1,0,2],
   finish:{tasks:1,unknown:1,over:604800,eta:now+180}, soon:[running[1]], window:86400, done:3,failed:0,
   mains:{running:2,waiting:2,done:203} };
-Object.assign(summary.machines[0],{slots:2,open_slots:1,free_slots:0,gpu:{util:72,used:8192,total:16384}});
+Object.assign(summary.machines[0],{state:"partial",slots:2,open_slots:1,free_slots:0,gpu:{util:72,used:8192,total:16384}});
 summary.machines[0].environments=[{name:"analysis",state:"ok"}];
 summary.machines[0].drains=[{target:"one/gpu0",why:"fixture maintenance",value:"soft",until:null}];
 summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,available:8*2**30,
@@ -43,7 +43,8 @@ summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,ava
 Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
   resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]},
   worker_stats:[{job:"100",state:"RUNNING",node:"node1",elapsed:7200,left:3600,reason:null,start_eta:null,gpu:null,tasks:[running[1].key],
-    gpu_util:81,gpu_used:12288,gpu_total:24576,cpu:50,cpus:8,mem_used:4096,mem_limit:16384,sampled:now-30},
+    gpu_util:81,gpu_used:12288,gpu_total:24576,cpu:50,cpus:8,mem_used:4096,mem_limit:16384,sampled:now-30,
+    gate:"fixture held",tasks:[running[1].key],claiming:false,claiming_why:"fixture held"},
     {job:"101",state:"PENDING",node:null,elapsed:null,left:null,reason:"(Priority)",start_eta:now+7200,gpu:null,tasks:[],
     gpu_util:null,gpu_used:null,gpu_total:null,cpu:null,cpus:null,mem_used:null,mem_limit:null,sampled:null}]});
 const backups = [{machine:"two",state:"done",success:now-600,next:now+600}];
@@ -308,6 +309,8 @@ async function test(browser) {
   assert.match(cluster,/我的作业[\s\S]*100[\s\S]*运行中[\s\S]*node1[\s\S]*2 小时[\s\S]*1 小时[\s\S]*101[\s\S]*排队 · 优先级[\s\S]*2 小时后/);
   assert.match(cluster,/资源占用[\s\S]*CPU[\s\S]*内存[\s\S]*显存[\s\S]*GPU 利用率[\s\S]*4 \/ 8 核[\s\S]*4 \/ 16 GiB[\s\S]*12 \/ 24 GiB[\s\S]*81%/);
   assert.match(cluster,/任务[\s\S]*作业[\s\S]*Verification|任务[\s\S]*作业[\s\S]*<b>/);
+  assert.match(cluster,/领取[\s\S]*100[\s\S]*暂不领取/);
+  assert.equal(await p.locator('dialog span[title="fixture held"]').innerText(),"暂不领取");
   await closeDialog();
 
   // Tasks: presets only, rows open the same details.

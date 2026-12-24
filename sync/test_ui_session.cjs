@@ -63,7 +63,7 @@ function init(handler, clipboard = {writeText:async () => {}}) {
     setTimeout(fn,ms) { const id = ++nextTimer; pending.set(id,[clock+ms,fn]); return id; },
     clearTimeout(id) { pending.delete(id); },
   });
-  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, taskProgress, taskRemaining, compareOrder, cleanTaskWords, machineTable, Tasks, learn, transferRow, transferDetail, Transfers, openTransfer, popup, taskText1, historyResult, copyButton, clearCopyFeedback, placementReason, guidance, pendingReason};\n})();"), ctx);
+  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, when, progressValue, taskProgress, taskRemaining, compareOrder, cleanTaskWords, machineTable, Tasks, learn, transferRow, transferDetail, Transfers, openTransfer, popup, taskText1, historyResult, copyButton, clearCopyFeedback, placementReason, guidance, pendingReason, workerClaims};\n})();"), ctx);
   return { ...ctx.fixture, document, history, el:id => document.getElementById(id), advance(ms) {
     clock += ms;
     for (const [id,[when,fn]] of [...pending]) if (when <= clock) { pending.delete(id); fn(); }
@@ -199,12 +199,22 @@ function seed(f) {
   assert.equal(remaining(3599),"1 小时");
   assert.equal(remaining(59*60),"59 分钟");
   assert.equal(remaining(30),"不到 1 分钟");
-  const partial = {name:"one",label:"one",running:[liveTask],count:{running:1},held:[],
+  const partial = {name:"one",label:"one",running:[liveTask],count:{running:1},held:[],state:"partial",
     slots:2,open_slots:1,free_slots:0,drains:[{target:"one/gpu0"}],gpu:{util:99,used:6144,total:32768,devices:["1"]}};
   const table = changes => f.machineTable({queue_ok:true,machines:[{...partial,...changes}]}).textContent;
   assert.match(table({}),/部分停用.*开放 1 \/ 2 · 空闲 0GPU 利用率99%显存6 \/ 32 GiB/);
   assert.match(table({gpu:{devices:[]}}),/GPU 利用率—/);
-  assert.match(table({open_slots:0,free_slots:null,gpu:null}),/停止接单.*开放 0 \/ 2/);
+  assert.match(table({open_slots:0,free_slots:null,gpu:null,state:"drained"}),/停止接单.*开放 0 \/ 2/);
+  const badgeOf = changes => f.machineTable({queue_ok:true,machines:[{...partial,...changes}]}).children[1].children[1]
+    .children[1].textContent;
+  for (const [state,text] of [["ok","正常"],["partial","部分停用"],["drained","停止接单"],["refusing","停止接单"],["unobserved","待确认"],
+    ["stale","数据已过期"],["unknown","状态未知"],[undefined,"状态未知"]]) assert.equal(badgeOf({state,refusing:{code:"claims_refused"}}),text,state);
+  assert.equal(badgeOf({state:"paused",paused:"fixture",pause:"paused"}),"已暂停");
+  assert.equal(badgeOf({state:"ok",open_slots:0,drains:[{target:"one"}],count:{unobserved:1}}),"正常");
+  const claims = f.workerClaims([{job:"7",state:"RUNNING",tasks:[],gate:"fixture gate",held_since:5,claiming:true,claiming_why:null,refused:null},
+    {job:"8",state:"RUNNING",tasks:["x"],gate:null,claiming:false,claiming_why:"fixture why",refused:null}],10).textContent;
+  assert.match(claims,/7.*未知.*8.*暂不领取/);
+  assert.doesNotMatch(claims,/7[^8]*暂不领取/);
   for (const state of [{paused:"maintenance"},{stale:true}]) assert.doesNotMatch(table(state),/99%|GiB|空闲/);
 
   const panels = f.machineTable({now:1,queue_ok:false,machines:[

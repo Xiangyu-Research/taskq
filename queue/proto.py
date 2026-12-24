@@ -1282,16 +1282,20 @@ API_ATTENTION = ("id", "text", "since", "more")
 # unreadable_rows; null: none). Detailed observations are available only for the requested machine.
 # resources: optional executor observation (sites/resident.py or sites/slurm.py resources), free: disk bytes;
 # squeue: this account's [id, name, state, elapsed, QOS, nodes or pending reason] rows, null when unavailable
+# state: one of MACHINE_STATES, the hub's one reading of whether it takes work (monitor/summary.py machine_state)
 API_MACHINE = ("name", "label", "paused", "pause", "drains", "read", "stale", "count", "slots", "free_slots", "jobs", "held", "running",
-               "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle", "worker_stats", "open_slots", "gpu", "refusing")
+               "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle", "worker_stats", "open_slots", "gpu", "refusing",
+               "state")
+MACHINE_STATES = ("paused", "stale", "unknown", "refusing", "drained", "partial", "unobserved", "ok")
 # worker_stats (only with summary?machine=): [API_WORKER_STATS] one per Slurm job of this account (squeue) or per resident worker
 # that reported or holds tasks; null when nothing was read. job: Slurm job id or worker id; state: RUNNING, PENDING, ...; node: where it
 # runs; elapsed / left: seconds run / until its time limit; reason: why it waits; start_eta: predicted start of a pending job
 # (taskq site eta), null when unknown; usage from WORKER_USAGE, the scheduler and recent GPU logs, null when unavailable
-# (refused, cleaning, gate, scanned, held_since null: unknown or its report predates the field)
+# (refused, cleaning, gate, scanned, held_since null: unknown or its report predates the field); claiming: whether it takes new work
+# now (false: held, or gated with nothing running; null: no report), claiming_why: its gate when not
 API_WORKER_STATS = ("job", "state", "node", "elapsed", "left", "reason", "start_eta", "gpu", "tasks", "gpu_util", "gpu_used",
                     "gpu_total", "cpu", "cpus", "mem_used", "mem_limit", "sampled", "refused", "idle_since", "cleaning", "gate", "scanned",
-                    "held_since")
+                    "held_since", "claiming", "claiming_why")
 API_HELD = ("key", "why", "since", "stage_title")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
 # workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)

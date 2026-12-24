@@ -154,7 +154,8 @@ _r = _SW.put("pause", "site-slurm2", "on", why_="test")
 _b = SU.build(d, NOW)
 ok("a pausing machine is still read: no news from it is listed, and its machine row says pausing",
    any(a["id"] == "stale:site-slurm2" for a in _b["attention"])
-   and next(m for m in _b["machines"] if m["name"] == "site-slurm2")["pause"] == "pausing")
+   and next(m for m in _b["machines"] if m["name"] == "site-slurm2")["pause"] == "pausing"
+   and next(m for m in _b["machines"] if m["name"] == "site-slurm2")["state"] == "paused")
 _c = _SW.D.connect(create=True)
 with _SW.D.tx(_c):
     _SW.settle_pause(_c, "site-slurm2", _r["t"], "fixture")
@@ -171,6 +172,8 @@ for target, mode in (("site-res/gpu0", "soft"), ("site-res", "on")):
     ok("a drained worker's slots leave the free count, a drained machine has none known, without hiding running work",
        machine["free_slots"] == (2 if target.endswith("gpu0") else None) and len(machine["running"]) == 1 and machine["drains"][0]["value"] == mode
        and f"drain {target} (maintenance)" in V.summary(draining))
+    ok("machine state: a drain on one worker leaves it partly open, a whole-machine drain stops it taking work",
+       machine["state"] == ("partial" if target.endswith("gpu0") else "drained"), machine["state"])
     _SW.drop("drain", target)
 _SW.put("drain", "site-res/gpu0", "on", why_="maintenance")
 try:
@@ -205,6 +208,11 @@ _m3, _doc3 = _row(dict(refusing=dict(code="claims_refused")))
 ok("machine row: a queue refusing claims shows the refusal instead of a free count, in the status text too",
    _m3["free_slots"] is None and _m3["refusing"] == dict(code="claims_refused")
    and "claims refused: its queue refuses claims" in V.summary(_doc3), _m3)
+ok("machine state: the refusal, a stale report, a pause, an unknown queue and an open machine each give their one word",
+   (_m3["state"], _m0["state"], next(m for m in _doc3["machines"] if m["name"] == "site-slurm2")["state"],
+    _row(dict(held={WAIT: dict(why="spec", since=1)}))[0]["state"],
+    next(m for m in HA.summary(NOW, dict(d, queue=None))["machines"] if m["name"] == "site-res")["state"])
+   == ("refusing", "ok", "stale", "unobserved", "unknown"), _m0)
 S = HA.summary(NOW, d)
 _ids = V.attention_lines(S, ids=True)
 ok("attention_lines: the same items for taskq status and taskq problems; with ids",

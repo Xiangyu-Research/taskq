@@ -384,6 +384,27 @@ def capacity(site, enabled, known):
     return opened, sum(len(idle.get(w["name"]) or ()) for w in enabled)
 
 
+def machine_state(n, *, paused, stale, queue_ok, slots, open_slots, refusing, drains, count, held):
+    """One of proto.MACHINE_STATES for machine n's row: whether it takes work, from the pass's own facts (refill's drain projection
+    and claim refusal, the open slots)."""
+    import refill
+    if paused:
+        return "paused"
+    if stale:
+        return "stale"
+    if not queue_ok or slots and open_slots is None:
+        return "unknown"
+    if refusing:
+        return "refusing"
+    if open_slots == 0 or refill.blocked(n, [w["name"] for w in M.workers(n)], drains):
+        return "drained"
+    if refill.closures(n, drains) or open_slots is not None and open_slots < slots:
+        return "partial"
+    if count[TS.UNOBSERVED] or count[TS.STOPPING] or held:
+        return "unobserved"
+    return "ok"
+
+
 def credible_capacity(machines, relay, controls, now):
     """{executor: {worker: [offsets from now when a worker job can take work]}} from this pass's records only (no remote
     calls), from when refill.openings says each worker takes work again (working hours aside: slot_end applies them; a
@@ -448,6 +469,7 @@ def build(d, now, *, tasks=None):
         controls = None
         attention.append(dict(id="switches", text="Cannot confirm Hub switches", since=None, more=[]))
     pauses, states, drains = {}, {}, defaultdict(list)
+    closing = switches.Controls(controls or (), now=now.timestamp()).drains()
     quiet = (P.PAUSE_STATE[P.PAUSE_DONE], P.PAUSE_STATE[P.PAUSE_KEPT])
     if controls is None:
         pauses = dict.fromkeys(M.MACHINES, "cannot confirm Hub switches")
@@ -507,9 +529,11 @@ def build(d, now, *, tasks=None):
             _, gpu, cards = telemetry.usage(n, r, enabled or [])
             if cards:
                 resources = dict(resources or {}, gpus=cards)
+        refusing = None if stale else r.get("refusing")
+        state = machine_state(n, paused=n in pauses, stale=stale, queue_ok=queue_ok, slots=slots, open_slots=open_slots,
+                              refusing=refusing, drains=closing, count=count, held=held)
         machines.append(dict(name=n, label=M.label(n), paused=pauses.get(n), pause=states.get(n), drains=drains[n], read=r.get("time"), age=age if r else None,
-                             stale=stale, free_slots=free_slots, open_slots=open_slots, gpu=gpu,
-                             refusing=None if stale else r.get("refusing"),
+                             stale=stale, free_slots=free_slots, open_slots=open_slots, gpu=gpu, refusing=refusing, state=state,
                              count=count, slots=slots, scheduler=M.MACHINES[n].get("scheduler"),
                              resources=resources, free=r.get("free"), squeue=squeue,
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None,

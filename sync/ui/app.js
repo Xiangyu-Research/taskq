@@ -406,15 +406,12 @@
       || "无法确认调度中心的开关（" + m.paused + "）：这里不开新任务，进度未知";
   }
 
-  function machineStatus(m, known) {
-    if (m.paused) return pauseBadge(m);
-    if (m.stale) return badge("lost","数据已过期");
-    if (!known || (m.slots && m.open_slots === null)) return badge("unknown","状态未知");
-    if (m.refusing) return badge("stopped","停止接单",placementReason(m.refusing));
-    if (m.open_slots === 0 || m.drains?.some(x => x.target === m.name)) return badge("stopped","停止接单");
-    if (m.drains?.length || (m.open_slots != null && m.open_slots < m.slots)) return badge("stopped","部分停用");
-    if (m.count.unobserved || m.count.stopping || m.held?.length) return badge("unobserved","待确认");
-    return badge("ok","正常");
+  function machineStatus(m) {
+    if (m.state === "paused") return pauseBadge(m);
+    if (m.state === "refusing") return badge("stopped","停止接单",m.refusing && placementReason(m.refusing));
+    const [word,text] = {stale:["lost","数据已过期"], drained:["stopped","停止接单"], partial:["stopped","部分停用"],
+      unobserved:["unobserved","待确认"], ok:["ok","正常"]}[m.state] || ["unknown","状态未知"];
+    return badge(word,text);
   }
 
   function capacity(m, known) {
@@ -448,7 +445,7 @@
   function machineTable(d) {
     const rows = d.machines.map(m => {
       const known = d.queue_ok && !m.stale;
-      const status = machineStatus(m,known);
+      const status = machineStatus(m);
       const gpu = !m.paused && !m.stale && m.gpu;
       const util = percent(gpu?.util);
       return gridRow(m.label,[["机器",machineLink(m.name,m.label),"lead"],["状态",status],
@@ -635,7 +632,7 @@
     const shown = jobs.filter(j => j.state === "RUNNING");
     return shown.length ? resourceTable(["作业","空闲","最常见的拒领"],shown.map(j => [j.job,
       (j.cleaning || []).length ? "清理中 · " + j.cleaning.join(" ") : j.idle_since ? relative(j.idle_since,now) : (j.tasks || []).length ? "—" : blank("未知"),
-      j.gate && (j.held_since != null || !(j.tasks || []).length) ? h("span", {title:j.gate}, "暂不领取") : j.refused == null ? "未知" : j.refused.code ? (misfit[j.refused.code] || j.refused.code) + " · " + j.refused.n + " 个任务" : "无"]))
+      j.claiming === false ? h("span", {title:j.claiming_why}, "暂不领取") : j.refused == null ? "未知" : j.refused.code ? (misfit[j.refused.code] || j.refused.code) + " · " + j.refused.n + " 个任务" : "无"]))
       : empty("没有运行中的作业");
   }
 

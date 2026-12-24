@@ -168,6 +168,13 @@ ok("a worker's held, cleaning, gate, hold start and scan time pass through; an o
    {k: fresh[0][k] for k in ("tasks", "cleaning", "gate", "scanned", "held_since")}
    == dict(tasks=[RUN], cleaning=[RUN], gate="all 1 slot held (1 still cleaning up)", scanned=100, held_since=90)
    and all(stats[0][k] is None for k in ("cleaning", "gate", "scanned", "held_since")), (fresh, stats))
+_gate = "all 1 slot held (1 still cleaning up)"
+_claims = [HA.worker_stats("site-res", dict(time=NOW.timestamp(), worker_usage=[dict(usage, worker="site-res-gpu0", ends=None, **kw)]), NOW)[0]
+           for kw in (dict(tasks=[RUN], gate=_gate, held_since=90), dict(tasks=[], gate=_gate), dict(tasks=[RUN], gate=_gate), dict(tasks=[RUN]))]
+ok("claiming: the hub says whether each worker takes work now and why not; a held worker or one with nothing to run under a gate "
+   "is not claiming, a busy one under a gate or one without a gate is, a worker with no report is unknown",
+   [(x["claiming"], x["claiming_why"]) for x in _claims + claimed] == [(False, _gate), (False, _gate), (True, None), (True, None), (None, None)],
+   _claims)
 ok("an unreadable queue cannot advertise free slots",
    all(m["free_slots"] is None for m in HA.summary(NOW, dict(d, queue=None))["machines"]))
 env_snap = dict(environments={"ws-fixture": dict(state="ok", variant="cu128"), "legacy": "ok"})
