@@ -135,15 +135,17 @@ def passed(what):
     print("PASS:" + what, flush=True)
 
 
-def pending(batch, what, check):
-    """A regression check a later batch turns on: until then it must still fail (SKIP: line); once it holds this raises."""
-    try:
-        check()
-    except AssertionError:
-        print(f"SKIP:{what} (pending batch {batch}: the old behaviour is still reproduced)", flush=True)
+def pending(batch, what, got, old, fixed):
+    """A regression check a later batch turns on. got is the observed value: while it equals old (the baseline's wrong value)
+    this prints a SKIP: line naming it; once fixed(got) (a callable, or the value to compare with) holds it fails so that the batch
+    replaces pending with the check; any other value fails as a new, unexpected behaviour."""
+    good = fixed(got) if callable(fixed) else got == fixed
+    if got == old and not good:
+        print(f"SKIP:{what} (pending batch {batch}: still the old {got!r})", flush=True)
         return
-    print(f"FAIL:{what} (holds now: batch {batch} must replace pending with the check)", flush=True)
-    raise AssertionError(f"pending check holds: {what}")
+    state = f"holds now: batch {batch} must replace pending with the check" if good else f"changed from the old {old!r} to another wrong value"
+    print(f"FAIL:{what} ({state}: {got!r})", flush=True)
+    raise AssertionError(f"pending check {'holds' if good else 'changed'}: {what}: {got!r}")
 
 
 def finish():

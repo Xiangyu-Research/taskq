@@ -2643,9 +2643,9 @@ def test_dependency_before_capacity():
             seen[mode] = (placed["tasks"][ka]["kind"], obs[ka]["word"], fc[:2])
     assert seen["space"] == ("workspace", TSt.DEPENDENCIES, (0, 0)), seen
 
-    def same():
-        assert seen["full"] == seen["pinned"] == seen["space"], seen
-    fixture.pending(3, "case 1: a missing upstream waits the same with room, full or its own reserved slot, out of the forecast", same)
+    fixture.pending(3, "case 1: a missing upstream waits the same with room, full or its own reserved slot, out of the forecast",
+                    seen, {"space": ("workspace", TSt.DEPENDENCIES, (0, 0)), "full": ("mixed", TSt.PENDING, (600, 1)),
+                                 "pinned": ("take", TSt.PENDING, (600, 1))}, lambda g: g["full"] == g["pinned"] == g["space"])
 
 
 def test_status_resources_without_ui():
@@ -2662,9 +2662,8 @@ def test_status_resources_without_ui():
             seen[display] = relay.refill.eligible(Z, high, capacity=cap)[0]
     assert seen[True] == [], seen
 
-    def same():
-        assert seen[False] == seen[True], seen
-    fixture.pending(2, "case 3: 48 GB of card memory never matches 24 GB cards, with or without the Web proxy", same)
+    fixture.pending(2, "case 3: 48 GB of card memory never matches 24 GB cards, with or without the Web proxy",
+                    seen, {True: [], False: ["gpu1", "gpu0"]}, lambda g: g[False] == g[True])
 
 
 def test_one_yield_one_source():
@@ -2680,9 +2679,7 @@ def test_one_yield_one_source():
     directed = [a["key"] for a in out[NAME] if a.get("direct") == Y]
     assert directed, out
 
-    def once():
-        assert len(directed) == 1, out
-    fixture.pending(3, "case 5: one replaceable slot on a full target directs at most one task out", once)
+    fixture.pending(3, "case 5: one replaceable slot on a full target directs at most one task out", directed, [k1, k2], lambda g: len(g) == 1)
 
 
 def test_outputs_used():

@@ -77,8 +77,6 @@ with patch.dict(C.os.environ, henv), patch.object(C, "say"), patch.object(C.C, "
     new = C.Worker()
     new.gpu_gb, new.next_beat = None, C.time.monotonic() + 60
 
-    def refuses_new_work():
-        assert new.runs or not new.can_add()[0], (new.runs, new.can_add())
     fixture.pending(6, "case F: a handoff the new code cannot read is not taken for an empty worker that claims again",
-                    refuses_new_work)
+                    (len(new.runs), new.can_add()[0]), (0, True), lambda g: g[0] or not g[1])
 fixture.finish()

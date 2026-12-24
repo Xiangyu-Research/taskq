@@ -1447,16 +1447,13 @@ with patch.dict(os.environ, LENV), patch.object(taskq, "TQ", LQ), patch.object(t
     check("case C: a release with the previous token leaves the current lease and its files unchanged",
           (taskq.claim_info(LKEY) or {}).get("token") == t2 and lease_files() == before)
 
-    def no_token_beat():
-        before = lease_files()
-        rc = lq("beat", "--strict", "--worker", "123", LKEY)[0]
-        assert rc != 0 and lease_files() == before, rc
-    fixture.pending(2, "case D: a strict beat without a token is refused and changes nothing", no_token_beat)
-
-    def no_token_release():
-        before = lease_files()
-        lq("release", "--worker", "123", LKEY)
-        assert (taskq.claim_info(LKEY) or {}).get("token") == t2 and lease_files() == before
-    fixture.pending(2, "case E: a release without a token leaves the current lease and its files unchanged", no_token_release)
+    before = lease_files()
+    rc = lq("beat", "--strict", "--worker", "123", LKEY)[0]
+    fixture.pending(2, "case D: a strict beat without a token is refused and changes nothing", (rc, lease_files() == before), (0, False),
+                    lambda g: g[0] != 0 and g[1])
+    before = lease_files()
+    lq("release", "--worker", "123", LKEY)
+    fixture.pending(2, "case E: a release without a token leaves the current lease and its files unchanged",
+                    ((taskq.claim_info(LKEY) or {}).get("token") == t2, lease_files() == before), (False, False), (True, True))
 
 fixture.finish()

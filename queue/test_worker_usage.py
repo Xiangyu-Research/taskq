@@ -58,12 +58,8 @@ with open(w.usage_file()) as f:
     lingering = json.load(f)
 
 
-def lingering_counts():
-    assert w.busy() == 1 and lingering["tasks"] == ["runs/b/linger"], (w.busy(), lingering["tasks"])
-
-
 fixture.pending(6, "case G: a session left after its wrapper exited holds its slot in the busy count and the usage report",
-                lingering_counts)
+                (w.busy(), lingering["tasks"]), (0, []), (1, ["runs/b/linger"]))
 w.runs, w.slots, w.usage_due = saved_runs, saved_slots, 0
 
 with patch.object(taskq, "TQ", w.qdir):

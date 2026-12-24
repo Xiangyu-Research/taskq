@@ -94,9 +94,7 @@ with patch.dict(os.environ, benv), patch.object(taskq, "TQ", benv["TASKQ_DIR"]),
     ok("a worker with no RAM or card memory reading is not vetoed as a whole (tasks without requirements can still go)",
        allowed[0] and veto is None)
 
-    def unknown_refused():
-        assert brc != 0 and not bout.startswith(bkey + "\n"), (brc, bout, berr)
-        assert not spec.fits(need["res"], None, None)[0]
-    fixture.pending(2, "cases 4 and B: with RAM and card memory unknown, a task needing 64 GB and 48 GB gets no lease", unknown_refused)
+    fixture.pending(2, "cases 4 and B: with RAM and card memory unknown, a task needing 64 GB and 48 GB gets no lease",
+                    (brc, bout.startswith(bkey + "\n"), spec.fits(need["res"], None, None)[0]), (0, True, True), lambda g: g[0] != 0 and not g[1] and not g[2])
 
 fixture.finish()

@@ -625,9 +625,8 @@ def idle_slots():
        " nothing known")
     live = dict(jobs=[dict(name="site-res-gpu1", state="running")], taskq=dict(tasks=[]))
 
-    def drained_running():
-        assert RS.idle("site-res", live, drains={"site-res/gpu1": dict(why="offline", until=None)})["gpu1"] == []
-    fixture.pending(4, "case 7: resident.idle gives a drained worker whose process still runs no free slot", drained_running)
+    fixture.pending(4, "case 7: resident.idle gives a drained worker whose process still runs no free slot",
+                    RS.idle("site-res", live, drains={"site-res/gpu1": dict(why="offline", until=None)})["gpu1"], [None], [])
     job = lambda jid, state="RUNNING", name="late-plover", el="1:00", q="long": [jid, name, state, el, q, "node"]  # noqa: E731
     rs = dict(squeue=[job("1"), job("2"), job("3", "PENDING"), job("4", name="other")],
               taskq=dict(tasks=[t("a", proto.S_BUSY, "1"), t("b", proto.S_FREE)]))
