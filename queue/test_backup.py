@@ -65,15 +65,15 @@ ok("a stopped job becomes due on the next day", plan([job("stopped", NOW - DAY -
 ok("an unexpected termination still alerts", aid in plan([job("failed", NOW - 1, rc=143)])[1])
 ok("a later success clears the problem", plan([job("failed", NOW - 2 * DAY, rc=1), job("done", NOW - 60, rc=0, jid="8")]) == ([], {}))
 ok("unreachable this pass → not due", plan(ok_=False) == ([], {}))
-real_paused = M.pausing
-M.pausing = lambda n, t=None: "by hand" if n == BK else None
+real_paused = M.pause_set
+M.pause_set = lambda n, t=None: "by hand" if n == BK else None
 ok("pausing or paused → not due", plan() == ([], {}))
-M.pausing = real_paused
+M.pause_set = real_paused
 paths = M.MACHINES[BK].pop("backup_paths")
 ok("no backup_paths → not a target", B.targets(M) == [] and plan() == ([], {}))
 M.MACHINES[BK]["backup_paths"] = paths
 with patch.dict(M.MACHINES[BK], backup_paths="site-res:/runs"):
-    with patch.object(M, "pausing", lambda n: n == "site-res"):
+    with patch.object(M, "pause_set", lambda n: n == "site-res"):
         ok("a pausing or paused source defers its backup", plan() == ([], {}))
     s = snap()
     s["ok"]["site-res"] = False

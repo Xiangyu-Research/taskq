@@ -17,7 +17,7 @@ ES = proto.ENV_STATE
 
 def sealed(name):
     """Why no environment build may start on name now (its pause, or unreadable controls), else None."""
-    why = E.M.pausing(name)
+    why = E.M.pause_set(name)
     return why and f"{E.M.machine(name)['label']} is pausing or paused ({why}): no environment build starts there"
 
 

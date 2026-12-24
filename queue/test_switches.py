@@ -106,8 +106,8 @@ try:
 except ValueError:
     ok("refused: an end time in the past", True)
 SW.put("pause", "site-slurm", "on", until=now + 60, why_="maintenance")
-ok("pausing: mtab.pausing says why and until; the hub still contacts it (mtab.paused is None) to wind it down",
-   "maintenance" in (M.pausing("site-slurm") or "") and "until" in M.pausing("site-slurm") and M.paused("site-slurm") is None)
+ok("pausing: mtab.pause_set says why and until; the hub still contacts it (mtab.paused is None) to wind it down",
+   "maintenance" in (M.pause_set("site-slurm") or "") and "until" in M.pause_set("site-slurm") and M.paused("site-slurm") is None)
 ok("ended switch: not in force", SW.get("pause", "site-slurm", now + 120) is None)
 msgs = SW.prune(now + 120)
 ok("prune: removes what ended, with an event", len(msgs) == 1 and evs()[-1]["kind"] == "expired" and SW.fresh_rows() == [],
@@ -147,7 +147,7 @@ ok("cleared and paused again: a late confirmation of the old request does not en
    not stop_pause("site-slurm", first["t"]) and SW.pause("site-slurm")["state"] == "pausing" and newer["t"] != first["t"])
 with patch.object(SW, "rows", side_effect=OSError("fixture db")):
     ok("controls unreadable: the pause state is unknown and the site counts as paused for new work",
-       SW.pause("site-slurm")["state"] == proto.PAUSE_UNKNOWN and M.pausing("site-slurm"))
+       SW.pause("site-slurm")["state"] == proto.PAUSE_UNKNOWN and M.pause_set("site-slurm"))
 SW.put("drain", "site-slurm/gpu", "soft", why_="one card")
 ok("a worker's soft drain does not hide the pause's whole-machine hard drain", SW.drained("site-slurm", "gpu")["value"] == "on")
 SW.drop("pause", "site-slurm")
@@ -160,7 +160,7 @@ with SW.D.tx(c):
     c.execute("UPDATE switch SET value=? WHERE name='pause'", (proto.PAUSE_KEPT,))
 c.close()
 ok("a pause kept from an earlier release: no contact, nothing comes back", SW.pause("site-slurm")["state"] == proto.PAUSE_STATE[proto.PAUSE_KEPT]
-   and SW.Controls.read().contact("site-slurm") and M.pausing("site-slurm"))
+   and SW.Controls.read().contact("site-slurm") and M.pause_set("site-slurm"))
 renewed = SW.put("pause", "site-slurm", "on", why_="again")
 ok("taskq pause on a kept pause starts a new request that brings tasks back", SW.pause("site-slurm")["state"] == "pausing"
    and renewed["t"] > now - 50 and renewed["why"] == "again")

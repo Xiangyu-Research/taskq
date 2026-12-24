@@ -1659,11 +1659,12 @@ def run_all(s, dry=False, times=None):
         stuck.update(st_)
         lap(f"finish:{name}")
     for name in M.MACHINES:
-        if name in finished and not dry:
-            line, pst = wind_down(s, name, ctxs[name]["rs"], ctxs[name]["st"])
+        if name in finished:
+            line, pst = wind_down(s, name, ctxs[name]["rs"], ctxs[name].get("st") or {}, dry)
             if line:
                 events.append(line)
-                log([line], name)
+                if not dry:
+                    log([line], name)
             stuck.update(pst)
         elif name not in ctxs:
             stuck.update(wind_down(s, name, None, {}, dry)[1])
@@ -2048,7 +2049,8 @@ def plan_worker_start(s, name, rs, state, *, drains, live=False):
 
 PAUSE_WAITS = (("running", "still running"), ("fetch", "waiting to fetch"), ("send", "being sent"), ("remove", "copies being removed"),
                ("check", "to check"), ("build", "environment builds running"), ("backup", "backups running"),
-               ("transfer", "Store transfers of other machines running"), ("job", "other hub jobs running"),
+               ("transfer", "Store transfers of other machines running"),
+               ("publish", "results of other machines still to reach the Store"), ("job", "other hub jobs running"),
                ("pausing", "machines still pausing that return through the Store"))
 
 
@@ -2067,9 +2069,10 @@ def job_wait(name, j, store):
 def wind_down(s, name, rs, st, dry=False, now=None):
     """A pausing machine's progress from this pass's last read → (message, {problem id: alert}), by its roles: an executor until
     nothing there can start or write any task and it confirms the pause's drain; any machine until no hub job reads from or writes
-    to it (backups by their recorded sources and target); the Store also until no other machine's transfer runs and no other pause
-    still returns tasks through it. Then the pause request is marked complete under the hub queue lock (switches.settle_pause),
-    after the hub claims and running hub jobs are read again. A pause kept from before hub schema 17 only gets its notice."""
+    to it (backups by their recorded sources and target); the Store also until no other machine's transfer runs, no other pause
+    still returns tasks through it and no other machine's finished results still have to reach it (a fetch running, due or failed
+    awaiting its retry: relay_store.pending_publications). Then the pause request is marked complete under the hub queue lock
+    (switches.settle_pause), after the hub claims and running hub jobs are read again. A pause kept from before hub schema 17 only gets its notice."""
     controls = pass_controls(s)
     pause = controls.pause(name)
     L, aid = M.label(name), alert_id("site", name, "pausing")
@@ -2093,7 +2096,9 @@ def wind_down(s, name, rs, st, dry=False, now=None):
     def wait(k, key):
         waits.setdefault(k, []).append(key)
     try:
-        hub_jobs = [j for j in jobs.jobs(cfg.state(proto.JOBS), strict=True) if running(j)]
+        every = jobs.jobs(cfg.state(proto.JOBS), strict=True)
+        hub_jobs = [j for j in every if running(j)]
+        publish = ST.pending_publications([t for t in s["by_key"].values() if t.get("assigned") != name], every) if store else ()
         with D.reader() as db:
             returned = {r["key"] for r in events.query(db, since=pause["t"], site=name, source="relay", kind=proto.EV_RETURNED)}
         drain = not executor or rs.get("overrides_digest") == C.controls_digest(
@@ -2108,6 +2113,8 @@ def wind_down(s, name, rs, st, dry=False, now=None):
         for n in M.MACHINES:
             if n != name and controls.pausing(n):
                 wait("pausing", M.label(n))
+        for key in sorted(publish):
+            wait("publish", key)
     for key, a in rt.items():
         t = s["by_key"].get(key) or {}
         if a["state"] in ("claimed", "busy") or proto.worker_holds(a, now):

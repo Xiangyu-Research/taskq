@@ -198,7 +198,7 @@ def forecast(tasks, queue, speeds, moves, durations, *, groups=None, now=0, capa
             timing[groups[k], site, action].append(seconds)
     typical = {key: statistics.median(v) for key, v in timing.items()}
     capacity = default_capacity() if capacity is None else capacity
-    workers = {n: M.workers(n) for n in M.executors() if not M.pausing(n)}
+    workers = {n: M.workers(n) for n in M.executors() if not M.pause_set(n)}
     slots = {(n, w): sorted(max(0, o) for o in offsets for _ in range(next(x["slots"] for x in workers[n] if x["name"] == w)))
              for n, by in capacity.items() if n in workers for w, offsets in by.items() if any(x["name"] == w for x in workers[n])}
     windows = {(n, w["name"]): w.get("window") for n, ws in workers.items() for w in ws}

@@ -1128,7 +1128,8 @@ def log_line(line):
 
 # failtail/<key> (QUEUE["failtail"]): a task's failure record, the one sign that it failed. release --failed writes it on the executor
 # (why: release's reason; lines: the end of the run's part log); while it is there nobody claims the task. The relay copies it into
-# the hub queue (machine: the executor) and drops the copy once it retries the task or the task leaves that executor
+# the hub queue (machine: the executor) and drops the copy once it retries the task or the task leaves that executor, except
+# when it leaves for that executor's pause (taskq.release_assignment): then only a taskq retry drops it
 FAIL_TAIL_FIELDS = ("time", "job", "log", "machine", "lines", "why", "occurred")
 RETRY_FAILURE = ("time", "job", "machine", "occurred")  # what a taskq retry records of the failure it clears (EV_RETRY_CLEAR data)
 LIVE_TAIL_LINES = 8      # per active task, refreshed on each executor probe

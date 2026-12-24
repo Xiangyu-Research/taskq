@@ -36,7 +36,7 @@ def machine_json(n):
     t = M.capability(m)
     cmds = {w["id"]: c for w in ws if t and (c := t.worker_cmd(n, w))}
     return dict(name=n, label=M.label(n), scheduler=m["scheduler"], roles=list(M.roles(n)), executor=t is not None,
-                paused=M.pausing(n), kinds=list(M.worker_kinds(ws)), workers=ws, worker_cmds=cmds,
+                paused=M.pause_set(n), kinds=list(M.worker_kinds(ws)), workers=ws, worker_cmds=cmds,
                 root=m["root"], root_q=R.q(m["root"]) if m["root"] else None, manual_envs=sorted(M.ready_envs(n)),
                 activate={e: M.activate(n, e) for e in m["envs"] or {}})
 

@@ -254,7 +254,7 @@ ok("taskq site env <machine> --build: starts one hub job (step env_build, key th
 adds.clear()
 rc, out = cli("env", "tsite", "--build", "alt", "base", add=lambda *a, **k: adds.append(a) or 42)
 ok("named envs go into the job's command", rc == 0 and adds[0][2].endswith("env key:tsite --build alt base --wait"), adds)
-with patch.object(E.M, "pausing", lambda n, t=None: "maintenance" if n == "tsite" else None):
+with patch.object(E.M, "pause_set", lambda n, t=None: "maintenance" if n == "tsite" else None):
     rc, out = cli("env", "tsite", "--build", add=lambda *a, **k: adds.append(a) or 43)
     rcw, outw = cli("env", "tsite", "--build", "--wait")
 ok("a pausing or paused machine: taskq site env --build starts no job and --wait builds nothing, both with exit paused",

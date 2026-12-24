@@ -989,10 +989,11 @@ def _finish_lease(key, worker, why):
 
 
 def release_assignment(site, key, token, note=None):
-    """Release only this Hub assignment. A stale or missing token cannot release it. A failure record the Hub holds stays unless a
-    taskq retry named it (the task shows failed until taskq retry). note: the proto.EV_RETURNED event, written in the same
-    transaction."""
+    """Release only this Hub assignment. A stale or missing token cannot release it. A failure record the Hub copied from site stays
+    while site has a pause in force, unless a taskq retry named it (the task shows failed until taskq retry); any other release
+    clears it. note: the proto.EV_RETURNED event, written in the same transaction."""
     import events
+    import switches
     try:
         with Lock():
             lease = claim_info(key)
@@ -1001,9 +1002,12 @@ def release_assignment(site, key, token, note=None):
             if why := ST().check_keys([key]) or assignment_release_block(key):
                 return why
             tail = fail_tail(key)
-            asked = events.retry_log({key: site}, added={key: (find_task(key) or {}).get("added")})[key]["asked"] if tail else []
+            keep = (tail is not None and tail.get("machine") == site and _DB is not None
+                    and switches.Controls.read(db=_DB.conn()).pause(site) is not None
+                    and not any(same_failure(site, tail, a) for a in events.retry_log(
+                        {key: site}, added={key: (find_task(key) or {}).get("added")})[key]["asked"]))
             with _commit(key, lease):
-                if tail is None or any(proto.failure_id(a) == proto.failure_id(tail) for a in asked):
+                if not keep:
                     ST().drop("failtail", key)
                 _finish_lease(key, site, "back")
                 if note:

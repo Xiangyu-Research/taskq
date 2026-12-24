@@ -127,7 +127,7 @@ def paused_as(*names):
     import switches
     reason = lambda n, t=None: "test" if n in names else None  # noqa: E731
     state = lambda self, n: dict(state=proto.PAUSE_STATE[proto.PAUSE_DONE], why="test", t=0.0) if n in names else None  # noqa: E731
-    with patched(M, paused=reason, pausing=reason), patched(switches.Controls, contact=lambda self, n: reason(n), pause=state):
+    with patched(M, paused=reason, pause_set=reason), patched(switches.Controls, contact=lambda self, n: reason(n), pause=state):
         yield
 
 
@@ -2128,10 +2128,49 @@ def test_pause_failure_survives_release():
        " already gone), each counted once from the release's own transaction; a release after taskq retry named that failure clears it")
 
 
+def test_release_clears_failure():
+    """Outside a pause of the machine it failed on, a release clears the Hub failure record: a stopped task resumed, or a failed
+    task moved, can be taken by another executor."""
+    os.makedirs(STORE, exist_ok=True)
+    SW, tq, key, tok = relay.switches, relay.taskq, SA.enqueue("D7_np/tr/0"), "np"
+    tail = dict(time="2026-11-27 08:00:00", occurred=1795766400.0, job="w9", log="x.log", machine=NAME,
+                lines=["boom", "2026-11-27 08:00:00 " + proto.LOG_ENDED_FMT % (1, "after 3 s")])
+    other = next(n for n in M.executors() if n not in (NAME, "site-res"))
+
+    def failed():
+        assert not tq.run(["take", "--worker", NAME, "--token", tok, key])[0]
+        assert tq.write_fail_tail(key, tail)
+    try:
+        for pause in (None, other):
+            if pause:
+                SW.put("pause", pause, "on", why_="maint", now=time.time() - 30)
+            failed()
+            assert not tq.run(["stop", key])[0]
+            assert tq.release_assignment(NAME, key, tok) is None and tq.fail_tail(key) is None, (pause, tq.fail_tail(key))
+            assert not tq.run(["resume", key])[0]
+            assert not tq.run(["take", "--worker", "site-res", "--token", "t2", key])[0]
+            assert (tq.claim_info(key) or {}).get("assigned") == "site-res", tq.claim_info(key)
+            assert tq.release_assignment("site-res", key, "t2") is None
+            failed()
+            assert tq.release_assignment(NAME, key, tok) is None and tq.fail_tail(key) is None
+            assert not tq.run(["take", "--worker", "site-res", "--token", "t3", key])[0]
+            assert tq.release_assignment("site-res", key, "t3") is None
+        failed()
+        SW.put("pause", NAME, "on", why_="maint", now=time.time() - 30)
+        assert tq.write_fail_tail(key, dict(tail, machine="site-res"))
+        assert tq.release_assignment(NAME, key, tok) is None and tq.fail_tail(key) is None
+    finally:
+        SW.drop("pause", NAME)
+        SW.drop("pause", other)
+        tq.run(["rm", key])
+    ok("a release outside a pause of the failure's machine clears the failure: stop then resume, or a move, runs it elsewhere")
+
+
 def test_pause_store_transfer():
     """A pausing Store that is also an executor is not marked paused while a Store transfer runs: not when another executor
     finished after it in the same pass starts a fetch into it, and not when a job starts between its check and the hub queue
-    lock. A fetch into a pausing Store is still planned."""
+    lock, nor while another machine's finished results still have to reach it (a fetch due, or failed awaiting its retry). A fetch
+    into a pausing Store is still planned. A dry run prints the pause's progress and changes nothing."""
     SW, K = relay.switches, "D1_x/tr/0"
     P, F = M.executors()[0], NAME
     now = time.time()
@@ -2155,6 +2194,9 @@ def test_pause_store_transfer():
                         pass_blocking=lambda *a: {}, assign=lambda s, ctxs, stuck, placed, dry: ({}, {}),
                         push_switches=lambda *a: ([], {}), job_fate=lambda *a, **kw: ([], {}),
                         plan_worker_start=lambda *a, **kw: ([], "", {}), submit=lambda *a: ([], {}), execute=execute):
+            lines, _ = relay.run_all(dict(ok={M.hub(): True}, taskq={Q: dict(enabled=True, tasks=[])}), dry=True)
+            assert f"{M.label(P)} would be paused: all 0 tasks recovered" in lines and not order, lines
+            assert SW.pause(P)["state"] == pausing, SW.pause(P)
             relay.run_all(dict(ok={M.hub(): True}, taskq={Q: dict(enabled=True, tasks=[])}))
             assert order.index(P) < order.index(F), order
             assert SW.pause(P)["state"] == pausing, SW.pause(P)
@@ -2165,12 +2207,20 @@ def test_pause_store_transfer():
             assert "checking again next pass" in msg and SW.pause(P)["state"] == pausing, msg
             acts, _ = fixture.relay_plan(S0([mtask(K, state="done")]), F, RS(rtask(K, "done")), keymap(K))
             assert ops(acts) == [("fetch", K)], acts
+            done, st = mtask(K, state="done"), keymap(K, claim_token="tok")
+            sites = {F: dict(time=time.time(), tasks=relay.site_view(F, RS(rtask(K, "done")), st))}
+            for j in ([], [hjob(relay.FETCH.step, K, "failed", ended=time.time() - 5)]):
+                with patched(relay.jobs, jobs=lambda *a, **kw: list(j)), patched(relay.ST, load_state=lambda *a, **kw: st), \
+                        patched(relay.ST.HS, view_sites=lambda: (sites, {})):
+                    msg, _ = relay.wind_down(S0([done]), P, rs, {})
+                assert "1 results of other machines still to reach the Store" in msg and SW.pause(P)["state"] == pausing, msg
             msg, _ = relay.wind_down(S0([]), P, rs, {})
             assert msg.startswith(f"{M.label(P)} paused"), msg
     finally:
         SW.drop("pause", P)
     ok("pausing Store that is also an executor: a fetch into it started later in the same pass, or between its check and the"
-       " hub queue lock, keeps it pausing; fetches into it are still planned; with none running it completes")
+       " hub queue lock, or results still due from another machine, keep it pausing; fetches into it are still planned; a dry run"
+       " prints its progress; with none running or due it completes")
 
 
 def test_stranded():
@@ -4050,6 +4100,7 @@ if __name__ == "__main__":
     test_windows()
     test_pause_return()
     test_pause_failure_survives_release()
+    test_release_clears_failure()
     test_pause_store_transfer()
     test_stranded()
     test_decision_safety()

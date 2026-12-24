@@ -228,7 +228,7 @@ def paused(name, t=None):
     return switches.Controls.read(t).contact(name)
 
 
-def pausing(name, t=None):
+def pause_set(name, t=None):
     """Why nothing new starts on this machine for a pause (pausing or paused, or the controls cannot be read), else None."""
     try:
         import switches
