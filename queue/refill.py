@@ -605,12 +605,12 @@ def free_slots(name, jobs, rows, open_now):
 
 
 def idle(name, rs, drains, now):
-    """free_slots of the pass: rs's worker jobs and queue rows, on the workers nothing stops from claiming now (openings); {} when
-    the jobs, the queue or its claims cannot be read."""
+    """free_slots of the pass: rs's worker jobs and queue rows, on the workers nothing stops from claiming now (openings); None
+    when the jobs, the queue or its claims cannot be read."""
     import executors as EX
     jobs, rows = EX.of(name).worker_jobs(name, rs), (rs.get("taskq") or {}).get("tasks")
     if jobs is None or rows is None or claim_refusal(rs):
-        return {}
+        return None
     return free_slots(name, jobs, rows, {w for w, at in openings(name, drains, now).items() if at is not None and at <= now})
 
 

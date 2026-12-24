@@ -93,14 +93,9 @@ class Controls:
         return p["why"] if p and p["state"] != proto.PAUSE_STATE[proto.PAUSE_ON] else None
 
     def drains(self):
-        """Drains in force, a paused machine's whole-machine hard drain (pause_drain) in place of a softer one of its own."""
         if self.error:
             raise OSError(self.error)
-        out = {target: r for (name, target), r in self.active.items() if name == "drain"}
-        for (name, target), r in self.active.items():
-            if name == "pause":
-                out[target] = proto.strictest_drain([pause_drain(r), out.get(target)])
-        return out
+        return drains_in(self.active)
 
     def drain(self, target, row):
         self.active[("drain", target)] = dict(row, name="drain", target=target)
@@ -128,6 +123,16 @@ def pause_of(r):
     if not r:
         return None
     return dict(state=proto.PAUSE_STATE[r["value"]], why=why(r), t=r["t"])
+
+
+def drains_in(active):
+    """{target: drain} in force among active ({(name, target): row}), a paused machine's whole-machine hard drain (pause_drain) in
+    place of a softer one of its own."""
+    out = {target: r for (name, target), r in active.items() if name == "drain"}
+    for (name, target), r in active.items():
+        if name == "pause":
+            out[target] = proto.strictest_drain([pause_drain(r), out.get(target)])
+    return out
 
 
 def pause_drain(r):
@@ -171,7 +176,7 @@ def assignment_block(db, machine, spec, fit=None):
         workers, reason = fit or refill.eligible(machine, spec)
         if reason:
             return f"{machine}: {reason}"
-        if blocked := refill.blocked(machine, workers, Controls([dict(r, name=n, target=t) for (n, t), r in active.items()]).drains()):
+        if blocked := refill.blocked(machine, workers, drains_in(active)):
             return f"{machine} is drained ({why(blocked[0])})"
     return None
 

@@ -615,8 +615,8 @@ def idle_slots():
               taskq=dict(tasks=[t("a", proto.S_BUSY, "site-res-gpu1"), t("b", proto.S_FREE)]))
     assert idle(rs) == dict(gpu1=[], gpu0=[None], cpu=[None])
     assert idle(rs, {"site-res/gpu0": dict(why="w", until=None)}) == dict(gpu1=[], gpu0=[], cpu=[None])
-    assert idle(dict(rs, jobs=None)) == {} and idle(dict(rs, taskq=None)) == {}
-    assert idle(dict(rs, taskq=dict(rs["taskq"], paused=True))) == {}
+    assert idle(dict(rs, jobs=None)) is None and idle(dict(rs, taskq=None)) is None
+    assert idle(dict(rs, taskq=dict(rs["taskq"], paused=True))) is None
     assert idle(dict(rs, taskq=dict(tasks=rs["taskq"]["tasks"] + [dict(t("c", proto.S_DONE, "site-res-gpu0"), worker_held=True)])))["gpu0"] == []
     failed = dict(rs, jobs=rs["jobs"] + [dict(name="site-res-gpu0", state="failed", id="9", rc=1)])
     with patch.object(events, "retries", lambda *a: [time.time()]):
@@ -651,7 +651,7 @@ def idle_slots():
         assert abs(end - (time.time() - 60 + 36000)) < 5, end
         assert idle(dict(rs, squeue=[job("1")]), name="site-slurm") == dict(gpu=[])
         assert idle(rs, {"site-slurm": dict(why="w", until=None)}, name="site-slurm") == dict(gpu=[])
-        assert idle(dict(rs, squeue=None), name="site-slurm") == {}
+        assert idle(dict(rs, squeue=None), name="site-slurm") is None
         assert idle(dict(rs, squeue=[job("2", q="open")]), name="site-slurm") == dict(gpu=[None])
         assert idle(dict(rs, squeue=[job("2", q="gone")]), name="site-slurm") == dict(gpu=[0])
         near = idle(dict(rs, squeue=[job("2", el="9:30:00")]), name="site-slurm")["gpu"][0]

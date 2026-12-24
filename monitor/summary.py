@@ -372,27 +372,16 @@ def finish(tasks, runs, now, queue, moves, *, capacity=None, timing=None, paused
                 pace=round(busy * 86400 / P.SUMMARY_PACE), over=P.SUMMARY_PACE, tasks=n, unknown=left - n, stuck=stuck)
 
 
-def capacity(name, site, enabled, known):
-    """(open slots, free slots) of a resident executor's row: the slots of the workers open now (enabled), and what is free of
-    them as refill.idle finds it in a pass (the recorded worker jobs less the slots the recorded queue rows tie up); free is None
-    when unknown or while its queue refuses claims (the row shows site["refusing"] instead). A held row naming no worker of the
-    executor (an older report) is subtracted only when every worker is open."""
-    import executors as EX
-    import refill
+def capacity(site, enabled, known):
+    """(open slots, free slots) of a resident executor's row: the slots of the workers open now (enabled), and the free slots the
+    last pass found on them (site["idle"], refill.idle); free is None when unknown or while its queue refuses claims (the row
+    shows site["refusing"] instead)."""
     if enabled is None:
         return None, None
-    opened, tasks = sum(w["slots"] for w in enabled), site.get("tasks")
-    if not known or not opened or site.get("refusing") or not isinstance(tasks, dict):
+    opened, idle = sum(w["slots"] for w in enabled), site.get("idle")
+    if not known or not opened or site.get("refusing") or not isinstance(idle, dict):
         return opened, None
-    jobs = EX.of(name).worker_jobs(name, dict(jobs=site.get("worker_jobs"), squeue=site.get("squeue")))
-    if jobs is None:
-        return opened, None
-    workers = M.workers(name)
-    loose = sum((h := refill.holder(t)) is not None and h not in {w["id"] for w in workers} for t in tasks.values())
-    if loose and len(enabled) < len(workers):
-        return opened, None
-    free = refill.free_slots(name, jobs, tasks.values(), {w["name"] for w in enabled})
-    return opened, max(0, sum(map(len, free.values())) - loose)
+    return opened, sum(len(idle.get(w["name"]) or ()) for w in enabled)
 
 
 def credible_capacity(machines, relay, controls, now):
@@ -511,7 +500,7 @@ def build(d, now, *, tasks=None):
         running = [t for t in mine if t["word"] in P.ACTIVE_WORDS]
         known = queue_ok and controls is not None and not (stale or n in pauses or count[TS.UNOBSERVED] or count[TS.STOPPING])
         enabled = telemetry.enabled_workers(n, controls, now.timestamp()) if slots and controls is not None else None
-        open_slots, free_slots = capacity(n, r, enabled, known)
+        open_slots, free_slots = capacity(r, enabled, known)
         resources = r.get("resources") if isinstance(r.get("resources"), dict) else None
         gpu = None
         if not stale and states.get(n) not in quiet and controls is not None:

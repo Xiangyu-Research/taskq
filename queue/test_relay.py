@@ -323,6 +323,20 @@ def assign(s, ctxs, *args, **kwargs):
     return relay.assign(s, ctxs, *args, dry=True, **kwargs)
 
 
+def test_machine_free_from_pass():
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
+    import summary
+    rs = dict(RS(rtask("old/copy", proto.S_BUSY, "site-res-gpu0")), jobs=[dict(name="site-res-gpu0", state="running")])
+    with patch.object(HS, "put_site") as put:
+        relay.write_status("site-res", rs, keymap(name="site-res"), controls=relay.switches.Controls([]))
+    snap = put.call_args.args[1]
+    assert "old/copy" not in snap["tasks"] and snap["idle"]["gpu0"] == [], snap["idle"]
+    ws = M.workers("site-res")
+    assert summary.capacity(snap, ws, True) == (sum(w["slots"] for w in ws), sum(w["slots"] for w in ws if w["name"] != "gpu0"))
+    assert summary.capacity(dict(snap, idle=None), ws, True) == (sum(w["slots"] for w in ws), None)
+    ok("the machine row's free slots are the pass's own: a busy row the snapshot leaves out (an older copy) still holds its slot")
+
+
 def test_unmatched_rows():
     import taskstate
     from datetime import datetime
@@ -4369,6 +4383,7 @@ if __name__ == "__main__":
     test_deploy_cleanup()
     test_deploy_safety()
     test_site_status_format()
+    test_machine_free_from_pass()
     test_unmatched_rows()
     test_displace_transfer()
     test_directed_move()

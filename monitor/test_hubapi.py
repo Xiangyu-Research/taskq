@@ -83,7 +83,7 @@ queue = dict(enabled=True, tasks=[q(DONE, "done"), q(RUN, "claimed", "site-res",
                                   q(WAIT, "claimed", "site-res"), q(HELD, "claimed", "site-slurm"), q(FAIL, "failed", note="failed 10-16 11:00 on site-res"), q(FREE, "free", nice=9)])
 since = (NOW - timedelta(hours=3)).timestamp()
 relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", claim_token="claim", runs=[])}, squeue=None, held={},
-                         worker_jobs=[]),
+                         worker_jobs=[], idle=dict(gpu0=[], gpu1=[None], cpu=[None])),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm", tasks={LATE: train(500, last=NOW - timedelta(hours=10))},
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
                             bundle="b2", held={HELD: dict(bundle="b2", err="the spec is missing fields res", since=since)}),

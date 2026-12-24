@@ -52,7 +52,7 @@ queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-res"), q(LATE, "claime
                                   q(SEND, "claimed", "site-res"), q(HELD, "claimed", "site-slurm"), q(BACK, "claimed", "site-slurm"),
                                   q(FAIL, "failed"), q(FREE, "free"), q(DONE, "done")])
 relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={},
-                         worker_jobs=[]),
+                         worker_jobs=[], idle=dict(gpu0=[], gpu1=[None], cpu=[None])),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm",
                             tasks={LATE: train(500, last=NOW - timedelta(hours=10)), BACK: dict(state="done", runs=[])},
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
@@ -168,8 +168,8 @@ for target, mode in (("site-res/gpu0", "soft"), ("site-res", "on")):
     _SW.put("drain", target, mode, why_="maintenance")
     draining = HA.summary(NOW, d)
     machine = next(m for m in draining["machines"] if m["name"] == "site-res")
-    ok("draining even one worker makes remaining capacity uncertain without hiding running work",
-       machine["free_slots"] is None and len(machine["running"]) == 1 and machine["drains"][0]["value"] == mode
+    ok("a drained worker's slots leave the free count, a drained machine has none known, without hiding running work",
+       machine["free_slots"] == (2 if target.endswith("gpu0") else None) and len(machine["running"]) == 1 and machine["drains"][0]["value"] == mode
        and f"drain {target} (maintenance)" in V.summary(draining))
     _SW.drop("drain", target)
 _SW.put("drain", "site-res/gpu0", "on", why_="maintenance")
@@ -179,6 +179,7 @@ try:
         worker_usage=[dict(worker="site-res-gpu1", gpu_util=92, gpu_used=6000, gpu_total=32768)])
     for card, free in (("0", 2), ("1", 1)):
         partial["tasks"] = {**relay["site-res"]["tasks"], RUN:dict(relay["site-res"]["tasks"][RUN], worker="site-res-gpu"+card)}
+        partial["idle"] = {w: [] if w == "gpu" + card else [None] for w in ("gpu0", "gpu1", "cpu")}
         doc = HA.summary(NOW, dict(d, relay={**relay,"site-res":partial}), machine="site-res")
         m = next(m for m in doc["machines"] if m["name"] == "site-res")
         ok("only enabled workers supply capacity and GPU totals, even with work on card " + card,
@@ -194,17 +195,11 @@ def _row(site, **kw):
     return next(m for m in doc["machines"] if m["name"] == "site-res"), doc
 
 
-_named = {**relay["site-res"]["tasks"], RUN: dict(relay["site-res"]["tasks"][RUN], worker="site-res-gpu1")}
-_gone = [dict(id="9", name="site-res-gpu0", state="failed", rc=1)]
-with patch.object(SU.events, "retries", lambda *a: [0] * len(SU.P.WORKER_WAITS)):
-    _m0, _ = _row(dict(tasks=_named, worker_jobs=_gone))
-ok("machine row: a worker out of restarts has no free slot, from the same worker jobs as plan and idle",
+_m0, _ = _row(dict(idle=dict(gpu0=[], gpu1=[], cpu=[None])))
+ok("machine row: the free slots the last pass found (refill.idle), not a count of its own",
    (_m0["open_slots"], _m0["free_slots"]) == (3, 1), _m0)
-_kept = dict(_named, **{DONE: dict(state="done", worker="site-res-cpu", worker_held=True, claim_token=DONE, runs=[])})
-_m1, _ = _row(dict(tasks=_kept))
-ok("machine row: a finished task its worker still holds keeps that slot", _m1["free_slots"] == 1, _m1)
-_m2, _ = _row(dict(worker_jobs=None))
-ok("machine row: worker jobs not read give no free count (capacity unknown), not zero",
+_m2, _ = _row(dict(idle=None))
+ok("machine row: free slots the pass could not read give no free count (capacity unknown), not zero",
    _m2["free_slots"] is None and _m2["open_slots"] == 3 and _m2["refusing"] is None, _m2)
 _m3, _doc3 = _row(dict(refusing=dict(code="claims_refused")))
 ok("machine row: a queue refusing claims shows the refusal instead of a free count, in the status text too",

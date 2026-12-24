@@ -1387,9 +1387,10 @@ Time passing never creates a progress percentage. Only a measured estimate can t
 Expired estimates and completed phases awaiting a new report leave the outstanding time unknown.
 
 For resident machines, `slots` is configured capacity, `open_slots` excludes paused or drained workers and
-workers outside their window, and `free_slots` counts what a pass would find free on those open workers (`refill.free_slots`,
-the same count as `refill.idle`): the recorded worker jobs (`worker_jobs`, so a worker out of restarts has none) less the
-slots the recorded queue rows tie up (`refill.held_slots`: claimed and busy rows, and finished ones their worker still holds,
+workers outside their window, and `free_slots` counts what the last pass found free on those open workers (`refill.idle`, which
+`relay.write_status` records in the executor's snapshot as `idle`, from every row of the executor queue, an older copy's or one
+the snapshot's task list leaves out included): the worker jobs (`worker_jobs`, so a worker out of restarts has none) less the
+slots those rows tie up (`refill.held_slots`: claimed and busy rows, and finished ones their worker still holds,
 the same rows the GPU figures and the worker list count as busy). It is null when the worker jobs or the queue were not read,
 or while the executor's queue refuses claims; `refusing` then names that refusal, which `taskq status` and the console show
 in place of a count.

@@ -796,7 +796,7 @@ def movers(s, ctxs, sites, entering, moves, stuck):
     for n in sites:
         c = ctxs[n]
         try:
-            idle[n] = refill.idle(n, c["rs"], controls.drains(), controls.now)
+            idle[n] = refill.idle(n, c["rs"], controls.drains(), controls.now) or {}
         except Exception as e:  # noqa: BLE001  one executor's report stays with it
             idle[n] = {}
             stuck[alert_id("relay", "idle", n)] = f"{M.label(n)}: free workers unreadable: {type(e).__name__}: {e}"[:300]
@@ -1507,7 +1507,9 @@ def job_cpu(name, usage, at):
     return out
 
 
-def write_status(name, rs, st, *, view=None, rt=None, observed=None):
+def write_status(name, rs, st, *, view=None, rt=None, observed=None, controls=None):
+    """The executor's snapshot for displays (hubstate.put_site); with the pass's controls, its free slots (refill.idle, from every
+    row of the executor queue) as idle, which the machine row's free count reads."""
     if rt is None:
         rt = remote_rows(rs)
     out = site_view(name, rs, st, rt=rt) if view is None else view
@@ -1519,12 +1521,16 @@ def write_status(name, rs, st, *, view=None, rt=None, observed=None):
         {k: j.get(k) for k in ("id", "name", "state", "started", "ended", "rc")}
         for j in rs["jobs"] if isinstance(j, dict)]
     at = observed if observed is not None else time.time()
+    try:
+        idle = None if controls is None else refill.idle(name, rs, controls.drains(), controls.now)
+    except Exception:  # noqa: BLE001  movers reports it
+        idle = None
     HS.put_site(name, dict(time=at, tasks=out, unmatched=sorted(k for k in rt if k not in out), seglogs=segs, tails=tails, job_usage=job_cpu(name, rs.get("job_usage"), at),
                            tail_clipped=sorted(k for k in (rs.get("tail_clipped") or ()) if k in out), squeue=rs.get("squeue"),
                            resources=rs.get("resources"), cards=rs.get("cards"), free=rs.get("free"), worker_jobs=workers,
                            environments=rs.get("environments"), worker_usage=rs.get("worker_usage"),
                            bundle=rs.get("bundle"), held=RT.refused(st, name, bundle=rs.get("bundle")),
-                           refusing=refill.claim_refusal(rs)))
+                           refusing=refill.claim_refusal(rs), idle=idle))
 
 
 def log(lines, name):
@@ -1829,7 +1835,7 @@ def project_report(s, name, c, st, dry):
     view = site_view(name, rs, st, rt=rt) if rs is not None else {}
     states, ws_, verified = observe_envs(name, rs, c["wse"], s) if rs is not None else ({}, {}, {})
     if rs is not None and not dry:
-        write_status(name, rs, st, view=view, rt=rt, observed=c["observed"])
+        write_status(name, rs, st, view=view, rt=rt, observed=c["observed"], controls=pass_controls(s))
     c.update(st=st, rt=rt, view=view, ws=ws_, envs=states, verified=verified)
 
 
