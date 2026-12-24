@@ -2081,7 +2081,7 @@ def wind_down(s, name, rs, st, dry=False, now=None):
         parts.append(f"{len(live)} worker{'s' if len(live) > 1 else ''} still running")
     if left or parts:
         msg = f"{L} pausing: recovered {back}/{back + left}" + (f", {', '.join(parts)}" if parts else "")
-        return msg, {aid: alert(msg + f"; nothing new starts there. To give up a copy's progress instead: taskq move <task> --restart",
+        return msg, {aid: alert(msg + "; nothing new starts there. To give up a copy's progress instead: taskq move <task> --restart",
                                 after=proto.PAUSE_WAIT, machine=name, state=proto.PAUSE_STATE["on"], recovered=back, left=left,
                                 waits={k: sorted(set(v)) for k, v in waits.items()})}
     done = f"all {back} tasks recovered" + (f", {len(settled)} kept there (failed or stopped)" if settled else "")
