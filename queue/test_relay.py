@@ -2251,6 +2251,16 @@ def test_pause_failure_decision():
         with HDB.reader() as db:
             return len([r for r in relay.events.query(db, since=0, site=NAME, kind=proto.EV_RETRY) if r["key"] == key])
 
+    def plan_back(key, st, row):
+        with patched(relay.events, failures=lambda site, since: {}):
+            acts, _ = fixture.relay_plan(hub(), NAME, RS(row), st)
+            assert ops(acts) == [(relay.FETCH.op, key)], acts
+            st["keys"][NAME][key]["synced_failure"] = acts[0]["partial"]
+            ST.update_state(lambda x: ST.keys_of(x, NAME)[key].update(synced_failure=acts[0]["partial"]), "keys", site=NAME, key=key)
+            acts, _ = fixture.relay_plan(hub(), NAME, RS(row), st)
+        assert acts[0]["synced"] == st["keys"][NAME][key]["synced_failure"], acts
+        return acts
+
     key, tok = SA.enqueue("D7_pd/tr/refused"), "pdr"
     try:
         assert not tq.run(["take", "--worker", NAME, "--token", tok, key])[0]
@@ -2258,8 +2268,7 @@ def test_pause_failure_decision():
         SW.put("pause", NAME, "on", why_="maint", now=time.time() - 30)
         st = keymap(key, claim_token=tok)
         ST.update_state(lambda x: x.setdefault("keys", {}).setdefault(NAME, {}).update(st["keys"][NAME]), "keys", site=NAME, key=key)
-        with patched(relay.events, failures=lambda site, since: {}):
-            acts, _ = fixture.relay_plan(hub(), NAME, RS(dict(rtask(key, "failed"), fail_tail=tail)), st)
+        acts = plan_back(key, st, dict(rtask(key, "failed"), fail_tail=tail))
         with patched(RT, drop_remote=lambda *a, **kw: "task not removed, paths left: busy"), patched(relay, log=lambda *a: None):
             relay.execute(NAME, [dict(acts[0], placement=relay.Placement(tok, 10.0))], hub())
         assert tq.claim_info(key)[proto.KEPT_FAILURE] == list(proto.failure_id(tail)), tq.claim_info(key)
@@ -2286,8 +2295,7 @@ def test_pause_failure_decision():
             SW.put("pause", NAME, "on", why_="maint", now=now - 30, until=now + 2 if between == "expire" else None)
             st = keymap(key, claim_token=tok)
             ST.update_state(lambda x: x.setdefault("keys", {}).setdefault(NAME, {}).update(st["keys"][NAME]), "keys", site=NAME, key=key)
-            with patched(relay.events, failures=lambda site, since: {}):
-                acts, _ = fixture.relay_plan(hub(), NAME, RS(dict(rtask(key, "failed"), fail_tail=tail)), st)
+            acts = plan_back(key, st, dict(rtask(key, "failed"), fail_tail=tail))
             assert ops(acts) == [("drop", key)] and "failure kept" in acts[0]["release"], acts
 
             def removed(*a, **kw):
