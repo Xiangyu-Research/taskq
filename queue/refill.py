@@ -37,15 +37,17 @@ class Why(NamedTuple):
 
 def worker_fit(w, sp, capacity=None):
     """Only reject known shortfalls in the resources available per slot. capacity: what this worker is proven to offer
-    (refill.capacity: mem, gpu_mem; unproven: its workers keep refusing what they cannot prove), {} or None when nothing is."""
+    (refill.capacity: mem, gpu_mem; unproven: the items its workers keep refusing as not proven, unproven_stalls), {} or None when
+    nothing is. An item the hub proves itself stays proven."""
     cap, res = capacity or {}, sp.get("res") or {}
     slots = w["slots"]
     measured = C.slot_memory_mb(cap.get("mem"), slots)
     mem = [m for m in (C.slot_memory_mb(C.memory_mb(w.get("mem")) or None, slots), measured) if m is not None]
     short, _ = S.compare(res, min(mem, default=None), cap.get("gpu_mem"))
-    if cap.get("unproven"):
+    if unknown := set(cap.get("unproven") or ()):
         need = dict(mem=C.memory_mb(res.get("mem")), gpu_mem=res.get("gpu_mem"))
-        short += [(k, need[k], None) for k in S.compare(res, measured)[1] if k not in {x[0] for x in short}]
+        short += [(k, need[k], None) for k in S.compare(res, measured, cap.get("gpu_mem"))[1]
+                  if k in unknown and k not in {x[0] for x in short}]
     return not short, short
 
 
@@ -85,14 +87,14 @@ def eligible(name, sp, *, base_of=None, capacity=None):
 
 def capacity(name, rs):
     """{worker name: what this pass proves it offers}: the hardware its executor type proves from the report (sites/executors.py
-    capacity), and unproven when its workers keep refusing tasks as unproven (unproven_stalls). The one input of worker_fit."""
+    capacity), and the items its workers keep refusing as unproven (unproven_stalls). The one input of worker_fit."""
     import executors as EX
     if rs is None:
         return {}
     read = getattr(EX.of(name), "capacity", None)
     out = {w: dict(c) for w, c in (read(name, rs) if read else {}).items()}
-    for w in unproven_stalls(name, rs):
-        out.setdefault(w, {})["unproven"] = True
+    for w, items in unproven_stalls(name, rs).items():
+        out.setdefault(w, {})["unproven"] = tuple(sorted(items))
     return out
 
 
@@ -642,12 +644,18 @@ def reports(name, rs):
 
 
 def unproven_stalls(name, rs):
-    """Worker names whose workers keep refusing tasks as unproven: a current report (reports) whose latest claim scans, over at
-    least one report interval since it last ran out of tasks, refused most as unproven."""
-    def stalled(r):
-        since = r.get("idle_since")
-        return r["refused"].get("code") == "unproven" and type(since) in (int, float) and r["sampled"] - since >= proto.WORKER_USAGE_EVERY
-    return {w for w, rows in reports(name, rs).items() if any(map(stalled, rows))}
+    """{worker name: items}: whose workers keep refusing tasks as unproven, a current report (reports) whose latest claim scan,
+    itself no older than proto.WORKER_USAGE_FRESH and at least one report interval after the worker last ran out of tasks,
+    refused most as unproven. items: what that report leaves unproven (mem without mem_limit, gpu_mem without gpu_total)."""
+    at, out = (rs or {}).get("now"), {}
+    for w, rows in reports(name, rs).items():
+        for r in rows:
+            since, scanned = r.get("idle_since"), r.get("scanned")
+            if r["refused"].get("code") == "unproven" and type(since) in (int, float) and type(scanned) in (int, float) \
+                    and scanned >= at - proto.WORKER_USAGE_FRESH and scanned - since >= proto.WORKER_USAGE_EVERY:
+                out.setdefault(w, set()).update(k for k, v in (("mem", r.get("mem_limit")), ("gpu_mem", r.get("gpu_total")))
+                                                if not (type(v) is int and v > 0))
+    return {w: items for w, items in out.items() if items}
 
 
 class Demand(NamedTuple):

@@ -2368,7 +2368,7 @@ def test_stranded():
         big = dict(res, spec=dict(res["spec"], res=dict(mem="64G")))
 
         def usage(sampled=now, mem=32768, code="limits"):
-            return [dict(worker=w["id"], sampled=sampled, idle_since=now - 600, refused=dict(code=code, n=1), mem_limit=mem)
+            return [dict(worker=w["id"], sampled=sampled, scanned=sampled, idle_since=now - 600, refused=dict(code=code, n=1), mem_limit=mem)
                     for w in M.workers(R2, "gpu")]
         assert run([big], RS(rtask(K, "free"), now=now), name=R2) == ({}, {})
         back, _ = run([big], RS(rtask(K, "free"), now=now, worker_usage=usage()), name=R2)

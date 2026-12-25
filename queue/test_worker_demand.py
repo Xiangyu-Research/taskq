@@ -108,8 +108,9 @@ T = 10000
 needs = rs_of(row("m/0", res=dict(mem="64G")), row("p/0"), now=T)
 
 
-def refusing_report(worker, sampled=T, since=T - 600, code="unproven", **kw):
-    return dict(worker=worker, sampled=sampled, idle_since=since, refused=dict(code=code, n=1), **kw)
+def refusing_report(worker, sampled=T, since=T - 600, code="unproven", scanned=None, **kw):
+    return dict(worker=worker, sampled=sampled, scanned=sampled if scanned is None else scanned, idle_since=since,
+                refused=dict(code=code, n=1), **kw)
 
 
 stuck = dict(needs, worker_usage=[refusing_report("site-res-gpu0")])
@@ -124,6 +125,35 @@ workers, rejected = refill.static_options(m64, {}, capacity={RES: refill.capacit
 ok("unproven feedback: when every worker of its device stalls, placement itself excludes the executor for that task and says it is unproven",
    RES not in workers and rejected[RES].reason["code"] == "limits" and "not proven" in str(rejected[RES])
    and RES in refill.static_options(needs["taskq"]["tasks"][1]["spec"], {}, capacity={RES: refill.capacity(RES, both)})[0], rejected)
+
+vram16, ram64 = dict(device="gpu", res=dict(gpu_mem=16)), dict(device="gpu", res=dict(mem="64G"))
+gpu0 = next(w for w in M.workers(RES, "gpu") if w["name"] == "gpu0")
+card24 = [dict(index="0", total=24576), dict(index="1", total=24576)]
+ram_unknown = dict(needs, cards=card24, worker_usage=[refusing_report("site-res-gpu0", gpus="0", gpu_total=24576)])
+cap = refill.capacity(RES, ram_unknown).get("gpu0")
+ok("unproven feedback: RAM unknown but card capacity known: a 16 GB VRAM task still fits, a 64G RAM task is unproven",
+   refill.worker_fit(gpu0, vram16, cap) == (True, []) and refill.worker_fit(gpu0, ram64, cap) == (False, [("mem", 65536, None)]), cap)
+ok("unproven feedback: the hub's own card reading keeps VRAM proven even when the report names no card total",
+   refill.worker_fit(gpu0, vram16, refill.capacity(RES, dict(ram_unknown, worker_usage=[refusing_report("site-res-gpu0", gpus="0")])).get("gpu0"))[0])
+only_vram = dict(needs, worker_usage=[refusing_report("4711", gpus=["0"], mem_limit=32768)])
+slu = next(w for w in M.workers(SLU, "gpu"))
+cap = refill.capacity(SLU, only_vram).get(slu["name"])
+ok("unproven feedback: a report proving RAM but no card marks only VRAM unknown",
+   refill.worker_fit(slu, dict(device="gpu", res=dict(mem="16G")), cap)[0] and not refill.worker_fit(slu, vram16, cap)[0], cap)
+stale_scan = dict(ram_unknown, worker_usage=[refusing_report("site-res-gpu0", gpus="0", scanned=T - proto.WORKER_USAGE_FRESH - 60)])
+ok("unproven feedback: a fresh report whose claim scan is older than a fresh report proves no stall",
+   not refill.unproven_stalls(RES, stale_scan) and refill.worker_fit(gpu0, ram64, refill.capacity(RES, stale_scan).get("gpu0"))[0])
+ok("unproven feedback: a report without a scan time proves no stall",
+   not refill.unproven_stalls(RES, dict(ram_unknown, worker_usage=[dict(refusing_report("site-res-gpu0"), scanned=None)])))
+ok("unproven feedback: refusing for less than a report interval up to the scan proves no stall",
+   not refill.unproven_stalls(RES, dict(ram_unknown, worker_usage=[refusing_report("site-res-gpu0", scanned=T - 590)])))
+with patch.dict(M.MACHINES[RES], workers=[dict(gpu="1"), dict(gpu="0"), dict(cpus=8)]):
+    small = dict(ram_unknown, cards=[dict(index="0", total=12288), dict(index="1", total=24576)])
+    cap = refill.capacity(RES, small).get("gpu0")
+    ok("unproven feedback: after a card change the new card's reading decides: too small is a shortfall, not unknown",
+       refill.worker_fit(gpu0, vram16, cap) == (False, [("gpu_mem", 16, 12)]), cap)
+ok("unproven feedback: once the worker exits (its report removed) nothing is unproven any more",
+   "unproven" not in refill.capacity(RES, dict(ram_unknown, worker_usage=[])).get("gpu0", {}))
 
 
 def measured(worker, mem=32768, **kw):
@@ -166,7 +196,7 @@ with patch("slurm.worker_job", return_value=True):
     subs, why, _ = slurm_plan(known)
     stalled = refill.unproven_stalls(SLU, known)
 ok("unproven feedback: a Slurm report from a worker job the hub reads in squeue counts for the template that job runs, even "
-   "without visible GPUs", stalled == {next(w["name"] for w in M.workers(SLU, "gpu"))} and not subs, (stalled, why))
+   "without visible GPUs", stalled == {next(w["name"] for w in M.workers(SLU, "gpu")): {"mem", "gpu_mem"}} and not subs, (stalled, why))
 ok("unproven feedback: without the executor's clock nothing is inferred",
    refill.demand(SLU, dict(only, now=None, worker_usage=slurm_stuck["worker_usage"]), drains={}).waiting == dict(gpu=["m/0"]))
 
