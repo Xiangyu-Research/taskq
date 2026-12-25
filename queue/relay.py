@@ -512,7 +512,8 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
     def orphan(a, key, k, m):
         steps = []
         ast = a["state"]
-        if winding and k is not None and ast in (proto.S_STOPPED, proto.S_FAILED) and m is not None and not m.get("assigned"):
+        if (winding and k is not None and ast in (proto.S_STOPPED, proto.S_FAILED) and m is not None and not m.get("assigned")
+                and m["state"] != proto.S_DONE):
             return recover(a, key, k, m)
         if k is None:
             stuck[alert_id("site", name, "orphan", key)] = alert(f"cannot map {key} in the {L} queue to a task (no placement record on the hub)", unknown=True, state=ast)

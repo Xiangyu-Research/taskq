@@ -1999,7 +1999,8 @@ def test_pause_return():
     paused Store; stranded withdraws an unstarted, input or resumed-but-stopped copy and holds one with progress; assign
     withdraws an unsent claim; a failed or stopped copy returns its progress first (with or without rw mounts, reported epochs
     or a retry asked), then is removed on that receipt and released with its failure kept and never retried there; a stopped copy
-    the hub already released is recovered under its own placement for the submission placed there only; an accepted copy no
+    the hub already released is recovered under its own placement for the submission placed there only, and dropped plainly once
+    that task finished elsewhere; an accepted copy no
     longer listed, or a copy nothing maps, is kept for checking and holds the pause open; wind_down counts returns from relay
     events and waits by role and by a backup's recorded sources."""
     SW, K, H = relay.switches, "D1_x/tr/0", M.store()
@@ -2047,6 +2048,8 @@ def test_pause_return():
             assert ops(acts) == [("drop", K)] and acts[0]["synced"] and not acts[0].get("release"), acts
             acts, stuck = fixture.relay_plan(S0([dict(released, added=20.0)]), NAME, RS(resumed, **ran), keymap(K))
             assert acts == [] and any(v["data"].get("reconcile") for v in stuck.values()), (acts, stuck)
+            acts, _ = fixture.relay_plan(S0([mtask(K, "done", None, added=5.0)]), NAME, RS(resumed, **ran), keymap(K))
+            assert ops(acts) == [("drop", K)] and not acts[0].get("synced"), acts
             acts, _ = fixture.relay_plan(S0([mtask(K, "claimed", "site-res", added=5.0)]), NAME, RS(resumed, **ran), keymap(K))
             assert "fetch" not in [a["op"] for a in acts], acts
             with patched(relay.refill, site_progress=lambda v: True):
