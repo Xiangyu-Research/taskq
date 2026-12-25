@@ -1268,7 +1268,7 @@ def test_drop_refused():
     st = dict(keys={NAME: {K: record(K, claim_token="current", staged=123)}})
     with (patch.object(RM, "op", return_value=True) as cleanup,
           patch.object(relay.taskq, "release_assignment", return_value=None) as release,
-          patched(relay.taskq, claim_info=lambda k: dict(assigned=NAME, token="current")),
+          patched(relay.taskq, claim_info=lambda k: dict(assigned=NAME, token="current"), settle_failure=lambda *a: None),
           patched(ST, load_state=lambda *f, **kw: st, update_state=lambda fn, *f, **kw: fn(st))):
         for status in ("refused", "unknown"):
             unavailable = set()
@@ -1600,7 +1600,8 @@ def test_claim_lost():
     def claim(key):
         return dict(assigned=NAME, token="held" if key == keys[1] else "successor")
 
-    with patched(relay.taskq, claim_info=claim, release_assignment=lambda *a, **kw: calls.append(a)), \
+    with patched(relay.taskq, claim_info=claim, release_assignment=lambda *a, **kw: calls.append(a),
+                 settle_failure=lambda *a: None), \
             patched(RT, drop_remote=lambda name, k, **kw: removed.append(k)):
         msgs = relay.execute(NAME, acts, snapshot)
     assert removed == [keys[1]] and [c[:3] for c in calls] == [(NAME, keys[1], "held")], (removed, calls)
@@ -2170,6 +2171,110 @@ def test_pause_failure_survives_release():
         relay.taskq.run(["rm", key])
     ok("pausing: a failed copy's Hub failure record survives a release in a later pass (a lost release after its drop, a copy"
        " already gone), each counted once from the release's own transaction; a release after taskq retry named that failure clears it")
+
+
+def test_pause_failure_decision():
+    """The pass that removes a failed copy from a pausing executor decides then whether its release keeps the failure. The Hub
+    stops between the confirmed removal and the release; the next pass redoes the release with that decision whatever became of
+    the pause meanwhile (kept, cleared, expired, set again). Only a taskq retry naming that failure frees it."""
+    os.makedirs(STORE, exist_ok=True)
+    SW, tq = relay.switches, relay.taskq
+    tail = dict(time="2026-11-27 08:00:00", occurred=1795766400.0, job="w9", log="x.log", machine=NAME,
+                lines=["boom", "2026-11-27 08:00:00 " + proto.LOG_ENDED_FMT % (1, "after 3 s")])
+    other = next(n for n in M.executors() if n != NAME and M.is_exec(n))
+
+    class HubStopped(BaseException):
+        pass
+
+    def hub():
+        return dict(S0([]), taskq={Q: tq.local_status()})
+
+    def state(key):
+        return next(x["state"] for x in tq.local_status()["tasks"] if x["key"] == key)
+
+    def retries(key):
+        with HDB.reader() as db:
+            return len([r for r in relay.events.query(db, since=0, site=NAME, kind=proto.EV_RETRY) if r["key"] == key])
+
+    key, tok = SA.enqueue("D7_pd/tr/refused"), "pdr"
+    try:
+        assert not tq.run(["take", "--worker", NAME, "--token", tok, key])[0]
+        assert tq.write_fail_tail(key, tail)
+        SW.put("pause", NAME, "on", why_="maint", now=time.time() - 30)
+        st = keymap(key, claim_token=tok)
+        ST.update_state(lambda x: x.setdefault("keys", {}).setdefault(NAME, {}).update(st["keys"][NAME]), "keys", site=NAME, key=key)
+        with patched(relay.events, failures=lambda site, since: {}):
+            acts, _ = fixture.relay_plan(hub(), NAME, RS(dict(rtask(key, "failed"), fail_tail=tail)), st)
+        with patched(RT, drop_remote=lambda *a, **kw: "task not removed, paths left: busy"), patched(relay, log=lambda *a: None):
+            relay.execute(NAME, [dict(acts[0], placement=relay.Placement(tok, 10.0))], hub())
+        assert tq.claim_info(key)[proto.KEPT_FAILURE] == list(proto.failure_id(tail)), tq.claim_info(key)
+        SW.drop("pause", NAME)
+        assert tq.settle_failure(NAME, key, tok, False) is None and tq.claim_info(key)[proto.KEPT_FAILURE] is None
+        assert tq.release_assignment(NAME, key, tok) is None and tq.fail_tail(key) is None and tq.take(other, key, "next")[0] == 0
+        assert tq.release_assignment(other, key, "next") is None
+        assert not tq.run(["take", "--worker", NAME, "--token", tok, key])[0] and tq.write_fail_tail(key, tail)
+        assert tq.settle_failure(NAME, key, tok, True) is None and tq.claim_info(key)[proto.KEPT_FAILURE] == list(proto.failure_id(tail))
+    finally:
+        SW.drop("pause", NAME)
+        ST.update_state(lambda x: ST.keys_of(x, NAME).pop(key, None), "keys", site=NAME, key=key)
+        tq.release_assignment(NAME, key, tok)
+        tq.run(["rm", key])
+    ok("pausing: a removal that removed nothing leaves its decision open: after the pause ends an ordinary release clears the failure;"
+       " a removal recorded before any decision (older code) keeps it")
+
+    for i, between in enumerate(("keep", "clear", "expire", "repause", "retry")):
+        key, tok = SA.enqueue(f"D7_pd/tr/{i}"), f"pd{i}"
+        try:
+            assert not tq.run(["take", "--worker", NAME, "--token", tok, key])[0]
+            assert tq.write_fail_tail(key, tail)
+            now = time.time()
+            SW.put("pause", NAME, "on", why_="maint", now=now - 30, until=now + 2 if between == "expire" else None)
+            st = keymap(key, claim_token=tok)
+            ST.update_state(lambda x: x.setdefault("keys", {}).setdefault(NAME, {}).update(st["keys"][NAME]), "keys", site=NAME, key=key)
+            with patched(relay.events, failures=lambda site, since: {}):
+                acts, _ = fixture.relay_plan(hub(), NAME, RS(dict(rtask(key, "failed"), fail_tail=tail)), st)
+            assert ops(acts) == [("drop", key)] and "failure kept" in acts[0]["release"], acts
+
+            def removed(*a, **kw):
+                ST.update_state(lambda x: ST.keys_of(x, NAME)[key].update(dropped=time.time()), "keys", site=NAME, key=key)
+                raise HubStopped
+            try:
+                with patched(RT, drop_remote=removed), patched(relay, log=lambda *a: None):
+                    relay.execute(NAME, [dict(acts[0], placement=relay.Placement(tok, 10.0))], hub())
+                raise AssertionError("the hub did not stop")
+            except HubStopped:
+                pass
+            assert (tq.claim_info(key) or {}).get("assigned") == NAME and tq.fail_tail(key), tq.claim_info(key)
+            if between in ("clear", "repause", "retry"):
+                SW.drop("pause", NAME)
+            if between == "expire":
+                time.sleep(max(0, now + 2.2 - time.time()))
+            if between == "repause":
+                SW.put("pause", NAME, "on", why_="again", now=time.time() - 5)
+            if between == "retry":
+                assert not tq.run(["retry", key])[0]
+            st = ST.load_state("keys", site=NAME, key=key)
+            assert ST.keys_of(st, NAME)[key].get("dropped"), st
+            with patched(relay.events, failures=lambda site, since: {}):
+                acts, _ = fixture.relay_plan(hub(), NAME, RS(), st)
+            assert [(a["op"], a.get("gone")) for a in acts] == [("drop", True)], acts
+            with patched(RT, drop_remote=lambda *a, **kw: None), patched(relay, log=lambda *a: None):
+                msgs = relay.execute(NAME, [dict(acts[0], placement=relay.Placement(tok, 10.0))], hub())
+            assert tq.claim_info(key) is None, (between, msgs)
+            took = tq.take(other, key, "next")[0] == 0
+            if between == "retry":
+                assert tq.fail_tail(key) is None and took, (between, tq.fail_tail(key))
+            else:
+                assert proto.failure_id(tq.fail_tail(key)) == proto.failure_id(tail), (between, tq.fail_tail(key), msgs)
+                assert state(key) == proto.S_FAILED and not took and retries(key) == 0, (between, state(key))
+        finally:
+            SW.drop("pause", NAME)
+            ST.update_state(lambda x: ST.keys_of(x, NAME).pop(key, None), "keys", site=NAME, key=key)
+            tq.release_assignment(other, key, "next")
+            tq.run(["rm", key])
+    ok("pausing: a failed copy's release redone after a Hub stop between its confirmed removal and the release keeps the failure"
+       " the removing pass decided, whether the pause was kept, cleared, expired or set again before it (no retry, the next pass"
+       " cannot take it); after a taskq retry naming that failure it is free")
 
 
 def test_release_clears_failure():
@@ -3463,7 +3568,7 @@ def test_yield_identity():
         released.clear()
         with patched(relay.RT, check_claim=lambda *a: None), \
                 patched(relay.taskq, assignment_release_block=lambda k: None, claim_info=lambda k: live.get(("claim", k), dict(assigned=Y, token="tok") if k == L else None),
-                        find_task=lambda k: live.get(k), release_assignment=lambda n, k, t, note=None: released.append(k)):
+                        find_task=lambda k: live.get(k), release_assignment=lambda n, k, t, note=None: released.append(k), settle_failure=lambda *a: None):
             return [str(m) for m in relay.execute(Y, [dict(action, unstaged=True)], S0(rows))]
     live = {U: rows[0], L: rows[1]}
     msgs = run(act, live)
@@ -4243,7 +4348,7 @@ def test_displace_transfer():
         with patched(relay, **common), patched(ST, load_state=lambda *a, **kw: dict(keys={NAME: records})), \
                 patched(relay.RT, check_claim=lambda *a: None), patched(relay.jobs, **(jobs_ or dict(get=relay.jobs.get))), \
                 patched(relay.taskq, assignment_release_block=lambda k: None, claim_info=lambda k: dict(assigned=NAME, token=token),
-                        find_task=lambda k: mtask(K), release_assignment=lambda n, k, t, note=None: released.append(k)):
+                        find_task=lambda k: mtask(K), release_assignment=lambda n, k, t, note=None: released.append(k), settle_failure=lambda *a: None):
             return relay.finish(S0([mtask(K)]), NAME, c, [action], "", False)[0]
 
     def start():
@@ -4393,7 +4498,7 @@ def test_directed_move():
                 patched(relay.taskq, assignment_release_block=lambda k: None if ok_release or changed else "a transfer runs",
                         find_task=lambda k: now_.get(k), claim_info=lambda k: now_.get(("claim", k)),
                         assignment_block=lambda n, sp: now_.get("block"),
-                        release_assignment=lambda n, k, t, note=None: released.append(k)):
+                        release_assignment=lambda n, k, t, note=None: released.append(k), settle_failure=lambda *a: None):
             msgs = [str(m) for m in relay.finish(S0([mtask(A, nice=2), mtask(V, assigned=Y, nice=9)]), NAME, c, [action], "", False)[0]]
         assert recorded == ([(NAME, Y)] if ok_release else []), (ok_release, action, changed, recorded, msgs)
     ok("the directed move is recorded only once its copy was withdrawn; a kept copy records nothing")
@@ -4470,6 +4575,7 @@ if __name__ == "__main__":
     test_pause_return()
     test_pause_store_blocker()
     test_pause_failure_survives_release()
+    test_pause_failure_decision()
     test_release_clears_failure()
     test_pause_store_transfer()
     test_stranded()

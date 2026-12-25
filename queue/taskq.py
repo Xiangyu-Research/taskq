@@ -983,16 +983,51 @@ def _finish_lease(key, worker, why):
     ST().claim_drop(key)
 
 
-def keeps_failure(key, site):
-    """Under the queue lock: whether a release from site keeps the task's failure record. Only one the Hub copied from site stays,
-    while site has a pause in force and no taskq retry named it (the task shows failed until taskq retry)."""
-    import events
+def _keep_rule(site, key, tail, removal):
+    """Whether a release from site should keep tail, the task's Hub failure record: one the Hub copied from site with a complete
+    identity that no taskq retry named, while site has a pause in force or after a removal recorded with no decision."""
     import switches
+    fid = proto.failure_id(tail) if tail else None
+    return (fid is not None and fid[0] == site and _DB is not None
+            and (removal or switches.Controls.read(db=_DB.conn()).pause(site) is not None) and not _retried(site, key, tail))
+
+
+def _retried(site, key, tail):
+    import events
+    return any(same_failure(site, tail, a) for a in events.retry_log(
+        {key: site}, added={key: (find_task(key) or {}).get("added")})[key]["asked"])
+
+
+def settle_failure(site, key, token, removal):
+    """Before this Hub assignment's copy is removed or the assignment released, record in its claim whether the release keeps the
+    failure record (keeps_failure reads it), so a release redone later (a Hub restart, a lost reply, the pause cleared or expired
+    meanwhile) does what this pass decided. removal: the placement shows a removal under way or done (True), none (False), or there
+    is no placement (None); a decision is made again only while it provably removed nothing (False)."""
+    try:
+        with Lock():
+            lease = claim_info(key)
+            if not proto.owns_assignment(lease, site, token):
+                return "the original assignment is no longer current"
+            if proto.KEPT_FAILURE in lease and removal is not False:
+                return None
+            tail = fail_tail(key)
+            kept = list(proto.failure_id(tail)) if _keep_rule(site, key, tail, removal) else None
+            if proto.KEPT_FAILURE not in lease or lease[proto.KEPT_FAILURE] != kept:
+                with _commit(key, lease):
+                    ST().claim_put(key, dict(lease, **{proto.KEPT_FAILURE: kept}))
+    except SystemExit as e:
+        return str(e)
+    return None
+
+
+def keeps_failure(key, site, lease):
+    """Under the queue lock: whether a release of lease from site keeps the task's failure record: the one settle_failure decided to
+    keep, while it is still the Hub's record and no taskq retry named it; without a decision, as _keep_rule decides now."""
     tail = fail_tail(key)
-    return (tail is not None and tail.get("machine") == site and _DB is not None
-            and switches.Controls.read(db=_DB.conn()).pause(site) is not None
-            and not any(same_failure(site, tail, a) for a in events.retry_log(
-                {key: site}, added={key: (find_task(key) or {}).get("added")})[key]["asked"]))
+    if proto.KEPT_FAILURE not in lease:
+        return _keep_rule(site, key, tail, False)
+    kept = lease[proto.KEPT_FAILURE]
+    return isinstance(kept, list) and proto.failure_id(tail) == tuple(kept) and not _retried(site, key, tail)
 
 
 def release_assignment(site, key, token, note=None):
@@ -1006,7 +1041,7 @@ def release_assignment(site, key, token, note=None):
                 return "the original assignment is no longer current"
             if why := ST().check_keys([key]) or assignment_release_block(key):
                 return why
-            keep = keeps_failure(key, site)
+            keep = keeps_failure(key, site, lease)
             with _commit(key, lease):
                 if not keep:
                     ST().drop("failtail", key)
@@ -1051,7 +1086,7 @@ def _release(a, key, lease):
     if lease.get("assigned") and (why := assignment_release_block(key)):
         return _err(why, REFUSED)
     tail = _record_tail(key, lease, a) if a.failed else None
-    keep = not tail and lease.get("assigned") and keeps_failure(key, a.worker)
+    keep = not tail and lease.get("assigned") and keeps_failure(key, a.worker, lease)
     with _commit(key, lease):
         if tail:
             if not write_fail_tail(key, tail):

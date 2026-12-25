@@ -1352,6 +1352,12 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             return True
         if a.get("transfer") is not None and not stop_transfer(key, a["transfer"], token):
             return False
+        if why is not None:
+            rec = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
+            removal = bool(rec.get("drop_pending") or rec.get("dropped")) if proto.same_claim(rec, token) else None
+            if err := taskq.settle_failure(name, key, token, removal):
+                msgs.append(f"kept {key} on {L}: {err}")
+                return False
         if a.get("unstaged"):
             with RT.target_lock(name, wait=False) as held:
                 if not held or key in ST.keys_of(ST.load_state("keys", site=name, key=key), name):

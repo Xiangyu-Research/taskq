@@ -177,6 +177,7 @@ CLAIM_INFO = "info"
 LOCK_OWNER = "owner"      # inside the queue lock dir (QUEUE["lock"]): one line host<TAB>pid<TAB>random token (taskq.py Lock)
 # fields of claims/<key>/info of a worker's claim (executor queue)
 CLAIM_FIELDS = ("worker", "host", "since", "beat", "token", "log")  # log: job name in the part log (next --log-tag; same as worker when absent)
+KEPT_FAILURE = "kept_failure"  # in a Hub assignment: failure_id of the failure its release keeps, null: its release clears it; set before a remote removal
 
 # ---------------- state of processes on an executor (TASKQ_ROOT) inside the root (cfg.state; the rest is under state/) ----------------
 STATE_IN_ROOT = {"taskq": ROOT["queue"]}  # everything else -> state/
