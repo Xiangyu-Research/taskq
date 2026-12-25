@@ -380,8 +380,9 @@ try:
     ok("no pass reported a format problem", not fmt, fmt)
     r = subprocess.run([os.path.join(CORE, "bin", "taskq"), "plan"], capture_output=True, text=True, timeout=300)
     print("seen: taskq plan:", (r.stdout + r.stderr).strip()[-800:])
-    ok("taskq plan is clean (no problems, no format complaint, nothing to do)", r.returncode == 0 and "== problems (0)" in r.stdout
-       and "format" not in (r.stdout + r.stderr).lower(), r.returncode)
+    probs = [ln for ln in r.stdout.splitlines() if ln.startswith("[") and "/event] boot:" not in ln]
+    ok("taskq plan is clean (no problems but a test machine's recent boot, no format complaint, nothing to do)",
+       r.returncode == 0 and "== problems (" in r.stdout and not probs and "format" not in (r.stdout + r.stderr).lower(), (r.returncode, probs))
     print("SKIP: fake Slurm executor not included (a queued job starting on the new launcher is covered by test_e2e.py's bundle switch)")
 except Exception as e:  # noqa: BLE001
     import traceback
