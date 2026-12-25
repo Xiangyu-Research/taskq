@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+os.environ["E2E_FREE_GB"] = "1000"
 os.environ["E2E_LAYOUT"] = "twosite"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_e2e as E  # noqa: E402

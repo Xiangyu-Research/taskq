@@ -80,8 +80,12 @@ with open(os.path.join(BIN, "nvidia-smi"), "w") as f:  # every selected GPU is f
     f.write('#!/bin/bash\n[[ $1 == -i && $* == *query-gpu=index,uuid,memory.used,memory.total* ]] && echo "$2, GPU-$2, 0, 81920"\nexit 0\n')
 for p in (FAKE, os.path.join(BIN, "nvidia-smi")):
     os.chmod(p, 0o755)
-with open(os.path.join(HOOK, "sitecustomize.py"), "w") as f:  # record only, change nothing: which machine ran which site_ops op; os.replace targets during pull
+with open(os.path.join(HOOK, "sitecustomize.py"), "w") as f:  # which machine ran which site_ops op; os.replace targets during pull; E2E_FREE_GB fixes the free space executors see
     f.write('''import os, sys
+if os.environ.get("E2E_FREE_GB"):
+    import shutil
+    _du = shutil.disk_usage
+    shutil.disk_usage = lambda p: _du(p)._replace(free=int(float(os.environ["E2E_FREE_GB"]) * 2**30))
 _d = os.environ.get("E2E_ORDER")
 if _d and sys.argv and sys.argv[0].endswith("site_ops.py") and len(sys.argv) > 1:
     with open(os.path.join(_d, "ops.log"), "a") as f:
