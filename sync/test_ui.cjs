@@ -17,8 +17,13 @@ const tasks = [...running, ...Array.from({length:205}, (_,i) => ({key:"run/" + i
 Object.assign(tasks.at(-1),{word:"ready",where:"one"});
 Object.assign(tasks.at(-2),{word:"dependencies",stage_title:"下游评估"});
 Object.assign(tasks[2],{title:"raw, step 1/1",stage_title:"验证样本 · <demo>",group:"workspace/jobs/batch-a/",finished:now-90000,added:now-92000,last_site:"one"});
-Object.assign(tasks[3],{finished:now-130,added:now-300,last_site:"two"});
+Object.assign(tasks[3],{finished:now-130,ran:120,added:now-300,last_site:"two"});
 Object.assign(tasks[4],{finished:now-260,added:now-1000,last_site:"one"});
+const staged = [
+  {word:"done",stage_title:"拟合 · 折 1",ran:7200,ran_since:null,left:null,last_site:"one",finished:now-5000},
+  {word:"running",stage_title:"预测 · 折 1",ran:600,ran_since:now-3000,left:null,eta:now+3600,frac:0.5,where:"two"},
+  {word:"dependencies",stage_title:"打分 · 折 1",ran:null,ran_since:null,left:1800},
+].map((t,i) => ({...t,key:"chain/s" + (i+1),chain:"chain",stage:i+1,stages:3}));
 const flow = {name:"sun",kind:"Experiment",key:running[0].key,total:2,authors:["tester"],counts:{running:1,planned:1},current:["train"],machines:["one"]};
 const pipeline = {...flow,nodes:[
   {...running[0],step:"training",own:true,known:true,scope:"source",deps:[],requires:[],origin:"submitted",actor:"tester",
@@ -55,7 +60,8 @@ const transfer = { id:7, record:"777777777777777777777777", source:"store", dest
 async function test(browser) {
   const p = await browser.newPage();
   p.setDefaultTimeout(4000);
-  const errors = [], requests = [];
+  const errors = [], requests = [], chained = [];
+  let extra = [];
   p.on("pageerror", e => errors.push(e.message));
   p.on("console", msg => { if (msg.type() === "error" && !msg.text().includes("Failed to load resource")) errors.push(msg.text()); });
   let overview = summary, offline = false, unavailable = false, transfers = [transfer], ended = [], cachedPage = null, cachedAge = 75;
@@ -113,15 +119,19 @@ async function test(browser) {
       if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Could not read log"}}});
       return r.fulfill({headers:{Age:"0"},json:{...base,job,log:job===buildJob?"build succeeded":job.log || "job "+id+"\n<em>finished</em>"}});
     }
+    if (filename === "activity") chained.push([url.searchParams.get("key"),url.searchParams.get("chain")]);
     if (filename === "activity") return r.fulfill({headers:{Age:"0"},json:{...base,problems:[],switches:[],intents:[],automatic:true,
       sources:["relay","taskq"],events:[
         {at:now,site:"one",source:"relay",key:flow.key,stage_title:running[0].stage_title,message:"<test>"},
         {at:now,site:"one",source:"relay",key:"workspace/jobs/suite/report@1",stage_title:"汇总结果",message:"workspace/jobs/suite/report@1 " + "x".repeat(120)},
         {at:now,source:"taskq",key:flow.key,stage_title:running[0].stage_title,kind:"submitted",message:"train/small queued by tester"}]}});
-    if (filename === "tasks") return r.fulfill({json:{...base,tasks}, headers:{Age:"0",ETag:'W/"tasks"'}});
+    if (filename === "tasks") return r.fulfill({json:{...base,tasks:[...tasks,...extra]}, headers:{Age:"0",ETag:'W/"tasks"'}});
     assert.equal(filename, "task");
     if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Hub queue unavailable"}}});
-    const task = tasks.find(t => t.key === url.searchParams.get("key"));
+    const task = [...tasks,...staged].find(t => t.key === url.searchParams.get("key"));
+    if (task?.chain) return r.fulfill({headers:{Age:"0"},json:{...base,task,why:{word:task.word,queued:true,timeline:[]},
+      execution:{changes:[],logs:{predict:["case 7"]},added:now-9000},jobs:[],
+      pipeline:{has_links:false,nodes:staged.map(t => ({...t,title:t.stage_title,own:true,known:true}))}}});
     if (task?.word==="dependencies")
       return r.fulfill({headers:{Age:"0"},json:{...base,task,why:{queued:true,state:"free",
         placement:{op:"wait",kind:"workspace",why:{code:"dependencies",items:[{code:"waiting",path:"upstream",done:0,total:1}]}}}}});
@@ -212,8 +222,10 @@ async function test(browser) {
   await p.click('.traffic-list button[aria-label="Second → First"]');
   assert.match(await p.locator(".traffic-chart .chart-cursor").getAttribute("aria-valuetext"),/1.7 MiB/);
   await p.click('.chart-controls button:text("GPU 小时")');
+  const ranges = {hour:"1 小时",day:"1 天",week:"1 周",month:"1 月",year:"1 年"};
+  assert.deepEqual(await p.locator('[aria-label="时间范围"] button').allInnerTexts(),Object.values(ranges));
   for (const [key,n] of Object.entries({hour:60,day:24,year:12,month:31,week:7})) {
-    await p.selectOption(".chart-controls select",key);
+    await p.click(`[aria-label="时间范围"] button:text-is("${ranges[key]}")`);
     assert.equal(await p.locator(".completions .chart-area polyline").evaluate(e=>e.points.length),n+1);
     assert.equal(await text(".completions .chart-values strong"),"本期 "+n+" GPU 小时");
     assert.match(await text(".gain"),/平均 1 GPU 小时/);
@@ -260,14 +272,14 @@ async function test(browser) {
   for (const w of [320,390,768,1024,1440]) await fits(w);
 
   // A task opens over the page it was clicked on, with everything at once.
-  assert.equal(await p.locator(".chart-controls select").inputValue(),"week");
+  assert.equal(await text('[aria-label="时间范围"] [aria-pressed="true"]'),"1 周");
   await p.locator(".metric").filter({hasText:/^运行\d/}).click();
   await p.locator(".task-row .identity").filter({hasText:"Verification"}).click();
   await dialog.locator("pre").waitFor();
   assert.match(p.url(),/#tasks/);
   assert.equal(await title(), running[1].stage_title);
   const taskText = await text("dialog");
-  assert.match(taskText,/Verification[\s\S]*优先级[\s\S]*机器[\s\S]*进度[\s\S]*Second[\s\S]*99%[\s\S]*事件[\s\S]*日志/);
+  assert.match(taskText,/Verification[\s\S]*机器[\s\S]*Second[\s\S]*流水线[\s\S]*进度[\s\S]*99%[\s\S]*事件[\s\S]*日志/);
   assert.equal(await text("dialog pre"),"latest line");
   assert.doesNotMatch(taskText,/任务标识|调度详情|执行配置|stdout|\[object |undefined|NaN/);
   await dialog.locator(".timeline").waitFor();
@@ -318,7 +330,7 @@ async function test(browser) {
   await p.click('[data-view="tasks"]');
   await p.waitForSelector(".task-row .identity");
   assert.equal(await p.locator("#search,.filter-options,.matches,select").count(),0);
-  assert.deepEqual(await p.locator(".task-row.headings button").allTextContents(),["优先级","状态","任务","机器","进度","预计剩余"]);
+  assert.deepEqual(await p.locator(".task-row.headings button").allTextContents(),["优先级","状态","任务","机器","进度","用时","预计剩余"]);
   assert.deepEqual(await p.locator(".task-row .eta time").allTextContents(),["3 分钟","25 小时"]);
   assert.equal(await p.locator(".task-row .eta time").first().evaluate(e =>
     getComputedStyle(e).color === getComputedStyle(e.closest(".task-row")).color),true);
@@ -357,32 +369,52 @@ async function test(browser) {
   assert.doesNotMatch(await singleTask.innerText(),/workspace|batch-a/);
   await singleTask.click();
   await p.waitForFunction(t => document.querySelector("dialog .dialog-bar strong")?.textContent === t, tasks[2].stage_title);
-  assert.equal(await dialog.locator("table.pipeline tbody tr").count(),1);
-  assert.match(await text("dialog table.pipeline"),/验证样本 · <demo>[\s\S]*GPU[\s\S]*First/);
+  assert.equal(await dialog.locator(".pipeline .grid-row:not(.headings)").count(),1);
+  assert.match(await text("dialog .pipeline"),/验证样本 · <demo>[\s\S]*First/);
   assert.match(p.url(),/#tasks/);
   await closeDialog();
 
   await p.locator(".task-row .identity[aria-label='评分 1']").click();
-  await dialog.locator("table.pipeline tbody tr.current").waitFor();
-  assert.match(await text("dialog table.pipeline"),/评分 1[\s\S]*Second[\s\S]*2 分钟/);
+  await dialog.locator(".pipeline .grid-row.current").waitFor();
+  assert.match(await text("dialog .pipeline"),/评分 1[\s\S]*Second[\s\S]*2 分钟/);
   await closeDialog();
+
+  // The stages of one task are one row; its details cover all of them.
+  extra = staged;
+  await p.goto("https://test.invalid/ui/#tasks?word=all");
+  await p.reload();
+  const merged = p.locator(".task-row").filter({hasText:"折 1"});
+  await merged.waitFor();
+  assert.equal(await merged.count(),1);
+  assert.match(await merged.innerText(),/运行中[\s\S]*预测 · 折 1[\s\S]*第 2\/3 阶段[\s\S]*Second[\s\S]*50%[\s\S]*3 小时[\s\S]*1 小时 30 分钟/);
+  for (const width of [320,390,1280]) await fits(width);
+  await p.setViewportSize({width:1280,height:830});
+  await merged.locator(".identity").click();
+  await dialog.locator(".pipeline .grid-row.current").waitFor();
+  assert.equal(await dialog.locator(".pipeline .grid-row:not(.headings)").count(),3);
+  assert.match(await text("dialog .task-summary"),/机器\s*Second[\s\S]*阶段\s*2 \/ 3[\s\S]*总用时\s*3 小时[\s\S]*预计剩余\s*1 小时 30 分钟/);
+  assert.match(await text("dialog .pipeline"),/拟合[\s\S]*已完成[\s\S]*2 小时[\s\S]*预测[\s\S]*运行中[\s\S]*1 小时[\s\S]*打分[\s\S]*30 分钟/);
+  assert.match(await text("dialog"),/流水线[\s\S]*事件 · 全部阶段[\s\S]*日志[\s\S]*case 7/);
+  assert.deepEqual(chained.at(-1),["chain/s2","1"]);
+  await closeDialog();
+  extra = [];
 
   // Old links to a task or machine open it over the list.
   await p.evaluate(key => { location.hash = "task?key="+encodeURIComponent(key); }, flow.key);
-  await dialog.locator("table.pipeline").waitFor();
+  await dialog.locator(".pipeline").waitFor();
   assert.match(p.url(),/#tasks$/);
-  const pipe = await text("dialog table.pipeline");
+  const pipe = await text("dialog .pipeline");
   assert.match(pipe,/汇总结果/);
   assert.equal(await dialog.locator('[title*="workspace/jobs/"]').count(),0);
-  assert.match(pipe,/步骤[\s\S]*状态[\s\S]*机器[\s\S]*用时[\s\S]*小样本训练[\s\S]*2 台[\s\S]*Second[\s\S]*等待重新分配[\s\S]*First[\s\S]*评估/);
+  assert.match(pipe,/步骤[\s\S]*状态[\s\S]*机器[\s\S]*用时[\s\S]*传输[\s\S]*小样本训练[\s\S]*2 台[\s\S]*Second[\s\S]*等待重新分配[\s\S]*First[\s\S]*评估/);
   assert.doesNotMatch(await text("dialog"),/第 1 步|下游|上游/);
-  await dialog.locator('table.pipeline a').filter({hasText:"评估"}).click();
+  await dialog.locator('.pipeline a').filter({hasText:"评估"}).click();
   await p.waitForFunction(() => /评估|eval\/small/.test(document.querySelector("dialog .dialog-bar strong")?.textContent || ""));
   await closeDialog();
   for (const [key,said,other] of [["back-partial","保存部分进度","结果回传"],["back-results","结果回传","保存部分进度"]]) {
     await p.evaluate(k => { location.hash = "task?key=" + k; }, key);
-    await dialog.locator("table.pipeline").waitFor();
-    assert.match(await text("dialog table.pipeline"),new RegExp("等待中 · " + said),key);
+    await dialog.locator(".pipeline").waitFor();
+    assert.match(await text("dialog .pipeline"),new RegExp("等待中 · " + said),key);
     assert.match(await text("dialog"),new RegExp("^[\\s\\S]*等待中 · " + said + "[\\s\\S]*流水线"),key);
     assert.doesNotMatch(await text("dialog"),new RegExp(other),key);
     await closeDialog();
@@ -426,7 +458,7 @@ async function test(browser) {
   await ready();
   await p.waitForFunction(() => /已结束/.test(document.querySelector(".transfers")?.innerText || ""));
   assert.equal(await liveCount(),4);
-  assert.deepEqual(await p.locator(".transfer-table:not(.ended-table) .headings span").allInnerTexts(),["路线与任务","核对","传输","实时速度","总用时"]);
+  assert.deepEqual(await p.locator(".transfer-table:not(.ended-table) .headings span").allInnerTexts(),["开始","路线与任务","文件","传输","实时速度","总用时"]);
   const table = await text(".transfer-table:not(.ended-table)");
   assert.match(await text(".transfers"),/^进行中/);
   assert.match(table,/store → First[\s\S]*核对 40 \/ 40 项[\s\S]*50 B \/ 200 B · 25%[\s\S]*1 B\/s[\s\S]*10 分钟/);
@@ -456,7 +488,8 @@ async function test(browser) {
   await p.keyboard.press("Enter");
   await dialog.waitFor();
   assert.equal(await title(),"store → First");
-  assert.match(await text("dialog"),/核对[\s\S]*传输[\s\S]*50 B \/ 200 B[\s\S]*已传出（含重试）\s*50 B/);
+  assert.match(await text("dialog"),/传输\s*50 B \/ 200 B[\s\S]*文件\s*核对 40 \/ 40 项[\s\S]*开始/);
+  assert.doesNotMatch(await text("dialog"),/已传出|已确认接收|结束|未记录/,"rows with nothing to say are left out");
   assert.equal(await p.locator("dialog pre").count(),0);
   await agePage("transfers","dialog",/6 秒前/,4);
   await agePage("transfers","dialog",/实时速度\s*—/,9);
@@ -476,7 +509,7 @@ async function test(browser) {
   await p.waitForFunction(() => !/确认结果中/.test(document.querySelector(".transfers")?.innerText || "") &&
     /暂无正在进行的传输[\s\S]*已结束[\s\S]*已发布/.test(document.querySelector(".transfers")?.innerText || ""),null,{timeout:9000});
   ended = [finished];
-  assert.deepEqual(await p.locator(".ended-table .headings span").allInnerTexts(),["结果","路线与任务","文件摘要","数据量","总用时"]);
+  assert.deepEqual(await p.locator(".ended-table .headings span").allInnerTexts(),["开始","结果","路线与任务","文件摘要","数据量","总用时"]);
   assert.equal(await p.locator(".ended-table .meter").count(),0);
   ended.push(...Array.from({length:9}, (_, i) => ({...finished,id:100+i,ended:now-i-1,progress:i % 2 ? cases.partial : cases.copying})));
   const reopen = async () => {

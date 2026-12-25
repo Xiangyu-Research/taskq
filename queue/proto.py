@@ -1249,7 +1249,7 @@ API_DOCS = dict(
     task=(("key",), ("detail",), "one task and its status; detail=1 includes execution, jobs and diagnostics (API_TASK_PAGE)"),
     jobs=((), (), "retained Hub jobs including transfers (API_JOBS)"),
     job=(("job", "record"), (), "one retained Hub job and its bounded log preview (API_JOB_PAGE)"),
-    activity=((), ("source", "site", "key", "cursor"), "ten events, with scheduler controls and problems only on the global first page (API_ACTIVITY)"),
+    activity=((), ("source", "site", "key", "chain", "cursor"), "ten events, chain=1 for all stages of key's chain, with scheduler controls and problems only on the global first page (API_ACTIVITY)"),
     transfers=((), (), "active transfer progress and backup status (API_TRANSFERS)"),
     ended=((), (), "the latest ended transfer jobs with their last progress (API_ENDED)"),
 )
@@ -1318,7 +1318,11 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # unfinished) and note are the hub queue's, null for a task not in it; note is null too for a claimed task (it would only say where)
 API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
             "title", "group", "stage_title", "added", "finished", "last_site", "eta_source", "cause", "observed",
-            "main", "control", "transfer")
+            "main", "control", "transfer", "ran", "ran_since", "left", "chain", "stage", "stages")
+# ran: seconds its runs lasted, waiting and transfers excluded, up to ran_since (null: it is not running) or its last run's end; null: none seen.
+# left: how long a task that is not running yet should run, from comparable completed tasks (null: unknown).
+# chain: pipelines that each follow exactly one other are one piece of work in stages. The same chain in several rows (null: not a
+# workspace step), with this row's stage among stages; branches and joins start a chain of their own (monitor/task_detail.py lineage).
 # cause: a TASK_CAUSES code for a back or unobserved task, else null. observed: when the executor list it comes from was read.
 # main: a TASK_MAINS code, null while no current phase is proven (unobserved, or stopping without evidence); control: a
 # TASK_CONTROLS code or null; transfer: send or fetch while main is transferring, else null.

@@ -1418,6 +1418,9 @@ or advancing dependent steps.
 Task rows use the current rate first (`eta_source=progress`). With insufficient samples, a running task
 can use the median duration of comparable completed work (`history`).
 The fallback applies the outstanding fraction at the latest observation or current start, whichever is later.
+Waiting rows carry `left`, the median of at least three completed runs of the same family; the forecast alone also uses
+the broader stage's median. `ran` and `ran_since` are the submission's running time and the start of its current run;
+`chain`, `stage` and `stages` place a pipeline in its chain of one-to-one dependencies (`task_detail.lineage`).
 Time passing never creates a progress percentage. Only a measured estimate can trigger an overdue alert.
 Expired estimates and completed phases awaiting a new report leave the outstanding time unknown.
 

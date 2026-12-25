@@ -7,6 +7,10 @@ import spec
 import ws
 
 
+NODE_ROW = ("cause", "where", "last_site", "frac", "epochs", "total", "phase", "since", "last", "finished", "eta", "eta_source",
+            "main", "control", "transfer", "ran", "ran_since", "left")
+
+
 def stage_title(sp):
     """Human-readable pipeline and step names from the submitted spec."""
     w = ws.of_task(sp)
@@ -22,35 +26,77 @@ def node(sp, deps):
     return dict(key=sp["key"], rule=sp["params"].get("name"), deps=deps, spec=sp)
 
 
-def pipeline(db, key, detail):
-    """Decode only this frozen plan. Adjacent plans are needed only on expansion."""
+def plans(db):
+    """Every submitted plan by its pipeline path."""
+    if db is None:
+        return {}
+    rows = db.execute("SELECT substr(k,?),v FROM meta WHERE substr(k,1,?)=?", (len(frozen.WS_PREFIX) + 1, len(frozen.WS_PREFIX), frozen.WS_PREFIX))
+    return {path: frozen.unpack_plan(json.loads(raw)) for path, raw in rows}
+
+
+def lineage(found):
+    """-> (path: its direct prerequisites, path: the chain it belongs to). A prerequisite of another prerequisite is not direct. A chain
+    is a run of pipelines that each follow exactly one other and are the only one to do so."""
+    known = {p: {n for n, v in plan["needs"].items() if n in found and ws.version(found[n]) == v} for p, plan in found.items()}
+    above = {}
+
+    def ancestors(path):
+        if path not in above:
+            above[path] = set()
+            above[path] = known[path].union(*(ancestors(n) for n in known[path]))
+        return above[path]
+
+    direct = {p: needs.difference(*(ancestors(n) for n in needs)) if needs else set() for p, needs in known.items()}
+    followers = {}
+    for path, needs in direct.items():
+        if len(needs) == 1 and len(known[path]) == len(found[path]["needs"]):
+            followers.setdefault(next(iter(needs)), []).append(path)
+    after = {p: f[0] for p, f in followers.items() if len(f) == 1}
+    chains = {}
+    for path in found.keys() - set(after.values()):
+        chain = [path]
+        while chain[-1] in after:
+            chain.append(after[chain[-1]])
+        chains.update(dict.fromkeys(chain, tuple(chain)))
+    return direct, chains
+
+
+def stages(found, chains):
+    """Step key -> (chain, stage, stages, plan version)."""
+    result = {}
+    for chain in set(chains.values()):
+        steps = [(s["key"], ws.version(found[p])) for p in chain for s in found[p]["steps"]]
+        result.update((k, (chain[0], i, len(steps), version)) for i, (k, version) in enumerate(steps, 1))
+    return result
+
+
+def pipeline(found, key, detail):
+    """This pipeline's steps; in detail its whole chain, with the last step before it and the first ones after it."""
     parsed = ws.parse_key(key)
-    if not parsed or not (plan := D.get_meta(db, frozen.WS_PREFIX + parsed[0])):
+    if not parsed or parsed[0] not in found:
         return [], False
-    path, _ = parsed
-    downstream = db.execute("""
-        SELECT m.v FROM meta m JOIN json_each(m.v,'$.needs') dep
-        WHERE substr(m.k,1,?)=? AND dep.key=? AND dep.value=?""",
-        (len(frozen.WS_PREFIX), frozen.WS_PREFIX, path, plan["steps"][0].get("plan_id")))
-    needs = plan["needs"]
+    path = parsed[0]
+    linked = bool(found[path]["needs"]) or any(p["needs"].get(path) == ws.version(found[path]) for p in found.values())
+    direct, chains = lineage(found)
+    chain = chains[path] if detail else (path,)
     result, deps = [], []
     if detail:
-        for parent, version in needs.items():
-            parent_plan = D.get_meta(db, frozen.WS_PREFIX + parent)
-            if parent_plan and ws.version(parent_plan) == version:
-                step = parent_plan["steps"][-1]
-                deps.append(step["key"])
-                result.append(dict(node(step, []), own=False))
-    for i, sp in enumerate(plan["steps"], 1):
-        step = node(sp, deps)
-        result.append(dict(step, own=True, rule=step["rule"] or f"Step {i}"))
-        deps = [sp["key"]]
-    if not detail:
-        return result, bool(needs or downstream.fetchone())
-    for raw, in downstream:
-        child = frozen.unpack_plan(json.loads(raw))["steps"][0]
-        result.append(dict(node(child, deps), own=False))
-    return result, bool(needs or not result[-1]["own"])
+        for parent in sorted(direct[chain[0]]):
+            step = found[parent]["steps"][-1]
+            deps.append(step["key"])
+            result.append(dict(node(step, []), own=False))
+    last = {}
+    for p in chain:
+        for i, sp in enumerate(found[p]["steps"], 1):
+            step = node(sp, deps)
+            result.append(dict(step, own=True, rule=step["rule"] or f"Step {i}"))
+            deps = [sp["key"]]
+        last[p] = deps[0]
+    if detail:
+        for child in sorted(found.keys() - set(chain)):
+            if near := [last[p] for p in chain if p in direct[child]]:
+                result.append(dict(node(found[child]["steps"][0], near), own=False))
+    return result, linked
 
 
 def actors(db):
@@ -82,8 +128,8 @@ def changes(db, key, added):
     return [dict(c, site=c["site"] if c["word"] in placed else None) for c in reversed(progress(db, key, added))]
 
 
-def detail(db, key, queue, row_for, *, full):
-    nodes, linked = pipeline(db, key, full)
+def detail(db, key, queue, plan, row_for, *, full):
+    nodes, linked = plan
     origins = actors(db) if full and nodes else {}
     result, selected = [], None
     for n in nodes:
@@ -96,9 +142,9 @@ def detail(db, key, queue, row_for, *, full):
         row = row_for(k) or {}
         added = queue.get(k, {}).get("added")
         origin, actor = origins.get((k, added), (None, None))
-        result.append(dict(key=k, own=n["own"], known=True, step=n["rule"],
+        result.append(dict({f: row.get(f) for f in NODE_ROW}, key=k, own=n["own"], known=True, step=n["rule"],
                            title=row.get("stage_title") or stage_title(n["spec"]),
-                           word=row.get("word") or "planned", cause=row.get("cause"), where=row.get("where"), frac=row.get("frac"),
+                           word=row.get("word") or "planned",
                            device=n["spec"].get("device"), origin=origin, actor=actor, deps=n["deps"],
                            changes=changes(db, k, added) if full and added is not None else None))
     return (dict(nodes=result, has_links=linked), selected) if selected else (None, {})

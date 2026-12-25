@@ -191,7 +191,6 @@ function seed(f) {
     assert.match(cell.getAttribute("title"),new RegExp("按" + text + "估算"));
   }
   assert.equal(left({eta:320},321),"—");
-  assert.equal(f.taskRemaining({...liveTask,word:"done",finished:80},200,{ended:true}).textContent,"2 分钟前");
   assert.equal(left({word:"done",finished:80}),"—");
   assert.equal(left({word:"pending"}),"—");
   const remaining = seconds => f.taskRemaining({...liveTask,eta:200+seconds},200).textContent;
@@ -298,11 +297,12 @@ function seed(f) {
   const NOW = cases.now, doc = {labels:{one:"First",store:"Store"},now:NOW,stale:false,transfers:[]};
   const job = {id:7,record:"r7",step:"relay_stage",name:"stage:one",state:"running",started:NOW-600,source:"store",destination:"one",channel:"one",to:"one"};
   const inner = c => c.children.slice(1).map(x => typeof x === "string" ? x : x.textContent).join("");
-  const cells = (progress, extra = {}, d = doc, opts) => f.transferRow({...job,progress,...extra},d,opts).children.map(inner);
+  const cells = (progress, extra = {}, d = doc, opts) => f.transferRow({...job,progress,...extra},d,opts).children.slice(1).map(inner);
   const meters = e => typeof e === "string" ? 0 : (e.className === "meter" ? 1 : 0) + e.children.reduce((n,c) => n + meters(c),0);
   const row = (progress, extra, d, opts) => f.transferRow({...job,progress,...extra},d || doc,opts);
   const live = name => cells(cases[name]);
   assert.deepEqual(live("copying").slice(1),["核对 40 / 40 项","50 B / 200 B · 25%","1 B/s","10 分钟"]);
+  assert.equal(inner(row(cases.copying).children[0]),f.when(NOW-600,NOW),"the first column is the start");
   assert.equal(meters(row(cases.copying)),1);
   assert.match(live("copying")[0],/Store → First/);
   assert.deepEqual(live("growing").slice(1,4),["已核对 30 项","已传 4 KiB","2 KiB/s"]);
@@ -366,7 +366,7 @@ function seed(f) {
   assert.equal(meters(f.transferRow({...job,progress:cases.copying,state:"done",ended:NOW},doc,"ended")),0);
   const detail = f.transferDetail({...job,progress:cases.retry},doc).body.map(x => x.textContent).join("");
   assert.match(detail,/已传出（含重试）18 B/);
-  assert.match(detail,/预计剩余—/,"a retry's confirmed bytes and its traffic speed give no finish time");
+  assert.doesNotMatch(detail,/预计剩余/,"a retry's confirmed bytes and its traffic speed give no finish time");
   assert.match(f.transferDetail({...job,progress:cases.handoff},doc).body.map(x => x.textContent).join(""),/预计剩余不到 1 分钟/);
   assert.match(f.transferDetail({...job,progress:cases.final,state:"done",ended:NOW},doc,"ended").body.map(x => x.textContent).join(""),/均速5 B\/s.*核对速度6 项\/s/);
   {
@@ -386,7 +386,7 @@ function seed(f) {
   await page.secondary();
   assert.match(listed(),/确认结果中/);
   assert.doesNotMatch(listed(),/1 B\/s|25%/);
-  assert.match(dialog(),/结果确认结果中/,"the open details follow the same merge as the rows");
+  assert.match(dialog(),/确认结果中/,"the open details follow the same merge as the rows");
   assert.doesNotMatch(dialog(),/实时速度|预计剩余|（\d+ 秒前）/,"no live speed, finish time or running clock while the end is confirmed");
   t.advance(1);
   await page.secondary();
@@ -409,17 +409,17 @@ function seed(f) {
   await page.secondary();
   assert.match(listed(),/暂无正在进行的传输[\s\S]*已结束[\s\S]*结果暂不可用/,"two fresh histories without the job mark it unavailable");
   assert.doesNotMatch(listed(),/刷新失败/);
-  assert.match(dialog(),/结果结果暂不可用/);
+  assert.match(dialog(),/结果暂不可用/);
   const done = {...moving,state:"done",ended:NOW + 1,progress:cases.published};
   hist = {now:NOW + 6, ended:[done]};
   t.advance(10000);
   await page.secondary();
   assert.match(listed(),/已发布/);
   assert.doesNotMatch(listed(),/结果暂不可用/);
-  assert.match(dialog(),/结果已发布/,"the open details move to the recorded end");
+  assert.match(dialog(),/已发布/,"the open details move to the recorded end");
   t.popup.dialog.close();
   t.openTransfer(done,{...doc,now:NOW + 6,age:0},"ended");
-  assert.match(dialog(),/结果已发布/,"reopened, the details still show the record");
+  assert.match(dialog(),/已发布/,"reopened, the details still show the record");
   t.popup.dialog.close();
   view([moving],NOW + 7);
   assert.equal((listed().match(/已发布/g) || []).length,1,"a recorded end wins over a stale live row of the same record");

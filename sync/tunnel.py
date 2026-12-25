@@ -129,10 +129,10 @@ class Progress:
         self.channel, self.receiving = channel, receiving
         self.stream_started, self.traffic = time.time(), 0
         self.number, self.total, self.confirmed = 0, total, 0
-        self.counted, self.over = 0, False
+        self.over = False
         self.start = self.previous = time.monotonic()
         self.active_seconds = 0
-        self.window = deque([(0, 0)])
+        self.window = deque([(self.start, 0)])
         self.sample(0, "preparing")
 
     def sample(self, traffic, phase="copying", active_seconds=None):
@@ -148,19 +148,18 @@ class Progress:
         if phase == "copying" and delta < proto.XFER_SAMPLE:
             return
         elapsed = self.active_seconds
-        if self.number != self.counted:
-            self.counted, self.window = self.number, deque([(elapsed, traffic)])
-        while len(self.window) > 1 and self.window[1][0] <= elapsed - 10:
+        # A rate over the last ten seconds, idle time included: 0 only after ten seconds without a byte.
+        if not self.window[-1][1]:
+            self.window = deque([self.window[-1]])
+        while len(self.window) > 1 and self.window[1][0] <= now - 10:
             self.window.popleft()
         then, previous = self.window[0]
-        advanced = traffic > self.window[-1][1]
-        if advanced:
-            self.window.append((elapsed, traffic))
+        self.window.append((now, traffic))
         # On retry a fresh body is traffic but does not complete a second file.
         moved = self.confirmed if self.number else traffic
         if self.total is not None:
             moved = min(moved, self.total)
-        speed = int((traffic - previous) / (elapsed - then)) if advanced and elapsed > then else 0 if len(self.window) > 1 else None
+        speed = int((traffic - previous) / (now - then)) if traffic and now > then else None
         transfer_event(channel=self.channel, receiving=self.receiving, phase=phase, round=self.number, waiting=None,
                        last=time.time(), stream_started=self.stream_started, total=self.total, moved=moved, traffic=traffic, confirmed=self.confirmed,
                        speed=speed if phase == "copying" else None, active_seconds=elapsed,

@@ -72,7 +72,8 @@ def completed_runs(runs):
 
 
 def timings(tasks, queue, runs):
-    """Return stable scheduling groups and typical seconds by group and by executor."""
+    """Return stable scheduling groups, typical seconds by group and by executor, and the groups timed by their own runs
+    rather than by the broader stage."""
     specs = {r["key"]: r.get("spec") or {} for r in queue}
     groups = {k: family(specs.get(k, {}), t["step"]) for k, t in tasks.items()}
     samples, broad = defaultdict(list), defaultdict(list)
@@ -105,7 +106,7 @@ def timings(tasks, queue, runs):
         for site, durations in by_site.items():
             if len(durations) >= 3:
                 speeds[group, site] = statistics.median(durations)
-    return groups, typical, speeds
+    return groups, typical, speeds, {g for g, pool in samples.items() if len(pool) >= 3}
 
 
 def periods(now):

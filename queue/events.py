@@ -665,6 +665,23 @@ def runs(db, since):
     return intervals, moves
 
 
+def runtimes(db, keys=None):
+    """Current submissions: key -> (seconds its runs lasted up to its last observation, when that was if it still ran then).
+    Same rule as runs(), over the whole history."""
+    if db is None or keys is not None and not keys:
+        return {}
+    active = ",".join(f"'{w}'" for w in proto.ACTIVE_WORDS)
+    picked = "" if keys is None else f" AND p.key IN ({','.join('?' * len(keys))})"
+    rows = db.execute(f"""
+        WITH s AS MATERIALIZED (SELECT p.key, p.t, {word_sql('p')} AS word, json_extract(p.data,'$.closed') AS closed
+            FROM task JOIN progress p ON p.key=task.key AND p.added=task.added WHERE {sample_sql('p')}{picked})
+        SELECT key, SUM(CASE WHEN closed IS NOT 1 THEN gap END), MAX(open) FROM (
+            SELECT key, word, LEAD(t) OVER w - t AS gap, LEAD(closed) OVER w AS closed, CASE WHEN LEAD(t) OVER w IS NULL THEN t END AS open
+            FROM s WINDOW w AS (PARTITION BY key ORDER BY t))
+        WHERE word IN ({active}) GROUP BY key""", list(keys or ()))
+    return {k: (seconds or 0, at) for k, seconds, at in rows}
+
+
 def progress_rows(db, key=None, since=None):
     terms = (("key=?", (key,) if key else ()), ("t>=?", (since,) if since is not None else ()))
     rows = _select(db, "SELECT t, key, state, progress, site, data, added FROM progress", terms, "t, key")

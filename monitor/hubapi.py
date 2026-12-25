@@ -100,12 +100,15 @@ def task_times(db, tasks):
     return results
 
 
-def completion_times(rows):
-    """Read only the task instances needed by this document."""
+def task_history(rows):
+    """What rower needs from the database for these rows."""
+    import events
+    import task_detail
     if not rows:
-        return {}
+        return {}, {}, {}
     with D.reader() as db:
-        return task_times(db, rows)
+        found = task_detail.plans(db)
+        return task_times(db, rows), events.runtimes(db), task_detail.stages(found, task_detail.lineage(found)[1])
 
 
 def task_titles():
@@ -127,8 +130,10 @@ def stage_name(titles, task):
     return titles.get((task["key"], task.get("added"))) or task_detail.stage_title(task.get("spec") or task)
 
 
-def rower(d, times):
-    """What summary.read_local read -> a function turning one taskstate.compute row into API_TASK."""
+def rower(d, times, ran, stages):
+    """What summary.read_local read, with these tasks' events.runtimes and task_detail.stages -> a function turning one
+    taskstate.compute row into API_TASK."""
+    import ws
     titles = task_titles()
     qt = {t["key"]: t for t in (d["queue"] or {}).get("tasks") or []}
 
@@ -138,6 +143,13 @@ def rower(d, times):
         finished, last_site = times.get(t["key"], (None, None))
         added = t["added"]
         name = stage_name(titles, x) if x else None
+        w = ws.of_task(x)
+        chain, stage, count, version = stages.get(t["key"], (None,) * 4)
+        if w and (not chain or version != (x.get("spec") or {}).get("plan_id")):
+            chain, stage, count = w["ws"], w["step"], w["n"]
+        seconds, at = ran.get(t["key"], (None, None))
+        if at is not None and t["word"] not in P.ACTIVE_WORDS:
+            at = None
         return cut(P.API_TASK, dict(key=t["key"], exp=exp, step=t["step"],
                                     finished=epoch(finished), added=added, last_site=last_site,
                                     eta_source=t.get("eta_source") or ("progress" if t["eta"] else None),
@@ -147,7 +159,8 @@ def rower(d, times):
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
                                     rank=t["rank"], note=None if t["state"] == P.S_CLAIMED else x.get("note") or None,
                                     cause=t.get("cause"), observed=epoch(t.get("observed")),
-                                    main=t.get("main"), control=t.get("control"), transfer=t.get("transfer")))
+                                    main=t.get("main"), control=t.get("control"), transfer=t.get("transfer"), ran=None if seconds is None else round(seconds),
+                                    ran_since=epoch(at), left=t.get("left") and round(t["left"]), chain=chain, stage=stage, stages=count))
     return row
 
 
@@ -246,7 +259,7 @@ def summary_doc(now, d, o, *, row=None, machine=None):
         raise Refused("not_found", "unknown executor")
     latest = sorted(o["completed"], key=o["completed"].get, reverse=True)[:5]
     if row is None:
-        row = rower(d, completion_times({k: o["tasks"][k] for k in latest}))
+        row = rower(d, *task_history({k: o["tasks"][k] for k in latest}))
     machines = []
     for m in o["machines"]:
         info = machine_info(m["name"], d["relay"].get(m["name"]), m["stale"], detail=m["name"] == machine, now=now)
@@ -292,7 +305,7 @@ def tasks(now, d=None, rows=None):
     d = SU.read_local(now, history=False) if d is None else d
     if rows is None:
         rows = SU.display_rows(d, now)
-    row = rower(d, completion_times(rows))
+    row = rower(d, *task_history(rows))
     return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=SU.TS.queue_readable(d["queue"]), tasks=[row(t) for t in rows.values()]))
 
 
@@ -343,7 +356,10 @@ def task(now, key, d=None, *, detail=None):
     with D.reader() as db:
         if db is not None:
             db.execute("BEGIN")
-        row = rower(d, task_times(db, {key: rows[key]} if key in rows else {}))
+        found = task_detail.plans(db)
+        plan = task_detail.pipeline(found, key, bool(detail))
+        near = {k: rows[k] for k in (key, *(n["key"] for n in plan[0])) if k in rows}
+        row = rower(d, task_times(db, near), events.runtimes(db, list(near)), task_detail.stages(found, task_detail.lineage(found)[1]))
         selected = row(rows[key]) if key in rows else None
         if selected:
             for job in related or ():
@@ -351,7 +367,7 @@ def task(now, key, d=None, *, detail=None):
                     job["stage_title"] = selected["stage_title"]
             if transfer:
                 transfer["stage_title"] = selected["stage_title"]
-        pipeline, node = task_detail.detail(db, key, queue, lambda k: row(rows[k]) if k in rows else None, full=bool(detail))
+        pipeline, node = task_detail.detail(db, key, queue, plan, lambda k: row(rows[k]) if k in rows else None, full=bool(detail))
         if detail:
             execution = task_detail.execution(current, node, d, now)
             execution["changes"] = task_detail.progress(db, key, current.get("added"))
@@ -635,12 +651,14 @@ def job_page(now, job, record, d=None):
     return cut(P.API_JOB_PAGE, dict(head(now), job=job_row(j, ref), log=log))
 
 
-def activity(now, source=None, site=None, key=None, cursor=None):
+def activity(now, source=None, site=None, key=None, chain=None, cursor=None):
     import cfg
     import events
     import intents
     import problems
     import switches
+    if chain not in (None, "1") or chain and not key:
+        raise Refused("bad_request", "use chain=1 with a key")
     before = None
     if cursor is not None:
         try:
@@ -661,9 +679,17 @@ def activity(now, source=None, site=None, key=None, cursor=None):
                            active=r["active"]) for r in problems.problem_rows(probs, everything=True)]
             ops = [cut(("id", "key", "kind", "t", "note", "by", "deadline"), r) for r in intents.rows(db)]
             controls, automatic = switches.rows(db=db), cfg.auto("advance")
-        task_row = db.execute("SELECT added FROM task WHERE key=?", (key,)).fetchone() if key else None
-        recent = events.query(db, source=source, site=site, key=key, limit=11, before=before,
-                              since=task_row[0] if task_row else None)
+        keys = [key]
+        if chain:
+            import task_detail
+            keys = [n["key"] for n in task_detail.pipeline(task_detail.plans(db), key, True)[0] if n["own"]] or keys
+        recent = {}
+        for k in keys:
+            task_row = db.execute("SELECT added FROM task WHERE key=?", (k,)).fetchone() if k else None
+            if task_row or k == key:
+                recent.update((r["id"], r) for r in events.query(db, source=source, site=site, key=k, limit=11, before=before,
+                                                                 since=task_row[0] if task_row else None))
+        recent = sorted(recent.values(), key=lambda r: (r["t"], r["id"]))[-11:]
         more = None
         if len(recent) > 10:
             recent = recent[-10:]

@@ -229,9 +229,9 @@ with patch.object(tunnel, "transfer_event") as emit:
         first = emit.call_args.kwargs
         progress.sample(6_000_000_000)
     event = emit.call_args.kwargs
-    fixture.ok("only confirmed files advance progress on retry; the speed window starts again with the round",
+    fixture.ok("only confirmed files advance progress on retry; the speed window continues through the round",
                first["round"] == 1 and first["traffic"] == 5_000_000_000 and first["moved"] == 1_000_000_000
-               and first["total"] == 4_000_000_000 and first["average"] == 250_000_000 and first["speed"] is None
+               and first["total"] == 4_000_000_000 and first["average"] == 250_000_000 and first["speed"] == 100_000_000
                and event["speed"] == 100_000_000)
 
 import proto  # noqa: E402
@@ -245,6 +245,14 @@ with patch.object(tunnel, "transfer_event") as emit, patch.object(
     event = emit.call_args.kwargs
     fixture.ok("first body to last byte excludes worker startup and final verification",
                event["active_seconds"] == 2 and event["average"] == 500)
+
+with patch.object(tunnel, "transfer_event") as emit, patch.object(tunnel.time, "monotonic", side_effect=[0, *range(0, 60)]):
+    progress = tunnel.Progress("fixture", True, 10_000)
+    for traffic in [0] * 20 + [1000, 1000, 1000, 3000, 3000, 3000, 6000] + [6000] * 14:
+        progress.sample(traffic)
+    speeds = [c.kwargs["speed"] for c in emit.call_args_list][1:]
+    fixture.ok("bytes that arrive in bursts give a steady speed; it is 0 only after ten seconds without any",
+               speeds[:20] == [None] * 20 and speeds[20] == 1000 and all(speeds[20:36]) and speeds[36:] == [0] * 5, speeds)
 
 ready = threading.Event()
 serve = SimpleNamespace(moved=0)

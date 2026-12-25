@@ -294,7 +294,7 @@ def forecast(tasks, queue, speeds, moves, durations, *, capacity, groups=None, n
 def estimates(tasks, queue, now, runs):
     """Attach estimates to copies and return the same durations for the queue simulation."""
     t0 = now.timestamp()
-    groups, typical, speeds = workload.timings(tasks, queue, runs)
+    groups, typical, speeds, own = workload.timings(tasks, queue, runs)
     rows = tasks.copy()
     durations = {}
     for row in queue:
@@ -307,6 +307,8 @@ def estimates(tasks, queue, now, runs):
         if t["word"] not in P.ACTIVE_WORDS:
             if seconds:
                 durations[key] = seconds
+                if group in own:
+                    rows[key] = dict(t, left=seconds)
             continue
         if t["eta"]:
             if t["eta"] > t0:
@@ -330,9 +332,9 @@ def estimates(tasks, queue, now, runs):
 
 
 def display_rows(d, now):
-    """Standalone lists and details need timing history only when a live estimate is missing."""
+    """Standalone lists and details need timing history only for waiting tasks and missing live estimates."""
     rows = task_rows(d, now)
-    if not any(t["word"] == TS.RUNNING and t["since"] and not t["eta"] and t["frac"] != 1 for t in rows.values()):
+    if not any(t["word"] in P.TASK_MAINS["waiting"][1] or t["word"] == TS.RUNNING and t["since"] and not t["eta"] and t["frac"] != 1 for t in rows.values()):
         return rows
     runs = d.get("runs")
     if runs is None:

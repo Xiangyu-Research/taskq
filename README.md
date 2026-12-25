@@ -128,27 +128,32 @@ on hover (details show the full time), states as coloured labels, tasks and mach
 with a whole percentage and the amounts on hover, sizes in binary units (KiB, MiB, GiB), and "—" for a missing value with the reason on hover.
 
 - **概览** shows the queue, cumulative completions and GPU hours, CPU and GPU utilization by machine,
-  transfer volume and average bandwidth by direction, and the tasks cancelled with `taskq rm` in the period. One time range applies to all charts. Open `/ui/#activity` for the event log.
-- **任务** lists tasks with priority, machine, progress, start, and either time remaining or the recorded end. Every task has one
+  transfer volume and average bandwidth by direction, and the tasks cancelled with `taskq rm` in the period. One row of buttons (1 小时 to 1 年) sets the time range of all charts. Open `/ui/#activity` for the event log.
+- **任务** lists tasks with priority, state, machine, progress, time used and time remaining. Pipelines that follow one another one to one
+  (each needs only the one before it, and nothing else needs that one) are the stages of one task and share a row: it shows the first
+  unfinished stage, its place (which stage of how many), the running time of all stages so far, and the running time still ahead; waiting and transfers
+  count in neither. ≥ means some stage ahead has no estimate. The counts in **概览** count stages. Every task has one
   main state, the same in lists, details, pipelines, counts, sorting and filters: 等待中, 传输中 (输入发送或结果回传), 运行中,
   已停止, 已失败, 已完成, 已取消. The detail word says why (待分配, 等待依赖, 已就绪待领取, 超出预计 and so on); 受阻 marks a
   missing input or an unreadable definition; 停止中, 取消中 and 移动中 overlay the last known state; 待确认 with its reason means
   the Hub has no trustworthy report. Quick views pick a main state, or one waiting reason.
   **等待依赖** shows tasks waiting for upstream work in the latest scheduling pass. **待分配** lists the other unassigned tasks.
-  The time remaining uses live progress first; hover over it to see whether it comes from progress or historical runtimes. A task's
-  details give its waiting reason or failure, its pipeline steps with the machines each ran on and for how long, its events and log.
+  The time remaining uses live progress first; hover over it to see whether it comes from progress or historical runtimes. A waiting
+  stage has an estimate once at least three runs like it have finished. A task's details give its waiting reason or failure, the whole
+  pipeline (every stage and the work that follows, with machine, progress, start, running time, transfer time and time remaining), the
+  events of all its stages and, last, the tail of its log with the time of the latest update.
 - **机器** lists machines with running and ready task counts, capacity and GPU use. Resident totals cover workers open for new tasks.
   A partial drain shows open and free slots separately: open slots are those of workers not drained, paused or outside
   their window; free slots are what the last pass found free on them (a slot whose worker still cleans up or settles after a
   task counts as busy), shown as unknown, never 0, when the pass could not read them. A machine's details show all physical GPUs, CPU and
   memory, or for a Slurm cluster its jobs (with the predicted start of queued ones), what each running job uses, and its tasks.
-- **传输** has two tables. 进行中 shows route and task, checking, copying, live speed and total time; each row draws at most
+- **传输** has two tables. 进行中 shows start, route and task, files, copying, live speed and total time; each row draws at most
   one bar, for an unfinished step with a fixed total (copying first), and writes the other as numbers. Copying amount,
   percentage and speed come from the same stream. A speed reading counts for
   8 seconds; after 60 seconds without one the row says how long ago the last update came. Total time is wall-clock time.
-  A row's details give active copying time, average speed, items per second, the last sample and the time left.
+  A row's details add average speed, items per second, the last sample and the time left, and leave out what the transfer does not have.
   A running job without a sample says 等待上报. A row's route is the direction of the stream its numbers come from.
-  已结束 shows the result, route and task, files, data and total time, five rows at first. Data names what it counts: 已确认 for
+  已结束 shows start, result, route and task, files, data and total time, five rows at first. Data names what it counts: 已确认 for
   bytes the receiver confirmed, 累计流量 for traffic that includes retries or more than one direction, or, only when no
   bytes moved, why (无需传输, 仅更新链接, 仅写入空文件, 共享盘复制); 未记录 means the job left no sample. When an ongoing row ends it stays as
   确认结果中, without speed or running time, until the history records its result; if two fresh history readings, or

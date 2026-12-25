@@ -246,10 +246,10 @@
     if (task?.key) text = text.replaceAll(task.key,() => taskName(task));
     return text.replace(/(?:[\w.+-]+\/){2,}[\w.+-]+@\d+/gu,"—");
   }
-  function identity(t, {current = false, linked = true} = {}) {
+  function identity(t, {current = false, linked = true, stage = null} = {}) {
     const named = taskName(t), name = named !== "—" ? named : stepName(shortGroup(t.step)) || "—";
     const group = t.phase || t.group?.includes("/") ? null : t.group;
-    const sub = [t.phase || (!t.title && !t.stage_title && stepName(shortGroup(t.step))), group]
+    const sub = [stage, t.phase || (!t.title && !t.stage_title && stepName(shortGroup(t.step))), group]
       .filter(v => v && v !== name);
     return h(linked && t.key ? "a" : "span", {class:"identity" + (current ? " current" : ""), href:linked && t.key ? taskLink(t.key) : null,
       title:name, "aria-label":name}, h("strong", null, keyText(name)), sub.length ? h("small", null, sub.join(" · ")) : null);
@@ -265,12 +265,49 @@
   }
 
   const taskEta = t => t.finished == null && isRunning(t) ? t.eta : null;
-  function taskRemaining(t, now, {ended = false} = {}) {
-    if (!t || t.finished != null || !isRunning(t)) return ended ? relative(t?.finished,now) : "—";
+  function taskRemaining(t, now) {
+    if (!t || t.finished != null || !isRunning(t)) return "—";
     if (!t.eta) return blank(t.frac === 1 ? "阶段完成" : t.frac != null ? "等待测速" : t.epochs > 0 ? "总量未知" : "暂无估算");
     const source = {history:"按同类任务历史耗时估算"}[t.eta_source] || "按当前阶段进度估算";
     const title = source + " · 预计 " + full(t.eta);
     return clock(h("time",{title}),now,at => t.eta <= at ? blank("超出预计") : span(t.eta - at));
+  }
+  // The stages of one task, first to last, read as one: it stands at its first unfinished stage, or at the last.
+  const settled = t => ["done","failed","stopped","cancelled"].includes(mainOf(t));
+  function chains(tasks) {
+    const found = new Map();
+    for (const t of tasks) {
+      const id = t.chain ?? t.key;
+      if (found.has(id)) found.get(id).push(t);
+      else found.set(id,[t]);
+    }
+    return [...found.values()].map(list => {
+      list.sort((a,b) => compare(a.stage,b.stage));
+      return {...(list.find(t => t.word !== "done") || list.at(-1)),list};
+    });
+  }
+  const stageText = (i, n) => n > 1 ? `第 ${i}/${n} 阶段` : null;
+  const ranAt = (t, at) => t.ran == null ? null : t.ran + (t.ran_since != null ? Math.max(0,at - t.ran_since) : 0);
+  function usedAt(list, at) {
+    const known = list.map(t => ranAt(t,at)).filter(x => x != null);
+    return known.length ? known.reduce((a,b) => a + b,0) : null;
+  }
+  const usedTime = (list, now) => usedAt(list,now) == null ? "—" : clock(h("span",{title:"各阶段运行时间之和，不含等待和传输"}),now,at => span(usedAt(list,at)));
+  // Seconds of running still ahead; partial when a stage has no estimate or is past it.
+  function aheadAt(list, stages, at) {
+    const open = list.filter(t => t.word !== "done");
+    if (!open.length || open.some(t => settled(t) || legend.blocked.includes(t.word))) return null;
+    const parts = open.map(t => isRunning(t) ? t.eta > at ? t.eta - at : null : t.left ?? null), known = parts.filter(x => x != null);
+    return known.length ? {seconds:known.reduce((a,b) => a + b,0), partial:known.length < Math.max(open.length,(stages || 1) - list.length + open.length)} : null;
+  }
+  function chainRemaining(list, stages, now) {
+    const open = list.filter(t => t.word !== "done");
+    if (open.length === 1 && isRunning(open[0]) && !((stages || 1) > list.length)) return taskRemaining(open[0],now);
+    if (!aheadAt(list,stages,now)) return open.length && isRunning(open[0]) ? taskRemaining(open[0],now) : "—";
+    return clock(h("time",{title:"各阶段预计运行时间之和，不含等待和传输"}),now,at => {
+      const x = aheadAt(list,stages,at);
+      return x ? (x.partial ? "≥ " : "") + span(x.seconds) : blank("超出预计");
+    });
   }
   function choice(title, options, value, change) {
     return h("select", {"aria-label":title, onchange:e => change(e.target.value)},
@@ -435,7 +472,7 @@
       open();
     };
     return h("div",{class:"grid-row",role:"button",tabindex:0,"aria-label":title,onclick:go,onkeydown:go},
-      cells.map(([name,body,kind]) => h("span",{class:"cell" + (kind ? " " + kind : "")},h("small",null,name),body)));
+      cells.map(([name,body,kind]) => h("span",{class:"cell" + (kind ? " " + kind : "") + (body === "—" ? " none" : "")},h("small",null,name),body)));
   }
   const bar = (done, all, text) => all > 0 ? h("span",{class:"line",title:text},meter(Math.min(1,done / all)),h("span",null,pct(Math.min(1,done / all)))) : blank(text);
 
@@ -762,8 +799,7 @@
   }
 
   function overviewHistory() {
-    const ranges = [["hour","过去 1 小时 · 每分钟"],["day","过去 1 天 · 每小时"],
-      ["week","过去 1 周 · 每天"],["month","过去 1 个月 · 每天"],["year","过去 1 年 · 每月"]];
+    const ranges = [["hour","1 小时"],["day","1 天"],["week","1 周"],["month","1 月"],["year","1 年"]];
     let period = history.state?.period || "day", field = history.state?.gpu ? 2 : 1;
     let data, fetching = false, next = 0;
     const status = h("small",null,"正在读取历史记录…"), charts = h("div",{class:"stack"});
@@ -772,14 +808,20 @@
       remember({gpu:field === 2});
       draw();
     }));
+    const spans = ranges.map(([key,name]) => btn("",name,()=>{
+      period = key;
+      remember({period});
+      draw();
+    }));
     const root = h("div",{class:"overview-history"},
       h("div",{class:"chart-controls"},
         h("div",{role:"group","aria-label":"累计指标"},modes),
-        choice("时间范围",ranges,period,value=>{ period=value; remember({period}); draw(); })),
+        h("div",{role:"group","aria-label":"时间范围"},spans)),
       status,charts);
 
     function draw() {
       modes.forEach((b,i)=>b.setAttribute("aria-pressed",String(i + 1 === field)));
+      spans.forEach((b,i)=>b.setAttribute("aria-pressed",String(ranges[i][0] === period)));
       if (!data) return;
       const rows = data.series[period], gpu = field === 2;
       const times = rows.map(r=>r[0]), values = rows.map(r=>gpu ? r[field] / 3600 : r[field]);
@@ -847,7 +889,7 @@
   const collator = new Intl.Collator("zh-CN", {numeric:true});
   const COLS = [
     ["key", "任务"], ["group", "组"], ["word", "状态"],
-    ["finished","完成时间"], ["added","添加时间"], ["since","开始时间"], ["end","结束时间"], ["where", "机器"], ["frac", "进度"], ["eta", "阶段预计完成"], ["rank", "队列"], ["nice", "优先级"], ["note", "备注"],
+    ["finished","完成时间"], ["added","添加时间"], ["since","开始时间"], ["end","结束时间"], ["where", "机器"], ["frac", "进度"], ["used", "用时"], ["eta", "预计剩余"], ["rank", "队列"], ["nice", "优先级"], ["note", "备注"],
   ];
 
   function compare(a,b) {
@@ -921,7 +963,7 @@
 
     function order(a,b) {
       const read = t => f.sort === "word" ? mainRank(t) * 100 + legend.order.indexOf(t.word) : f.sort === "where" ? label(place(t)) :
-        f.sort === "frac" ? progressValue(t) : f.sort === "eta" ? taskEta(t) :
+        f.sort === "frac" ? progressValue(t) : f.sort === "eta" ? aheadAt(t.list,t.stages,doc.now)?.seconds : f.sort === "used" ? usedAt(t.list,doc.now) :
         f.sort === "end" ? t.finished ?? taskEta(t) : f.sort === "key" ? taskName(t) : t[f.sort];
       if (f.sort) {
         const diff = compareOrder(read(a),read(b),f.dir);
@@ -937,17 +979,18 @@
       presets.replaceChildren(...views().filter(([,filter])=>!Object.keys(filter).length || valid(filter).flat().length).map(([name,filter,sort="",dir=""])=>
         h("button",{type:"button", "aria-pressed":String(matches(filter)),"aria-label":name,
           onclick:()=>preset(filter,sort,dir)},name)));
-      const rows = doc.tasks.filter(t => (!words.size || words.has(t.word)) && (!mains.size || mains.has(groupOf(t)))).sort(order);
+      const rows = chains(doc.tasks).filter(t => (!words.size || words.has(t.word)) && (!mains.size || mains.has(groupOf(t)))).sort(order);
       const heading = (k,text) => h("button", {type:"button", "aria-label":"按此列排序：" + text, onclick:() => sort(k)},
         text, k === f.sort ? f.dir ? " ↓" : " ↑" : null);
       const layout = "task-row";
       const headers = h("div", {class:layout+" headings"},heading("nice","优先级"),heading("word","状态"),heading("key","任务"),
-        heading("where","机器"),heading("frac","进度"),heading("eta","预计剩余"));
-      const cell = (name, label, body, extra) => h("span",{class:"cell " + name,...extra},h("small",null,label),body);
+        heading("where","机器"),heading("frac","进度"),heading("used","用时"),heading("eta","预计剩余"));
+      const cell = (name, label, body) => h("span",{class:"cell " + name + (body === "—" ? " none" : "")},h("small",null,label),body);
       body.replaceChildren(headers,...rows.slice(0,limit).map(t=>h("div",{class:layout},
-        cell("nice","优先级",t.nice ?? "—"),taskState(t),identity(t),cell("where","机器",machineLink(place(t)) || "—"),
+        cell("nice","优先级",t.nice ?? "—"),taskState(t),identity(t,{stage:stageText(t.stage,t.stages)}),cell("where","机器",machineLink(place(t)) || "—"),
         cell("progress","进度",taskProgress(t)),
-        cell("eta","预计剩余",taskRemaining(t,doc.now)))));
+        cell("used","用时",usedTime(t.list,doc.now)),
+        cell("eta","预计剩余",chainRemaining(t.list,t.stages,doc.now)))));
       if (!rows.length) body.replaceChildren(empty(!doc.queue_ok ? "调度中心队列不可用，无法确认任务。" :
         doc.tasks.length ? "没有匹配的任务，请尝试清除筛选条件。" : "队列为空。"));
       more.hidden = rows.length <= limit;
@@ -1118,21 +1161,25 @@
       causes[t?.cause] ? causes[t.cause] + (t.observed ? "最近一次观测于 " + full(t.observed) + "。" : "") :
       word==="unobserved" ? "暂时无法确认执行状态。" :
       problemWords.includes(word) ? why.stopped || failure?.why || said(why.failure_class) : null;
+    const steps=pipelineSteps(d), own=steps.filter(n=>n.own);
+    const logs=Object.keys(d.execution?.logs || {}).length > 0;
+    const pre=dialog.querySelector(".task-log pre"), held=pre && pre.scrollHeight-pre.scrollTop-pre.clientHeight > 4 ? pre.scrollTop : null;
     const hint=why.brief?.code === "wait_site" ? null : guidance(why.action, why.brief);
     dialog.replaceChildren(...[closeBar(keyText(name),dialog,step && step!==name ? h("span",{class:"task-name"},step) : null,taskState(shown)),
       checkQueue(d),
       explanation ? h("p",{class:"explanation"},taskText(explanation,t)) : null,
       sites.map(([n,r]) => h("p",{class:"explanation"},h("strong",null,label(n))," · ",placementReason(r))),
       hint ? h("p",{class:"hint"},hint) : null,
-      resourceTable(["优先级","机器","进度","开始",isRunning(shown) ? "预计剩余" : "结束","最近进展","加入"],
-        [[t?.nice ?? "—",machineLink(machine) || "—",taskProgress(t),relative(t?.since,d.now),taskRemaining(t,d.now,{ended:true}),
-        relative(t?.last,d.now),relative(t?.added ?? d.execution?.added,d.now)]]),
+      taskSummary(own,key,machine,d.now),
       d.transfer ? section("传输",transferTable([transferRow(d.transfer,d)])) : null,
-      contextPanel(d,key),
+      pipelinePanel(steps,key,d.now),
       d.jobs===null ? section("传输记录",empty("无法获取传输记录")) :
         d.jobs?.length ? section("传输记录",jobRows([...d.jobs].reverse(),d.now,drawTask)) : null,
-      shownTask.feed?.view("事件"),
-      t && word!=="ready" && !pending ? section("日志",taskOutput(d)) : null].flat(Infinity).filter(x => x != null && x !== false && x !== ""));
+      shownTask.feed?.view(own.length > 1 ? "事件 · 全部阶段" : "事件"),
+      logs || isRunning(shown) ? h("div",{class:"task-log"},section("日志",taskOutput(d),
+        t?.last ? h("small",null,"最近更新 ",relative(t.last,d.now)) : null)) : null].flat(Infinity).filter(x => x != null && x !== false && x !== ""));
+    const log=dialog.querySelector(".task-log pre");
+    if (log) log.scrollTop = held ?? log.scrollHeight;
     dialog.scrollTop = scroll;
   }
   async function readTask() {
@@ -1154,7 +1201,7 @@
   function openTask(key) {
     const dialog = popupFor(shownTask,"任务详情");
     if (shownTask.key !== key) Object.assign(shownTask,{key, doc:null, error:null,
-      feed:eventFeed({key},() => { if (shownTask.key === key && shownTask.doc) drawTask(); })});
+      feed:eventFeed({key,chain:1},() => { if (shownTask.key === key && shownTask.doc) drawTask(); })});
     drawTask();
     openPopup(dialog);
     dialog.scrollTop = 0;
@@ -1257,7 +1304,8 @@
   function transferRow(x, d, mode = "live") {
     const r = reading(x,d,mode), [source, destination] = routeOf(x,d);
     const open = () => openTransfer(x,d,mode);
-    if (mode === "ended" || mode === "unavailable") return gridRow(source + " → " + destination,[
+    const start = ["开始",x.started ? time(x.started,d.now) : "—"];
+    if (mode === "ended" || mode === "unavailable") return gridRow(source + " → " + destination,[start,
       ["结果",mode === "ended" ? badge(endedWord(x),endedResult(x)) : badge("unobserved",notes[mode])],
       ["路线与任务",lead(x,d,r),"lead"],
       ["文件摘要",r.files],
@@ -1266,9 +1314,9 @@
     const cell = which => r.meterOn === which ? progressLine(which === "bytes" ? r.byteFrac : r.fileFrac,which === "bytes" ? r.bytes : r.files) :
       which === "files" ? r.files : r.bytes;
     const still = mode === "confirming";
-    return gridRow(source + " → " + destination,[
+    return gridRow(source + " → " + destination,[start,
       ["路线与任务",lead(x,d,r,notes[mode]),"lead"],
-      ["核对",cell("files")],
+      ["文件",cell("files")],
       ["传输",cell("bytes")],
       ["实时速度",still ? "—" : clock(h("span"),d.now,at => {
         const late = lateAt(r,at);
@@ -1277,33 +1325,31 @@
       ["总用时",still ? "—" : clock(h("span"),d.now,at => wall(x,at))]],open);
   }
 
+  // Only what this transfer has: a value that is unknown, zero or already in the row above it is left out.
   function transferDetail(x, d, mode = "live") {
-    const r = reading(x,d,mode), [source, destination] = routeOf(x,d), moving = mode === "live";
-    const rate = r.f?.rate > 0 ? fmt(Math.round(r.f.rate)) + " 项/s" : "—";
-    const timing = at => moving ? [
-      ["实时速度",speedAt(r,at)],
-      ["总用时",wall(x,at)],
-      ["预计剩余",(left => left > 0 ? span(left) : "—")(finishAt(r,at))],
-      ["最后采样",r.last == null ? "—" : full(r.last) + "（" + ago(Math.max(0,at - r.last)) + "）"]] : [
-      ["总用时",mode === "ended" ? wall(x,at) : "—"],
-      ["最后采样",r.last == null ? "—" : full(r.last)]];
-    const result = mode === "ended" ? endedResult(x) : notes[mode] || r.hold || "进行中";
-    const facts1 = at => facts([
-      ["结果",result],
-      ["类型",jobType(x)],
-      ["核对",r.meterOn === "files" ? progressLine(r.fileFrac,r.files) : r.files],
-      ["传输",r.meterOn === "bytes" ? progressLine(r.byteFrac,r.bytes) : r.bytes],
-      ...timing(at),
-      ["正文活跃用时",r.p?.active_seconds > 0 ? span(r.p.active_seconds) : "—"],
-      ["均速",Number.isFinite(r.p?.average) ? size(r.p.average) + "/s" : "—"],
-      ["核对速度",rate],
-      ["任务启动",x.started ? full(x.started) : "—"],
-      ["结束时间",x.ended ? full(x.ended) : mode === "ended" && x.state === "lost" ? "未知" : "—"],
-      ["重试",r.b?.round ? "第 " + r.b.round + " 次" : "无"],
-      ["已传出（含重试）",Number.isFinite(r.p?.sent) ? size(r.p.sent) : "—"],
-      ["已确认接收",Number.isFinite(r.p?.confirmed) ? size(r.p.confirmed) : "—"]]);
-    return {title:source + " → " + destination,
-      body:[h("div",{class:"route"},lead(x,d,r,notes[mode]).slice(1)),moving ? clock(h("div"),d.now,facts1) : facts1(d.now)]};
+    const r = reading(x,d,mode), [source, destination] = routeOf(x,d), moving = mode === "live", p = r.p;
+    const state = mode === "ended" ? badge(endedWord(x),endedResult(x)) : notes[mode] ? badge("unobserved",notes[mode]) :
+      r.hold ? badge("queued","等待中") : badge("running","进行中");
+    const left = at => { const n = finishAt(r,at); return n > 0 ? span(n) : null; };
+    const rows = at => h("dl",{class:"facts compact"},[
+      ["传输",r.hold && !r.b ? null : r.meterOn === "bytes" ? progressLine(r.byteFrac,r.bytes) : r.bytes],
+      ["文件",!r.f ? null : r.meterOn === "files" ? progressLine(r.fileFrac,r.files) : r.files],
+      ["实时速度",moving && !r.hold ? speedAt(r,at) : null],
+      ["均速",Number.isFinite(p?.average) ? size(p.average) + "/s" : null],
+      ["核对速度",r.f?.rate > 0 ? fmt(Math.round(r.f.rate)) + " 项/s" : null],
+      ["预计剩余",moving ? left(at) : null],
+      ["总用时",mode === "ended" || moving ? wall(x,at) : null],
+      ["传输用时",p?.active_seconds > 0 && span(p.active_seconds) !== wall(x,at) ? span(p.active_seconds) : null],
+      ["开始",x.started ? time(x.started,d.now) : null],
+      ["结束",x.ended ? time(x.ended,d.now) : null],
+      ["已传出（含重试）",moving && p?.sent > 0 && p.sent !== r.b?.moved ? size(p.sent) : null],
+      ["已确认接收",moving && p?.confirmed > 0 && p.confirmed !== r.b?.moved ? size(p.confirmed) : null],
+      ["类型",x.key || jobTask(x) ? jobType(x) : null],
+      ["最后采样",moving && r.last != null ? ago(Math.max(0,at - r.last)) : null]]
+      .filter(([k,v]) => v != null && (v !== "—" || k === "实时速度")).map(([k,v]) =>
+        h("div",{class:["传输","文件"].includes(k) ? "wide" : null},h("dt",null,k),h("dd",null,v))));
+    return {title:source + " → " + destination, state,
+      body:[h("div",{class:"route"},lead(x,d,r).slice(1)),moving ? clock(h("div"),d.now,rows) : rows(d.now)]};
   }
 
   // One transfer's details over the page: what its card shows, both ends and the job log, kept current while open.
@@ -1344,9 +1390,9 @@
   const shownTransfer = {key:null, mode:null, closed() { this.key = this.mode = null; }};
   const transferKey = x => x.id + ":" + x.record;
   function drawTransfer(x, d, mode) {
-    const dialog = popupFor(shownTransfer,"传输详情"), {title, body} = transferDetail(x,d,mode);
+    const dialog = popupFor(shownTransfer,"传输详情"), {title, state, body} = transferDetail(x,d,mode);
     shownTransfer.mode = mode;
-    dialog.replaceChildren(closeBar(title,dialog),...body);
+    dialog.replaceChildren(closeBar(title,dialog,state),...body);
   }
   function openTransfer(x, d, mode) {
     shownTransfer.key = transferKey(x);
@@ -1356,11 +1402,11 @@
 
   const ENDED_SHOWN = 5, ENDED_EVERY = 10000, CONFIRM_ROUNDS = 2, CONFIRM_MAX = 30000, LOST_KEEP = 120000, LOST_SHOWN = 3;
   const transferTable = rows => gridTable("transfer-table",
-    "minmax(0,max-content) 220px 220px max-content max-content",
-    ["路线与任务","核对","传输","实时速度","总用时"],rows);
+    "max-content minmax(0,max-content) 200px 200px max-content max-content",
+    ["开始","路线与任务","文件","传输","实时速度","总用时"],rows);
   const endedTable = rows => gridTable("transfer-table ended-table",
-    "max-content minmax(0,max-content) max-content max-content max-content",
-    ["结果","路线与任务","文件摘要","数据量","总用时"],rows);
+    "max-content max-content minmax(0,max-content) max-content max-content max-content",
+    ["开始","结果","路线与任务","文件摘要","数据量","总用时"],rows);
   // One merge of the live list and the history, by job and record, for the rows and the open details alike:
   // a recorded end wins; a job gone from the live list waits for fresh history, then is marked unavailable.
   function Transfers() {
@@ -1519,29 +1565,51 @@
     return out;
   }
 
-  function contextPanel(d,key) {
+  function pipelineSteps(d) {
     const steps = (d.pipeline?.nodes || []).filter(n => n.own || n.known);
     // Completed submissions can outlive their plan. Use only this submission's recorded history.
-    if (!steps.length && d.task && d.execution?.changes?.length) {
-      const changes = [...d.execution.changes].reverse().map(c => ({...c,site:c.site === d.hub ? null : c.site}));
-      steps.push({...d.task,title:taskName(d.task),known:true,device:d.execution.device,changes});
+    if (!steps.length && d.task) {
+      const changes = [...(d.execution?.changes || [])].reverse().map(c => ({...c,site:c.site === d.hub ? null : c.site}));
+      steps.push({...d.task,title:taskName(d.task),own:true,known:true,changes});
     }
-    const at = steps.findIndex(n => n.key === key);
-    if (at < 0) return null;
-    const rows = [];
+    return steps;
+  }
+  function taskSummary(own, key, machine, now) {
+    const at = own.findIndex(n => n.key === key);
+    const items = [["机器",machineLink(machine)],["阶段",own.length > 1 && at >= 0 ? `${at + 1} / ${own.length}` : null],
+      [own.length > 1 ? "总用时" : "用时",usedTime(own,now)],["预计剩余",chainRemaining(own,own.length,now)]].filter(([,v]) => v && v !== "—");
+    return items.length ? h("div",{class:"task-summary"},items.map(([k,v]) => h("span",null,h("small",null,k),v))) : null;
+  }
+  // Time a step spent sending its inputs and bringing its results back, waiting for a channel included.
+  function movedAt(n, at) {
+    const changes = n.changes || [];
+    return changes.reduce((sum,c,i) => ["sending","back"].includes(c.word) ? sum + (changes[i + 1]?.at ?? at) - c.at : sum,0);
+  }
+  function pipelinePanel(steps, key, now) {
+    if (!steps.length) return null;
+    const own = steps.filter(n => n.own), rows = [];
     for (const n of steps) {
-      const parts = stints(n,d.now), places = new Set(parts.filter(p => p.site).map(p => p.site)), begun = parts[0]?.start, ended = n.word === "done" ? (n.changes || []).findLast(c => c.word === "done")?.at : null;
-      const took = begun != null ? (ended ?? d.now) - begun : null;
-      rows.push(h("tr",{class:n.key === key ? "current" : null},h("td",null,identity(n,{current:n.key === key,linked:n.known})),h("td",null,taskState(n)),
-        h("td",null,n.device?.toUpperCase() || "—"),h("td",null,places.size > 1 ? places.size + " 台" : machineLink(n.where || n.last_site || parts[0]?.site) || "—"),
-        h("td",null,took == null ? "—" : durationText(took))));
-      if (places.size > 1) for (const p of parts) rows.push(h("tr",{class:"stint"},
-        h("td",null,"↳ ",relative(p.start,d.now)),h("td",null,p.site ? "" : "等待重新分配"),h("td"),h("td",null,machineLink(p.site) || "—"),
-        h("td",null,durationText(p.end - p.start))));
+      const parts = stints(n,now), places = new Set(parts.filter(p => p.site).map(p => p.site)), i = own.indexOf(n);
+      const begun = n.changes?.find(c => c.word === "running")?.at ?? n.since;
+      const running = ranAt(n,now) == null ? "—" : clock(h("span"),now,at => span(ranAt(n,at)));
+      const moved = movedAt(n,now) > 0 ? clock(h("span",{title:"输入分发与结果回传，含等待传输通道"}),now,at => span(movedAt(n,at))) : "—";
+      const left = isRunning(n) ? taskRemaining(n,now) : n.word !== "done" && n.left != null && !settled(n) ?
+        h("span",{title:"按同类任务历史耗时估算，不含等待"},span(n.left)) : "—";
+      const row = gridRow(taskName(n),[
+        ["步骤",[i >= 0 && own.length > 1 ? h("span",{class:"step-number"},i + 1) : null,identity(n,{current:n.key === key,linked:n.known})],"lead"],
+        ["状态",taskState(n)],
+        ["机器",places.size > 1 ? places.size + " 台" : machineLink(n.where || n.last_site || parts.find(p => p.site)?.site) || "—"],
+        ["进度",n.word === "done" || !Number.isFinite(n.frac) ? "—" : taskProgress(n)],
+        ["开始",begun ? time(begun,now) : "—"],["用时",running],["传输",moved],["预计剩余",left]],() => openTask(n.key));
+      row.classList.toggle("current",n.key === key);
+      row.classList.toggle("linked",!n.own);
+      rows.push(row);
+      if (places.size > 1) for (const p of parts) rows.push(h("div",{class:"grid-row stint"},
+        h("span",{class:"lead"},"↳ ",p.site ? machineLink(p.site) : "等待重新分配"),h("span"),h("span"),h("span"),
+        h("span",null,time(p.start,now)),h("span",null,durationText(p.end - p.start)),h("span"),h("span")));
     }
-    return section("流水线", [
-      h("div",{class:"table-scroll"},h("table",{class:"pipeline"},
-        h("thead",null,h("tr",null,["步骤","状态","设备","机器","用时"].map(x => h("th",null,x)))),h("tbody",null,rows)))]);
+    return section("流水线",gridTable("pipeline","minmax(0,1fr) repeat(7,max-content)",
+      ["步骤","状态","机器","进度","开始","用时","传输","预计剩余"],rows));
   }
 
   // Jobs listed in place: one line each, a click opens its log right below (read when opened, kept current while it runs).

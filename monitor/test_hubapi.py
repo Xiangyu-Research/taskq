@@ -818,8 +818,8 @@ with D.tx(c):
             ("broke", 1, 5, "claimed", "site-res"), ("broke", 1, 8, "failed", "hub"), ("broke", 1, 9, "failed", "hub"),
             ("halted", 1, 5, "claimed", "site-res"), ("halted", 1, 6, "stopped", "hub"))])
     D.set_meta(c, "ws:/work/parent", dict(steps=[dict(key=f"work/parent@{i}", params={}, plan_id="abc") for i in range(1, 4)], needs={}))
-    D.set_meta(c, "ws:/work/demo", dict(steps=[dict(key="work/demo@1", params={"name":"Run"}),
-                                               dict(key="work/demo@2", params={"name":"Report"})],
+    D.set_meta(c, "ws:/work/demo", dict(steps=[dict(key="work/demo@1", params={"name":"Run"}, plan_id="def"),
+                                               dict(key="work/demo@2", params={"name":"Report"}, plan_id="def")],
                                         needs={"/work/parent": "abc"}))
 times = HA.task_times(c, {k: dict(added=1, word="done") for k in ("recent", "repeat")})
 ok("completion time ignores repeated done, first observation and superseded results",
@@ -871,16 +871,45 @@ with D.tx(c):
         ("work/demo@1", 7, t, s, site, json.dumps(dict(word=w))) for t, s, site, w in
         [(1, "free", None, "pending"), (2, "claimed", "site-a", "running"), (3, "free", "hub", "pending"),
          (4, "claimed", "site-b", "running"), (5, "done", "hub", "done")]])
-staged, _ = WF.detail(c, "work/demo@1", {"work/demo@1": dict(added=7)}, lambda k: None, full=True)
+staged, _ = WF.detail(c, "work/demo@1", {"work/demo@1": dict(added=7)}, WF.pipeline(WF.plans(c), "work/demo@1", True), lambda k: None, full=True)
 ok("each own pipeline step lists its changes oldest first, with a machine only while the task is on it",
-   [(x["at"], x["site"], x["word"]) for x in staged["nodes"][1]["changes"]]
+   [(x["at"], x["site"], x["word"]) for x in staged["nodes"][3]["changes"]]
    == [(1, None, "pending"), (2, "site-a", "running"), (3, None, "pending"), (4, "site-b", "running"), (5, None, "done")]
    and staged["nodes"][0]["changes"] is None)
-back = WF.detail(c, "work/demo@1", {"work/demo@1": dict(added=7)}, lambda k: dict(word="back", cause="partial"), full=False)[0]
+ok("a pipeline that only follows another one continues its chain", [(n["key"], n["own"]) for n in staged["nodes"]]
+   == [(f"work/parent@{i}", True) for i in (1, 2, 3)] + [(f"work/demo@{i}", True) for i in (1, 2)], staged["nodes"])
+back = WF.detail(c, "work/demo@1", {"work/demo@1": dict(added=7)}, WF.pipeline(WF.plans(c), "work/demo@1", True), lambda k: dict(word="back", cause="partial"), full=False)[0]
 ok("a pipeline step carries why its results are coming back", {n["cause"] for n in back["nodes"]} == {"partial"}, back)
-nodes = {n["key"]: n for n in WF.pipeline(c, "work/demo@1", True)[0]}
+nodes = {n["key"]: n for n in WF.pipeline(WF.plans(c), "work/demo@1", True)[0]}
 ok("workspace dependencies include the required final step and the previous step",
    nodes["work/demo@1"]["deps"] == ["work/parent@3"] and nodes["work/demo@2"]["deps"] == ["work/demo@1"])
+
+
+def flow(**needs):
+    return {p: dict(steps=[dict(key=f"{p}@1", params={}, plan_id="v")], needs={n: "v" for n in after}) for p, after in needs.items()}
+
+
+found = flow(train="", infer=("train",), score=("train", "infer"), other="", join=("score", "other"), left=("join",), right=("join",))
+direct, chains = WF.lineage(found)
+ok("a prerequisite of a prerequisite is not direct", direct["score"] == {"infer"} and direct["join"] == {"score", "other"})
+ok("a chain ends where pipelines join or fork", {p: chains[p] for p in found} == dict(
+    dict.fromkeys(("train", "infer", "score"), ("train", "infer", "score")), **{p: (p,) for p in ("other", "join", "left", "right")}), chains)
+ok("each step knows its chain, its stage and how many there are", WF.stages(found, chains)["infer@1"] == ("train", 2, 3, "v"))
+ok("a pipeline page has its whole chain and what comes right after it",
+   [(n["key"], n["own"]) for n in WF.pipeline({f"/{p}": dict(v, needs={f"/{n}": "v" for n in v["needs"]}) for p, v in found.items()}, "join@1", True)[0]]
+   == [("other@1", False), ("score@1", False), ("join@1", True), ("left@1", False), ("right@1", False)])
+ok("a prerequisite submitted again since does not join the chain",
+   WF.lineage(dict(flow(a="", b=("a",)), a=dict(steps=[dict(key="a@1", plan_id="new")], needs={})))[1] == {"a": ("a",), "b": ("b",)})
+c = D.connect(create=True)
+fixture.submitted(c, ("spent", 1))
+with D.tx(c):
+    c.executemany("INSERT INTO progress(key,added,t,state,site,data) VALUES(?,?,?,?,?,?)", [
+        ("spent", 1, t, s, site, json.dumps(dict(word=w))) for t, s, site, w in
+        [(1, "free", None, "pending"), (100, "claimed", "site-a", "running"), (160, "free", None, "pending"),
+         (500, "claimed", "site-b", "running"), (530, "claimed", "site-b", "running")]])
+spent = events.runtimes(c, ["spent"])["spent"]
+ok("time used counts running only and says since when it still runs", spent[0] + 560 - spent[1] == 120, spent)
+c.close()
 c.close()
 
 preview = HA.task(NOW, "work/demo@2", d)
