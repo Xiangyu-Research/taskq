@@ -38,6 +38,11 @@ check "bad params: exit 2" "(( rc == 2 ))"
 SP=$(python3 "$HERE/testdata/sample.py" spec key=toy/s 'cmd=touch {data}/toy/s/DONE' env=base out=toy/s 'done=["DONE"]')
 mkdir -p "$T/noplug"; TASKQ_PLUGINS=$T/noplug $R --spec "$SP" > /dev/null; rc=$?
 check "--spec: run the spec resolved by the hub, without the recipe plugin on the executor" "(( rc == 0 )) && [[ -e $T/toy/s/DONE ]] && head -1 $T/logs/tasks/toy__s__test-1_part1.log | grep -q 'task=toy/s'"
+printf '%s\n' 's=$(< /proc/$$/stat); read -ra f <<< "${s##*) }"; echo "$$ ${f[19]}" > "$TASKQ_DATA/toy/sid.want"; touch "$TASKQ_DATA/toy/sid/DONE"' > "$T/sid.sh"
+SPI=$(python3 "$HERE/testdata/sample.py" spec key=toy/sid "cmd=. $T/sid.sh" env=base out=toy/sid 'done=["DONE"]')
+TASKQ_SESSION_FD=9 $R --spec "$SPI" 9> "$T/sid.got" > /dev/null; rc=$?
+check "the launcher reports the session leader's number with its birth, as the leader reads them itself" \
+  "(( rc == 0 )) && [[ -s $T/sid.got ]] && cmp -s $T/sid.got $T/toy/sid.want && grep -Eq '^[0-9]+ [0-9]+\$' $T/sid.got"
 $R --spec '{"key": "x"}' > /dev/null 2>&1; rc=$?
 check "--spec with missing fields: exit 2" "(( rc == 2 ))"
 check "bad spec: the reason goes into the task's part log (header line as usual)" "head -1 $T/logs/tasks/x__test-1_part1.log | grep -q 'task=x,' && grep -q 'not started: bad task spec: .' $T/logs/tasks/x__test-1_part1.log"

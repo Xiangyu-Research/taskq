@@ -2,7 +2,7 @@
 """Deterministic worker signal, process identity and stop deadline tests."""
 import signal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 from testdata import fixture
 
@@ -65,8 +65,11 @@ with (patch.object(C.os, "waitpid", side_effect=ChildProcessError),
     stat.return_value = ["S", "71", "103", "103"] + ["0"] * 15 + ["45"]
     w.stop_tree(c)
     fixture.ok("a reused wrapper PID is never signalled", c.ended and not kill.called)
-    c.sid = 103
-    w.sid_of(c)
+    c.sid, c.session_start = 103, None
+    w.stop_tree(c)
+    fixture.ok("a session leader whose birth was never recorded is kept unverified and never signalled",
+               (c.sid, c.session_start) == (103, None) and not group.called and not pkill.called)
+    c.session_start = "45"
     stat.return_value[-1] = "81"
     w.stop_tree(c)
     fixture.ok("a reused session is never signalled", c.sid is None and not group.called and not pkill.called)
@@ -142,14 +145,137 @@ try:
     with patch.object(C.os, "killpg") as group, patch.object(C.subprocess, "run") as pkill:
         if u is not None:
             new.stop_tree(u)
-    fixture.ok("its unverified session, whose number now belongs to another session leader, is dropped and never signalled",
-               u is not None and u.sid is None and u.session_start is None and not group.called and not pkill.called and stranger.poll() is None
-               and wrapper2.wait(5) is not None)
+    fixture.ok("its session leader of unknown birth may be the training itself: kept unverified, never signalled, the slot stays held",
+               u is not None and (u.sid, u.session_start) == (stranger.pid, None) and not group.called and not pkill.called
+               and stranger.poll() is None and wrapper2.wait(5) is not None and new.state(u) is True)
+    stranger.kill()
+    stranger.wait()
+    fixture.ok("once that leader is gone and its session empty, the run ends",
+               u is not None and new.state(u) is False and u.session_start == "")
 finally:
     for p in (wrapper, session, locals().get("wrapper2"), locals().get("stranger")):
         if p is not None:
             p.kill()
             p.wait()
+
+# Session identity: a failed or short /proc read leaves the reported session pending verification. Only a leader whose
+# birth matches, or a confirmed empty session, ends that protection; a number seen reused proves the old session gone.
+import os  # noqa: E402
+import subprocess  # noqa: E402
+
+v = C.Worker.__new__(C.Worker)
+v.termination_pending = v.deferring = False
+v.runs = {}
+settled = []
+
+
+def reported(pid, text):
+    r = C.Run(4000000 + pid, f"identity/{pid}", token="t")
+    r.ended = True
+    r.sid_fd, wr = os.pipe()
+    os.write(wr, text.encode())
+    os.close(wr)
+    v.runs[r.pid] = r
+    return r
+
+
+def cycle(r, opener=None):
+    """One reap and one stop attempt on r -> the session the stop signalled, or None."""
+    with (patch.object(v, "settle", lambda x, now: settled.append(x.key)), patch.object(v, "detach"),
+          patch.object(C.os, "killpg") as group, patch.object(C.subprocess, "run") as pkill):
+        if opener:
+            with patch("builtins.open", opener):
+                v.reap(0)
+                v.stop_tree(r)
+        else:
+            v.reap(0)
+            v.stop_tree(r)
+    return group.call_args.args[0] if group.called else int(pkill.call_args.args[0][-1]) if pkill.called else None
+
+
+def failing(*a, **kw):
+    raise OSError("injected /proc read failure")
+
+
+def born_of(pid):
+    return C.C.proc_stat(pid)[19]
+
+
+kids = []
+try:
+    lead = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    kids.append(lead)
+    r = reported(lead.pid, f"{lead.pid}\n")
+    with patch("builtins.open", failing):
+        v.sid_of(r)
+    fixture.ok("a failed first read with no reported birth: the session is kept, still alive, and its run is not settled",
+               r.sid == lead.pid and v.state(r) is True and cycle(r) is None and not settled)
+    fixture.ok("its leader, present with an unrecorded birth, is never signalled", cycle(r) is None and r.sid == lead.pid)
+    lead.kill()
+    lead.wait()
+    cycle(r)
+    cycle(r)
+    fixture.ok("once the real session is gone it settles exactly once", settled == [r.key] and r not in v.runs.values())
+
+    settled.clear()
+    lead = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    kids.append(lead)
+    r = reported(lead.pid, f"{lead.pid} {born_of(lead.pid)}\n")
+    sig = cycle(r, failing)
+    fixture.ok("a birth reported by the launcher survives a failed read; no signal is sent on that read, no settlement",
+               r.session_start == born_of(lead.pid) and sig is None and not settled and r.sid == lead.pid)
+    short = mock_open(read_data=f"{lead.pid} (sleep) S 1 2\n")
+    sig = cycle(r, short)
+    fixture.ok("a short read is unknown: the session and its birth are kept, nothing signalled or settled",
+               (r.sid, r.session_start) == (lead.pid, born_of(lead.pid)) and sig is None and not settled)
+    fixture.ok("a verified read signals the session it reported", cycle(r) == lead.pid and not settled)
+    lead.kill()
+    lead.wait()
+    cycle(r)
+    cycle(r)
+    fixture.ok("and it settles exactly once after that session ends", settled == [r.key])
+
+    settled.clear()
+    lead = subprocess.Popen(["bash", "-c", "sleep 60 & echo $!; read"], start_new_session=True, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, text=True)
+    kids.append(lead)
+    member = int(lead.stdout.readline())
+    r = reported(lead.pid, f"{lead.pid} {born_of(lead.pid)}\n")
+    v.sid_of(r)
+    lead.stdin.close()
+    lead.wait()
+    sig = cycle(r, failing)
+    fixture.ok("a leader gone with a member left, read failing: the run is held and nothing is signalled", sig is None and not settled)
+    sig = cycle(r)
+    fixture.ok("leader gone, member still in the session: the run is held and the stop reaches that session",
+               sig == lead.pid and r.session_start == "" and not settled and C.session_state(lead.pid) is True)
+    os.kill(member, signal.SIGKILL)
+    for _ in range(100):
+        if not os.path.exists(f"/proc/{member}"):
+            break
+        C.time.sleep(0.05)
+    cycle(r)
+    cycle(r)
+    fixture.ok("the run settles once its last member is gone", settled == [r.key])
+
+    settled.clear()
+    lead = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    kids.append(lead)
+    r = reported(lead.pid, f"{lead.pid} 1\n")
+    sig = cycle(r)
+    fixture.ok("a session leader whose birth differs from the one reported is a reused number: dropped, never signalled, settled",
+               sig is None and r.sid is None and r.session_start is None and settled == [r.key] and lead.poll() is None)
+    settled.clear()
+    plain = subprocess.Popen(["sleep", "60"])
+    kids.append(plain)
+    r = reported(plain.pid, f"{plain.pid} {born_of(plain.pid)}\n")
+    sig = cycle(r)
+    fixture.ok("a number now held by a process outside its own session is reused: dropped, never signalled",
+               sig is None and r.sid is None and settled == [r.key] and plain.poll() is None)
+finally:
+    for p in kids:
+        p.kill()
+        p.wait()
 
 # The sender: probe the target, dry-read the exact text, then exec; hold or back off otherwise.
 code = hroot / "core" / "queue"

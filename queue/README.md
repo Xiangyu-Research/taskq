@@ -640,8 +640,11 @@ A successful command can publish completion only after the training session is c
 Each claim becomes one run as soon as the reply holds its token, before any process starts, and every way it ends (a veto,
 a stop before launch, a launch error, an exit) settles it once. A stop is only a request: the worker records the first reason
 and its time, signals every stopping run at once, and escalates each by its own deadline while the others keep their heartbeats.
-It signals only a session whose start time still matches, and keeps supervising (and heartbeating) a run until its session is
-verified clear, also when it shuts down. While it waits, its usage report carries `stopping_since`; once that is older than
+The training reports its session number with its leader's start time (`TASKQ_SESSION_FD`). The worker signals a session only
+when its leader still has that start time or is gone (then only members of that session can hold the number); a failed or partial
+`/proc` read, or a leader whose start time was never recorded, leaves the session unverified, never signalled and never taken as
+ended, and a number now held by another process proves the old session empty. It keeps supervising (and heartbeating) a run until
+its session is verified clear, also when it shuts down. While it waits, its usage report carries `stopping_since`; once that is older than
 `GIVEUP`, the hub lists the problem `site:<machine>:stopping:<worker>`. To give up on such a session, kill the worker with SIGKILL:
 nothing is released, and its claims expire after `STALE_BEAT` and run again. A failure the runner reported before a stop stays a
 failure. `spec.py begin` writes a random nonce into the completion reservation and prints it; only the launch holding that nonce

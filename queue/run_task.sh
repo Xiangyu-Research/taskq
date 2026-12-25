@@ -182,9 +182,10 @@ launch_id=$msg
   # longer hide its already orphaned training between worker polls.
   exec setsid -w bash -c '
     if [[ -n ${TASKQ_SESSION_FD:-} ]]; then
-        printf "%s\n" "$$" >&"$TASKQ_SESSION_FD" || exit 1
+        tq_st=$(< /proc/$$/stat) && read -ra tq_st <<< "${tq_st##*) }"
+        printf "%s %s\n" "$$" "${tq_st[19]:-}" >&"$TASKQ_SESSION_FD" || exit 1
         exec {TASKQ_SESSION_FD}>&-
-        unset TASKQ_SESSION_FD
+        unset TASKQ_SESSION_FD tq_st
     fi
     task_env || exit 1
     unset -f task_env

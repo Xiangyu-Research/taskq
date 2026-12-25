@@ -574,24 +574,36 @@ class Worker:
         return True
 
     def sid_of(self, r):
+        """Read the training session's number and check what it names now -> True only when verified: its leader is present with
+        the birth recorded at launch, or gone (then only members of that session can hold the number). A failed or short read, or a
+        leader whose birth was never recorded, leaves the session unverified: kept, never signalled, never taken as cleared. A number
+        seen reused proves the old session empty and is dropped."""
         first = False
         if r.sid_fd is not None:
             try:
                 raw = os.read(r.sid_fd, 64)
             except BlockingIOError:
-                return  # startup pending; the worker must retain this slot and claim
+                return False  # startup pending; the worker must retain this slot and claim
             os.close(r.sid_fd)
             r.sid_fd = None
-            if raw.strip().isdigit() and int(raw) > 1:
-                r.sid, first = int(raw), True
-        if r.sid:
-            # The original session can outlive its leader. Once the leader's number is reused, no member of that session can
-            # remain; a leader not seen at the first read is gone, so a process under its number later is another one.
-            st = C.proc_stat(r.sid)
-            if st and first and int(st[3]) == r.sid:
-                r.session_start = st[19]
-            elif st and (int(st[3]) != r.sid or r.session_start != st[19]):
-                r.sid = r.session_start = None
+            f = raw.split()
+            if f and f[0].isdigit() and int(f[0]) > 1:
+                r.sid, r.session_start = int(f[0]), f[1].decode() if len(f) > 1 and f[1].isdigit() else None
+                first = r.session_start is None
+        if not r.sid:
+            return False
+        try:
+            st = C.proc_stat(r.sid, strict=True)
+        except (OSError, ValueError):
+            return False
+        if st is None:
+            r.session_start = ""
+        elif int(st[3]) != r.sid or r.session_start not in (None, st[19]):
+            r.sid = r.session_start = None
+            return False
+        elif first:
+            r.session_start = st[19]
+        return r.session_start is not None
 
     def state(self, r):
         """The one reading of exit evidence: True while run_task.sh runs or its session lives, False once both are verified gone,
@@ -609,8 +621,8 @@ class Worker:
         """Signal the training's process group and session first, then run_task.sh and anything outside the session along the process tree."""
         with self.defer_shutdown():
             self.ended(r)
-            self.sid_of(r)
-        if isinstance(r.sid, int) and r.sid > 1 and r.sid != os.getsid(0):
+            verified = self.sid_of(r)
+        if verified and r.sid > 1 and r.sid != os.getsid(0):
             try:
                 os.killpg(r.sid, sig)
             except OSError:
