@@ -1465,7 +1465,10 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             token = tokens.get(k)
             RT.check_claim(name, k, token)
             if op == "release":
-                release(k, a["why"])
+                if err := taskq.settle_failure(name, k, token, False):
+                    msgs.append(f"kept {k} on {L}: {err}")
+                else:
+                    release(k, a["why"])
             elif op == "failtail":
                 with taskq.Lock():
                     if not remote_edit_current(name, a, rows.get(k)):

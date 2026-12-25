@@ -2276,6 +2276,10 @@ def test_pause_failure_decision():
             relay.execute(NAME, [dict(acts[0], placement=relay.Placement(tok, 10.0))], hub())
         assert tq.claim_info(key)[proto.KEPT_FAILURE] == list(proto.failure_id(tail)), tq.claim_info(key)
         SW.drop("pause", NAME)
+        with patched(relay, log=lambda *a: None):
+            relay.execute(NAME, [dict(op="release", key=key, why="stopped (taskq.py stop); remote results kept")], hub())
+        assert tq.claim_info(key) is None and tq.fail_tail(key) is None, (tq.claim_info(key), tq.fail_tail(key))
+        assert not tq.run(["take", "--worker", NAME, "--token", tok, key])[0] and tq.write_fail_tail(key, tail)
         assert tq.settle_failure(NAME, key, tok, False) is None and tq.claim_info(key)[proto.KEPT_FAILURE] is None
         assert tq.release_assignment(NAME, key, tok) is None and tq.fail_tail(key) is None and tq.take(other, key, "next")[0] == 0
         assert tq.release_assignment(other, key, "next") is None
