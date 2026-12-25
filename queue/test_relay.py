@@ -2286,7 +2286,21 @@ def test_pause_failure_decision():
         ST.update_state(lambda x: ST.keys_of(x, NAME).pop(key, None), "keys", site=NAME, key=key)
         tq.release_assignment(NAME, key, tok)
         tq.run(["rm", key])
+    key, tok = SA.enqueue("D7_pd/tr/old"), "pdo"
+    try:
+        assert not tq.run(["take", "--worker", NAME, "--token", tok, key])[0]
+        assert tq.write_fail_tail(key, dict(tail, job=None))
+        SW.put("pause", NAME, "on", why_="maint", now=time.time() - 30)
+        assert tq.settle_failure(NAME, key, tok, True) is None and tq.claim_info(key)[proto.KEPT_FAILURE], tq.claim_info(key)
+        SW.drop("pause", NAME)
+        assert tq.release_assignment(NAME, key, tok) is None and tq.fail_tail(key) and state(key) == proto.S_FAILED
+        assert not tq.run(["retry", key])[0] and tq.fail_tail(key) is None
+    finally:
+        SW.drop("pause", NAME)
+        tq.release_assignment(NAME, key, tok)
+        tq.run(["rm", key])
     ok("pausing: a removal that removed nothing leaves its decision open: after the pause ends an ordinary release clears the failure;"
+       " an older failure record without a complete identity is kept the same way until taskq retry;"
        " a removal recorded before any decision (older code) keeps it")
 
     for i, between in enumerate(("keep", "clear", "expire", "repause", "retry")):

@@ -983,12 +983,17 @@ def _finish_lease(key, worker, why):
     ST().claim_drop(key)
 
 
-def _keep_rule(site, key, tail, removal):
-    """Whether a release from site should keep tail, the task's Hub failure record: one the Hub copied from site with a complete
-    identity that no taskq retry named, while site has a pause in force or after a removal recorded with no decision."""
-    import switches
+def _kept_id(tail):
+    """The identity a kept failure is recorded by: its complete one, else what an older record names (taskq retry removes it)."""
     fid = proto.failure_id(tail) if tail else None
-    return (fid is not None and fid[0] == site and _DB is not None
+    return list(fid) if fid else [tail.get("machine"), tail.get("job"), tail.get("time")] if tail else None
+
+
+def _keep_rule(site, key, tail, removal):
+    """Whether a release from site should keep tail, the task's Hub failure record: one the Hub copied from site that no taskq
+    retry named, while site has a pause in force or after a removal recorded with no decision."""
+    import switches
+    return (bool(tail) and tail.get("machine") == site and _DB is not None
             and (removal or switches.Controls.read(db=_DB.conn()).pause(site) is not None) and not _retried(site, key, tail))
 
 
@@ -1011,7 +1016,7 @@ def settle_failure(site, key, token, removal):
             if proto.KEPT_FAILURE in lease and removal is not False:
                 return None
             tail = fail_tail(key)
-            kept = list(proto.failure_id(tail)) if _keep_rule(site, key, tail, removal) else None
+            kept = _kept_id(tail) if _keep_rule(site, key, tail, removal) else None
             if proto.KEPT_FAILURE not in lease or lease[proto.KEPT_FAILURE] != kept:
                 with _commit(key, lease):
                     ST().claim_put(key, dict(lease, **{proto.KEPT_FAILURE: kept}))
@@ -1027,7 +1032,7 @@ def keeps_failure(key, site, lease):
     if proto.KEPT_FAILURE not in lease:
         return _keep_rule(site, key, tail, False)
     kept = lease[proto.KEPT_FAILURE]
-    return isinstance(kept, list) and proto.failure_id(tail) == tuple(kept) and not _retried(site, key, tail)
+    return isinstance(kept, list) and _kept_id(tail) == kept and not _retried(site, key, tail)
 
 
 def release_assignment(site, key, token, note=None):
