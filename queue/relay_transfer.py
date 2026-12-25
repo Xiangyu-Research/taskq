@@ -617,7 +617,7 @@ def _fetch(name, key, say, token, placement, partial, stack):
     if k is None:
         lookup(key)  # Distinguish a missing task from one awaiting placement.
         raise RelayError(f"no record of {key} staged to {M.label(name)}")
-    if bool(token) == bool(placement) or (partial and placement):
+    if bool(token) == bool(placement):
         raise RelayError(f"{key}: fetch requires exactly one assignment or orphan identity")
     copy = ST.fetchable(key, k)
     if placement and ST.placement_id(name, key, k) != placement:
@@ -647,6 +647,8 @@ def _fetch(name, key, say, token, placement, partial, stack):
         check_claim(name, key, token)
         if not token and (taskq.claim_info(key) or {}).get("token"):
             raise RelayError(f"{key}: results belong to a previous claim")
+        if placement and partial and not ST.recoverable(taskq.find_task(key), copy):
+            raise RelayError(f"{key}: the hub task is no longer the submission placed on {name}; keeping its copy")
         if not copy.same(key, ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)):
             raise RelayError(f"{key}: the placement changed while listing results")
         if full_fetch:
@@ -658,7 +660,8 @@ def _fetch(name, key, say, token, placement, partial, stack):
             current = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
             if ST.placement_id(name, key, current) != placement or taskq.claim_info(key) is not None:
                 raise RelayError(f"{key}: the orphan placement changed while listing results")
-            ST.orphan_receipt(name, key, placement)
+            if not partial:
+                ST.orphan_receipt(name, key, placement)
         try:
             r = RM.store_op("publish", dict(frm=name, spec=real, items=res["items"], links=res["links"], prefetch=prefetch,
                                          evidence=evidence,
@@ -675,17 +678,21 @@ def _fetch(name, key, say, token, placement, partial, stack):
         if placement:
             if taskq.claim_info(key) is not None:
                 raise RelayError(f"{key}: the task was reassigned before its orphan receipt; retaining the executor copy")
-            ST.orphan_receipt(name, key, placement, proof)
+            if not partial:
+                ST.orphan_receipt(name, key, placement, proof)
     if partial:
-        check_claim(name, key, token)
-
         def mark_sync(st):
             row = ST.keys_of(st, name).get(key)
             if not copy.same(key, row):
                 raise RelayError("assignment changed while synchronizing failed task")
             row["synced_failure"] = partial
 
-        ST.update_state(mark_sync, "keys", site=name, key=key)
+        with taskq.Lock():
+            check_claim(name, key, token)
+            if placement and taskq.claim_info(key) is not None:
+                raise RelayError(f"{key}: the task was claimed again before its progress receipt; retaining the executor copy")
+            store = taskq.ST()
+            ST.update_state(mark_sync, "keys", site=name, key=key, connection=store.conn() if store.db else None)
     if full_fetch:
         check_claim(name, key, token)
         ST.fetch_receipt(name, key, copy, confirmed=True)
@@ -723,13 +730,17 @@ def executor_absent(name, key):
 def abandon(name, key, placement):
     """A cancelled stage ended without queueing its task. Never touch a successor or delete results."""
     with target_lock(name, wait=False) as held:
+        rec = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
+        if (rec or {}).get("accepted") is not False:
+            raise RelayError(f"{key}: {name} accepted this placement; it is kept until checked there")
         if not held or not executor_absent(name, key):
             raise RelayError(f"{key}: staging may have queued it on {name}; retry next pass")
         retire_placement(name, key, placement)
 
 
-def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, held_stop=None, retry_of=None):
-    """Remove this executor row, then its private files. Failed cleanup retains the placement."""
+def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, held_stop=None, retry_of=None, synced=None):
+    """Remove this executor row, then its private files. Failed cleanup retains the placement. synced: the partial-return
+    receipt the placement must hold first."""
     with target_lock(name, wait=False) as held:
         if not held:
             return "the executor's staging lock is busy"
@@ -754,6 +765,8 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
             held_stop = removal.held
         if held_stop is not None and rec.get("synced_failure") != partial_return(None, held_stop):
             return "missing Store acknowledgement for the capacity stop"
+        if synced is not None and not retry and rec.get("synced_failure") != synced:
+            return "missing Store acknowledgement of its progress"
         if idle is not None:
             if held_stop is not None or not isinstance(idle, (list, tuple)) or len(idle) != 2:
                 return "invalid idle check"

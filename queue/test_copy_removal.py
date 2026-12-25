@@ -101,6 +101,17 @@ with patch.object(R.RM, "edit", side_effect=answer), patch.object(R.RM, "op", re
     ok("a copy already gone confirms the removal and retires the placement",
        R.RT.drop_remote(site, k, gone=True) is None and k not in G.load_state("keys")["keys"].get(site, {}))
 
+put(good)
+with patch.object(R.RM, "edit") as edit:
+    refused = R.RT.drop_remote(site, k, synced="failed-1")
+    try:
+        R.RT.abandon(site, k, Placement.of(good))
+        abandoned = True
+    except R.RT.RelayError:
+        abandoned = False
+    ok("an accepted copy is never abandoned, and a removal that must first return its progress waits for that receipt",
+       refused and not abandoned and not edit.called and G.load_state("keys")["keys"][site][k] == good, (refused, edit.call_args_list))
+
 assert not Q.run(["release", "--worker", site, "--token", "tok", k])[0]
 assert not intents.main(["rm", k]) and Q.find_task(k) is None
 empty = dict(snap, taskq={Q.queue_host(): dict(tasks=[], enabled=True)})

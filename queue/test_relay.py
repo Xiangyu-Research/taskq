@@ -11,6 +11,7 @@ from unittest import TestCase
 from unittest.mock import patch
 import io
 import hashlib
+from types import SimpleNamespace
 import json
 import os
 import shlex
@@ -568,6 +569,27 @@ def test_plan():
         assert orphan["keys"][NAME][K]["orphan_receipt"] == dict(placement=identifier, proof=proof)
         assert calls == ["publish", "publish"], calls
     ok("an orphan needs the exact Store receipt and never schedules another copy")
+    recovery = dict(keys={NAME: {K: dict(orphan["keys"][NAME][K], orphan_receipt=None)}})
+    recovery["keys"][NAME][K].pop("orphan_receipt")
+    sync = "stopped-900.0"
+    returned = proto.result_receipt(identifier, NAME, orphan_spec, [], [], [], partial=sync)
+    published = []
+    for added, want in ((20.0, None), (5.0, sync)):
+        with (patched(RT.ST, load_state=lambda *fields, **kw: recovery, update_state=lambda fn, *fields, **kw: fn(recovery)),
+              patched(RT.taskq, claim_info=lambda _: None, Lock=nullcontext, find_task=lambda _: dict(key=K, added=added, state="stopped"),
+                      ST=lambda: SimpleNamespace(db=None)),
+              patched(RT, pipeline_mounts=lambda _: dict(mounts=[]), target_lock=lambda *a, **kw: nullcontext(True)),
+              patched(RT.RM, op=lambda *a, **kw: dict(done=False, items=[], links=[], mounted_dirs=[]),
+                      store_op=lambda op, data, **kw: (published.append(data["partial"]), dict(files=0, links=0, deleted=[], receipt=returned))[1])):
+            if want is None:
+                with raises(RT.RelayError):
+                    RT.fetch(NAME, K, placement=identifier, partial=sync, say=lambda _: None)
+            else:
+                RT.fetch(NAME, K, placement=identifier, partial=sync, say=lambda _: None)
+        assert recovery["keys"][NAME][K].get("synced_failure") == want and "orphan_receipt" not in recovery["keys"][NAME][K], recovery
+    assert published == [sync], published
+    ok("a pause's recovery of a copy whose claim is gone returns its progress under its own placement only for the submission placed"
+       " there (a later submission under the same key refuses it before anything is published), and records no completion receipt")
 
     import events
     quiet = dict(retry_log=rlog([]), failures=lambda site, since: {})
@@ -1495,7 +1517,7 @@ def test_refused():
     K, K2 = "D1_x/tr/0", "D2_y/tr/0"
     task = mtask(K, added=900)
     rf = {NAME: {K: dict(bundle="b1", added=task["added"], plan_id="plan", err="the spec is missing fields res", since=1000.0)}}
-    st = dict(keymap(K), refused=rf)
+    st = dict(keymap(K, accepted=False, remote_added=None), refused=rf)
     acts, stuck = fixture.relay_plan(S0([task]), NAME, RS(bundle="b1"), st)
     assert ops(acts) == [("drop", K)] and acts[0]["gone"] and not stuck, (acts, stuck)
     assert "refused its spec" in acts[0]["release"], acts
@@ -1975,8 +1997,11 @@ def test_windows():
 def test_pause_return():
     """Every task on a pausing executor comes back through real plan output: plan starts nothing new there or anywhere through a
     paused Store; stranded withdraws an unstarted, input or resumed-but-stopped copy and holds one with progress; assign
-    withdraws an unsent claim; a failed copy returns rw mounts first, then is released with its failure kept and never retried
-    there; wind_down counts returns from relay events and waits by role and by a backup's recorded sources."""
+    withdraws an unsent claim; a failed or stopped copy returns its progress first (with or without rw mounts, reported epochs
+    or a retry asked), then is removed on that receipt and released with its failure kept and never retried there; a stopped copy
+    the hub already released is recovered under its own placement for the submission placed there only; an accepted copy no
+    longer listed, or a copy nothing maps, is kept for checking and holds the pause open; wind_down counts returns from relay
+    events and waits by role and by a backup's recorded sources."""
     SW, K, H = relay.switches, "D1_x/tr/0", M.store()
     now = time.time()
     tail = dict(time="2026-11-27 08:00:00", occurred=1795766400.0, job="w9", log="x.log", machine=None,
@@ -1997,10 +2022,33 @@ def test_pause_return():
         SW.put("pause", NAME, "on", why_="maint", now=now - 30)
         try:
             for rs, kst, want in [(RS(), {}, ["withdraw"]), (RS(rtask(K, "input")), st, ["withdraw"]),
-                                  (RS(rtask(K, "stopped")), st, ["withdraw"]), (RS(resumed), st, ["withdraw"]),
-                                  (RS(dict(rtask(K, "input"), worker="w1")), st, []), (RS(), st, ["abandon"])]:
+                                  (RS(rtask(K, "stopped")), st, ["rhold"]), (RS(resumed), st, ["rhold"]),
+                                  (RS(dict(rtask(K, "input"), worker="w1")), st, []),
+                                  (RS(), keymap(K, accepted=False, remote_added=None), ["abandon"])]:
                 acts, back = returned(rs, kst)
                 assert acts == [] and back == want, (rs, acts, back)
+            acts, back = returned(RS(), st)
+            assert acts == [] and back == [], (acts, back)
+            digest = relay.C.controls_digest(SW.site_doc(NAME, {w["name"]: w["id"] for w in M.workers(NAME)}))
+            for hub, row in ((t, None), (mtask(K, "free", None), None), (mtask(K, "free", None), rtask(K, "done"))):
+                rs = RS(*([row] if row else []), overrides_digest=digest)
+                acts, stuck = fixture.relay_plan(S0([hub]), NAME, rs, st if row is None else {})
+                msg = relay.wind_down(S0([hub]), NAME, rs, st if row is None else {}, dry=True)[0]
+                assert acts == [] and "would be paused" not in msg and "to check" in msg, (hub, row, acts, msg)
+                assert row or any(v["data"].get("reconcile") for v in stuck.values()), stuck
+            released = mtask(K, "stopped", None, added=5.0)
+            ran = dict(tasks={K: dict(runs=[dict(epochs_done=3)])})
+            back_st = keymap(K)
+            acts, _ = fixture.relay_plan(S0([released]), NAME, RS(resumed, **ran), back_st)
+            assert ops(acts) == [("fetch", K)] and acts[0]["placement_id"] == ST.placement_id(NAME, K, back_st["keys"][NAME][K]) \
+                and acts[0]["partial"] == "return-" + resumed["stopped"], acts
+            back_st["keys"][NAME][K]["synced_failure"] = acts[0]["partial"]
+            acts, _ = fixture.relay_plan(S0([released]), NAME, RS(resumed, **ran), back_st)
+            assert ops(acts) == [("drop", K)] and acts[0]["synced"] and not acts[0].get("release"), acts
+            acts, stuck = fixture.relay_plan(S0([dict(released, added=20.0)]), NAME, RS(resumed, **ran), keymap(K))
+            assert acts == [] and any(v["data"].get("reconcile") for v in stuck.values()), (acts, stuck)
+            acts, _ = fixture.relay_plan(S0([mtask(K, "claimed", "site-res", added=5.0)]), NAME, RS(resumed, **ran), keymap(K))
+            assert "fetch" not in [a["op"] for a in acts], acts
             with patched(relay.refill, site_progress=lambda v: True):
                 assert returned(RS(rtask(K, "stopped")), st)[1] == ["rhold"]
             with patched(relay.refill, store_progress=lambda s, k: True):
@@ -2011,14 +2059,21 @@ def test_pause_return():
             with sites_as({}), patch.object(relay.RM, "store_op", lambda what, data, **kw: {}):
                 out, _ = assign(s, {NAME: dict(rs=RS(), st={}, acts=acts)}, {}, {})
             assert [(a["op"], a["key"]) for a in out.get(NAME, [])] == [("withdraw", K)], out
-            assert ops(fixture.relay_plan(S0([t]), NAME, RS(rf), st)[0]) == [("failtail", K)]
+            assert ops(fixture.relay_plan(S0([t]), NAME, RS(rf), st)[0]) == [("failtail", K), ("fetch", K)]
             failed = dict(t, fail_tail=dict(tail, machine=NAME))
-            acts = fixture.relay_plan(S0([failed]), NAME, RS(rf), st)[0]
-            assert ops(acts) == [("drop", K)] and "failure kept" in acts[0]["release"], acts
-            with patched(relay.events, retry_log=rlog([], asked=[dict(tail, machine=NAME)])):
-                acts = fixture.relay_plan(S0([failed]), NAME, RS(rf), st)[0]
-            assert ops(acts) == [("drop", K)] and "taskq retry" in acts[0]["release"], acts
-            acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, RS(rtask(K, "stopped")), st)[0]
+            for asked, kept in (([], "failure kept"), ([dict(tail, machine=NAME)], "taskq retry")):
+                fst = keymap(K)
+                with patched(relay.events, retry_log=rlog([], asked=asked)):
+                    acts = fixture.relay_plan(S0([failed]), NAME, RS(rf), fst)[0]
+                    assert ops(acts) == [("fetch", K)] and acts[0]["partial"].startswith("failed-"), acts
+                    fst["keys"][NAME][K]["synced_failure"] = acts[0]["partial"]
+                    acts = fixture.relay_plan(S0([failed]), NAME, RS(rf), fst)[0]
+                assert ops(acts) == [("drop", K)] and kept in acts[0]["release"] and acts[0]["synced"] == fst["keys"][NAME][K]["synced_failure"], acts
+            plain = keymap(K)
+            acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, RS(rtask(K, "stopped")), plain)[0]
+            assert ops(acts) == [("fetch", K)], acts
+            plain["keys"][NAME][K]["synced_failure"] = acts[0]["partial"]
+            acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, RS(rtask(K, "stopped")), plain)[0]
             assert ops(acts) == [("drop", K)] and "stopped" in acts[0]["release"], acts
             ran = dict(tasks={K: dict(runs=[dict(epochs_done=3)])})
             for stop in ("2026-12-01 10:00:00 user", "2026-12-01 10:00:00 " + proto.READY_HOLD):
@@ -2088,10 +2143,10 @@ def test_pause_return():
     finally:
         SW.drop("pause", NAME)
         SW.drop("pause", H)
-    ok("pausing: plan starts nothing there or through a paused Store; an unsent claim, an input copy, a stopped or a resumed-but-stopped"
-       " copy is withdrawn, one with progress held for its return, an input copy a worker holds left alone; a failed copy returns its"
-       " rw mounts first, is released with its failure kept (no automatic retry there), after taskq retry released plainly; a"
-       " stopped one is released stopped; wind_down counts returns from relay events (a task taken elsewhere still counts), waits for"
+    ok("pausing: plan starts nothing there or through a paused Store; an unsent claim, an input copy and a never-queued send are"
+       " withdrawn, a stopped or a resumed-but-stopped copy held for its return, an accepted one with no executor row kept; an input"
+       " copy a worker holds left alone; a failed copy returns its progress first, is released with its failure kept (no automatic"
+       " retry there), after taskq retry released plainly once its progress is back; a stopped one returns its progress and is released stopped; wind_down counts returns from relay events (a task taken elsewhere still counts), waits for"
        " backups by recorded sources (none recorded counts), environment builds, and for a Store pause other pauses and transfers;"
        " a pure Store pause completes; ten returns with one stuck count once each across a hub restart and replayed records")
 
@@ -2495,7 +2550,8 @@ def test_stranded():
             assert [x[:2] for x in back[NAME]] == [("rhold", K)], back
             for state in (proto.S_STOPPED, proto.S_INPUT):
                 back, _ = run([young], RS(rtask(K, state)))
-                assert [x[:2] for x in back[NAME]] == [("withdraw", K)], (state, back)
+                want = "rhold" if state == proto.S_STOPPED else "withdraw"
+                assert [x[:2] for x in back[NAME]] == [(want, K)], (state, back)
                 back, _ = run([young], RS(rtask(K, state), tasks={K: dict(runs=[dict(epochs_done=1)])}))
                 assert [x[:2] for x in back[NAME]] == [("rhold", K)], (state, back)
             assert run([young], RS(dict(rtask(K, "stopped"), stopped=f"1 {proto.READY_HOLD}"))) == ({}, {})

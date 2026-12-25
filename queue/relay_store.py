@@ -45,6 +45,13 @@ def placement_id(site, key, row):
     return hashlib.sha256(body.encode()).hexdigest()
 
 
+def recoverable(task, copy):
+    """Recovery-only authority for a placement whose Hub claim is gone: the Hub task is unclaimed and is the submission the
+    copy was placed for (entered before it was staged; a later submission under the same key is never written over)."""
+    return (isinstance(task, dict) and copy is not None and copy.accepted and not task.get("assigned")
+            and proto.valid_stamp(task.get("added")) and task["added"] <= copy.placement.staged)
+
+
 def fetchable(key, row):
     """Results are listed and published only from an accepted copy in the current format that is not being removed."""
     c = record(key, row)

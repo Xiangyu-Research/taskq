@@ -38,6 +38,8 @@ while r < rounds and not os.path.exists(os.path.join(ctl, f"finish_{me}")):
         if time.time() - stop[0] >= linger:
             open(os.path.join(ctl, f"last_{me}_{os.getpid()}"), "w").write(str(r))
             sys.exit(143)
+    if os.path.exists(os.path.join(ctl, f"fail_{me}")):
+        sys.exit(3)
     r += 1
     json.dump(dict(round=r, pid=os.getpid()), open(f"{out}/ckpt.tmp", "w"))
     os.replace(f"{out}/ckpt.tmp", f"{out}/ckpt_{r:04d}.json")
@@ -547,6 +549,42 @@ def scenario_gpu():
     ok("A resumed elsewhere from its progress", res["start"] > 0, res)
 
 
+def scenario_recover():
+    """A failed copy and a copy stopped and released before the pause: the pause brings both checkpoints to the Store and keeps
+    their states; an explicit retry and a resume later continue elsewhere from them."""
+    for w in ("gpu0", "gpu1"):
+        if SW.get("drain", f"{LAB}/{w}"):
+            assert SW.main(["drain", f"{LAB}/{w}", "--clear"]) == 0
+    assert SW.main(["drain", TWO]) == 0
+    X, Y = submit("X", 4, 4000), submit("Y", 4, 4000)
+    wait_pass(lambda: out_progress(LAB, X) >= 3 and out_progress(LAB, Y) >= 3, 120, "X and Y write checkpoints on the lab")
+    E.central(["stop", "--why", "test", Y])
+    wait_pass(lambda: not hub(Y).get("assigned") and rtasks(LAB).get(Y, {}).get("state") == "stopped", 60, "Y stopped and released")
+    open(os.path.join(CTL, "fail_out_X"), "w").close()
+    E.wait(lambda: rtasks(LAB).get(X, {}).get("state") == "failed", 60, "X fails on the lab")
+    assert SW.main(["pause", LAB]) == 0
+    wait_pass(lambda: SW.pause(LAB)["state"] == "paused", 180, "the pause completes with a failed and a released stopped copy")
+    ok("the pause returned the failed copy's checkpoints and kept it failed, without a retry", store_rounds("X")
+       and hub(X)["state"] == "failed" and not hub(X).get("assigned") and X not in rtasks(LAB) and not counts(X).get(proto.EV_RETRY),
+       (store_rounds("X")[-1:], hub(X), counts(X)))
+    ok("the pause recovered the checkpoints of the copy stopped and released before it; it stays stopped", store_rounds("Y")
+       and hub(Y)["state"] == "stopped" and not hub(Y).get("assigned") and Y not in rtasks(LAB), (store_rounds("Y")[-1:], hub(Y)))
+    SW.drop("drain", TWO)
+    run_pass()
+    run_pass()
+    ok("with another executor open the failed task still waits for an explicit retry", hub(X)["state"] == "failed", hub(X))
+    os.remove(os.path.join(CTL, "fail_out_X"))
+    E.central(["retry", X])
+    E.central(["resume", Y])
+    for n in ("X", "Y"):
+        open(os.path.join(CTL, f"finish_out_{n}"), "w").close()
+    wait_pass(lambda: hub(X)["state"] == "done" and hub(Y)["state"] == "done", 240, "X and Y done elsewhere")
+    for n in ("X", "Y"):
+        res = json.load(open(os.path.join(SD, "two", f"out_{n}", "result.json")))
+        ok(f"{n} continued on site-two from the checkpoint the pause returned", res["start"] > 0, res)
+    assert SW.main(["pause", LAB, "--clear"]) == 0
+
+
 def main():
     bid = E.setup_common()
     E.wb(os.path.join(SD, "two", "code", "train.py"), TRAIN)
@@ -593,6 +631,7 @@ def main():
     scenario_faults()
     scenario_gpu()
     scenario_window()
+    scenario_recover()
 
 
 if __name__ == "__main__":
