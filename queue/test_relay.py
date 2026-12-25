@@ -3156,12 +3156,12 @@ def test_one_yield_one_source():
     waiting = [mtask(k1, nice=2), mtask(k2, nice=3, order=2), mtask(k3, assigned=Y, nice=9)]
     r1, r2, r3, r5 = [dict(rtask(k, "free"), nice=n, order=n) for k, n in ((k1, 2), (k2, 3), (k3, 9), (k5, 9))]
 
-    def run(rows, y_rows, ready=1):
+    def run(rows, y_rows, ready=1, jobs=("101",), moves=None):
         ctx = {NAME: dict(rs=RS(r1, r2, squeue=[]), st=keymap(k1, k2)),
-               Y: dict(rs=RS(*y_rows, squeue=[job("101")]), st=keymap(*(r["key"] for r in y_rows), name=Y))}
+               Y: dict(rs=RS(*y_rows, squeue=[job(j) for j in jobs]), st=keymap(*(r["key"] for r in y_rows), name=Y))}
         placed = {}
         with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=ready):
-            out, _ = assign(S0(rows), ctx, {}, placed)
+            out, _ = assign(dict(S0(rows), moves=moves or {}), ctx, {}, placed)
         return [a["key"] for a in out[NAME] if a.get("direct") == Y], [(a["op"], a["key"]) for a in out[Y]], placed["tasks"]
     directed, at_y, _ = run(waiting, [r3])
     assert directed == [k1] and at_y == [], (directed, at_y)
@@ -3169,9 +3169,44 @@ def test_one_yield_one_source():
     assert directed == [k1] and at_y == [] and shown[k4]["op"] == "wait" and shown[k4]["kind"] != "displacing", (directed, at_y, shown[k4])
     ok("case 5: one replaceable copy on a full target directs one task out; the target's next candidate does not get it, and the"
        " target gives up nothing before the source is back")
-    directed, at_y, _ = run(waiting + [mtask(k5, assigned=Y, nice=9, order=9)], [r3, r5], ready=2)
+    two = waiting + [mtask(k5, assigned=Y, nice=9, order=9)]
+    directed, at_y, shown = run(two, [r3, r5], ready=2)
+    assert directed == [k1] and at_y == [] and shown.get(k2, {}).get("op") != "direct", (directed, at_y, shown.get(k2))
+    ok("two replaceable copies but one free worker on the target: one task goes; the second does not move on the same free worker")
+    directed, at_y, _ = run(two, [r3, r5], ready=2, jobs=("101", "102"))
     assert sorted(directed) == [k1, k2] and at_y == [], (directed, at_y)
-    ok("two replaceable copies on the target let two tasks go")
+    ok("two replaceable copies and two free workers on the target let two tasks go")
+    k6 = "D6_p/tr/0"
+    for spec, expect, label in ((dict(env="base"), [], "a valid reservation for a task back at the Hub uses that worker too"),
+                                (dict(env="missing"), [k1], "an expired reservation (its target can no longer run it) uses none")):
+        pinned = [mtask(k6, "free", None, nice=4, order=6, spec=dict(mtask(k6)["spec"], **spec))]
+        directed, _, shown = run(two + pinned, [r3, r5], ready=3, moves={k6: dict(to=Y, restart=False, direct=True)})
+        assert [k for k in directed if shown[k]["why"]["code"] == "direct_idle"] == expect, (label, directed)
+        ok(f"one free worker on the target: {label}")
+
+
+def test_direct_heterogeneous_cards():
+    """Free workers on a target are counted per worker that fits: a task fitting only the large card does not use up the small
+    one, and a task fitting no free card there gets no free worker reason."""
+    Y = "site-res"
+    k1, k2, k3, k4 = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0", "D4_n/tr/0"
+    cards = [dict(index="0", total=24576), dict(index="1", total=49152)]
+
+    def run(big_first, small=True):
+        a, b = (dict(gpu_mem=40), dict(gpu_mem=16) if small else dict(gpu_mem=40))[::1 if big_first else -1]
+        rows = [mtask(k1, nice=2, spec=dict(mtask(k1)["spec"], res=a)), mtask(k2, nice=3, order=2, spec=dict(mtask(k2)["spec"], res=b)),
+                mtask(k3, assigned=Y, nice=9), mtask(k4, assigned=Y, nice=9, order=9)]
+        r1, r2, r3, r4 = [dict(rtask(k, "free"), nice=n, order=n) for k, n in ((k1, 2), (k2, 3), (k3, 9), (k4, 9))]
+        ctx = {NAME: dict(rs=RS(r1, r2, squeue=[]), st=keymap(k1, k2)),
+               Y: dict(rs=RS(r3, r4, jobs=[], cards=cards), st=keymap(k3, k4, name=Y))}
+        with sites_as({}), patch("mounted.export", return_value=(10e9, {})), \
+                mpatch(Y, ready=2, workers=[dict(gpu="1"), dict(gpu="0")]):
+            out, _ = assign(S0(rows), ctx, {}, {})
+        return sorted(a["key"] for a in out[NAME] if a.get("direct") == Y)
+    assert run(True) == [k1, k2] and run(False) == [k1, k2], (run(True), run(False))
+    ok("heterogeneous cards: a 40 GB and a 16 GB task each move to the free card that fits them, in either order")
+    assert run(True, small=False) == [k1], run(True, small=False)
+    ok("heterogeneous cards: two 40 GB tasks and one large free card: only one moves")
 
 
 def test_promise_across_passes():
@@ -4467,6 +4502,7 @@ if __name__ == "__main__":
     test_dependency_before_capacity()
     test_mount_order()
     test_one_yield_one_source()
+    test_direct_heterogeneous_cards()
     test_promise_across_passes()
     test_promise_refused()
     test_promise_disk_across_passes()

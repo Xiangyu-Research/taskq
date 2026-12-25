@@ -412,8 +412,8 @@ def choose(tasks, sites, held=None, only=None, *, candidates=None, routes=None, 
     claim never sent): each takes a slot on another executor that can start it sooner (directed move, op "direct"; on a full one
     it is promised one less urgent copy there (Ready.promise; relay.reserve_pinned renews it each pass until the task is back),
     no other source or candidate gets that copy, and it displaces it only once it is back at the Hub and placed there), and a copy
-    that has none gets no decision (a never-sent one is then placed like any candidate). starts(name, task, progress) -> (free worker slots there that fit it, copies there
-    claimed before it if it arrived first in that queue). disks, inputs: the pass's budget.disks and input cache, shared with relay.reserve_pinned. exclusive: the pass's ws.Exclusive; a workspace step free at the Hub
+    that has none gets no decision (a never-sent one is then placed like any candidate). starts(name, task, progress) -> (free worker slots there that fit it and
+    no task already bound there this pass takes, copies and bound tasks there that start before it if it arrived first in that queue). disks, inputs: the pass's budget.disks and input cache, shared with relay.reserve_pinned. exclusive: the pass's ws.Exclusive; a workspace step free at the Hub
     gets its dir and Store sources when placed or waiting for room on an executor (ROOM), and one that conflicts waits."""
     import budget
     import mounted

@@ -810,11 +810,14 @@ def movers(s, ctxs, sites, entering, moves, stuck):
             idle[n] = {}
             stuck[alert_id("relay", "idle", n)] = f"{M.label(n)}: free workers unreadable: {type(e).__name__}: {e}"[:300]
 
+    def openings(n, kind):
+        return [w for w in M.workers(n) if w["kind"] == kind for end in idle[n].get(w["name"], ()) if taskq.allocation_fits(end, proto.MIN_LEFT)]
+
+    def fits(n, w, sp):
+        return refill.worker_fit(w, sp, sites[n].capacity.get(w["name"]))[0]
+
     def free(n, sp):
-        kind = refill.kind_of(sp)
-        return sum(taskq.allocation_fits(end, proto.MIN_LEFT) for w in M.workers(n)
-                   if w["kind"] == kind and refill.worker_fit(w, sp, sites[n].capacity.get(w["name"]))[0]
-                   for end in idle[n].get(w["name"], ()))
+        return sum(fits(n, w, sp) for w in openings(n, refill.kind_of(sp)))
 
     def local(n, key):
         """A copy's place in its executor's own claim order (taskq next)."""
@@ -826,10 +829,22 @@ def movers(s, ctxs, sites, entering, moves, stuck):
         return (s["by_key"].get(key) or {}).get("order", float("inf"))
 
     def starts(n, task, progress):
-        r = sites[n].slots[refill.kind_of(task["spec"])]
+        """The free workers there that fit task once those of the tasks already bound for n this pass are given out (chosen,
+        promised a copy, keeping a reserved slot: each takes one that fits it, if possible one task cannot use), and the copies
+        there claimed before it plus those bound tasks that got none."""
+        sp, kind = task["spec"], refill.kind_of(task["spec"])
+        r = sites[n].slots[kind]
         mine = proto.rank(task["nice"], progress, arrival(task["key"]))
         before = sum(local(n, k)[:2] + (arrival(k),) < mine for k in r.waiting + r.inbound + r.protected if k != task["key"])
-        return free(n, task["spec"]), before + len(r.chosen)
+        left, unplaced = openings(n, kind), 0
+        bound = [(s["by_key"].get(k) or {}).get("spec") for k in dict.fromkeys([*r.chosen, *(p["by"] for p in r.promised), *r.reserved])
+                 if k != task["key"]]
+        for can in sorted(([w for w in left if other and fits(n, w, other)] for other in bound), key=len):
+            if not (can := [w for w in can if w in left]):
+                unplaced += 1
+                continue
+            left.remove(min(can, key=lambda w: fits(n, w, sp)))
+        return sum(fits(n, w, sp) for w in left), before + unplaced
 
     out = {}
     for n, site in sites.items():

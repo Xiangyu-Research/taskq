@@ -119,7 +119,8 @@ allocation end its worker passes to `taskq next` (a Slurm job: its start plus it
 that worker would take it (`taskq.allocation_fits`, the worker's own rule). A GPU taken by another account is seen only by the
 worker when it claims, so the hub counts such a slot as free. Another executor that the task may use, and whose bundle reports in its status that it acts on `first` (`accepts`,
 `proto.ADD_FEATURES`; an older bundle gets no directed moves), takes it when it has more such free slots than copies it would have to wait
-behind there, or when nothing there would go before it while the copy has something before it where it is; idle executors
+behind there (a task already bound there this pass, taken, promised a copy or keeping a reserved slot, first takes a free slot
+that fits it, one this task cannot use when it can, and waits ahead of it when none is left), or when nothing there would go before it while the copy has something before it where it is; idle executors
 first, then machine order; copies of the same `nice` on the target never yield to it. When that executor is full, the move is
 decided only if one of its copies would yield by the displacement rule above; that copy is promised to this one move
 (`refill.Ready.promise`, with the move's share of the disk): no other moving task and no other candidate of that executor gets
