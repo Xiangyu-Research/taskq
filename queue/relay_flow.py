@@ -246,6 +246,10 @@ def task_transfer_job(job, key):
     return job.get("key") == key and job.get("step") in proto.TASK_TRANSFER_STEPS
 
 
+def repair(added, input_since):
+    return "repair-" + proto.digest([float(added), float(input_since)])
+
+
 def partial_return(state, generation):
     """The placement's synced_failure receipt for one partial return: a capacity hold (state None, generation its stop record)
     or a failed or stopped copy of mounted outputs."""
@@ -256,28 +260,51 @@ def failed(job):
     return job is not None and job["state"] in ("failed", "stopped")
 
 
+def channel(job):
+    if job.get("step") not in proto.TASK_TRANSFER_STEPS:
+        return job["name"]
+    return job["step"], job.get("key"), job.get("to"), bool(job.get("placement")), bool(job.get("claim_token"))
+
+
 def _transfers(rows):
     """Lost processes neither consume retry budget nor supersede earlier evidence."""
     for job in rows:
         step, key = job.get("step"), job.get("key")
-        if step in proto.TASK_TRANSFER_STEPS and key and job["state"] != "lost":
+        if step in proto.TASK_TRANSFER_STEPS and key and job["state"] != "lost" and not job.get("retried") and not job.get("withdrawn"):
+            if not job.get("claim_token") and not job.get("placement"):
+                continue
             yield (step, key, job.get("to"), job.get("claim_token"), job.get("placement")), job
+
+
+def unresolved(rows, claim):
+    """Latest operation per channel under the live assignment, newest attempt first."""
+    current = {}
+    for identity, job in _transfers(reversed(rows)):
+        _, key, site, token, _ = identity
+        lease = claim(key) or {}
+        if not token or lease.get("token") != token or lease.get("assigned") != site:
+            continue
+        group = channel(job)
+        if group not in current:
+            current[group] = identity, []
+        generation, attempts = current[group]
+        if generation == identity:
+            attempts.append(job)
+    return [attempts for _, attempts in current.values() if failed(attempts[0])]
 
 
 def retry_records(rows):
     """Keep failures for each current transfer, including while its next attempt runs."""
     latest, count, keep = {}, {}, set()
     for generation, job in _transfers(reversed(rows)):
-        step, key, site, token, placement = generation
-        # Normal publication, partial sync and orphan recovery have separate histories.
-        channel = step, key, site, placement is not None, token is not None
-        current, state = latest.setdefault(channel, (generation, job["state"]))
+        group = channel(job)
+        current, state = latest.setdefault(group, (generation, job["state"]))
         if current != generation or state == "done" or not failed(job):
             continue
-        n = count.get(channel, 0)
+        n = count.get(group, 0)
         if n <= len(proto.XFER_WAITS):
             keep.add(job["id"])
-            count[channel] = n + 1
+            count[group] = n + 1
     return keep
 
 
@@ -298,22 +325,17 @@ class History:
             if token == task.get("claim_token"):
                 self.io.setdefault((step, key, placement), []).append(job)
 
-    def recent(self, op: Transfer, key, since, placement=None):
-        # Only the executor's missing-input timestamp can differ from the Hub clock.
-        start = since - 60 if op == RESTAGE else since
-        return (j for j in reversed(self.io.get((op.step, key, placement), ())) if j["started"] >= start)
+    def last(self, op: Transfer, key, placement=None) -> Row | None:
+        return next(reversed(self.io.get((op.step, key, placement), ())), None)
 
-    def last(self, op: Transfer, key, since, placement=None) -> Row | None:
-        return next(self.recent(op, key, since, placement), None)
-
-    def status(self, op: Transfer, key, since, now, placement=None) -> tuple[Phase, Row | None]:
-        latest = self.last(op, key, since, placement)
+    def status(self, op: Transfer, key, now, placement=None) -> tuple[Phase, Row | None]:
+        latest = self.last(op, key, placement)
         if latest is None:
             return Phase.START, None
         if not failed(latest):
             return (Phase.DONE if latest["state"] == "done" else Phase.WAIT), latest
         waits = proto.XFER_WAITS
-        count = sum(failed(j) and j["started"] >= self.code for j in self.recent(op, key, since, placement))
+        count = sum(failed(j) and j["started"] >= self.code for j in self.io[op.step, key, placement])
         if latest["state"] == "stopped" or count > len(waits):
             return Phase.STUCK, latest
         if not count:

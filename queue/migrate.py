@@ -188,6 +188,9 @@ def offline(root, apply, *, inventories=(), quarantine=()):
     if hub and (inventories or quarantine):
         raise Stop("cache options require --offline-root")
     blockers = {}
+    directory = str(home / (proto.JOBS if hub else proto.ROOT["jobs"]))
+    attempts = jobs.jobs(directory, strict=True)
+    blockers["live jobs"] = [j["id"] for j in attempts if j["state"] == "running"]
     with (pass_lock() if hub and apply else contextlib.nullcontext()):
         if hub:
             import db
@@ -197,6 +200,19 @@ def offline(root, apply, *, inventories=(), quarantine=()):
             with contextlib.closing(conn):
                 import ws
                 import json
+                cursor = db.get_meta(conn, proto.TRAFFIC_CURSOR, {})
+                positions = cursor.get("jobs", {})
+                blockers["unsettled traffic"] = []
+                for j in attempts:
+                    old = f'{j["id"]}:{j["started"]}'
+                    if old in positions:
+                        positions[j["ref"]] = positions.pop(old)
+                    if os.path.lexists(jobs.path(directory, j["id"], "xfer")):
+                        sample = jobs.sample_for(directory, j)
+                        if not jobs.covered(sample) or positions.get(j["ref"]) != [sample["sent"], True]:
+                            blockers["unsettled traffic"].append(j["id"])
+                    if j["state"] in ("failed", "stopped"):
+                        print("failure evidence", j["id"], j["name"])
                 grants = []
                 for key, params, added in conn.execute("SELECT key,params,added FROM task"):
                     print("queued", key, added)
@@ -260,8 +276,6 @@ def offline(root, apply, *, inventories=(), quarantine=()):
                 blockers[k] = [n for n in entries(path) if k != "inbox" or not (path/n).is_dir() or entries(path/n)]
             for path in (data, home / proto.ROOT["tmp"]):
                 print(path, "device", path.stat().st_dev, "free bytes", shutil.disk_usage(path).free)
-        blockers["live jobs"] = [j["id"] for j in jobs.jobs(str(home / (proto.JOBS if hub else proto.ROOT["jobs"])), strict=True)
-                                 if j["state"] == "running"]
         print("counts", {k: len(v) for k, v in blockers.items()})
         print("local blockers", blockers)
         print("external processes, scheduler, remote reports and unfinished Store publications require separate checks")
@@ -272,6 +286,8 @@ def offline(root, apply, *, inventories=(), quarantine=()):
         if hub:
             snapshot(str(home), version, print)
             with contextlib.closing(db.connect()) as conn, db.tx(conn):
+                if positions:
+                    db.set_meta(conn, proto.TRAFFIC_CURSOR, cursor)
                 conn.executemany("INSERT OR IGNORE INTO mark(kind,key,body) VALUES(?,?,?)", grants)
         else:
             for name in sorted(pending):

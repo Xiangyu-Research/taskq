@@ -53,7 +53,7 @@ import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
-from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, Candidate, History, Phase, Placement, failed, op as relay_op, partial_return  # noqa: E402
+from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, Candidate, History, Phase, Placement, failed, op as relay_op, partial_return, repair  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
 import ws  # noqa: E402
@@ -349,10 +349,10 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
     def complaint(op, job, key, kept="claim kept"):
         stuck[alert_id(op.alert, key)] = transfer_failure(op, job, name, L, key, kept)
 
-    def transfer(op, key, since, kept="claim kept"):
-        phase, job = history.status(op, key, since, now)
+    def transfer(op, key, placement=None):
+        phase, job = history.status(op, key, now, placement)
         if phase is Phase.STUCK:
-            complaint(op, job, key, kept)
+            complaint(op, job, key, "claim kept")
         return phase, job
 
     def act(op, key, **data):
@@ -366,19 +366,19 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
             stuck[alert_id("relayfetch", key)] = alert(f"{key} on {L} was fetched successfully ({M.hub()} job {ft['id']}), but {M.hub()} still does not see it as done;"
                                                        f" check the result dir on {M.hub()}", machine=name, step="late", job=ft["id"])
 
-    def placed_done(t, key, k, a, since):
+    def placed_done(t, key, k, a):
         """Retire only the assignment whose results the store has published."""
         if k and k.get("claim_token") != t.get("claim_token"):
             stuck[alert_id("site", name, "orphan", key)] = alert(f"{key} on {L} has a different placement; keeping its results")
             return []
-        ft = history.last(FETCH, key, since)
+        ft = history.last(FETCH, key)
         seen = (ST.SEEN, view[key]) if key in view else (ST.CONFLICT if a else ST.ABSENT, None)
         verdict = ST.publication(t, k, seen, ft, now)
         if verdict != ST.PUBLISHED:
             # A visible marker without publication acknowledgement only protects
             # the remote result. Recheck exactly this placement on ordinary retry.
             if verdict == ST.FETCH_DUE and k:
-                if transfer(FETCH, key, since)[0] in (Phase.START, Phase.DONE):
+                if transfer(FETCH, key)[0] in (Phase.START, Phase.DONE):
                     return [act(FETCH.op, key)]
             elif failed(ft):
                 complaint(FETCH, ft, key)
@@ -388,7 +388,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
 
     def assigned(t, key, k, a):
         steps = []
-        since, tstate = t.get("since") or t.get("added") or 0, t["state"]
+        tstate = t["state"]
         asked = False
         if a:
             ast = a["state"]
@@ -397,7 +397,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                 # A lost add reply is read-only recovery, even after a stop or a fast completion.
                 # Only a stopped predecessor can be adopted under a new assignment.
                 if same or ast == proto.S_STOPPED and tstate not in (proto.S_STOPPED, proto.S_DONE):
-                    if key not in refused and transfer(STAGE, key, since)[0] in (Phase.START, Phase.DONE):
+                    if key not in refused and transfer(STAGE, key)[0] in (Phase.START, Phase.DONE):
                         steps.append(act(STAGE.op, key, nice=t["nice"], verify=same))
                     return steps
                 stuck[alert_id("site", name, "orphan", key)] = alert(
@@ -411,7 +411,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
         else:
             ast = None
         if tstate == "done":
-            return steps + placed_done(t, key, k, a, since)
+            return steps + placed_done(t, key, k, a)
         if not a and k is not None and (fate := unlisted(k, key in history.staging)) == RECONCILE:
             reconcile_alert(key, k)
             return steps
@@ -430,7 +430,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                 stuck[alert_id("site", name, "orphan", key)] = alert(f"{key}: missing stop or failure identity on {L}", unknown=True)
                 return steps
             if k.get("synced_failure") != sync:
-                phase, job = history.status(FETCH, key, since, now, sync)
+                phase, job = history.status(FETCH, key, now, sync)
                 if phase in (Phase.START, Phase.DONE):
                     steps.append(act(FETCH.op, key, partial=sync))
                 elif phase is Phase.STUCK:
@@ -444,7 +444,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
         if tstate == "stopped" and ast != "done":
             if a and ast != "stopped":
                 return steps + [act("rstop", key)]
-            if not a and running(history.last(STAGE, key, since)):
+            if not a and running(history.last(STAGE, key)):
                 return steps
             if not a and k is not None and fate == ABANDON and k.get("claim_token") == t.get("claim_token"):
                 return steps + [act("abandon", key, placement=Placement.of(k), release="stopped before queueing")]
@@ -454,7 +454,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
             rf = refused.get(key)
             if rf:
                 why = f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles"
-            elif transfer(STAGE, key, since)[0] in (Phase.START, Phase.DONE):
+            elif transfer(STAGE, key)[0] in (Phase.START, Phase.DONE):
                 if k is None and t.get("spec"):
                     routes, base_of = pass_routes(s)
                     workers = refill.static_options(t["spec"], routes, base_of=base_of,
@@ -471,14 +471,14 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
         if ast not in ("done", "failed", "bad") and a.get("nice") is not None and a["nice"] != t["nice"]:
             steps.append(act("rnice", key, nice=t["nice"]))
         if ast == "done":
-            phase, job = transfer(FETCH, key, since)
+            phase, job = transfer(FETCH, key)
             if phase is Phase.START:
                 steps.append(act(FETCH.op, key))
             elif phase is Phase.DONE:
                 late(key, job)
         elif ast == "stopped":
             steps.append(act("rresume", key))
-        elif ast == proto.S_INPUT and a.get("input_since") and transfer(RESTAGE, key, a["input_since"])[0] in (Phase.START, Phase.DONE):
+        elif ast == proto.S_INPUT and a.get("input_since") and transfer(RESTAGE, key, repair(a["added"], a["input_since"]))[0] in (Phase.START, Phase.DONE):
             users = ST.in_use_by(st, name, key)
             if not a.get("worker") and all(b in rt and rt[b]["state"] == proto.S_INPUT and not rt[b].get("worker")
                                            and not rt[b].get("control_error") for b in users):
@@ -533,7 +533,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
             confirmed = receipt.get("placement") == placement and bool(receipt.get("proof"))
             if (m is None or m["state"] == "done") and (confirmed or k.get("fetch_status") == "confirmed"):
                 return [act("drop", key)]
-            phase, job = history.status(FETCH, key, k["staged"], now, placement)
+            phase, job = history.status(FETCH, key, now, placement)
             if phase is Phase.WAIT:
                 return steps
             if confirmed and job is not None and phase is Phase.DONE:
@@ -572,7 +572,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
         if k.get("synced_failure") == sync:
             return [act("drop", key, synced=sync, pause_at=winding["t"])]
         placement = ST.placement_id(name, key, k)
-        phase, job = history.status(FETCH, key, k["staged"], now, recovery_job(placement, sync))
+        phase, job = history.status(FETCH, key, now, recovery_job(placement, sync))
         if phase in (Phase.START, Phase.DONE):
             return [act(FETCH.op, key, placement_id=placement, partial=sync)]
         if phase is Phase.STUCK:
@@ -582,7 +582,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
     def removing(t, key, k, a):
         """A recorded removal only goes on: retried under its original conditions (refused once the copy no longer meets
         them, then planned again from fresh evidence) or confirmed when the copy is gone. Never resumed, fetched or edited."""
-        if running(history.last(STAGE, key, k["staged"])):
+        if running(history.last(STAGE, key)):
             return []
         return [act("drop", key, gone=a is None, retry_of=ST.record(key, k),
                     **(dict(release="confirming prior remote removal") if key in mine else {}))]
@@ -1290,7 +1290,9 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
     rows = s["by_key"]
     tokens = {k: t["claim_token"] for k, t in s["assigned"].get(name, {}).items() if t.get("claim_token")}
 
-    def add(op, k, args, lab, placement=None, partial=None):
+    def add(op, k, action, lab):
+        args = op.command(name, k, action)
+        placement, partial = action.get("placement_id"), action.get("partial")
         step = op.step
         meta = {}
         if token := tokens.get(k):
@@ -1299,7 +1301,9 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             args += " --partial " + shlex.quote(partial)
         if placement:
             args += " --placement " + shlex.quote(placement)
-        if partial or placement:
+        if op is RESTAGE:
+            meta["placement"] = repair(*action["idle"])
+        elif partial or placement:
             meta["placement"] = recovery_job(placement, partial) if partial and placement else partial or placement
         cmd = transfer_command(shlex.split(args))
         try:
@@ -1341,7 +1345,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                     return f"{L}: ignored outdated retry confirmation for {key}"
                 taskq.clear_mark("failtail", key)
                 events.add("relay", f"{key} retried on {L}: {action['why']}", db=store.conn() if store.db else None,
-                           kind=None if action.get("asked") else proto.EV_RETRY, key=key, site=name)
+                           kind=None if action.get("asked") else proto.EV_RETRY, key=key, site=name, data=dict(added=planned["added"]))
         return done
 
     def recheck(a):
@@ -1374,20 +1378,20 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         return True
 
     def stop_transfer(key, jid, token):
-        """Stop this assignment's running input transfer and drop its job record, so the stop is not taken for a failure."""
+        """Stop this assignment's running input transfer and retain its counters until settlement."""
         d = cfg.state(proto.JOBS)
         j, ref = jobs.record(d, jid)
         if (not j or j["state"] != "running" or j["name"] != f"{STAGE.step}:{key}" or j.get("to") != name
                 or j.get("claim_token") != token):
             msgs.append(f"kept {key} on {L}: its input transfer is no longer the one planned")
             return False
-        if jobs.stop_all(d, jid, expected=ref) is None:
+        if jobs.stop_all(d, jid, expected=ref, withdraw=True) is None:
             msgs.append(f"kept {key} on {L}: could not stop its input transfer")
             return False
         deadline = time.monotonic() + jobs.STOP_WAIT
         while (j := jobs.get(d, jid)) and j["state"] == "running" and time.monotonic() < deadline:
             time.sleep(0.2)
-        if not j or j["state"] == "running" or not jobs.remove(d, jid, expected=j):
+        if not j or j["state"] != "stopped" or not j.get("withdrawn") or j["ref"] != ref:
             msgs.append(f"kept {key} on {L}: its input transfer has not ended yet")
             return False
         msgs.append(events.KeyedLine(f"stopped the input transfer of {key} to {L}", key))
@@ -1565,7 +1569,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         try:
             RT.check_claim(name, k, tokens.get(k), transfer=True)
             doing = transfer.doing.format(key=k, label=L)
-            job = add(transfer, k, transfer.command(name, k, a), doing, a.get("placement_id"), a.get("partial"))
+            job = add(transfer, k, a, doing)
             if a.get("partial"):
                 msgs.append(events.KeyedLine(f"syncing incomplete {k} from {L} ({job})", k))
             else:
@@ -2445,6 +2449,8 @@ def job_identity(op, a, argv):
     if op is FETCH:
         placement, partial = a.placement, a.partial
     proof = recovery_job(placement, partial) if placement and partial else placement or partial
+    if op is STAGE and a.repair:
+        proof = repair(*a.repair)
     meta = jobs.transfer_record(cfg.state(proto.JOBS), op.step, a.name, a.key, transfer_command(argv), proof)
     token = meta.get("claim_token")
     if ("claim_token" in meta and (not isinstance(token, str) or not token)) or bool(token) == bool(placement):

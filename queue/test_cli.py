@@ -141,7 +141,7 @@ class Help(unittest.TestCase):
                        "queue/taskq.py"):
             r = old(script, "--help")
             self.assertEqual(r.returncode, 0, (script, r.stderr[-500:]))
-        for args in (("push", "--help"), ("copy", "--help"), ("--help",)):
+        for args in (("copy", "--help"), ("--help",)):
             self.assertEqual(old("sync/tunnel.py", *args).returncode, 0, args)
         self.assertEqual(tree(T), before)
 
@@ -342,7 +342,7 @@ class Errors(unittest.TestCase):
         from proto import JOBS
         sd = os.path.join(T, "jobs_state")
         d = os.path.join(sd, JOBS)
-        jid = jobs.start(d, "relay_fetch:D1/V/0", "echo fetched; exit 3", step="relay_fetch", key="D1/V/0", to="site-res", label="fetch")
+        jid = jobs.start(d, "relay_fetch:D1/V/0", "python3 -c 'print(\"fetched\"); exit(3)'", step="relay_fetch", key="D1/V/0", to="site-res", label="fetch")
         t0 = time.time()
         while jobs.get(d, jid)["state"] == "running" and time.time() - t0 < 10:
             time.sleep(0.05)
@@ -375,27 +375,6 @@ class Errors(unittest.TestCase):
         self.check(("copy",), 2, "usage: taskq copy [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST")
         self.check(("copy", "a", "b"), 2, "exactly one of SRC and DST")
         self.check(("copy", "nosuch:a", "b"), 2, "nosuch is neither a machine")
-        lst = os.path.join(T, "list.txt")
-        open(lst, "w").close()
-        tun = [sys.executable, os.path.join(CORE, "sync", "tunnel.py")]
-        for way in ("push", "pull"):
-            r = subprocess.run([*tun, way, "NOPE", T, "x", lst], env=OLD_ENV, capture_output=True, text=True)
-            self.assertEqual(r.returncode, GONE, r.stderr[-300:])
-            self.assertIn(f"tunnel.py {way}: no NOPE", r.stderr)
-        r = subprocess.run([*tun, "push", "site-res", T, "x", os.path.join(T, "no-list")], env=OLD_ENV, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 2, r.stderr[-300:])
-        self.assertIn("no-list", r.stderr)
-        src = os.path.join(T, "tsrc")
-        os.makedirs(src, exist_ok=True)
-        with open(os.path.join(src, "a.txt"), "w") as f:
-            f.write("a")
-        one = os.path.join(T, "one.txt")
-        with open(one, "w") as f:
-            f.write("a.txt\n")
-        r = subprocess.run([*tun, "push", "hub", src, "tdst", one], env=dict(OLD_ENV, PATH=ENV["PATH"]), capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr[-300:])
-        with open(os.path.join(HOME, "tdst", "a.txt")) as f:
-            self.assertEqual(f.read(), "a", "ssh is None and the machine has a root: copy locally (dst relative to home)")
         self.check(("tunnel", "push"), 2, "unknown command tunnel")
 
 class HubCommands(unittest.TestCase):

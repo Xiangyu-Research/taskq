@@ -190,23 +190,23 @@ def retry_log(sites, now=None, *, added=None, db=None):
         keys = list(sites)
         for offset in range(0, len(keys), 500):
             batch = keys[offset:offset + 500]
-            starts = [added.get(k) for k in batch]
-            asks = min([since, *(a for a in starts if proto.valid_stamp(a))])
             sql = (f"SELECT key, site, kind, t, data FROM log WHERE key IN ({','.join('?' * len(batch))}) "
-                   "AND ((kind=? AND source='relay' AND t>=?) OR (kind=? AND source='taskq' AND t>=?)) ORDER BY key, t, id")
-            for key, site, kind, at, data in db.execute(sql, [*batch, proto.EV_RETRY, since, proto.EV_RETRY_CLEAR, asks]):
+                   "AND ((kind=? AND source='relay' AND t>=?) OR (kind=? AND source='taskq')) ORDER BY key, id")
+            for key, site, kind, at, data in db.execute(sql, [*batch, proto.EV_RETRY, since, proto.EV_RETRY_CLEAR]):
                 start = added.get(key)
-                if type(start) in (int, float) and at < start:
+                try:
+                    payload = json.loads(data or "{}")
+                except ValueError:
                     continue
-                if kind == proto.EV_RETRY_CLEAR and site in (None, "", sites[key]):
+                if not isinstance(payload, dict) or site not in (None, "", sites[key]):
+                    continue
+                if start is not None and not proto.same_submission(payload, start):
+                    continue
+                if kind == proto.EV_RETRY_CLEAR:
                     out[key]["done"].clear()
-                    try:
-                        ask = json.loads(data or "null")
-                    except ValueError:
-                        ask = None
-                    if isinstance(ask, dict) and proto.failure_id(ask.get("failure")) is not None and proto.same_submission(ask, start):
-                        out[key]["asked"].append(ask["failure"])
-                elif kind == proto.EV_RETRY and site == sites[key] and at >= since:
+                    if proto.failure_id(payload.get("failure")) is not None:
+                        out[key]["asked"].append(payload["failure"])
+                elif site == sites[key]:
                     out[key]["done"].append(at)
         return out
 

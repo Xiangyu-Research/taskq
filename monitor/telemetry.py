@@ -128,7 +128,7 @@ def bucket_key(prefix, at):
 
 def record(db, now, sites, hub_jobs, directory):
     """One writer. Save the counters and their cursors together, including short jobs between passes."""
-    samples = {(j["id"], j["started"]): jobs.sample_for(directory, j) for j in hub_jobs or ()
+    samples = {j["ref"]: jobs.sample_for(directory, j) for j in hub_jobs or ()
                if j.get("step") != P.ENV_BUILD and j.get("started") and j.get("id")}
     with D.tx(db):
         _record(db, now, sites, hub_jobs, samples)
@@ -151,14 +151,15 @@ def _record(db, now, sites, hub_jobs, samples):
         cursor["sites"][name] = at
     missing = {}
     for j in hub_jobs or ():
-        if (j.get("id"), j.get("started")) not in samples:
+        if j.get("ref") not in samples:
             continue
-        identity = f'{j["id"]}:{j["started"]}'
+        identity = j["ref"]
         if identity in cursor["jobs"]:
             continue
         seen, ended = previous.get("jobs", {}).get(identity, (0, False))
-        sample = samples[j["id"], j["started"]]
-        if not ended:
+        sample = samples[identity]
+        if not ended or not sample or sample["sent"] != seen:
+            ended = False
             if (jobs.covered(sample) and type(seen) is int and 0 <= seen <= sample["sent"]
                     and all(b[0] <= now+60 for b in sample["traffic_bins"])):
                 for at, source, dest, size in traffic(j, sample, seen):

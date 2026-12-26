@@ -1217,16 +1217,13 @@ def cmd_resume(a):
     return 0
 
 
-def _retry_names(key):
+def _retry_names(tail):
     """The failure a taskq retry asks to clear: the Hub's copy of an executor's failure, which names its attempt."""
-    tail = fail_tail(key)
     return {f: tail.get(f) for f in proto.RETRY_FAILURE} if tail and tail.get("machine") else None
 
 
 def cmd_retry(a):
-    """Let failed or skipped tasks run again: remove their skip lines and failure record here, and on the hub also remove the key's
-    failed hub jobs (stage, fetch: the next pass starts them again) and log an EV_RETRY_CLEAR event: the next pass clears a
-    failure that ended before it in the queue of the executor each one is assigned to."""
+    """Reset the observed failure only. Lock order is jobs, then queue. Never enumerate jobs under the queue lock."""
     if a.keys[:1] == ["worker"]:
         return _retry_workers(a.keys[1:])
     keys = list(dict.fromkeys(a.keys))
@@ -1234,17 +1231,35 @@ def cmd_retry(a):
         return _err("nothing to retry (give keys)", GONE)
     sites, summaries, rows = {}, [], []
     central = at_hub()
-    if central:
-        import events
+    def scope():
+        return {k: (t.get("added"), claim_info(k) or {}, fail_tail(k, strict=True), ST().lines("skips", k))
+                for t in read_tasks(keys=keys) for k in [t["key"]]}
+
+    targets = []
     try:
-        with Lock():
+        if central:
+            import events
+            import jobs
+            from relay_flow import failed, unresolved
+            with _DB.read_snapshot() if _DB else Lock():
+                original = scope()
+            d = cfg.state(proto.JOBS)
+            attempts = jobs.jobs(d, strict=True)
+            groups = unresolved(attempts, lambda k: original.get(k, (None, {}))[1])
+            targets = [j for group in groups for j in group if failed(j)]
+        with jobs.Lock(d) if targets else nullcontext(), Lock():
             if why := ST().check_keys(keys):
                 return _err(why, REFUSED)
-            have = {t["key"]: t.get("added") for t in read_tasks(keys=keys)}
-            named = {k: _retry_names(k) for k in keys if k in have}
+            live = scope()
+            if central and original != live:
+                return _err("submission, assignment or failure changed during retry", REFUSED)
+            have = {k: value[0] for k, value in live.items()}
+            named = {k: _retry_names(value[2]) for k, value in live.items()}
+            if targets:
+                jobs.consume(d, targets)
             if central:
                 rows = [events._row("taskq", f"taskq retry {k}: automatic retries count from here", kind=proto.EV_RETRY_CLEAR, key=k,
-                                    data=dict(added=have.get(k), failure=named[k]) if k in have else None) for k in keys]
+                                    site=live[k][1].get("assigned"), data=dict(added=have[k], failure=named[k])) for k in have]
                 if _DB is not None:
                     events.record(_DB.conn(), rows)
             for k in keys:
@@ -1258,21 +1273,16 @@ def cmd_retry(a):
                 site = (claim_info(k) or {}).get("assigned") if k in have else None
                 if site:
                     sites.setdefault(site, []).append(k)
-    except (OSError, sqlite3.Error) as e:
+    except (OSError, ValueError, sqlite3.Error) as e:
         return _err(f"could not save retry: {e}", REFUSED)
     for summary in summaries:
         print(summary)
     if not central:
         return 0
-    import jobs
     if _DB is None:
         events.add_many(rows)
-    from relay_flow import task_transfer_job
-    d = cfg.state(proto.JOBS)
-    for j in jobs.jobs(d):
-        key = j.get("key")
-        if key in keys and task_transfer_job(j, key) and j["state"] in ("failed", "stopped") and jobs.remove(d, j["id"], expected=j):
-            print(f"{j['key']}: removed failed hub job {j['id']} ({j['name']}); the next pass starts it again")
+    for j in targets:
+        print(f"{j['key']}: reset failed hub job {j['id']} ({j['name']})")
     for k in keys:
         if k in have:
             print(f"{k}: automatic retries count from now")

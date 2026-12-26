@@ -208,9 +208,10 @@ def publications():
         assert G.pending_publications([task, dict(task, key="t/2")], [dict(fetch, started=None)], placements=placed) == {"t/1"}
         scan.assert_called_once()
         load.assert_called_once_with("keys")
-        for changed in (dict(to="elsewhere"), dict(claim_token="previous"), dict(started=9), dict(placement="partial"),
+        for changed in (dict(to="elsewhere"), dict(claim_token="previous"), dict(placement="partial"),
                         dict(step="relay_stage"), dict(state="lost"), dict(key="t/2")):
             assert not G.pending_publications([task], [dict(fetch, **changed)]), changed
+        assert G.pending_publications([task], [dict(fetch, started=9)]) == {"t/1"}
         success = dict(fetch, started=12, state="done")
         assert not G.pending_publications([task], [fetch, success])
         rec.update(fetch_status="pending")

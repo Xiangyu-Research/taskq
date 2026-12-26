@@ -68,8 +68,20 @@ ENV = dict(os.environ, HOME=HOME, TASKQ_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:
 ok = fixture.ok
 
 
+def command(*args):
+    if args[0] not in ("push", "pull"):
+        return [os.path.join(HERE, "tunnel.py"), *args]
+    return ["-c", f"""import sys
+sys.path.insert(0, {HERE!r})
+import tunnel
+mode, host, src, dst, path = sys.argv[1:]
+rows = open(path).read().splitlines()
+bad = tunnel.push(host, src, dst, rows) if mode == 'push' else tunnel.pull(host, src, dst, [r.split(chr(9)) for r in rows])
+sys.exit(bool(bad))""", *args]
+
+
 def run(*args, env=None):
-    return fixture.run(os.path.join(HERE, "tunnel.py"), *args, env=env or ENV)
+    return fixture.run(*command(*args), env=env or ENV)
 
 
 MT = 1_700_000_000_123_456_789
@@ -197,7 +209,7 @@ if os.environ.get('STALL_DOWNLOAD'):
 """)
 shutil.rmtree(dst)
 rest = [f for f in FILES if f != "a/x.bin"]
-p = subprocess.Popen([sys.executable, os.path.join(HERE, "tunnel.py"), "push", HOST, src, "st/pushed", lst],
+p = subprocess.Popen([sys.executable, *command("push", HOST, src, "st/pushed", lst)],
                      env=dict(ENV, STALL_DOWNLOAD=STOP_PIDS), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 for _ in range(600):
     if os.path.exists(STOP_PIDS) and all(os.path.exists(os.path.join(dst, f)) for f in rest):
@@ -891,7 +903,7 @@ SLOW = dict(ENV, TUNNEL_TEST_SSH_SLEEP="0.2")
 
 
 def start(*args, env=SLOW):
-    p = subprocess.Popen([sys.executable, os.path.join(HERE, "tunnel.py"), *args], env=dict(env, PYTHONUNBUFFERED="1"),
+    p = subprocess.Popen([sys.executable, *command(*args)], env=dict(env, PYTHONUNBUFFERED="1"),
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     p.lines = []
     p.reader = threading.Thread(target=lambda: p.lines.extend((time.monotonic(), ln) for ln in p.stdout), daemon=True)
@@ -1203,11 +1215,9 @@ with patch.dict(os.environ, HOME=HOME, TASKQ_SSH=FAKE), patch.dict(tunnel.machin
     ok("listing: only the rels asked for (a missing one left out); a file path; a missing path",
        tunnel.listing(HOST, "st/cp/proj", ["top.json", "nope"]) == ("dir", {"top.json": (2, MT)})
        and tunnel.listing(HOST, "st/cp/proj/top.json") == ("file", {"": (2, MT)}) and tunnel.listing(HOST, "st/none") == ("none", {}))
-os.utime(os.path.join(cpdst, "top.json"), ns=(MT + 10 ** 9, MT + 10 ** 9))
-open(os.path.join(T, "clist"), "w").write("sub1/b.txt\ntop.json\nlogs/x.log\n")
-os.unlink(os.path.join(cpdst, "logs/x.log"))
-r = run("check", HOST, csrc, "st/cp/proj", os.path.join(T, "clist"))
-ok("check: prints the listed files missing there or with another mtime, exit 1", r.returncode == 1 and r.stdout.split() == ["top.json", "logs/x.log"])
+for verb in ("push", "pull", "check"):
+    r = fixture.run(os.path.join(HERE, "tunnel.py"), verb, HOST, csrc, "st/cp/proj", lst, env=ENV)
+    ok(f"private list command {verb} removed", r.returncode == 2)
 
 # only taskq hub run starts or replaces the file server: a dry run never does, and where a hub run is up no other process does
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))

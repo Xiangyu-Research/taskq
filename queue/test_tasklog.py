@@ -77,7 +77,7 @@ for q in ("more/" + KEY, "prefix" + KEY, KEY + "-extra", KEY + ".suffix", KEY + 
 
 JD = cfg.state(proto.JOBS)
 private_fixture = "synthetic-internal-history-marker"
-J1 = jobs.start(JD, f"relay_fetch:{KEY}", f"exit 3 # {private_fixture}", step="relay_fetch", key=KEY, to="site-res",
+J1 = jobs.start(JD, f"relay_fetch:{KEY}", f"python3 -c 'exit(3)' {private_fixture}", step="relay_fetch", key=KEY, to="site-res",
                 label="fetch from site-res", claim_token=private_fixture)
 jobs.start(JD, "relay_fetch:demo/b/0", "true", step="relay_fetch", key="demo/b/0", to="site-res", label="fetch from site-res")
 JBackup = jobs.start(JD, "backup:fixture", "exit 1", step="backup", key=KEY)
@@ -167,7 +167,7 @@ ok("taskq show --log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 
 p = subprocess.run([sys.executable, tq, "log", "demo/none", "--data", os.path.join(T, "nope")], capture_output=True, text=True, env=env)
 ok("--data missing -> exit 2", p.returncode == 2, p.returncode)
 
-running = jobs.start(JD, f"relay_stage:{KEY}", f"sleep 15 # {private_fixture}", step="relay_stage", key=KEY,
+running = jobs.start(JD, f"relay_stage:{KEY}", f"python3 -c 'import time; time.sleep(15)' {private_fixture}", step="relay_stage", key=KEY,
                      to="site-res", label="stage to site-res", claim_token=private_fixture)
 try:
     for cmd in (["log", KEY, "--data", D, "--json"], ["show", KEY, "--log", "--json"]):
@@ -207,7 +207,7 @@ ok("part headers accept a legal comma-bearing task key",
    [(a["job"], a["part"]) for a in L.attempts(comma, D)] == [(legacy, 9)])
 p = subprocess.run([sys.executable, tq, "retry", KEY], capture_output=True, text=True, env=dict(env, TASKQ_MACHINE="hub"))
 remaining = {j["id"] for j in jobs.jobs(JD)}
-ok("retry removes only the named task's transfer failure, not backup, build, or untyped records sharing the key",
-   p.returncode == 0 and J1 not in remaining and {JBackup, JEnv, JLegacy} <= remaining, (p.stdout, p.stderr, remaining))
+ok("unassigned retry retains transfer, backup, build and untyped evidence",
+   p.returncode == 0 and J1 in remaining and {JBackup, JEnv, JLegacy} <= remaining, (p.stdout, p.stderr, remaining))
 
 fixture.finish()

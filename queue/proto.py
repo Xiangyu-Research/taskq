@@ -634,7 +634,7 @@ EXIT = dict(
     api_bad=2, api_none=4, api_read=5,
     # common.run: timeout, failed to start
     timeout=124,
-    # queue/jobs.py: start could not start the command; start found a job of that name running; stop or rm found nothing to act on
+    # queue/jobs.py: start could not start the command; start found a job of that name running; stop found nothing to act on
     job_failed=1, job_busy=3, job_none=4,
 )
 

@@ -226,10 +226,10 @@ ok("note metadata must be an object", rc == 2 and "JSON object" in err)
 old_key = "fixture/reused-name"
 for when_ in (now - 4, now - 3, now - 2):
     EV.add("relay", "prior retry", db=db, kind=proto.EV_RETRY, key=old_key, site=site, t=when_)
-EV.add("relay", "current retry", db=db, kind=proto.EV_RETRY, key=old_key, site=site, t=now)
+EV.add("relay", "current retry", db=db, kind=proto.EV_RETRY, key=old_key, site=site, t=now, data=dict(added=now-1))
 EV.add("relay", "retry on another machine", db=db, kind=proto.EV_RETRY, key=old_key, site="elsewhere", t=now + 1)
 ok("retry budget belongs to the current task lifetime and machine; legacy unbounded reader still sees prior entries",
-   EV.retries(old_key, site, now, added=now - 1) == [now] and EV.retry_times({old_key: site}, now, added={old_key: now})[old_key] == [now]
+   EV.retries(old_key, site, now, added=now - 1) == [now] and EV.retry_times({old_key: site}, now, added={old_key: now})[old_key] == []
    and len(EV.retries(old_key, site, now)) == 4)
 
 # concurrent writers

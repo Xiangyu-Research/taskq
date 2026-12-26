@@ -5,6 +5,7 @@ another process's, a job outliving its caller, pruning, the wake file a job leav
 import json
 import os
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -42,7 +43,7 @@ class Jobs(unittest.TestCase):
         leases = {"k": dict(assigned="one", token="a")}
         for state in ("failed", "lost", "stopped"):
             rows = [dict(job, state=state)]
-            self.assertEqual(J.current(rows, claim=leases.get), rows)
+            self.assertEqual(J.current(rows, claim=leases.get), [] if state == "lost" else rows)
             for old in (None, dict(assigned="one", token="b"), dict(assigned="two", token="a")):
                 self.assertEqual(J.current(rows, claim=lambda _: old), [])
         live = dict(job, state="running")
@@ -65,7 +66,7 @@ class Jobs(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def test_done_failed_log_and_meta(self):
-        a = J.start(self.d, "fetch:k1", "echo out; echo err >&2", step="relay_fetch", key="k1")
+        a = J.start(self.d, "fetch:k1", shlex.join(["python3", "-c", "print('out'); print('err')"]), step="relay_fetch", key="k1")
         b = J.start(self.d, "other", "exit 3")
         self.assertEqual((a, b), (1, 2))
         ja, jb = wait_state(self.d, a, "done"), wait_state(self.d, b, "failed")
@@ -290,7 +291,7 @@ else: raise AssertionError
         J.write_json(J.path(self.d, 1, "pid"), expired_pids())
         J.prune(self.d)
         history = History(J.jobs(self.d), {"k": dict(claim_token="token")}, "site", time.time())
-        phase, job = history.status(FETCH, "k", started, time.time())
+        phase, job = history.status(FETCH, "k", time.time())
         self.assertIs(phase, Phase.STUCK)
         self.assertEqual((job["state"], job["ended"]), ("stopped", started + 10))
 
@@ -338,8 +339,8 @@ for n in range(1, 21):
             ids.append(jid)
         J.prune(self.d, now=time.time() + P.JOB_KEEP + 10)
         self.assertEqual([j["id"] for j in J.jobs(self.d)], [ids[1], ids[2]])
-        self.assertTrue(J.remove(self.d, ids[1]))
-        self.assertEqual([j["id"] for j in J.jobs(self.d)], [ids[2]])
+        self.assertEqual(subprocess.run([*CLI, "rm", self.d, str(ids[1])], capture_output=True).returncode, 2)
+        self.assertEqual([j["id"] for j in J.jobs(self.d)], [ids[1], ids[2]])
         self.assertEqual(J.start(self.d, "d", "true"), ids[-1] + 1)
 
     def test_relay_retry_history_survives_prune_in_same_generation(self):
@@ -358,11 +359,11 @@ for n in range(1, 21):
         rows = J.jobs(self.d)
         self.assertEqual([j["id"] for j in rows], old)
         history = History(rows, {key: {"claim_token": "first"}}, site, started - 1)
-        self.assertIs(history.status(STAGE, key, started, after)[0], Phase.STUCK)
+        self.assertIs(history.status(STAGE, key, after)[0], Phase.STUCK)
         self.assertIs(History(rows, {key: {"claim_token": "next"}}, site, started - 1)
-                      .status(STAGE, key, started, after)[0], Phase.START)
+                      .status(STAGE, key, after)[0], Phase.START)
         self.assertIs(History(rows, {key: {"claim_token": "first"}}, site, after)
-                      .status(STAGE, key, started, after)[0], Phase.START)
+                      .status(STAGE, key, after)[0], Phase.START)
         newer = failure("second")
         J.prune(self.d, now=after)
         self.assertEqual([j["id"] for j in J.jobs(self.d)], [newer])
@@ -374,10 +375,11 @@ for n in range(1, 21):
         from relay_flow import FETCH
         stop_key = "fixture/stop"
         history = History(J.jobs(self.d), {stop_key: {"claim_token": "third"}}, site, started - 1)
-        self.assertIs(history.status(FETCH, stop_key, started, after)[0], Phase.STUCK)
-        self.assertTrue(J.remove(self.d, stopped))
+        self.assertIs(history.status(FETCH, stop_key, after)[0], Phase.STUCK)
+        with J.Lock(self.d):
+            J.consume(self.d, [J.get(self.d, stopped)])
         history = History(J.jobs(self.d), {stop_key: {"claim_token": "third"}}, site, started - 1)
-        self.assertIs(history.status(FETCH, stop_key, started, after)[0], Phase.START)
+        self.assertIs(history.status(FETCH, stop_key, after)[0], Phase.START)
 
     def test_start_refuses_unreadable_job_state(self):
         name = "fixture-worker"
@@ -398,7 +400,8 @@ for n in range(1, 21):
             J.jobs(self.d, strict=True)
         with self.assertRaises(ValueError):
             J.stop_all(self.d, 1)
-        self.assertFalse(J.remove(self.d, 1))
+        J.prune(self.d)
+        self.assertTrue(os.path.isfile(meta))
         with self.assertRaisesRegex(RuntimeError, "cannot confirm existing jobs"):
             J.start(self.d, name, "true")
         J.write_json(pid, dict(main=[61023, 123], wrapper=[61024, 123]))
@@ -419,7 +422,7 @@ for n in range(1, 21):
             J.write_json(J.path(self.d, jid, "meta"), dict(meta, id=jid, started=started + jid))
             J.write_json(J.path(self.d, jid, "rc"), dict(rc=1, ended=started + jid))
         # start() prunes old records after the wrapper reports its pid.
-        last = J.start(self.d, cmd="while [ ! -f go ]; do sleep .05; done; exit 1", cwd=self.d, **meta)
+        last = J.start(self.d, cmd=shlex.join(["python3", "-c", "import os,time\nwhile not os.path.exists('go'): time.sleep(.05)\nexit(1)"]), cwd=self.d, **meta)
         try:
             self.assertEqual(J.ids(self.d), list(range(1, last + 1)))
         finally:
@@ -427,21 +430,34 @@ for n in range(1, 21):
                 pass
         wait_state(self.d, last, "failed")
         history = History(J.jobs(self.d), {"k": dict(claim_token="token")}, "site")
-        self.assertIs(history.status(STAGE, "k", started, time.time())[0], Phase.STUCK)
+        self.assertIs(history.status(STAGE, "k", time.time())[0], Phase.STUCK)
 
     def test_retry_clocks(self):
         from relay_flow import History, STAGE, RESTAGE, FETCH, Phase
-        for op in (STAGE, RESTAGE, FETCH):
-            for offset in (1, 59):
-                rows = [dict(step=op.step, key="key", to="site", state="failed", started=500-offset, ended=499)
-                        for _ in range(len(P.XFER_WAITS) + 1)]
-                history = History(rows, {}, "site")
-                self.assertIs(history.status(op, "key", 500, 600)[0], Phase.STUCK if op is RESTAGE else Phase.START)
-                history = History(rows, {}, "site", code=500)
-                with patch.object(P, "XFER_WAITS", (3600, 3600)):
-                    self.assertIs(history.status(op, "key", 100, 600)[0], Phase.START)
-                rows[-1]["state"] = "stopped"
-                self.assertIs(history.status(op, "key", 100, 600)[0], Phase.STUCK)
+        from relay_flow import repair
+        q = {"key": dict(claim_token="t")}
+        for offset in (0, 61, -120):
+            proof = repair(900, 500+offset)
+            row = dict(step=STAGE.step, key="key", to="site", claim_token="t", state="failed", started=490, ended=499)
+            before = [row] * (len(P.XFER_WAITS)+1)
+            attempt = dict(row, placement=proof)
+            history = History([*before, dict(row, state="done"), attempt], q, "site")
+            self.assertIs(history.status(RESTAGE, "key", 9999, proof)[0], Phase.START)
+            self.assertIs(history.status(STAGE, "key", 600)[0], Phase.DONE)
+            history = History([attempt] * len(before), q, "site")
+            self.assertIs(history.status(RESTAGE, "key", 9999, proof)[0], Phase.STUCK)
+            self.assertIs(history.status(RESTAGE, "key", 600, repair(900, 501+offset))[0], Phase.START)
+            self.assertIs(History([attempt], q, "site", code=500).status(RESTAGE, "key", 500, proof)[0], Phase.START)
+            self.assertIs(History([dict(row, step=FETCH.step, claim_token=None)], {}, "site").status(FETCH, "key", 500)[0], Phase.START)
+
+    def test_transfer_arguments(self):
+        for key in ("a--tokenizer", "dir name/--tokenizer"):
+            cmd = shlex.join(["exec", "/usr/bin/true", "stage", "site", "--", key])
+            jid = J.start(self.d, key, cmd, step="relay_stage", key=key)
+            wait_state(self.d, jid, "done")
+        for bad in ("--token secret", "--token=secret", "--token - --token -", "--token -", "a; true"):
+            with self.assertRaises(RuntimeError):
+                J.start(self.d, "x", "stage " + bad, step="relay_stage")
 
     def test_pruning_separates_normal_partial_and_orphan_fetches(self):
         from relay_flow import FETCH, retry_records
@@ -506,16 +522,16 @@ for n in range(1, 21):
         with patch.object(J, "record", side_effect=[real, (real[0], "other")]):
             with self.assertRaisesRegex(ValueError, "changed while reading"):
                 J.tail(self.d, 1)
-        self.assertEqual(cli("rm", self.d, "2").returncode, P.EXIT["job_none"])
+        self.assertEqual(cli("rm", self.d, "2").returncode, 2)
         self.assertEqual(cli("start", self.d, "--name", "b", "--", "true").returncode, P.EXIT["job_busy"])
         self.assertEqual(cli("stop", self.d, "b").returncode, 0)
         wait_state(self.d, 2, "stopped")
         self.assertEqual(cli("stop", self.d, "b").returncode, P.EXIT["job_none"])
         self.assertEqual(cli("start", self.d, "--name", "c", "--cwd", os.path.join(self.d, "no-such-dir"), "--", "true").returncode,
                          P.EXIT["job_failed"])
-        self.assertEqual(cli("rm", self.d, "2").returncode, 0)
+        self.assertEqual(cli("rm", self.d, "2").returncode, 2)
         js = json.loads(cli("list", self.d, "--json").stdout)
-        self.assertEqual([(j["id"], j["state"]) for j in js], [(1, "done"), (3, "failed")])
+        self.assertEqual([(j["id"], j["state"]) for j in js], [(1, "done"), (2, "stopped"), (3, "failed")])
 
 
 

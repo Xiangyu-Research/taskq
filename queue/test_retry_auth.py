@@ -10,6 +10,9 @@ fixture.use_hub()
 os.environ["DEMO_DATA_DIR"] = os.path.join(os.environ["HOME"], "data")
 os.makedirs(os.environ["DEMO_DATA_DIR"])
 sys.path.insert(0, os.path.join(fixture.CORE, "monitor"))
+import jobs  # noqa: E402
+import telemetry  # noqa: E402
+import cfg  # noqa: E402
 import events  # noqa: E402
 import proto as P  # noqa: E402
 import relay as R  # noqa: E402
@@ -92,8 +95,8 @@ ok("the retry digest is gone", not hasattr(Q, "failure_digest") and not hasattr(
 events.add("taskq", f"taskq retry {key}", kind=P.EV_RETRY_CLEAR, key=key, t=time.time())
 log = events.retry_log({key: site}, added={key: Q.find_task(key)["added"]})[key]
 ok("an old request without a failure only resets the budget", log["done"] == [] and all(isinstance(a, dict) for a in log["asked"]), log)
-events.add("relay", f"{key} retried elsewhere", kind=P.EV_RETRY, key=key, site="site-other", t=time.time())
-events.add("relay", f"{key} retried here", kind=P.EV_RETRY, key=key, site=site, t=time.time())
+events.add("relay", f"{key} retried elsewhere", kind=P.EV_RETRY, data=dict(added=Q.find_task(key)["added"]), key=key, site="site-other", t=time.time())
+events.add("relay", f"{key} retried here", kind=P.EV_RETRY, data=dict(added=Q.find_task(key)["added"]), key=key, site=site, t=time.time())
 ok("automatic retry budgets stay per machine", len(events.retry_log({key: site}, added={key: Q.find_task(key)["added"]})[key]["done"]) == 1)
 with patch.object(events.D, "reader") as reader:
     reader.return_value.__enter__.return_value = None
@@ -106,4 +109,55 @@ for word, reason, claim, want in (("failed", None, None, "retry"), ("bad", None,
     ok(f"a {word} task{' without a definition' if reason else ''}{' on an executor' if claim else ''} is offered {want}",
        show.action(o) == want, show.action(o))
 ok("an unreadable control record is offered nothing", show.action(dict(key=key, word="bad", control_error=True, switches=[])) is None)
+directory = cfg.state(P.JOBS)
+os.makedirs(directory, exist_ok=True)
+conn = Q.ST().conn()
+meta = dict(id=7, name="relay_stage:"+key, key=key, step="relay_stage", to=site, claim_token="retry-token", started=now)
+jobs.write_json(jobs.path(directory, 7, "meta"), meta)
+
+
+def meter(size):
+    update = dict(phase="copying", moved=size, traffic=size, total=500, round=1, confirmed=0, stream_started=now,
+                  receiving=False, channel=site)
+    jobs.write_json(jobs.path(directory, 7, "xfer"), jobs.merge(dict(model=P.XFER_MODEL, started=now), update, now, now))
+
+
+meter(100)
+telemetry.record(conn, now, {}, jobs.jobs(directory), directory)
+meter(500)
+jobs.write_json(jobs.path(directory, 7, "rc"), dict(rc=1, ended=now))
+jobs.write_json(jobs.path(directory, 8, "meta"), dict(meta, id=8, to="other"))
+jobs.write_json(jobs.path(directory, 8, "rc"), dict(rc=1, ended=now))
+assert Q.run(["retry", key])[0] == 0
+old = jobs.get(directory, 7)
+assert old["retried"] and not jobs.get(directory, 8).get("retried")
+assert not jobs.current(jobs.jobs(directory), claim=Q.claim_info)
+jobs.prune(directory, now+P.JOB_KEEP+1)
+assert jobs.get(directory, 7)
+for _ in range(2):
+    telemetry.record(conn, now, {}, jobs.jobs(directory), directory)
+bucket = telemetry.bucket_key(telemetry.HOUR, now)
+assert telemetry.D.get_meta(conn, bucket)["traffic"][R.M.hub()][site] == 500
+jobs.prune(directory, now+P.JOB_KEEP+1)
+ok("retry leaves the unmetered tail intact, pruning reclaims only after exactly 500 bytes", not jobs.get(directory, 7))
+jobs.write_json(jobs.path(directory, 7, "meta"), meta)
+meter(100)
+jobs.write_json(jobs.path(directory, 7, "rc"), dict(rc=1, ended=now))
+telemetry.record(conn, now, {}, jobs.jobs(directory), directory)
+ok("reused number and timestamp start a distinct counter", telemetry.D.get_meta(conn, bucket)["traffic"][R.M.hub()][site] == 600)
+scan = jobs.jobs
+
+
+def replace(*args, **kwargs):
+    assert not conn.in_transaction
+    assert Q.release_assignment(site, key, "retry-token") is None
+    assert Q.take(site, key, "new-assignment")[0] == 0
+    jobs.write_json(jobs.path(directory, 9, "meta"), dict(meta, id=9, claim_token="new-assignment"))
+    jobs.write_json(jobs.path(directory, 9, "rc"), dict(rc=1, ended=now))
+    return scan(*args, **kwargs)
+
+
+with patch.object(jobs, "jobs", replace):
+    rc, _, _ = Q.run(["retry", key])
+ok("retry refuses a new assignment during job enumeration", rc != 0 and not jobs.get(directory, 9).get("retried"))
 fixture.finish()

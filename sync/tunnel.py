@@ -8,9 +8,6 @@ A file already at the target with the source's size and mtime is skipped without
 machine share one server. Backups and foreground transfers each lock one direction per peer.
 
   taskq copy [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST   a file or a tree by relative path (taskq copy --help)
-  tunnel.py push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
-  tunnel.py pull <machine> <source dir there> <target dir here> <list>   list: one "relpath<TAB>bytes<TAB>mtime_ns" per line
-  tunnel.py check <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
 mirror (store operation backup) copies a whole tree the same way, symlinks as symlinks, and deletes nothing at the target.
 """
 import contextvars
@@ -2006,17 +2003,6 @@ def listing(name, path, rels=None, *, regular=False):
     return kind, {r: tuple(v) for r, v in got.items()}
 
 
-def check(name, here_dir, there, rels):
-    """The rels whose file at there/<rel> on machine name is missing or differs in size or mtime (to the whole second) from
-    here_dir/<rel>."""
-    _, mine = scan(here_dir, rels)
-    _, theirs = listing(name, there, rels, regular=True)
-
-    def key(v):
-        return v and (v[0], v[1] // MTIME_RES)
-    return [r for r in rels if r not in mine or key(theirs.get(r)) != key(mine[r])]
-
-
 # ---------------- mirror: a tree copied to another machine, nothing deleted there ----------------
 def put_links(top, links):
     """Replace only explicit link leaves within verified mirror destination parents."""
@@ -3018,7 +3004,7 @@ def main(argv):
         except (RuntimeError, ValueError) as e:
             print(f"{os.path.basename(sys.argv[0])} copy: {e}", file=sys.stderr)
             return 1
-    if cmd in ("-h", "--help") or (cmd in ("push", "pull", "check") and set(a) & {"-h", "--help"}):
+    if cmd in ("-h", "--help"):
         print(__doc__.strip())
         return 0
     if cmd == "_serve" and len(a) == 2:
@@ -3029,35 +3015,6 @@ def main(argv):
             plan = json.load(f)
         remote_copy(plan, cmd == "_fetch")
         return 0
-    if cmd in ("push", "pull", "check") and len(a) == 4:
-        M = machines()
-        from proto import EXIT
-        prog = f"{os.path.basename(sys.argv[0])} {cmd}"
-        try:
-            m = M.machine(a[0])
-        except KeyError:
-            print(f"{prog}: no {a[0]} in the machine table", file=sys.stderr)
-            return EXIT["gone"]
-        if not m.get("ssh") and not m.get("root"):
-            print(f"{prog}: {a[0]} has no ssh, cannot transfer", file=sys.stderr)
-            return 2
-        try:
-            lines = [ln for ln in open(a[3]).read().splitlines() if ln]
-        except OSError as e:
-            print(f"{prog}: cannot read list {a[3]}: {e.strerror}", file=sys.stderr)
-            return 2
-        try:
-            if cmd == "push":
-                return 1 if push(a[0], a[1], a[2], lines) else 0
-            if cmd == "pull":
-                return 1 if pull(a[0], a[1], a[2], [ln.split("\t") for ln in lines]) else 0
-            diff = check(a[0], a[1], a[2], lines)
-        except RuntimeError as e:
-            print(f"{prog}: {e}", file=sys.stderr)
-            return 1
-        for r in diff:
-            print(r)
-        return 1 if diff else 0
     print(__doc__, file=sys.stderr)
     return 2
 

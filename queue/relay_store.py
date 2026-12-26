@@ -181,7 +181,7 @@ def pending_publications(queue, hub_jobs=None, *, placements=None, sites=None, n
             name = t["assigned"]
             rec = keys_of(placements, name).get(key)
             since = max(t.get("since") or 0, (rec or {}).get("staged") or 0)
-            fetch = history.last(FETCH, key, t.get("since") or t.get("added") or 0)
+            fetch = history.last(FETCH, key)
             seen = observed(sites.get(name), key, since, now) if mtab.is_exec(name) else (ABSENT, None)
             held = publication(t, rec, seen, fetch, now) != PUBLISHED
         except (KeyError, TypeError, AttributeError):

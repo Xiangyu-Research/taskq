@@ -21,7 +21,6 @@ for transfer retries and the newest failure of other jobs.
     jobs.py list <dir> [--json]                                                     every job, oldest first
     jobs.py stop <dir> <id|name> [--signal TERM|INT|KILL]
     jobs.py log <dir> <id> [-n <lines>]
-    jobs.py rm <dir> <id>                                                           an ended job
 """
 import argparse
 import fcntl
@@ -29,6 +28,7 @@ import hashlib
 import json
 import os
 import secrets
+import shlex
 import signal
 import stat
 import subprocess
@@ -341,6 +341,10 @@ def ids(d, *, strict=False):
 
 def get(d, jid, now=None, *, strict=False, name=None):
     """Unknown process state reserves the name. Strict callers refuse the whole operation."""
+    try:
+        before = _source(d, jid)
+    except FileNotFoundError:
+        return None
     meta = read_json(path(d, jid, "meta"), strict=strict)
     if not isinstance(meta, dict):
         return None
@@ -353,7 +357,10 @@ def get(d, jid, now=None, *, strict=False, name=None):
     def read(what):
         return read_json(path(d, jid, what), strict=True)
 
-    j = dict(meta, rc=None, ended=None, pid=None, stop=None)
+    if before != _source(d, jid):
+        raise ValueError(f"job {jid} changed while reading")
+    source = json.dumps([os.path.realpath(d), jid, meta.get("name"), meta.get("started"), *before], separators=(",", ":")).encode()
+    j = dict(meta, rc=None, ended=None, pid=None, stop=None, ref=hashlib.sha256(source).hexdigest()[:24])
     try:
         rc, stop = read("rc"), read("stop")
         # A terminal record is definitive even when writing the PID file itself failed.
@@ -375,11 +382,10 @@ def get(d, jid, now=None, *, strict=False, name=None):
                 if not pids:
                     raise ValueError(f"cannot confirm whether job {jid} ever started")
                 # No exit record after a reboot. Preserve an explicit manual stop.
-                return dict(j, state="stopped" if stop else "lost", ended=j["stop"])
+                return outcome(j, stop, None)
         if type(rc.get("rc")) is not int or type(rc.get("ended")) not in (int, float):
             raise ValueError(f"job {jid} has no readable exit record")
-        state = "stopped" if stop else "done" if rc["rc"] == 0 else "failed"
-        return dict(j, state=state, rc=rc["rc"], ended=rc["ended"])
+        return outcome(j, stop, rc)
     except (OSError, ValueError, TypeError):
         if strict:
             raise
@@ -420,35 +426,40 @@ def transfer_record(d, step, site, key, cmd, placement):
         raise RuntimeError("cannot verify original Hub transfer job") from None
 
 
+def outcome(job, stop, rc):
+    if (stop or {}).get("withdraw"):
+        job["withdrawn"] = True
+    if (rc or stop or {}).get("retried") == job["ref"]:
+        job["retried"] = True
+    if not rc:
+        return dict(job, state="stopped" if stop else "lost", ended=job["stop"])
+    state = "stopped" if stop else "done" if rc["rc"] == 0 else "failed"
+    return dict(job, state=state, rc=rc["rc"], ended=rc["ended"])
+
+
 def record(d, jid):
-    """Bind a displayed job or stop request to one published metadata file, even across ID reuse."""
-    try:
-        before = _source(d, jid)
-        j = get(d, jid, strict=True)
-        after = _source(d, jid)
-    except FileNotFoundError:
-        return None, None  # pruned
-    if before != after or j is None:
-        raise ValueError(f"job {jid} changed while reading")
-    source = json.dumps([os.path.realpath(d), jid, j["name"], j["started"], *after], separators=(",", ":")).encode()
-    return j, hashlib.sha256(source).hexdigest()[:24]
+    j = get(d, jid, strict=True)
+    return (j, j["ref"]) if j else (None, None)
+
+
+def consume(d, targets):
+    """With the jobs lock held, recheck all original attempts before marking their terminal evidence."""
+    for j in targets:
+        if get(d, j["id"], strict=True) != j:
+            raise ValueError(f"job {j['id']} changed during retry")
+    for j in targets:
+        p = path(d, j["id"], "rc" if j["rc"] is not None else "stop")
+        write_json(p, dict(read_json(p, strict=True), retried=j["ref"]))
 
 
 def current(rows, *, claim=None):
     """Keep active jobs and the latest unresolved outcomes for the current assignment."""
-    latest = {j["name"]: j for j in rows}
-
-    def unresolved(j):
-        if latest[j["name"]] is not j or j["state"] == "done":
-            return False
-        if j.get("step") not in P.TASK_TRANSFER_STEPS:
-            return j["state"] in ("failed", "lost")
-        if not j.get("claim_token") or not j.get("key") or claim is None:
-            return False
-        lease = claim(j["key"]) or {}
-        return lease.get("token") == j["claim_token"] and lease.get("assigned") == j.get("to")
-
-    return [j for j in rows if j["state"] == "running" or unresolved(j)]
+    from relay_flow import unresolved
+    latest = {j["name"]: j for j in rows if j.get("step") not in P.TASK_TRANSFER_STEPS}
+    visible = {id(j) for j in latest.values() if j["state"] in ("failed", "lost")}
+    if claim:
+        visible.update(id(group[0]) for group in unresolved(rows, claim))
+    return [j for j in rows if j["state"] == "running" or id(j) in visible]
 
 
 def jobs(d, now=None, *, strict=False):
@@ -487,9 +498,20 @@ def require_idle(d, name):
         raise RuntimeError(f"cannot confirm existing jobs for {name}: {e}") from e
 
 
+def transfer_command(cmd):
+    """Accept only the canonical single command emitted by the relay. No shell fragments or inline credentials."""
+    try:
+        args = shlex.split(cmd)
+    except ValueError:
+        return False
+    return bool(args) and shlex.join(args) == cmd and not P.inline_credential(args) and "--token" not in args
+
+
 def start(d, name, cmd, cwd=None, env=None, **meta):
     """Start cmd (a bash command line) as job name → its id; meta goes into N.json (wake: see above). Raises Busy when a job of
     that name is running, RuntimeError when the wrapper could not start the command."""
+    if meta.get("step") in P.TASK_TRANSFER_STEPS and not transfer_command(cmd):
+        raise RuntimeError("invalid transfer command")
     os.makedirs(d, exist_ok=True)
     with Lock(d):
         nxt = os.path.join(d, P.JOB_NEXT)
@@ -550,7 +572,7 @@ def run(d, jid, source):
                     os._exit(1)
                 meta = read_json(path(d, jid, "meta"), strict=True)
                 stop = read_json(path(d, jid, "stop"), strict=True)
-                legacy = meta.get("step") in P.TASK_TRANSFER_STEPS and "--token" in meta.get("cmd", "")
+                legacy = meta.get("step") in P.TASK_TRANSFER_STEPS and not transfer_command(meta.get("cmd", ""))
                 if stop or legacy or time.time() - meta["started"] >= STARTING:
                     rc = 128 + SIGS[stop["signal"]] if stop else 127
                     write_json(path(d, jid, "rc"), dict(rc=rc, ended=time.time()))
@@ -647,7 +669,7 @@ def _members(d, jid, main, previous=None):
     return {}
 
 
-def stop_all(d, jid, *, expected=None):
+def stop_all(d, jid, *, expected=None, withdraw=False):
     """Stop the recorded process group, rechecking its identity before escalating a signal."""
     if not os.path.isdir(d):
         return None
@@ -658,7 +680,7 @@ def stop_all(d, jid, *, expected=None):
             return None
         pids = read_json(path(d, jid, "pid"), strict=True)
         if pids is None and j["state"] == "running":
-            write_json(path(d, jid, "stop"), dict(t=time.time(), signal="TERM"))
+            write_json(path(d, jid, "stop"), dict(t=time.time(), signal="TERM", withdraw=withdraw))
             return j, [], []
         if pids is None:
             return None
@@ -670,7 +692,7 @@ def stop_all(d, jid, *, expected=None):
         if not members or record(d, jid)[1] != ref:
             return None
         if j["state"] == "running":
-            write_json(path(d, jid, "stop"), dict(t=time.time(), signal="TERM"))
+            write_json(path(d, jid, "stop"), dict(t=time.time(), signal="TERM", withdraw=withdraw))
         try:
             os.killpg(main[0], signal.SIGTERM)
         except ProcessLookupError:
@@ -690,31 +712,22 @@ def stop_all(d, jid, *, expected=None):
     return j, sorted(members), sorted(left)
 
 
-def remove(d, jid, *, expected=None, now=None):
-    """Remove an ended job, or retain it if automatic pruning observed an earlier state."""
-    j = get(d, jid, now)
-    if not j or j["state"] == "running" or (expected is not None and j != expected):
-        return False
-    for what in F:
-        try:
-            os.unlink(path(d, jid, what))
-        except FileNotFoundError:
-            pass
-    return True
-
-
 def prune(d, now=None):
     """Keep retry evidence while retiring old jobs."""
-    from relay_flow import retry_records
+    from relay_flow import retry_records, channel
     now = now or time.time()
     js = jobs(d, now)
-    newest = {j["name"]: j["id"] for j in js}
+    newest = {channel(j): j["id"] for j in js}
+    retained = set()
     keep = retry_records(js)
     cursors = None
     for j in js:
+        group = channel(j)
         if j["rc"] is None or now - (j["ended"] or j["started"]) <= P.JOB_KEEP:
+            if j["state"] in ("failed", "stopped"):
+                retained.add(group)
             continue
-        if j["id"] in keep or (j.get("step") not in P.TASK_TRANSFER_STEPS and j["state"] == "failed" and newest[j["name"]] == j["id"]):
+        if j["id"] in keep or (j.get("step") not in P.TASK_TRANSFER_STEPS and j["state"] == "failed" and newest[group] == j["id"]) or (j["state"] == "done" and group in retained):
             continue
         # Never destroy an unaccounted tail. Missing, old or truncated samples
         # with a file on disk need inspection, even when retry protection expires.
@@ -731,10 +744,20 @@ def prune(d, now=None):
                     except (OSError, ValueError, sqlite3.Error, AttributeError):
                         return
             sample = sample_for(d, j)
-            identity = f'{j["id"]}:{j["started"]}'
+            identity = j["ref"]
             if not covered(sample) or not isinstance(cursors, dict) or cursors.get(identity) != [sample["sent"], True]:
+                retained.add(group)
                 continue
-        remove(d, j["id"], expected=j, now=now)
+        with Lock(d):
+            if get(d, j["id"], now, strict=True) != j:
+                return
+            if os.path.lexists(path(d, j["id"], "xfer")) and (cursors is None or sample_for(d, j) != sample):
+                return
+            for what in F:
+                try:
+                    os.unlink(path(d, j["id"], what))
+                except FileNotFoundError:
+                    pass
 
 
 def tail(d, jid, n=50):
@@ -781,9 +804,6 @@ def main(argv):
     s.add_argument("dir")
     s.add_argument("id", type=int)
     s.add_argument("-n", type=int, default=50)
-    s = sub.add_parser("rm")
-    s.add_argument("dir")
-    s.add_argument("id", type=int)
     cut = argv.index("--") if "--" in argv else len(argv)
     a, cmd = ap.parse_args(argv[:cut]), argv[cut + 1:]
     d = os.path.expanduser(a.dir)
@@ -804,7 +824,7 @@ def main(argv):
         except (OSError, ValueError, TypeError) as e:
             ap.error(f"cannot read jobs: {e}")
         if a.json:
-            print(json.dumps([{k: v for k, v in j.items() if k not in ("cmd", "claim_token")} for j in js], ensure_ascii=False))
+            print(json.dumps([{k: v for k, v in j.items() if k not in ("cmd", "claim_token", "ref")} for j in js], ensure_ascii=False))
         for j in js if not a.json else ():
             when = time.strftime("%m-%d %H:%M", time.localtime(j["started"]))
             print(f"{j['id']:>5}  {j['state']:<8} {'' if j['rc'] is None else j['rc']:>4}  {when}  {j['name']}")
@@ -821,10 +841,6 @@ def main(argv):
             sys.stdout.write(content)
         except (OSError, ValueError, TypeError) as e:
             ap.error(f"cannot read job log: {e}")
-    elif a.cmd == "rm":
-        if not remove(d, a.id):
-            print(f"jobs.py: job {a.id} is running or gone", file=sys.stderr)
-            return P.EXIT["job_none"]
     return 0
 
 

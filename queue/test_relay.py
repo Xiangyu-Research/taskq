@@ -467,6 +467,8 @@ def test_plan():
             ([job("failed", id=i) for i in (5, 6, 7)], False, True),
             ([job("stopped")], False, True),
         ]:
+            if op == "restage":
+                history = [dict(j, placement=relay.repair(900, 1500)) for j in history]
             acts, stuck = fixture.relay_plan(S0([mtask(K)], history), NAME, remote, st if op != "stage" else {})
             assert ops(acts) == ([(op, K)] if retry else []), (op, history, acts)
             assert set(stuck) == ({err} if alert else set()), (history, stuck)
@@ -685,7 +687,7 @@ def test_plan():
 
     with patched(relay.RM, edit=edit), patched(events, add=lambda *a, **kw: logged.append(kw)), \
             patched(relay, remote_edit_current=lambda *a: True), patched(relay.taskq, clear_mark=lambda *a: dropped.append(a)):
-        msgs = relay.execute(NAME, fg, S0([]))
+        msgs = relay.execute(NAME, fg, S0([mtask(fg[0]["key"], assigned=None, added=900)]))
     assert sent == [("forget", A, dict(added=900, failure=fg[0]["failure"]))] \
         and [(kw["kind"], kw["key"], kw["site"]) for kw in logged] == [(proto.EV_RETRY, K, NAME)] \
         and dropped == [("failtail", K)], (sent, logged, dropped, msgs)
@@ -730,10 +732,10 @@ def test_plan():
     sent = []
     fg[0]["added"] = 900
     with patched(relay.RM, edit=edit), patched(relay, remote_edit_current=lambda *a: True):
-        msgs = relay.execute(NAME, fg, S0([]))
+        msgs = relay.execute(NAME, fg, S0([mtask(fg[0]["key"], assigned=None, added=900)]))
         assert sent == [("forget", A9, dict(added=900, failure=fg[0]["failure"]))] and "(taskq retry)" in msgs[0] \
             and events.retries(K9, NAME) == [], (sent, msgs, events.retries(K9, NAME))
-        relay.execute(NAME, [dict(fg[0], asked=False, why="w")], S0([]))
+        relay.execute(NAME, [dict(fg[0], asked=False, why="w")], S0([mtask(K9, assigned=None, added=900)]))
     assert len(events.retries(K9, NAME)) == 1, events.retries(K9, NAME)
     ok("taskq retry clears only the failure it named, of the submission it named (EV_RETRY_CLEAR naming no executor or this one):"
        " the next pass forgets it there at once, inside the retry wait and for an error-class failure, without copying the failure"
@@ -1388,7 +1390,7 @@ def test_plan_task_error():
     """One task raising while planning (a plugin, a bad record) only affects that task: its actions are rolled back, it keeps
     its claim and gets its own alert; the other tasks are planned as usual."""
     K, K2 = "D1_x/tr/0", "D2_y/tr/0"
-    damaged = hjob("relay_stage", K, "running", started=None)
+    damaged = hjob("relay_stage", K, "failed", started=None)
     acts, stuck = fixture.relay_plan(S0([mtask(K), mtask(K2)], [damaged]), NAME, RS(), {})
     assert ops(acts) == [("stage", K2)], acts
     assert "TypeError" in stuck[proto.alert_id("site", NAME, "error", K)]["msg"], stuck
@@ -1409,7 +1411,7 @@ def test_hub_jobs():
         while J.get(d, jid)["state"] == "running" and time.time() - t0 < 20:
             time.sleep(0.05)
         return J.get(d, jid)
-    j1 = ended(relay.jobs.add("relay_fetch", K, "echo pulled; exit 1", NAME, f"fetch of {K}", claim_token="tok"))
+    j1 = ended(relay.jobs.add("relay_fetch", K, "python3 -c 'print(\"pulled\"); exit(1)'", NAME, f"fetch of {K}", claim_token="tok"))
     assert j1["state"] == "failed" and j1["rc"] == 1 and (j1["step"], j1["key"], j1["to"]) == ("relay_fetch", K, NAME), j1
     acts, stuck = fixture.relay_plan(s(), NAME, rs, st)
     assert ops(acts) == [("fetch", K)] and not stuck, (acts, stuck)
@@ -4528,24 +4530,26 @@ def test_displace_transfer():
                                 label="stage", claim_token="tok")
     jid = start()
     msgs = [str(m) for m in run({}, jid)]
-    assert released == [K] and relay.jobs.get(d, jid) is None, (released, msgs)
+    assert released == [K] and relay.jobs.get(d, jid).get("withdrawn"), (released, msgs)
     assert any("stopped the input transfer" in m for m in msgs), msgs
     jid = start()
     msgs = [str(m) for m in run({K: record(K)}, jid)]
-    assert released == [] and relay.jobs.get(d, jid) is None and any("checked next pass" in m for m in msgs), msgs
+    assert released == [] and relay.jobs.get(d, jid).get("withdrawn") and any("checked next pass" in m for m in msgs), msgs
     jid = start()
     msgs = [str(m) for m in run({}, jid + 1)]
     assert released == [] and relay.jobs.get(d, jid)["state"] == "running" and any("no longer the one planned" in m for m in msgs), msgs
     relay.jobs.stop_all(d, jid)
-    ok("a displaced input transfer is stopped and its job record dropped; the claim goes back to the hub queue only when no copy"
+    ok("a displaced input transfer is stopped and its job record retained; the claim goes back to the hub queue only when no copy"
        " was recorded, and a transfer that is no longer the planned one is left alone")
     jid = start()
-    msgs = [str(m) for m in run({}, jid, remove=lambda *a, **kw: False)]
+    real_get = relay.jobs.get
+    def late(*args, **kwargs):
+        return real_get(*args, **kwargs) if kwargs.get("strict") else None
+    msgs = [str(m) for m in run({}, jid, get=late)]
     assert released == [] and any("has not ended yet" in m for m in msgs), msgs
     msgs = [str(m) for m in run({}, jid)]
     assert released == [] and any("no longer the one planned" in m for m in msgs), msgs
-    relay.jobs.remove(d, jid)
-    ok("a stopped transfer whose job record could not be dropped (lost receipt) keeps the claim; the next pass finds no running"
+    ok("a stopped transfer whose job record could not be confirmed (lost receipt) keeps the claim; the next pass finds no running"
        " transfer and does not release on a stale plan")
     jid = start()
     msgs = [str(m) for m in run({}, jid, token="other")]

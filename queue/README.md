@@ -534,7 +534,10 @@ budget reset does not depend on it, and budgets are counted per executor. The
 command says separately that the budget was reset, what it removed here, and whether the executor's failure will be cleared: only
 when the Hub holds an exact copy of it. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
 used up: a worker whose job failed is started again by a pass after each wait in `WORKER_WAITS`, then reported. `taskq retry <key>`
-also removes that key's failed hub jobs, so the next pass queues its staging or fetch again.
+marks the observed failed attempts of the current assignment as retried in their terminal records. Each repair is
+identified by the accepted row and the exact missing-input event. A scheduler withdrawal is recorded on the stop
+request. Neither operation removes logs or counters. Only age-based pruning retires settled evidence after verifying
+the original metadata reference, preserving the live retry budget and any unsettled traffic.
 
 Commands that edit the hub queue (`submit`, `nice`, `take`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
 database (`note`, `notify`, `problems post` / `clear`) refuse to run inside a task's command when what they would write is the
