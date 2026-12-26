@@ -1449,7 +1449,7 @@ def main(argv):
         print(f"<!-- timings -->\n{timings_markdown()}\n<!-- /timings -->")
         return 0
     if argv[:1] == ["json"]:
-        print(json.dumps(everything(), ensure_ascii=False, indent=1))
+        print(json.dumps(everything(), ensure_ascii=False, indent=1, default=lambda x: x.pattern if isinstance(x, re.Pattern) else sorted(x)))
         return 0
     print(__doc__.strip(), file=sys.stderr)
     return 2

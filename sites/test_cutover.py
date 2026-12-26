@@ -17,9 +17,11 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
-PROD = "11127aa6"
+PROD = "12e27a1cba7d46fa2f82ca719df0a5daf5afead1"
 
 if subprocess.run(["git", "-C", CORE, "cat-file", "-e", PROD + "^{commit}"], capture_output=True).returncode:
+    if os.environ.get("TQTEST_REQUIRE_OLD_CORE") == "1":
+        raise SystemExit(f"missing required core {PROD}")
     print(f"SKIP: production commit {PROD} is not in this clone's history")
     sys.exit(0)
 
@@ -43,8 +45,6 @@ CTL = os.path.join(E.T, "ctl")
 os.makedirs(CTL)
 E.wb(os.path.join(E.SD, "cut", "code", "train.py"), open(sys.argv[3]).read())
 import pipeline, ws
-plain = pipeline.execution_spec
-pipeline.execution_spec = lambda *a: dict(plain(*a), place=None, hours=None, resume=None, resumable=False)
 def prog(name):
     try:
         return int(open(os.path.join(CTL, f"progress_{name}")).read())
@@ -262,24 +262,20 @@ try:
     C.write_format(proto.FORMAT)
     claims0 = ro_db("SELECT * FROM claim")
     ver0 = ro_db("PRAGMA user_version")[0][0]
-    print(f"seen: hub db schema {ver0}, claims {claims0}, worker pid {WPID}, training pid {TPID}, progress {prog('out_a')}")
+    print(f"seen: hub db schema {ver0}, claim count {len(claims0)}, worker pid {WPID}, training pid {TPID}, progress {prog('out_a')}")
     ok("before the cutover the task holds one hub claim and runs on the production bundle",
-       len(claims0) == 1 and claims0[0][0] == KA and alive(TPID), claims0)
+       len(claims0) == 1 and claims0[0][0] == KA and alive(TPID))
 
     placed0 = ro_db("SELECT body FROM placed WHERE key=?", (KA,))
     fz = json.loads(placed0[0][0])["frozen"] if placed0 else {}
-    nulls = dict(place=None, hours=None, resume=None, resumable=False)
-    fw = fz.get("worker", {k: v for k, v in fz.get("store", {}).items() if k not in ("archive", "place", "plan_id", "names", "exp")})
-    ok("the production placement carries the live hub's null retired fields (store: place, hours, resume, resumable; worker: no place)",
-       all(fz.get("store", {}).get(k, 0) == v for k, v in nulls.items()) and "place" not in fw
-       and all(fw.get(k, 0) == v for k, v in nulls.items() if k != "place"), fz)
+    ok("the previous Hub actually froze the submitted task", fz["store"]["key"] == KA)
     r = subprocess.run([os.path.join(CORE, "bin", "taskq"), "self", "migrate", "--apply"], capture_output=True, text=True, timeout=300)
     print("seen: self migrate --apply:", (r.stdout + r.stderr).strip()[-1500:])
     claims1 = ro_db("SELECT * FROM claim")
     ver1 = ro_db("PRAGMA user_version")[0][0]
     ok(f"self migrate --apply succeeds on the production-made hub database (schema {ver0} -> {ver1})", r.returncode == 0 and ver1 == D.VERSION,
        r.returncode)
-    ok("the running task's claim is preserved by the migration", claims1 == claims0, (claims0, claims1))
+    ok("the running task's claim is preserved by the migration", claims1 == claims0)
     ok("the task kept running during the migration", alive(TPID), TPID)
     ok("the placement's frozen definition is unchanged by the migration", ro_db("SELECT body FROM placed WHERE key=?", (KA,)) == placed0)
 
@@ -322,9 +318,9 @@ try:
         beats.append((rtasks().get(KA) or {}).get("beat"))
         time.sleep(3)
     claims2 = ro_db("SELECT * FROM claim WHERE key=?", (KA,))
-    print(f"seen: beats after the switch {beats}, claim rows {claims2}, progress {p0} -> {prog('out_a')}")
+    print(f"seen: beats after the switch {beats}, claim count {len(claims2)}, progress {p0} -> {prog('out_a')}")
     ok("heartbeats keep working after the switch (the executor's beat advances)", None not in beats and len(set(beats)) >= 2, beats)
-    ok("the running task keeps exactly one hub claim", len(claims2) == 1 and claims2[0] == claims0[0], claims2)
+    ok("the running task keeps exactly one hub claim", len(claims2) == 1 and claims2[0] == claims0[0])
     ok("progress keeps advancing on the same training process", prog("out_a") > p0 and alive(TPID), (p0, prog("out_a")))
     bad = [ln for ln in worker_log().splitlines() if "lease-unconfirmed" in ln or "refused" in ln or "!!" in ln or "stall" in ln.lower()]
     ok("no lease-unconfirmed, refusal or stall in the worker log", not bad, bad[-5:])

@@ -23,7 +23,7 @@ jobs:
       - name: full history and pinned worker compatibility baseline
         run: |
           test "$(git rev-parse --is-shallow-repository)" = false
-          git cat-file -e 'f2abd7a2db5ce7204d9e2ac9c824690b581b2fcd^{commit}'
+          git cat-file -e '12e27a1cba7d46fa2f82ca719df0a5daf5afead1^{commit}'
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

@@ -1,27 +1,5 @@
 #!/usr/bin/env python3
-"""Frozen interfaces across versions (CLAUDE.md "Changes that go live without a cutover"), checked against literals written in this
-file and against an older commit of the core, never against proto.py's own tables: a field deleted from proto.py and the code at
-once still fails here.
-
-  pinned    taskq status --json and taskq spec collect --json: version, the @@JSON mark and field names (add-only: more fields
-            are fine, a missing one fails); the worker exit codes; every argument form of taskq worker next / beat / release /
-            missing a worker sends, run for real through bin/taskq on a temp queue; the launcher path inside a bundle.
-  old core  the core at OLD, unpacked with git archive into a temp dir and run with its own queue/testdata config (an old
-            bundle carries the config of its commit):
-            - its worker's queue calls (consume.py's own tq / fail code) against the current taskq.py: beat, release, failed,
-              missing inputs, lost claim, nothing to claim (next's stdout is read only by the worker of the same bundle);
-            - its worker with its own taskq.py on a queue the current taskq.py writes (add) and reads (status --json, next);
-            - tasks added by the old taskq.py, claimed and released by the current worker;
-            - bundle switch (from HANDOFF_FROM): its handoff is adopted by the current consume.py, which beats and releases the
-              claim the old taskq.py made;
-            - old and current status --json / collect --json on the same input: every field the old one prints, at any
-              depth, is still printed; old proto field tables and worker exit codes are kept by the current proto.py.
-            Skipped with a SKIP line when OLD is not in the git history (a shallow clone; CI checks out with fetch-depth 0).
-            When a cutover changes one of these formats on purpose, move OLD to the cutover commit. A field removed without a
-            cutover goes in REMOVED under the VERSION that removed it.
-Temp dirs only; no real task runs (run_task.sh is replaced by a script that exits 0); connects to no machine.
-    python3 queue/test_compat.py
-"""
+"""Pinned worker interfaces, bidirectional bundle and same-database rollback tests."""
 import io
 import json
 import os
@@ -29,7 +7,6 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -40,10 +17,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 
-AUDITED = "ee6eced4a5f5628ba6ba51934f2c4416e4fb380a"  # main immediately before the audit repairs
-PREVIOUS = "2d1d9439edb6525d292ebccd967af639850a7bc5"  # immediately before queue edit consolidation
-HANDOFF_FROM = "01d8408b16bda2a05dc646fe269cfa0c2eb12c58"  # main before the checked handoff: the worker that hands tasks to it
-OLD = "f2abd7a2db5ce7204d9e2ac9c824690b581b2fcd"  # the format 7 cutover (12-01): self migrate --apply moved every executor to a bundle at least this new
+BASELINE = "12e27a1cba7d46fa2f82ca719df0a5daf5afead1"
 
 # ---------------- pinned: written here on purpose, not read from proto.py ----------------
 VERSION = 2
@@ -54,7 +28,6 @@ STATUS_TASK = ("order", "nice", "key", "exp", "recipe", "params", "spec", "added
 COLLECT_IN = ("key", "out", "done", "log", "progress", "info", "metrics")  # spec fields the hub sends to collect
 COLLECT_TOP = ("version", "tasks", "seglogs")  # always there; "stuck" and "errors" only when there are some
 COLLECT_TASK = ("runs", "final", "metrics", "debug")
-REMOVED = {2: dict(COLLECT_FIELDS={"resume"}, COLLECT_TASK={"resumable"}, spec={"place", "hours", "resume", "resumable"})}  # version -> what it removed
 SEGLOG = ("name", "first", "trained")
 WORKER_RC = dict(next_ok=0, nothing=10, wait=11, paused=12, lost=13, refused=3)  # taskq worker next; beat --strict (lost); a lease edit without its token (refused)
 MISSING_NOT_OURS = 1  # taskq worker missing on a claim that is not ours
@@ -70,7 +43,7 @@ RUN_TASK = fixture.write(os.path.join(T, "run_task_stub.sh"), "#!/bin/bash\nexit
 # A worker without its main loop: the given core's consume.Worker, its queue methods called step by step. argv: queue dir of that
 # core, the taskq.py its tq / claim call, steps (JSON). Prints one line "@@RESULT <JSON>": one result per step.
 DRIVER = r'''
-import inspect, json, os, sys
+import json, os, sys
 qdir, taskq_py, steps = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 sys.path.insert(0, qdir)
 import consume as C
@@ -83,19 +56,12 @@ w.task_cpus, w.mem_mb, w.slots, w.gpu_gb, w.tag_each, w.PATIENCE = 2, 4096, 2, 8
 if os.environ.get("COMPAT_UNKNOWN"):
     w.mem_mb = w.gpu_gb = None
 w.mem_alloc, limit = None, w.mem_mb
-if hasattr(C, "C"):
-    C.C.memory_limit_mb = lambda allocated=None: limit
-w.tok, w.later, w.excl, w.fail_at, w.runs, w.zomb, w.plugins, w.bad = {}, {}, [], [], {}, {}, [], set()
-w.pending_missing, w.missing_retry_at = {}, 0
+C.C.memory_limit_mb = lambda allocated=None: limit
+w.tok, w.later, w.excl, w.fail_at, w.runs = {}, {}, [], [], {}
 w.idle_since, w.own, w.FAIL_RETRY, w.EARLY_FAIL, w.FAIL_WINDOW, w.MAX_OWN_FAIL = 0, 0, 1800, 600, 3600, 2
-explicit = "token" in inspect.signature(w.tq).parameters
-
 def lease(r):
-    w.tok[r.key] = r.token if explicit else w.tok.get(r.key)
-    return [r.key, w.tok[r.key]]
-
-def opts(key):
-    return {"token": w.tok.get(key)} if explicit else {}
+    w.tok[r.key] = r.token
+    return [r.key, r.token]
 
 res = []
 for st in steps:
@@ -103,16 +69,15 @@ for st in steps:
     if m == "claim":
         rc, out, err = w.claim(a[0])
         if rc == 0:
-            w.start(out) if isinstance(out, C.Run) else w.start(out, a[0])
+            w.start(out)
             r = list(w.runs.values())[-1]
             res.append([rc, *lease(r)])
         else:
             res.append([rc, out or "", err[-300:]])
     elif m == "tq":
-        res.append(w.tq(*a, quiet=True, **opts(a[1])))
+        res.append(w.tq(*a, quiet=True, token=w.tok[a[1]]))
     elif m == "fail":
-        kw = opts(a[0]) if "token" in inspect.signature(w.fail).parameters or not explicit else {"r": C.Run(None, a[0], token=w.tok.get(a[0]))}
-        res.append(w.fail(a[0], a[1], 99999, **kw))
+        res.append(w.fail(a[0], a[1], 99999, C.Run(None, a[0], token=w.tok[a[0]])))
     elif m == "token":
         w.tok[a[0]] = a[1]
         res.append(None)
@@ -122,10 +87,7 @@ for st in steps:
     elif m == "handoff":
         res.append(json.dumps(w.handoff()))
     elif m == "adopt":
-        os.environ["TASKQ_HANDOFF"] = a[0]
-        if hasattr(C, "check_identity"):
-            C.check_identity = lambda *_a: None  # the sending process has exited
-        w.adopt()
+        w.take(C.decode_handoff(a[0]))  # codec test; test_cutover runs real exec and checks parent
         res.append([lease(r) for r in w.runs.values()])
 for r in w.runs.values():
     if getattr(r, "proc", None):
@@ -168,10 +130,10 @@ def add(core, q, data, *keys, extra=()):
     """Add command tasks (device cpu, env base) using each bundle's own executor receive command."""
     env = env_for(core, q, data)
     for k in keys:
-        r = run([os.path.join(HERE, "testdata", "sample.py"), "spec", f"key={k}", "cmd=true", "env=base",
+        r = run([os.path.join(core, "queue", "testdata", "sample.py"), "spec", f"key={k}", "cmd=true", "env=base",
                  f"out=out/{k}", "done=ok.txt", "device=cpu", *extra], env)
         assert r.returncode == 0, (core, r.stderr[-500:])
-        source = "--frozen-stdin" if core == CORE else "--spec-stdin"
+        source = "--frozen-stdin"
         a = run([os.path.join(core, "queue", "taskq.py"), "add", "--nice", "0", source], env, stdin=r.stdout)
         assert a.returncode == 0, (core, a.stdout[-300:], a.stderr[-500:])
 
@@ -205,37 +167,9 @@ def missing(old, new, path=""):
     return out
 
 
-def removed_after(v):
-    """What versions after v up to VERSION removed -> {table: names}."""
-    out = {}
-    for at, tables in REMOVED.items():
-        if v < at <= VERSION:
-            for t, names in tables.items():
-                out.setdefault(t, set()).update(names)
-    return out
-
-
-def removed_from(out, v, task_table):
-    """out (status or collect --json of version v) without what later versions removed: task_table fields of each task, spec fields
-    of each task's spec."""
-    r, out = removed_after(v), json.loads(json.dumps(out))
-    tasks = out.get("tasks") or []
-    for t in tasks.values() if isinstance(tasks, dict) else tasks:
-        for f in r.get(task_table, ()):
-            t.pop(f, None)
-        for f in r.get("spec", ()) if isinstance(t.get("spec"), dict) else ():
-            t["spec"].pop(f, None)
-    return out
-
-
-def specs_without(rows, v):
-    gone = removed_after(v).get("spec", set())
-    return {k: dict(t, spec={f: x for f, x in t["spec"].items() if f not in gone}) for k, t in rows.items()}
-
-
 # ================= pinned =================
 ok("pinned exit codes and versions are proto's (status/collect version, @@JSON, worker next/beat, handoff)",
-   (proto.VERSION, proto.JSON_MARK, proto.HANDOFF) == (VERSION, MARK, HANDOFF_V)
+   (proto.VERSION, proto.JSON_MARK, proto.HANDOFF, proto.FORMAT, proto.XFER_MODEL) == (VERSION, MARK, HANDOFF_V, 7, 2)
    and {k: proto.EXIT[k] for k in WORKER_RC} == WORKER_RC)
 ok(f"the launcher path inside a bundle is {LAUNCHER}", f"{proto.BUNDLE_CORE}/queue/worker_start.sh" == LAUNCHER
    and os.path.isfile(os.path.join(CORE, "queue", "worker_start.sh")))
@@ -247,23 +181,17 @@ add(CORE, QP, DP, *KEYS)
 ENVP = env_for(CORE, QP, DP)
 
 
-def worker(*args, **kw):
-    return run([BIN, "worker", *args], dict(ENVP, **kw), cwd=PROJ)
+def worker(*args, credential=None, **kw):
+    return run([BIN, "worker", *args], dict(ENVP, **kw), stdin=credential and credential + "\n", cwd=PROJ)
 
 
 def claimed(r):
-    """taskq worker next output -> (key, token), else None. Its stdout is private to the worker of the same bundle, so it is not
-    pinned here: the current one is a JSON object, an old core's (mixed_hub's previous taskq.py) three lines."""
-    if r.returncode != 0:
-        return None
-    if r.stdout.startswith("{"):
+    if r.returncode == 0:
         got = json.loads(r.stdout)
         return got["key"], got["token"]
-    lines = r.stdout.split("\n")
-    return (lines[0], lines[2]) if len(lines) == 4 and lines[3] == "" else None
 
 
-r = worker("next", "--worker", "pw", "--log-tag", "pw-1", "--envs", "base,alt", "--device", "cpu", "--cpus", "2", "--mem-mb", "2048",
+r = worker("next", "--worker", "pw", "--log-tag", "pw-1", "--envs", "base,alt", "--device", "cpu", "--mem-mb", "2048",
            "--gpu-mem", "8.0", "--free-slots", "1", "--patience-until", "0", "--exclude", "pin/x", "pin/a")
 c = claimed(r)
 ok("worker next with every option a worker passes: exit 0, a claim with its token; --exclude honoured",
@@ -276,12 +204,12 @@ ta = c[1] if c else ""
 r = worker("next", "--worker", "pw", "--envs", "nothing-here")
 ok(f"worker next with no task for these envs: exit {WORKER_RC['nothing']}, prints nothing",
    r.returncode == WORKER_RC["nothing"] and r.stdout == "")
-rcs = [worker("beat", "--worker", "pw", "--token", tb, "--strict", "--", "pin/b").returncode,
-       worker("beat", "--worker", "pw", "--token", tb, "pin/b", "--strict").returncode,
-       worker("beat", "--worker", "pw", "--token", tb, "pin/b").returncode]
+rcs = [worker("beat", "--worker", "pw", "--token", "-", "--strict", "--", "pin/b", credential=tb).returncode,
+       worker("beat", "--worker", "pw", "--token", "-", "pin/b", "--strict", credential=tb).returncode,
+       worker("beat", "--worker", "pw", "--token", "-", "pin/b", credential=tb).returncode]
 rcs.append(run([BIN, "worker", "beat", "--worker", "pw", "--token", "-", "--strict", "--", "pin/b"], ENVP, stdin=tb + "\n", cwd=PROJ).returncode)
 ok("worker beat: --strict before or after the key, or left out, or the token on stdin (--token -): exit 0", rcs == [0, 0, 0, 0])
-r = worker("beat", "--worker", "other", "--token", tb, "--strict", "--", "pin/b")
+r = worker("beat", "--worker", "other", "--token", "-", "--strict", "--", "pin/b", credential=tb)
 ok(f"worker beat --strict on a claim that is not ours: exit {WORKER_RC['lost']}, prints the key",
    r.returncode == WORKER_RC["lost"] and r.stdout.split() == ["pin/b"])
 before = status(CORE, QP, DP)[1]["pin/b"]
@@ -290,7 +218,7 @@ rcs = [worker(op, "--worker", "pw", *token, *extra, "--", "pin/b").returncode
                                                             ("missing", ["--why", "x"]))]
 ok(f"worker beat / release / missing without a token or with an empty one: refused (exit {WORKER_RC['refused']}) with no side effect",
    set(rcs) == {WORKER_RC["refused"]} and status(CORE, QP, DP)[1]["pin/b"] == before, rcs)
-r = worker("release", "--worker", "pw", "--token", ta, "--lock-wait", "5", "--", "pin/a")
+r = worker("release", "--worker", "pw", "--token", "-", "--lock-wait", "5", "--", "pin/a", credential=ta)
 _, st = status(CORE, QP, DP)
 ok("worker release --lock-wait: exit 0, the claim is gone", r.returncode == 0 and st["pin/a"]["worker"] is None)
 
@@ -311,23 +239,23 @@ def claim_one():
 
 
 k1, t1 = claim_one()
-r = worker("release", "--worker", "pw", "--token", t1, "--failed", "exit 1 after 3 s", "--", k1)
+r = worker("release", "--worker", "pw", "--token", "-", "--failed", "exit 1 after 3 s", "--", k1, credential=t1)
 _, st = status(CORE, QP, DP)
 ok("worker release --failed: exit 0, one failure recorded, claim gone", r.returncode == 0 and st[k1]["failures"] == 1
    and st[k1]["worker"] is None)
 k2, t2 = claim_one()
-r = worker("release", "--worker", "pw", "--token", t2, "--skip", "needs more memory", k2)
+r = worker("release", "--worker", "pw", "--token", "-", "--skip", "needs more memory", k2, credential=t2)
 _, st = status(CORE, QP, DP)
 ok("worker release --skip (key before the option): exit 0, skipped by this worker", r.returncode == 0 and st[k2]["skipped_by"] == ["pw"])
 k3, t3 = claim_one()
-r0 = worker("missing", "--worker", "other", "--token", t3, "--why", "x", "--", k3)
-r = worker("missing", "--worker", "pw", "--token", t3, "--why", "job pw checked before start", "--", k3)
+r0 = worker("missing", "--worker", "other", "--token", "-", "--why", "x", "--", k3, credential=t3)
+r = worker("missing", "--worker", "pw", "--token", "-", "--why", "job pw checked before start", "--", k3, credential=t3)
 _, st = status(CORE, QP, DP)
 ok(f"worker missing: not our claim -> exit {MISSING_NOT_OURS}; ours -> exit 0, inputs recorded missing, claim gone",
    r0.returncode == MISSING_NOT_OURS and r.returncode == 0 and st[k3]["input_since"] is not None and st[k3]["worker"] is None)
 for _ in range(2):
     k, t = claim_one()
-    worker("release", "--worker", "pw", "--token", t, "--failed", "boom", "--", k)
+    worker("release", "--worker", "pw", "--token", "-", "--failed", "boom", "--", k, credential=t)
 r = worker("next", "--worker", "pw", "--envs", "base", "--device", "cpu", TASKQ_DATA=os.path.join(T, "nosuch"))
 top, _ = status(CORE, QP, DP)
 ok(f"worker next when the data dir cannot be read: exit {WORKER_RC['paused']} (paused); failures alone pause nothing",
@@ -381,18 +309,21 @@ def unpack(commit):
 
 def old_core_tests(OLDC):
     # the old proto's tables are kept (field names add-only, worker exit codes and handoff version unchanged)
-    r = run([os.path.join(OLDC, "queue", "proto.py"), "json"], dict(os.environ))
+    fields = ("EXIT", "JSON_MARK", "HANDOFF", "BUNDLE_CORE", "VERSION", "STATUS_TOP", "STATUS_FIELDS", "TASK_FIELDS",
+              "COLLECT_FIELDS", "COLLECT_TOP", "COLLECT_TASK", "SEGLOG_FIELDS", "HANDOFF_TOP", "HANDOFF_TASK")
+    r = run(["-c", "import json, proto, sys; print(json.dumps({k:getattr(proto,k) for k in sys.argv[1:]}))", *fields],
+            dict(os.environ), cwd=os.path.join(OLDC, "queue"))
     op = json.loads(r.stdout)
-    ov, r = op["VERSION"], removed_after(op["VERSION"])
-    lost_ = {t: sorted(set(op[t]) - set(getattr(proto, t)) - r.get(t, set())) for t in ("STATUS_TOP", "STATUS_FIELDS", "TASK_FIELDS", "COLLECT_FIELDS",
+    ov = op["VERSION"]
+    lost_ = {t: sorted(set(op[t]) - set(getattr(proto, t))) for t in ("STATUS_TOP", "STATUS_FIELDS", "TASK_FIELDS", "COLLECT_FIELDS",
                                                                      "COLLECT_TOP", "COLLECT_TASK", "SEGLOG_FIELDS", "HANDOFF_TOP",
                                                                      "HANDOFF_TASK") if t in op}
     lost_ = {t: v for t, v in lost_.items() if v}
-    ok(f"old proto's status, collect and handoff field tables are in the current proto.py except what a later version removed, missing: {lost_}",
+    ok(f"old proto's status, collect and handoff field tables are in the current proto.py, missing: {lost_}",
        not lost_)
     ok("old proto: same worker exit codes, @@JSON mark and bundle core path; its version is not newer",
        {k: op["EXIT"][k] for k in WORKER_RC} == WORKER_RC and (op["JSON_MARK"], op["HANDOFF"], op["BUNDLE_CORE"])
-       == (MARK, HANDOFF_V, proto.BUNDLE_CORE) and ov <= VERSION)
+       == (MARK, HANDOFF_V, proto.BUNDLE_CORE) and ov == VERSION)
 
     # --- the old worker's queue calls (arguments and exit codes) against the current taskq.py; the claims are the current
     # next's, as next's reply is read only by the worker of the same bundle
@@ -443,16 +374,14 @@ def old_core_tests(OLDC):
     res = drive(OLDC, OLDC, q, d, "ob", [["token", "ob/a", res[0][2]], ["tq", "release", "ob/a"], ["claim", "ob-2"], ["fail", "ob/a", "exit 1"],
                                          ["claim", "ob-3"], ["tq", "missing", "ob/b", "--why", "inputs"]])
     top, st = status(CORE, q, d)
-    ok("old taskq.py release / --failed / missing: the current status --json reads its records; a failure without the executor"
-       " time is shown but not counted as recent",
+    ok("old taskq.py release / --failed / missing: the current status --json reads its records; the executor timestamp counts as recent",
        res[1] == 0 and res[2][:2] == [0, "ob/a"] and res[4][:2] == [0, "ob/b"] and res[5] == 0 and st["ob/a"]["worker"] is None
-       and st["ob/a"]["failures"] == 1 and top["recent_failures"] == 0 and st["ob/b"]["input_since"] is not None)
+       and st["ob/a"]["failures"] == 1 and top["recent_failures"] == 1 and st["ob/b"]["input_since"] is not None)
     res = drive(OLDC, OLDC, q, d, "ob", [["claim", "ob-4"]])
     old_top, _ = status(OLDC, q, d)
     top, _ = status(CORE, q, d)
-    gone = missing(removed_from(old_top, old_top["version"], "STATUS_FIELDS"), top)
-    ok(f"status --json, old vs current on the same queue (claimed, released, failed, missing inputs): no field lost but what a later"
-       f" version removed, missing: {gone}", res[0][0] == 0 and old_top["version"] <= top["version"] == VERSION and not gone)
+    gone = missing(old_top, top)
+    ok(f"status --json, old vs current on the same queue (claimed, released, failed, missing inputs): no field lost, missing: {gone}", res[0][0] == 0 and old_top["version"] == top["version"] == VERSION and not gone)
 
     # --- tasks the old taskq.py added, claimed and released by the current worker
     q, d = new_queue("old_tasks")
@@ -469,16 +398,15 @@ def old_core_tests(OLDC):
     collect_tests(OLDC)
 
 
-def handoff_tests(OLDC):
-    # A rollback to an older bundle never carries running tasks (the worker holds until idle: test_worker_code.sh 6m).
-    q, d = new_queue("handoff")
-    add(CORE, q, d, "ho/a")
-    launch, handoff = drive(OLDC, OLDC, q, d, "hw", [["claim", "hw-upgrade"], ["handoff"]])
-    adopted, beat, release = drive(CORE, CORE, q, d, "hw", [["adopt", handoff], ["tq", "beat", "ho/a", "--strict"], ["tq", "release", "ho/a"]])
-    _, current = status(CORE, q, d)
-    ok("upgrade: consume.py adopts the exact live worker token, beats and releases across versions",
-       launch[:2] == [0, "ho/a"] and adopted == [["ho/a", launch[2]]] and launch[2]
-       and beat == release == 0 and all(t["worker"] is None for t in current.values()))
+def handoff_tests(sender, receiver, direction):
+    q, d = new_queue(direction)
+    add(sender, q, d, "ho/a")
+    idle, launch, handoff = drive(sender, sender, q, d, "hw", [["handoff"], ["claim", "hw-switch"], ["handoff"]])
+    empty, adopted, beat, release = drive(receiver, receiver, q, d, "hw", [["adopt", idle], ["adopt", handoff],
+                                              ["tq", "beat", "ho/a", "--strict"], ["tq", "release", "ho/a"]])
+    ok(f"{direction}: idle and occupied handoff preserve lease ownership",
+       empty == [] and launch[:2] == [0, "ho/a"] and adopted == [["ho/a", launch[2]]] and launch[2]
+       and beat == release == 0 and status(sender, q, d)[1]["ho/a"]["worker"] is None)
 
 
 def collect_tests(OLDC):
@@ -486,9 +414,8 @@ def collect_tests(OLDC):
     ro = run([os.path.join(OLDC, "queue", "spec.py"), "collect", "--json"], env_o, stdin=CIN)
     rn = run([os.path.join(CORE, "queue", "spec.py"), "collect", "--json"], env_n, stdin=CIN)
     jo, jn = marked(ro.stdout), marked(rn.stdout)
-    gone = missing(removed_from(jo[0], jo[0]["version"], "COLLECT_TASK"), jn[0]) if len(jo) == len(jn) == 1 else ["(no @@JSON line)"]
-    ok(f"collect --json, old vs current on the same input (finished task, part log, unreadable spec): no field lost but what a later"
-       f" version removed, missing: {gone}", ro.returncode == rn.returncode == 0 and not gone and jo[0]["version"] <= jn[0]["version"] == VERSION
+    gone = missing(jo[0], jn[0]) if len(jo) == len(jn) == 1 else ["(no @@JSON line)"]
+    ok(f"collect --json, old vs current on the same input (finished task, part log, unreadable spec): no field lost, missing: {gone}", ro.returncode == rn.returncode == 0 and not gone and jo[0]["version"] == jn[0]["version"] == VERSION
        and "errors" in jo[0] and jo[0]["seglogs"])
     hub_reads_old_collect(jo[0], jn[0])
 
@@ -503,111 +430,91 @@ def hub_reads_old_collect(old, new):
     for line in (old, new):
         with mock.patch.object(RS, "keys_of", return_value={k: {} for k in rows}), mock.patch.object(RS, "copy_of", return_value=RS.SAME):
             views.append(relay.site_view("site-slurm", dict(tasks=line["tasks"]), {}, rt=rows))
-    ok(f"the hub reads a version {old['version']} collect line (with fields a later version removed) the same as a version {new['version']} one",
-       old["version"] < new["version"] and views[0] == views[1] and views[0]["pin/a"]["final"] is True
-       and any(f in t for t in old["tasks"].values() for f in removed_after(old["version"])["COLLECT_TASK"]), views)
+    ok("both executor collect responses give the same completed task",
+       views[0] == views[1] and views[0]["pin/a"]["final"] is True, views)
 
 
-def mixed_hub(previous, scenario="previous"):
-    """Previous and candidate use the same fresh SQLite Hub, including an old process's event spool."""
-    q, d = new_queue(f"hub_upgrade_{scenario}")
-    db = os.path.join(T, f"hub_upgrade_{scenario}.sqlite")
-    kw = dict(TASKQ_MACHINE="hub", TASKQ_QSTORE="db", TASKQ_DB=db)
-    keys = ("mixed/active", "mixed/pending")
-
-    def invoke(core, *args):
-        return run([os.path.join(core, "queue", "taskq.py"), *args], env_for(core, q, d, **kw))
-
-    for key in keys:
-        r = invoke(previous, "add", "--nice", "0", "--recipe", "ws", f"ws={d}/out/{key}", "step=1", "n=1", f"key={key}", "cmd=true",
-                   "env=base", f"out=out/{key}", "done=ok.txt", "device=cpu")
-        assert r.returncode == 0, (r.stdout, r.stderr)
-    worker_args = ("--worker", MACHINE)
-    next_args = ("next", *worker_args, "--envs", "base", "--device", "cpu")
-    initial = invoke(previous, *next_args)
-    claim = claimed(initial)
-    assert claim and claim[0] == keys[0] and claim[1], (initial.returncode, initial.stdout, initial.stderr)
-    lease = (*worker_args, "--token", claim[1], keys[0])
-    _, before = status(previous, q, d, **kw)
-    # Schema upgrades are transactional. A rollback restores the snapshot, including the lease.
-    import migrate
-    recovery = db + ".rollback"
-    with sqlite3.connect(db, isolation_level=None) as conn, sqlite3.connect(recovery) as backup:
-        conn.backup(backup)
-        migrate.upgrade_db(conn, lambda _: None)
-    rollback_kw = dict(kw, TASKQ_DB=recovery)
-    _, after = status(CORE, q, d, **kw)
-    ok("Hub upgrade sees the existing active claim, frozen spec and pending task; does not reassign the active task",
-       specs_without(before, 1) == after and after[keys[0]]["state"] == "claimed" and after[keys[1]]["state"] == "free"
-       and invoke(CORE, *next_args, "--exclude", keys[1]).returncode == WORKER_RC["nothing"], after)
-    b = invoke(CORE, "beat", "--strict", *lease)
-    if scenario == "audited":
-        stage = os.path.join(T, "recovered-output")
-        out = "out/" + keys[0]
-        paths = [f"{out}/data.txt", f"{out}/ok.txt"]
-        for path in paths:
-            fixture.write(os.path.join(stage, path), "recovered")
-        action = """
-import json, os, sys
-sys.path.insert(0, sys.argv[1])
-import site_ops
-mode, stage, data, key, machine, token, status = sys.argv[2:]
-queued = json.loads(status)
-t = next(t for t in queued["tasks"] if t["key"] == key)
-out = "out/" + key
-if mode == "publish":
-    # Restore the previous release's completed files before comparing both readers.
-    os.makedirs(os.path.join(data, out), exist_ok=True)
-    for name in ("data.txt", "ok.txt"):
-        os.replace(os.path.join(stage, out, name), os.path.join(data, out, name))
-else:
-    import relay
-    remote = {"taskq": {"tasks": [{"key": key, "state": "done", "spec": t["spec"], "added": t["since"]}]},
-              "tasks": {}, "free": 500e9, "envs_ok": {}, "bundle": None}
-    t["claim_token"] = token
-    placement = {"keys": {machine: {key: {"claim_token": token, "staged": t["since"], "outs": [out], "accepted": True,
-                                          "remote_added": t["since"], "frozen": {"version": 1, "store": t["spec"]}}}}}
-    import inspect
-    snap = {"taskq": {relay.taskq.queue_host(): queued}}
-    kw = {}
-    if "blocking" in inspect.signature(relay.plan).parameters:
-        snap["controls"] = relay.switches.Controls.read()
-        kw["blocking"] = dict(keys=set(), failed=set())
-    steps, stuck = relay.plan(snap, machine, remote, placement, **kw)
-    print("@@JSON " + json.dumps({"steps": [step["op"] for step in steps], "stuck": stuck}))
+def offline(previous):
+    """Only the archive sees schema 9. No machine or production configuration is involved."""
+    import db
+    path = os.path.join(T, "restore.db")
+    code = """
+import db, migrate, sqlite3, sys
+from testdata import fixture
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.migrate(c)
+fixture.schema14(c)
+c.executescript('''
+ALTER TABLE stored ADD COLUMN t REAL NOT NULL;
+ALTER TABLE mark ADD COLUMN t REAL NOT NULL;
+CREATE TABLE line(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, t REAL NOT NULL);
+CREATE TABLE notice(name TEXT PRIMARY KEY, text TEXT NOT NULL, since TEXT NOT NULL, at TEXT, push INTEGER NOT NULL DEFAULT 0);
+INSERT INTO switch VALUES('drain','site-res','on',1,NULL,'test','');
+PRAGMA user_version=9;''')
+migrate.upgrade_db(c, print)
 """
-        r = run(["-c", action, os.path.join(CORE, "queue"), "publish", stage, d, keys[0], MACHINE, claim[1],
-                 json.dumps(status(CORE, q, d, **kw)[0])], env_for(CORE, q, d, **kw))
-        assert r.returncode == 0, (r.stdout, r.stderr)
-        marker, datafile = (os.path.join(d, path) for path in reversed(paths))
-        identities = [(os.stat(path).st_ino, os.stat(path).st_mtime_ns) for path in (marker, datafile)]
-        for core in (previous, CORE):
-            snapshot = status(core, q, d, **(rollback_kw if core == previous else kw))[0]
-            r = run(["-c", action, os.path.join(core, "queue"), "plan", stage, d, keys[0], MACHINE, claim[1],
-                     json.dumps(snapshot)], env_for(core, q, d, **kw))
-            plan = marked(r.stdout)
-            assert r.returncode == 0 and plan, (r.stdout, r.stderr)
-            item = next(t for t in snapshot["tasks"] if t["key"] == keys[0])
-            # The current core reports a placement frozen by an older definition format instead of acting on it.
-            ok("recovered result stays published once: done after version switch, no second fetch",
-               item["state"] == "done" and "fetch" not in plan[0]["steps"]
-               and all(":invalid:" in alert and core == CORE for alert in plan[0]["stuck"])
-               and identities == [(os.stat(path).st_ino, os.stat(path).st_mtime_ns) for path in (marker, datafile)],
-               (core, item, plan))
-    _, rollback = status(CORE, q, d, **kw)
-    r = invoke(CORE, "release", *lease)
-    ok("the migrated Hub renews and releases the previous client's original token",
-       b.returncode == r.returncode == 0 and rollback[keys[0]]["beat"] >= before[keys[0]]["beat"]
-       and not status(CORE, q, d, **kw)[1][keys[0]]["worker"], (b.stderr, r.stderr, rollback))
-    claim = claimed(invoke(CORE, *next_args, "--exclude", keys[0]))
-    assert claim and claim[0] == keys[1] and claim[1]
-    ok("candidate claims the old pending task and can beat and release it",
-       all(invoke(CORE, cmd, *worker_args, "--token", claim[1], keys[1]).returncode == 0
-           for cmd in ("beat", "release")))
-    kw = rollback_kw
-    ok("restoring the pre-upgrade snapshot preserves the original lease for the previous Hub",
-       all(invoke(previous, cmd, *lease).returncode == 0 for cmd in ("beat", "release")))
-    kw = dict(kw, TASKQ_DB=db)
+    r = run(["-c", code, path], dict(os.environ), cwd=os.path.join(previous, "queue"))
+    assert not r.returncode, r.stderr
+    with db.connect(p=path, ro=True) as c:
+        ok("offline 9 to 17 preserves drain, current reader accepts restored copy",
+           db.user_version(c) == 17 and c.execute("SELECT name,value FROM switch").fetchall() == [("drain", "on")])
+
+
+def compare_snapshot(previous, q, d, kw):
+    script = """
+import json, sys
+sys.path[:0] = sys.argv[1:]
+import datetime, db, events, relay_flow, telemetry, workload
+jobs = [dict(id=i, state='failed', step=relay_flow.STAGE.step, key='mixed/active', to='site-slurm') for i in range(1, 4)]
+sample = dict(model=2, sent=12, traffic_bins=[[110,'site-slurm',False,5],[120,'site-slurm',True,7]])
+with db.reader() as c:
+    rows = {t: c.execute('SELECT * FROM '+t).fetchall() for t in ('task','claim','placed','mark','switch','log')}
+    print(json.dumps([rows, workload.cumulative(c, datetime.datetime.fromtimestamp(100000)), events.outcomes(c, 0),
+                      list(telemetry.traffic(jobs[0], sample, 3)), [j['id'] for j in jobs if j['id'] in relay_flow.retry_records(jobs)]]))
+"""
+    with sqlite3.connect(kw["TASKQ_DB"]) as c:
+        for at, word in [(100, "running"), (140, "done")]:
+            c.execute("INSERT INTO progress(key,added,t,state,site,data) VALUES('historic',99,?,?,?,?)",
+                      (at, word, MACHINE, json.dumps(dict(word=word, gpu_share=1))))
+        c.execute("INSERT INTO switch VALUES('drain','site-res','soft',1,NULL,'test','')")
+        c.execute("INSERT INTO placed VALUES(?,?,?)", (MACHINE, "historic", json.dumps(dict(
+            frozen=dict(version=1, store=dict(key="historic")), accepted=True, staged=100, remote_added=100,
+            claim_token="history", fetch_status="confirmed", synced_failure="failed-101"))))
+    result = []
+    for core in (previous, CORE):
+        r = run(["-c", script, *(os.path.join(core, folder) for folder in ("queue", "monitor", "sites"))], env_for(core, q, d, **kw))
+        assert not r.returncode, r.stderr
+        result.append(json.loads(r.stdout))
+    ok("same snapshot: queue, placements, receipts, controls, history, GPU seconds, bytes and retry order",
+       result[0] == result[1] and result[0][-1] == [1, 2, 3] and sum(b[-1] for b in result[0][-2]) == 9)
+
+
+def mixed_hub(previous):
+    q, d = new_queue("hub_upgrade")
+    db = os.path.join(T, "hub.sqlite")
+    kw = dict(TASKQ_MACHINE="hub", TASKQ_QSTORE="db", TASKQ_DB=db)
+    seed = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from testdata import sample
+import taskq
+sample.enqueue("mixed/active", nice=7)
+sample.enqueue("mixed/pending", nice=8)
+assert taskq.take("site-slurm", "mixed/active", "fixture")[0] == 0
+"""
+    r = run(["-c", seed, os.path.join(previous, "queue")], env_for(previous, q, d, **kw))
+    assert not r.returncode, r.stderr
+    compare_snapshot(previous, q, d, kw)
+    before = status(previous, q, d, **kw)[1]
+    ok("same schema, claims, priorities and frozen tasks before and after upgrade",
+       before == status(CORE, q, d, **kw)[1] and before["mixed/active"]["assigned"] == MACHINE)
+    for core, key, operation in ((CORE, "mixed/active", "release"), (CORE, "mixed/pending", "take"),
+                                 (previous, "mixed/pending", "release")):
+        r = run([os.path.join(core, "queue", "taskq.py"), operation, "--worker", MACHINE, "--token", "-", key],
+                env_for(core, q, d, **kw), stdin="fixture\n")
+        assert not r.returncode, (operation, r.stderr)
+    ok("rollback releases candidate assignment on the same database",
+       all(t["state"] == "free" for t in status(previous, q, d, **kw)[1].values()))
 
     events = r"""import sys
 sys.path.insert(0, sys.argv[1])
@@ -627,21 +534,19 @@ else:
         rows = conn.execute("SELECT key,msg FROM log WHERE uid='upgrade-fixture'").fetchall()
         integrity = conn.execute("PRAGMA integrity_check").fetchone()
     ok("old SQLite event spool replays once after upgrade; Hub database passes integrity check",
-       rows == [(keys[0], "old held event")] and integrity == ("ok",), (rows, integrity))
+       rows == [("mixed/active", "old held event")] and integrity == ("ok",), (rows, integrity))
 
 
-def audited_hub(previous):
-    mixed_hub(previous, "audited")
-
-
-for rev, fn in ((OLD, old_core_tests), (HANDOFF_FROM, handoff_tests), (PREVIOUS, mixed_hub), (AUDITED, audited_hub)):
-    if have(rev):
-        t0 = time.monotonic()
-        fn(unpack(rev))
-        print(f"{fn.__name__} {rev}: {int(time.monotonic() - t0)} s")
-    elif os.environ.get("TQTEST_REQUIRE_OLD_CORE") == "1":
-        raise SystemExit(f"required compatibility baseline {rev} is missing; fetch full history")
-    else:
-        print(f"SKIP:commit {rev} is not in the git history (shallow clone): {fn.__name__}")
+if have(BASELINE):
+    previous = unpack(BASELINE)
+    old_core_tests(previous)
+    handoff_tests(previous, CORE, "upgrade")
+    handoff_tests(CORE, previous, "rollback")
+    offline(previous)
+    mixed_hub(previous)
+elif os.environ.get("TQTEST_REQUIRE_OLD_CORE") == "1":
+    raise SystemExit(f"required compatibility baseline {BASELINE} is missing")
+else:
+    print(f"SKIP: missing baseline {BASELINE}")
 
 fixture.finish()

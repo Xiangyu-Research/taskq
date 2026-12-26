@@ -97,7 +97,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py` |
 | `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py`, `test_hubloop.py` |
 | `monitor/hubloop.py` | `test_hubloop.py`, `test_hubrun.py`, `test_coordinator.py` |
-| frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls, their arguments and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone), `test_cutover.py` (production's hub, Store and a mid-run worker cut over to this code without a drain) |
+| frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls, their arguments and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and the previous release’s worker and queue against the current ones; that part is skipped in a shallow clone), `test_cutover.py` (the pinned Hub, Store and a mid-run worker cut over to this code without a drain) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_remote_transport.py`, `test_tunnel_control.py`, `test_transfer_rules.py` (`sync/tunnel.py`), `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |
 | anything crossing modules (send, transfer, finish, fetch in one pass) | `test_e2e.py` (resident, separate store and fake Slurm layouts); for pause, drain, claims and recovery also `test_two_site.py` |
 <!-- /tests -->
