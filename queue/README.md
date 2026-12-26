@@ -1017,8 +1017,10 @@ operations is at the top of site_ops.py.
 - The Hub serializes placement and cleanup per site. The executor creates a private receiver under `data/.receive`.
   The tunnel writes numbered files. Assembly seals the inbox against writers and checks only declared members.
   The executor takes the data lock before the queue lock for final installation. No network transfer runs under either.
-  It installs shared roots before private ones with atomic no-replace or exchange and checks the final layout.
-  Linux renameat2 support and a common mount for the receiver and executor copies are required.
+  It installs shared roots before private ones and checks the final layout. Keep the receiver and copies on one mount.
+  Store publication requires Linux renameat2. Executors also support volumes such as BeeGFS where ordinary
+  directory rename refuses an existing empty destination. The executor probes this behavior, uses exclusive
+  hard links for files and preserves a displaced mount link outside the receiver during repair.
 - Before exposing a private root, the executor records its device and inode with a digest of site, key, assignment
   and inventory in `state/copies`. A retry can discard an unaccepted tree only with its original directory identity
   and no matching queue entry. The Hub saves placement and Store baseline before admission. The executor writes
@@ -1398,7 +1400,7 @@ upgrade existing roots remotely.
 Format 10 requires `workspace-10` arguments on workspace operations, including queue edits, and a
 durable inventory receipt per shared input. Each job carries a permanent attempt ID for accounting and retry.
 Each active pause has a request ID in Hub metadata. Its timestamp measures elapsed time only.
-Upgrade all writers together, including the tunnel server (level 34). The public status, collect and Worker
+Upgrade all writers together, including the tunnel server (version 35). The public status, collect and Worker
 handoff versions remain unchanged.
 
 1. Restrict new assignments under the old release. Keep contact for old jobs to finish, return results and retire

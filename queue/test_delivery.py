@@ -383,6 +383,51 @@ class Delivery(TestCase):
         self.data.rename(physical)
         self.data.symlink_to(physical)
 
+    def test_exclusive_executor_rename(self):
+        import delivery
+        import errno
+        unsupported = OSError(errno.EINVAL, "unsupported flags")
+        plain = os.rename
+        def exclusive_dirs(src, dst):
+            if os.path.isdir(src) and not os.path.islink(src) and os.path.lexists(dst):
+                raise FileExistsError(dst)
+            plain(src, dst)
+        with patch.object(delivery, "atomic_rename", side_effect=unsupported), patch.object(os, "rename", exclusive_dirs):
+            self.test_linked_data_volume()
+            for kind in ("file", "dir", "link"):
+                src, dst = (self.home / (kind + s) for s in ("1", "2"))
+                if kind == "file":
+                    src.write_bytes(b"new")
+                    dst.write_bytes(b"preserve")
+                elif kind == "dir":
+                    src.mkdir()
+                    dst.mkdir()
+                else:
+                    src.symlink_to("new")
+                    dst.symlink_to("old")
+                old = dst.lstat()
+                with self.assertRaises(FileExistsError):
+                    delivery.rename(src, dst)
+                self.assertTrue(os.path.samestat(old, dst.lstat()))
+                if kind == "link":
+                    delivery.rename(src, dst, replace_link_at=self.root)
+                    self.assertEqual(os.readlink(dst), "new")
+                elif kind == "file":
+                    with self.assertRaises(FileExistsError):
+                        delivery.rename(src, dst, replace_link_at=self.root)
+                    self.assertEqual(dst.read_bytes(), b"preserve")
+
+    def test_unsupported_overwriting_volume(self):
+        import delivery
+        import errno
+        src, dst = self.home / "src", self.home / "dst"
+        src.mkdir()
+        with patch.object(delivery, "atomic_rename", side_effect=OSError(errno.EINVAL, "unsupported flags")):
+            with self.assertRaises(OSError):
+                delivery.rename(src, dst)
+        self.assertTrue(src.exists())
+        self.assertFalse(dst.exists())
+
     def test_linked_data_volume(self):
         import delivery
         import tunnel

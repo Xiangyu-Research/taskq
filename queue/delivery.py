@@ -1,6 +1,8 @@
 """Executor-only assembly. No network operations. Lock order is data, then queue for the final edit."""
 import ctypes
+import errno
 import fcntl
+from functools import lru_cache
 import json
 import os
 import re
@@ -15,14 +17,61 @@ import proto as P
 import ws_files as W
 
 
-def rename(src, dst, *, exchange=False):
+def atomic_rename(src, dst, *, exchange=False):
     """Linux atomic no-replace or exchange. Never emulate these with check-then-clobber."""
     libc = ctypes.CDLL(None, use_errno=True)
     if not hasattr(libc, "renameat2"):
-        raise OSError("filesystem lacks safe delivery rename")
+        raise OSError(errno.ENOSYS, "filesystem lacks safe delivery rename")
     if libc.renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), 2 if exchange else 1):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), dst)
+
+
+@lru_cache(maxsize=16)
+def _exclusive_dirs(parent, device):
+    """BeeGFS rejects a directory rename even onto an empty directory."""
+    with tempfile.TemporaryDirectory(dir=parent) as probe:
+        src, dst = (tempfile.mkdtemp(dir=probe) for _ in range(2))
+        if os.stat(probe).st_dev != device:
+            return False
+        try:
+            os.rename(src, dst)
+        except FileExistsError:
+            return True
+        return False
+
+
+def rename(src, dst, *, replace_link_at=None):
+    """Executor-only installation under the placement lock or inside an isolated receiver."""
+    try:
+        return atomic_rename(src, dst, exchange=replace_link_at is not None)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+    st = os.lstat(src)
+    if stat.S_ISDIR(st.st_mode):
+        if replace_link_at is not None or not _exclusive_dirs(os.path.dirname(dst), st.st_dev):
+            raise OSError(errno.EOPNOTSUPP, "no exclusive directory rename", dst)
+        os.rename(src, dst)
+        return
+    # Plain rename can overwrite files on these same volumes. Link creation
+    # is exclusive. A crash before unlink leaves two names and blocks admission.
+    if replace_link_at is not None:
+        old = os.lstat(dst)
+        if not stat.S_ISLNK(old.st_mode):
+            raise FileExistsError(dst)
+        # Only a previously authorized mount link can be repaired. Preserve
+        # anything displaced outside the disposable receiver on interruption.
+        folder = tempfile.mkdtemp(dir=quarantine_dir(replace_link_at))
+        saved = os.path.join(folder, "previous")
+        os.rename(dst, saved)
+        if not os.path.samestat(old, os.lstat(saved)):
+            raise OSError(f"changed mount preserved at {saved}")
+    os.link(src, dst, follow_symlinks=False)
+    os.unlink(src)
+    if replace_link_at is not None:
+        os.unlink(saved)
+        os.rmdir(folder)
 
 
 def receivers(root):
@@ -184,11 +233,16 @@ def retire(root, inv, old, base):
     C.fsync_paths([os.path.dirname(path)])
 
 
-def quarantine(root, path):
+def quarantine_dir(root):
     dest = os.path.join(W.data_dir(root), os.path.basename(P.ROOT["quarantine"]))
     if os.path.realpath(dest) != dest:
         raise ValueError("linked quarantine")
     os.makedirs(dest, mode=0o700, exist_ok=True)
+    return dest
+
+
+def quarantine(root, path):
+    dest = quarantine_dir(root)
     saved = os.path.join(dest, os.path.basename(path) + "-" + os.urandom(16).hex())
     rename(path, saved)
     C.fsync_paths([dest, os.path.dirname(path), os.path.dirname(dest)])
@@ -281,7 +335,7 @@ def install(root, inv, a, old, diff, tree):
             if stat.S_ISDIR(os.lstat(src).st_mode):
                 os.mkdir(dst)
             else:
-                rename(src, dst, exchange=os.path.islink(dst))
+                rename(src, dst, replace_link_at=root if os.path.islink(dst) else None)
             C.fsync_paths([os.path.dirname(dst)])
     elif inv.out in diff:
         if old:

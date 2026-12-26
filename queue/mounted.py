@@ -12,7 +12,7 @@ import time
 from contextlib import ExitStack, contextmanager, suppress
 
 import common as C
-from delivery import rename
+from delivery import atomic_rename as rename
 import proto as P
 import ws_files as W
 
