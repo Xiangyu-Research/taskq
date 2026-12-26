@@ -1,6 +1,5 @@
 """One placement operation for initial copies, idle input repair and stopped-copy verification."""
 import os
-import shutil
 import threading
 from pathlib import Path
 from unittest import TestCase
@@ -42,7 +41,7 @@ with patch.object(SO.C, "sha256", wraps=SO.C.sha256) as digest:
     assert SO.op_inventory(dict(spec=reverse, data=str(data))) == ex.wire
     assert not digest.called
 fixture.passed("a read-only mount before a writable mount preserves the Store digest index")
-request = dict(key=key, **ex.wire)
+request = dict(key=key, proof="a"*64, users={}, **ex.wire)
 dest = data / out
 shared, = ex.shared
 expected = {f[0] for f in ex.files}
@@ -53,19 +52,17 @@ with raises(SO.Bad, "workspace root"):
 assert not dest.exists()
 fixture.passed("a fresh send rejects existing queue entries and mismatched copy identities")
 assert set(SO.op_prepare_copy(request)["missing"]) == expected and not dest.exists()
-for r, (src, _) in ex.sources(spec).items():
-    (data / r).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, data / r)
-missing = dest / "rw/x"
-missing.unlink()
-assert SO.op_prepare_copy(request)["missing"] == [out + "/rw/x"]
-shutil.copy2(source / "x", missing)
+def transfer(req):
+    check = SO.op_prepare_copy(req)
+    fixture.receive(root, dict(check, files=check["missing"]), ex.wire, spec)
+    return SO.op_prepare_copy(dict(req, inbox=check["inbox"]))
+
+assert not transfer(request)["missing"]
+fixture.delivered(root, out, added=2)
 with patch.object(SO.C, "sha256", wraps=SO.C.sha256) as digest:
-    assert not SO.op_prepare_copy(dict(request, check="recheck"))["missing"]
-    assert [Path(c.args[0]) for c in digest.call_args_list] == [missing]
     listing = SO.op_list(dict(out=out, key=key, marker=".taskq/done/1", rw_targets=["rw"]))
-    assert len(listing["items"]) == 2 and digest.call_count == 1
-fixture.passed("only the new file is hashed after transfer and the result scan reuses verified writable inputs")
+    assert len(listing["items"]) == 2 and not digest.called
+fixture.passed("the result scan reuses verified writable inputs")
 assert os.readlink(dest / "rw/ref") == "alias/../x" and (dest / "rw/ref").read_text() == "inner"
 fixture.passed("writable links retain the original text and resolve symlink components before parent components")
 for dest_text in ("../../outside", "/etc", "ref", "alias/../../../outside", "alias/../.."):
@@ -77,9 +74,9 @@ fixture.passed("unsafe or cyclic links are rejected before changing a copy")
 (dest / "rw/sub/x").unlink()
 (dest / "scratch").write_text("keep")
 (data / shared).unlink()
-peer = dict(key="other", state="claimed")
+peer = dict(key="other", state="claimed", added=4, input_since=5)
 task = dict(key=key, state="input", added=2, input_since=3)
-repair = dict(request, repair=dict(added=2, input_since=3, users={shared: ["other"]}))
+repair = dict(request, repair=dict(added=2, input_since=3, users={shared: {"other": 4}}))
 with (patch.object(SO, "local_status", return_value=dict(tasks=[task, peer])),
       patch.object(taskq.ST(), "no_claim", return_value=True) as idle):
     assert SO.op_prepare_copy(repair) == dict(busy=["other"])
@@ -90,8 +87,7 @@ with (patch.object(SO, "local_status", return_value=dict(tasks=[task, peer])),
     assert SO.op_prepare_copy(repair) == dict(busy=[key])
     idle.return_value = True
     assert SO.op_prepare_copy(repair)["missing"] == [shared]
-    shutil.copy2(cache, data / shared)
-    assert not SO.op_prepare_copy(repair)["missing"]
+    assert not transfer(repair)["missing"]
     assert (dest / "rw/x").read_text() == "checkpoint" and not (dest / "rw/sub/x").exists()
     fixture.passed("a repair checks the exact input event and peers, preserving modified and deleted checkpoints")
     original = (dest / "plain").stat()

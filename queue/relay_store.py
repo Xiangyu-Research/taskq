@@ -35,6 +35,15 @@ def record(key, rec):
     return Copy.of(key, rec)
 
 
+def removal_guard(key, row, claim, token):
+    """A historical null outside removal only has meaning beside an intact matching placement."""
+    if proto.KEPT_FAILURE not in claim:
+        return bool(row and ("drop_pending" in row or "dropped" in row))
+    copy = record(key, row)
+    return (claim[proto.KEPT_FAILURE] is not None or not copy or copy.dropping or not proto.same_claim(row, token)
+            or "drop_context" in row)
+
+
 def placement_id(site, key, row):
     """Opaque identifier for exactly one accepted generation (assignment, staging, executor entry, frozen definition), even
     after the Hub claim is gone."""

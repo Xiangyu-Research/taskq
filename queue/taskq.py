@@ -1384,6 +1384,25 @@ def _valid_nice(n):
 NICE_RANGE = "nice must be a signed 64-bit integer"
 
 
+def _admit(row, request, current):
+    """Queue lock held. A missing binding can only be recovered by the original proof and row."""
+    import ws_files as W
+    out = row["spec"]["out"]
+    if not proto.copy_root(out, shared=False):
+        return
+    root = os.path.realpath(os.environ["TASKQ_ROOT"])
+    proof = request.get("proof")
+    if current is None and not proof:
+        raise ValueError("missing initial delivery proof")
+    if not proof and (not current or not proto.same_submission(current, request.get("added"))):
+        raise ValueError("wrong executor submission")
+    owner = W.bound(root, out, proof=proof, added=None if proof else current["added"])
+    if "added" in owner and not proto.same_submission(current, owner["added"]):
+        raise ValueError("execution copy already admitted")
+    if current and "added" not in owner:
+        W.save_owner(root, out, dict(owner, added=current["added"]))
+
+
 def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=False, receipts=None):
     """Queue frozen steps. A duplicate delivery confirms the exact original definition.
     For advancement, a None error marks a stale selection skipped without raising an alert. A received item with first set (a
@@ -1391,6 +1410,7 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
     """
     import ws
     messages, errors, pending, previous, first = [], {}, {}, {}, set()
+    requests = {}
     for item in new:
         raw = item.get("spec")
         try:
@@ -1411,6 +1431,8 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
         if partial:
             previous[key] = item["predecessor_added"]
         row = dict(key=key, nice=item["nice"], spec=s, params=s["params"], recipe=proto.WS_RECIPE, exp=None)
+        if receipts is not None:
+            requests[key] = item
         if receive and item.get("first"):
             first.add(key)
         if not frozen.identical(pending.setdefault(key, row), row):
@@ -1430,11 +1452,14 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
             refused = {}
             for key in list(pending):
                 if key not in have and not verify_only:
+                    if receipts is not None:
+                        _admit(pending[key], requests[key], None)
                     continue
                 row = pending.pop(key)
                 if key in have and frozen.identical(have[key].get("spec"), row["spec"]):
                     messages.append(f"exists, skipped: {key}")
                     if receipts is not None:
+                        _admit(row, requests[key], have[key])
                         receipts[key] = dict(status="ok", added=have[key]["added"])
                 else:
                     why = "not in queue" if key not in have else "different frozen definition"
@@ -1497,6 +1522,8 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
             else:
                 write_tasks(tasks)
             if receipts is not None:
+                for t in inserted:
+                    _admit(t, requests[t["key"]], t)
                 receipts.update({t["key"]: dict(status="ok", added=t["added"]) for t in inserted})
     return (X["spec_refused"] if errors else 0), messages, errors
 
@@ -1520,7 +1547,7 @@ def executor_edits(action, requests):
         if any(r["spec"]["key"] != k for k, r in requests.items()):
             raise ValueError("inconsistent task identity")
         rows = {}
-        new = [dict(nice=r["nice"] if action == "add" else 0, spec=r["spec"], first=action == "add" and r.get("first") is True)
+        new = [dict(nice=r["nice"] if action == "add" else 0, spec=r["spec"], proof=r.get("proof"), added=r.get("added"), first=action == "add" and r.get("first") is True)
                for r in requests.values()]
         try:
             _, _, errors = add_tasks(new, receive=True, verify_only=action == "verify", receipts=rows)

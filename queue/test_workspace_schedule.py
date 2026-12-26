@@ -90,6 +90,7 @@ for k in placements:
 
 copy = executor / "data" / export["out"]
 copy.mkdir(parents=True)
+fixture.delivered(executor, export["out"], left["added"])
 fixture.write(copy / "scratch", "unrelated")
 idle = (left["added"], 123)
 
@@ -108,13 +109,8 @@ def send(what, request, **kw):
     if what == "baseline":
         assert request["verify"]
         return True
-    import shutil
     assert what == "send"
-    for rel in request["files"]:
-        source = mounted.Inventory(request["inventory"]).sources(spec)[rel][0]
-        dst = executor / "data" / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, dst)
+    fixture.receive(executor, request, request["inventory"], spec)
     return []
 
 

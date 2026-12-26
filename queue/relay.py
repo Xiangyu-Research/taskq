@@ -809,7 +809,7 @@ def site_for(name, c, s, now, entered=()):
         cl = classes[kind]
         if inbound:
             cl["inbound"].append(key)
-            if job.get("id") is not None and t.get("claim_token") and not t.get("control_error") and key not in c["editing"] and proto.KEPT_FAILURE not in t:
+            if job.get("id") is not None and t.get("claim_token") and not t.get("control_error") and key not in c["editing"] and not ST.removal_guard(key, rec, t, t.get("claim_token")):
                 hold = rec is not None and bool(refill.site_progress(c["view"].get(key)) or refill.store_progress(s, key) is not False)
                 cl["retractable"].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold, transfer=job["id"]))
         elif not confirmed:
@@ -1164,7 +1164,7 @@ def stranded(s, ctxs, now=None):
         pause = controls.pausing(n)
         for t in mine:
             key = t["key"]
-            if key in c["editing"] or t.get("control_error") or proto.KEPT_FAILURE in t:
+            if key in c["editing"] or t.get("control_error") or ST.removal_guard(key, keys.get(key), t, t.get("claim_token")):
                 continue
             if key in s["moving"]:
                 job = s["moving"][key]

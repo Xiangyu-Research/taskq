@@ -129,9 +129,10 @@ with open(path, "wb") as f:
     f.write(b"12345")
 meta = [5, os.stat(path).st_mtime_ns, C.sha256(path)]
 files = [[copy + "/" + name, *meta] for name in ("a.txt", "absent.txt")]
+fixture.delivered(ROOT, copy)
 res = RM.op(NAME, "prepare_copy", fixture.copy_request("ssh/a", copy, files), timeout=120)
-ok("relay_remote.op prepare_copy: the bundle checks a workspace inventory over ssh and returns only the missing path",
-   res["missing"] == [copy + "/absent.txt"])
+ok("relay_remote.op prepare_copy: the bundle checks a workspace inventory over ssh and requests the whole unaccepted root",
+   set(res["missing"]) == {copy + "/absent.txt", copy + "/a.txt"})
 try:
     RM.op(NAME, "no_such_operation", {}, timeout=120)
     got = None

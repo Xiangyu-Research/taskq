@@ -104,6 +104,8 @@ ROOT = dict(
     state="state",               # relay bookkeeping
     jobs="state/jobs",           # a resident executor's workers, run as jobs (queue/jobs.py, sites/resident.py)
     envs_ok="state/envs",        # marker that an env is built <env>.ok (sites/envs.py)
+    copies="state/copies",
+    inbox="data/.receive",
     data_lock="state/data.lock",  # lock for placing and removing inputs (site_ops.lock)
     deploy_lock="state/deploy.lock",  # lock for pushing bundles (relay.py deploy)
     tmp="tmp",                   # temp files for half-transferred files
@@ -240,6 +242,19 @@ def copy_root(rel, *, shared=None):
 
 # ---------------- key -> filename ----------------
 SAFE = "__"
+
+
+def site_args(op):
+    # A mandatory argument also makes earlier site_ops reject this request before reading stdin.
+    if op in ("inventory", "prepare_copy", "send", "queue", "list", "baseline", "publish", "drop", "gc"):
+        return [op, "workspace-1"]
+    return [op]
+
+
+def delivery_proof(site, key, token, inventory):
+    if not all(isinstance(v, str) and v for v in (site, key, token, inventory)):
+        raise ValueError("missing initial delivery identity")
+    return digest(["workspace", site, key, token, inventory])
 
 
 def result_receipt(token, site, spec, items, links, dirs, *, partial=None):

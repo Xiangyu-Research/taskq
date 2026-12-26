@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Cutover rehearsal without a drain: the production core (PROD) runs the hub, a separate Store and a resident executor (test_e2e.py's
-store layout, its worker with two slots) until a real worker runs a task mid-flight; then the hub stops, this core migrates the
-production-made hub database, deploys its bundle through the pass and schedules on.
+"""Rehearse a coordinated cutover. The previous release finishes its own live task and exits.
+The candidate must reject old writes, reuse the Store history and complete a new task.
 
     python3 sites/test_cutover.py (CUTOVER_KEEP=1 keeps the temp dir)"""
 import argparse
@@ -17,7 +16,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
-PROD = "12e27a1cba7d46fa2f82ca719df0a5daf5afead1"
+PROD = "f5f6ab5aba4e7f255b36ca856fcc9be71d097be9"
 
 if subprocess.run(["git", "-C", CORE, "cat-file", "-e", PROD + "^{commit}"], capture_output=True).returncode:
     if os.environ.get("TQTEST_REQUIRE_OLD_CORE") == "1":
@@ -62,6 +61,24 @@ rt = {t["key"]: t for t in E.relay.remote_status(E.NAME)["taskq"]["tasks"]}
 jobs = E.worker_jobs(E.SITE["root"])
 E.step("production: a real worker claimed the task and runs it, writing progress",
        rt.get(key, {}).get("state") in ("claimed", "running") and len(jobs) == 1, (rt, jobs))
+import subprocess
+queue = os.path.join(E.SITE["root"], "queue", "tasks.jsonl")
+def snapshot():
+    return (open(queue, "rb").read(), E.keys(), E.taskq.claim_info(key))
+before = snapshot()
+assert before[1][key]["accepted"] and before[2]
+for core, options in [(OLDC, ["drop", "workspace-1"]), (sys.argv[4], ["drop"])]:
+    mixed = subprocess.run([sys.executable, os.path.join(core, "queue", "site_ops.py"), *options],
+                           env=dict(os.environ, TASKQ_ROOT=E.SITE["root"]), input="{}", capture_output=True, text=True)
+    assert mixed.returncode and "usage: site_ops" in mixed.stderr and snapshot() == before, mixed
+print("PASS: both mixed workspace writers rejected before decoding, original claim and submission unchanged")
+open(os.path.join(CTL, "finish_out_a"), "w").close()
+def drained():
+    return (not E.keys() and E.hub_tasks()[key]["state"] == "done" and not E.taskq.claim_info(key)
+            and not any(j["state"] == "running" for j in E.worker_jobs(E.SITE["root"])))
+E.wait(drained, 120, "old version finishes and retires its own task", act=lambda: E.check(adv=True))
+assert drained()
+print("PASS: safe return to the old writer before cutover, final result accepted and worker drained")
 json.dump(dict(env=dict(os.environ), T=E.T, SD=E.SD, CTL=CTL, key=key, bid=bid, name=E.NAME, root=E.SITE["root"],
                worker=rt[key].get("worker"), job=jobs[0], hub=E.HUB), open(OUT, "w"))
 sys.stdout.flush()
@@ -114,7 +131,7 @@ for d in ("db", "demo", "e2e"):
 STATE = os.path.join(W, "state.json")
 envA = dict(os.environ, E2E_LAYOUT="store", E2E_KEEP="1", E2E_TMP=os.path.join(W, "e2e"), TASKQ_DB=os.path.join(W, "db", "taskq.db"),
             DEMO_DATA_DIR=os.path.join(W, "demo"), TASKQ_REPO=OLDC, TASKQ_BEAT="3", TASKQ_ADD_AFTER="0", WORKER_TEST_GPU="10 10 1000 81920")
-a = subprocess.run([sys.executable, os.path.join(W, "phase_a.py"), OLDC, STATE, os.path.join(W, "train.py")], env=envA, cwd=OLDC,
+a = subprocess.run([sys.executable, os.path.join(W, "phase_a.py"), OLDC, STATE, os.path.join(W, "train.py"), CORE], env=envA, cwd=OLDC,
                    capture_output=True, text=True, timeout=600)
 print(a.stdout[-4000:].rstrip())
 if a.returncode or not os.path.exists(STATE):
@@ -247,37 +264,12 @@ def live_jobs():
     return [j for j in J.jobs(os.path.join(ROOT, proto.ROOT["jobs"])) if j["state"] == "running"]
 
 
-def worker_log():
-    p = os.path.join(ROOT, proto.ROOT["jobs"], f"{st['job']['id']}.log")
-    try:
-        return open(p, errors="replace").read()
-    except OSError:
-        return ""
-
-
 try:
-    WPID = int(st["job"]["pid"])
-    PIDS.add(WPID)
-    TPID = int(open(os.path.join(CTL, "pid_out_a")).read())
     C.write_format(proto.FORMAT)
-    claims0 = ro_db("SELECT * FROM claim")
-    ver0 = ro_db("PRAGMA user_version")[0][0]
-    print(f"seen: hub db schema {ver0}, claim count {len(claims0)}, worker pid {WPID}, training pid {TPID}, progress {prog('out_a')}")
-    ok("before the cutover the task holds one hub claim and runs on the production bundle",
-       len(claims0) == 1 and claims0[0][0] == KA and alive(TPID))
-
-    placed0 = ro_db("SELECT body FROM placed WHERE key=?", (KA,))
-    fz = json.loads(placed0[0][0])["frozen"] if placed0 else {}
-    ok("the previous Hub actually froze the submitted task", fz["store"]["key"] == KA)
-    r = subprocess.run([os.path.join(CORE, "bin", "taskq"), "self", "migrate", "--apply"], capture_output=True, text=True, timeout=300)
-    print("seen: self migrate --apply:", (r.stdout + r.stderr).strip()[-1500:])
-    claims1 = ro_db("SELECT * FROM claim")
-    ver1 = ro_db("PRAGMA user_version")[0][0]
-    ok(f"self migrate --apply succeeds on the production-made hub database (schema {ver0} -> {ver1})", r.returncode == 0 and ver1 == D.VERSION,
-       r.returncode)
-    ok("the running task's claim is preserved by the migration", claims1 == claims0)
-    ok("the task kept running during the migration", alive(TPID), TPID)
-    ok("the placement's frozen definition is unchanged by the migration", ro_db("SELECT body FROM placed WHERE key=?", (KA,)) == placed0)
+    ok("drained Hub has no pending claims or placements", not ro_db("SELECT * FROM claim") and not ro_db("SELECT * FROM placed"))
+    ok("old worker is gone before switching", not live_jobs())
+    old_result = os.path.join(SD, "cut", "out_a", "result.json")
+    previous = open(old_result, "rb").read()
 
     idx = os.path.join(W, "index")
     shutil.copy(os.path.join(CORE, subprocess.run(["git", "-C", CORE, "rev-parse", "--git-path", "index"], capture_output=True,
@@ -293,38 +285,9 @@ try:
     bkey = relay.bundle_key(subprocess.run(["git", "-C", cfg.CORE, "rev-parse", RB.CORE_REF], capture_output=True, text=True).stdout.strip(),
                             RB.config_files(relay.BUNDLE_REF))
     ST.update_state(lambda s: s.setdefault("bundle_for", {}).update({bkey: NBID}))
-    p0 = prog("out_a")
     msgs, stuck = run_pass()
-    print("seen: first pass on the new code:", msgs[-12:], sorted(stuck))
     cur = os.path.basename(os.path.realpath(os.path.join(ROOT, proto.ROOT["current"])))
-    ok(f"the pass's bundle step moves the executor to the new bundle {NBID} (from {st['bid']}) with the task still running",
-       cur == NBID and NBID != st["bid"] and alive(TPID), cur)
-    ok("the first pass on the new code reports no format problem", not any("format" in k for k in stuck)
-       and not any("format" in m for m in msgs), (sorted(stuck), msgs[-5:]))
-
-    wait(lambda: "switching to new code" in worker_log() and f"taking over {KA}" in worker_log(), 90,
-         "the production worker switches to the new bundle")
-    log = worker_log()
-    sw = log[log.find("switching to new code"):]
-    print("seen: worker log at the switch:", [ln for ln in log.splitlines() if "switch" in ln or "taking over" in ln or "code " in ln][-6:])
-    ok("the busy production worker with a free slot hands the running task to the new bundle in flight (same pid, exec'd into the new consume.py)",
-       "running handed to the new code" in sw and alive(WPID) and f"code {NBID}" in sw, sw[:600])
-    ok("the new consume.py adopts the handoff ('taking over' the task) and the training process is the same", f"taking over {KA}" in sw
-       and alive(TPID) and int(open(os.path.join(CTL, "pid_out_a")).read()) == TPID, sw[:600])
-
-    beats = []
-    for _ in range(4):
-        run_pass()
-        beats.append((rtasks().get(KA) or {}).get("beat"))
-        time.sleep(3)
-    claims2 = ro_db("SELECT * FROM claim WHERE key=?", (KA,))
-    print(f"seen: beats after the switch {beats}, claim count {len(claims2)}, progress {p0} -> {prog('out_a')}")
-    ok("heartbeats keep working after the switch (the executor's beat advances)", None not in beats and len(set(beats)) >= 2, beats)
-    ok("the running task keeps exactly one hub claim", len(claims2) == 1 and claims2[0] == claims0[0])
-    ok("progress keeps advancing on the same training process", prog("out_a") > p0 and alive(TPID), (p0, prog("out_a")))
-    bad = [ln for ln in worker_log().splitlines() if "lease-unconfirmed" in ln or "refused" in ln or "!!" in ln or "stall" in ln.lower()]
-    ok("no lease-unconfirmed, refusal or stall in the worker log", not bad, bad[-5:])
-
+    ok("the first drained pass deploys the candidate", cur == NBID and NBID != st["bid"], (cur, msgs, stuck))
     import pipeline
     import ws
     rootb = os.path.join(SD, "cut", "b")
@@ -338,15 +301,8 @@ try:
     wait(lambda: prog("out_b") >= 2, 120, "task b, queued after the switch, starts")
     rb = rtasks().get(KB) or {}
     print(f"seen: task b on the executor: state {rb.get('state')}, worker {rb.get('worker')}; task a worker {st['worker']}")
-    blog = worker_log()
-    ok("the new consume.py, in the same worker, claims the next queued task (its next reply is the one-line JSON the new code reads)",
-       rb.get("state") in ("claimed", "running") and rb.get("worker") == st["worker"] and f"{KB}" in blog[blog.find('taking over'):], (rb, blog[-600:]))
-    ok("only one worker job ran on the executor", len(J.jobs(os.path.join(ROOT, proto.ROOT["jobs"]))) == 1, live_jobs())
-
-    p1 = prog("out_b")
-    wait(lambda: prog("out_b") > p1 + 2 and prog("out_a") > p1, 60, "both tasks train side by side on the new worker")
-    for n in ("out_a", "out_b"):
-        open(os.path.join(CTL, f"finish_{n}"), "w").close()
+    ok("new worker owns the new task", rb.get("state") in ("claimed", "running") and len(live_jobs()) == 1, rb)
+    open(os.path.join(CTL, "finish_out_b"), "w").close()
 
     def done():
         h = {t["key"]: t for t in taskq.local_status()["tasks"]}
@@ -354,8 +310,7 @@ try:
     wait(done, 240, "both tasks finish and are fetched")
     h = {t["key"]: t for t in taskq.local_status()["tasks"]}
     print(f"seen: hub states a={h.get(KA, {}).get('state')} b={h.get(KB, {}).get('state')}")
-    ok("the in-flight task finishes and its completion is accepted by the new site_ops (no reservation refusal)",
-       h.get(KA, {}).get("state") == "done" and not any("reservation" in m for m in LOG), [m for m in LOG if "reservation" in m][-3:])
+    ok("historical completion stays readable without changing the first result", open(old_result, "rb").read() == previous)
     for n in ("a", "b"):
         res = os.path.join(SD, "cut", f"out_{n}", "result.json")
         tl = os.path.join(SD, "cut", f"out_{n}", "train.log")

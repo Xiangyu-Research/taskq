@@ -123,3 +123,56 @@ def dirs_up(ws, rels):
     for r in rels:
         out.update(os.path.join(ws, d) for d in parents(r))
     return sorted(out)
+
+
+def identity(path):
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or os.path.realpath(path) != os.path.abspath(path):
+        raise OSError(f"unsafe copy directory: {path}")
+    return [st.st_dev, st.st_ino]
+
+
+def owner_path(root, out):
+    if not P.copy_root(out, shared=False):
+        raise ValueError("invalid execution root")
+    return os.path.join(root, P.ROOT["copies"], os.path.basename(out))
+
+
+def owner(root, out, *, optional=False):
+    """A receipt binds one admitted queue row to the actual directory. Missing differs from damaged."""
+    path = owner_path(root, out)
+    if os.path.realpath(path) != os.path.abspath(path):
+        raise OSError("linked owner path")
+    try:
+        with open(path, "rb", opener=C.open_log) as f:
+            st = os.fstat(f.fileno())
+            if st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+                raise OSError("unsafe copy record")
+            row = json.load(f)
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise OSError(f"missing copy record: {out}") from None
+    except ValueError:
+        raise OSError(f"invalid copy record: {out}") from None
+    if (not isinstance(row, dict) or not re.fullmatch("[0-9a-f]{64}", str(row.get("proof")))
+            or not isinstance(row.get("root"), list) or len(row["root"]) != 2
+            or not all(type(n) is int for n in row["root"]) or "added" in row and not P.valid_stamp(row["added"])):
+        raise OSError(f"invalid copy record: {out}")
+    return row
+
+
+def bound(root, out, *, added=None, proof=None):
+    row = owner(root, out)
+    if (identity(os.path.join(root, P.ROOT["data"], out)) != row["root"]
+            or proof is not None and row["proof"] != proof or added is not None and not P.same_submission(row, added)):
+        raise OSError(f"execution copy changed: {out}")
+    return row
+
+
+def save_owner(root, out, row):
+    path = owner_path(root, out)
+    if os.path.realpath(path) != os.path.abspath(path):
+        raise OSError("linked owner path")
+    C.atomic_write(path, json.dumps(row), mode=0o600)
+    C.fsync_paths([os.path.dirname(path), os.path.join(root, P.ROOT["state"])])

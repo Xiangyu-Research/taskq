@@ -50,12 +50,7 @@ def request(name, what, data=None, timeout=600, **kw):
     if what == "prepare_copy":
         data = dict(data, check=kw["check"])
     if what == "send":
-        import mounted
-        for rel in data["files"]:
-            source = mounted.Inventory(data["inventory"]).sources(data["spec"])[rel][0]
-            dest = executor / "data" / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, dest)
+        fixture.receive(executor, data, data["inventory"], data["spec"])
         return []
     rc, result, error = fixture.site_op(what, str(executor), data, env=dict(
         TASKQ_QSTORE="files", TASKQ_MACHINE=site, TASKQ_DIR=remote.d, TASKQ_DATA=str(executor / "data")))

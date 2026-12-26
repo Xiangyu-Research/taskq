@@ -1276,10 +1276,9 @@ def test_refcount():
     with (patch.object(RM, "op", return_value=True) as cleanup, patch.object(RM, "edit", return_value=RM.Edit("ok")),
           patched(ST, load_state=lambda *f, **kw: st, update_state=lambda fn, *f, **kw: fn(st))):
         for k, cold in (("t1", {single}), ("t0", {single, shared})):
-            private = keys[k]["private"]
             msgs = relay.execute(NAME, [dict(op="drop", key=k, placement=relay.Placement(k, 1000), added=30)], S0([]))
             assert k not in keys and set(ST.cold_of(st, NAME)) == cold, (msgs, st)
-            cleanup.assert_called_with(NAME, "drop", dict(paths=[private], logs=proto.safe(k)))
+            cleanup.assert_called_with(NAME, "drop", dict(key=k, added=30))
     ok("only unreferenced workspace roots are dropped, and shared inputs go cold after their last user")
 
 
@@ -3018,7 +3017,7 @@ def test_e2e():
     with patched(RM, store_op=short), raises_regex(RT.RelayError, "missing after transfer"):
         RT.stage(NAME, sp["key"], nice=5, say=lambda m: None, token=token)
     assert sent and relay.remote_status(NAME)["taskq"]["tasks"] == [] and sp["key"] not in ST.keys_of(ST.load_state(), NAME), sent
-    assert sp["out"] in ST.cold_of(ST.load_state(), NAME)
+    assert sp["out"] not in ST.cold_of(ST.load_state(), NAME)
     assert RT.stage(NAME, sp["key"], nice=5, token=token) == sp["key"]
     row = ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]]
     assert row["inventory"] == proto.digest(real_store("inventory", dict(spec=sp)))
@@ -3982,7 +3981,7 @@ def run_op(what, R, data, wait=True):
     """Run one site_ops.py operation locally (root R) → (exit code, result, stderr); wait=False → the process."""
     if wait:
         return fixture.site_op(what, R, data)
-    p = subprocess.Popen([sys.executable, os.path.join(HERE, "site_ops.py"), what], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    p = subprocess.Popen([sys.executable, os.path.join(HERE, "site_ops.py"), *proto.site_args(what)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, env=dict(os.environ, TASKQ_ROOT=R))
     p.stdin.write(json.dumps(data))
     p.stdin.close()
@@ -4016,6 +4015,7 @@ def test_place_lock():
     fcntl.flock(lk, fcntl.LOCK_EX)
     files = [[root + "/a.dat", x.st_size, x.st_mtime_ns, hashlib.sha256(b"a").hexdigest()],
              [root + "/b.dat", 1, 1, hashlib.sha256(b"b").hexdigest()]]
+    fixture.delivered(R, root)
     p = run_op("prepare_copy", R, fixture.copy_request("D1", root, files), wait=False)
     t0 = time.time()
     while p.poll() is None and time.time() - t0 < 30 and not blocked_on_lock(p.pid):
@@ -4025,7 +4025,7 @@ def test_place_lock():
     lk.close()
     out = C.json_frame(p.stdout.read())
     p.wait(timeout=30)
-    assert waited and p.returncode == 0 and out["missing"] == [root + "/b.dat"] and out["free"] >= 0, (waited, p.returncode, out)
+    assert waited and p.returncode == 0 and set(out["missing"]) == {root + "/a.dat", root + "/b.dat"} and out["free"] >= 0, (waited, p.returncode, out)
     ok("prepare_copy waits for the data lock and reports incomplete files")
 
 
@@ -4041,7 +4041,11 @@ def test_logs_exact():
     os.makedirs(os.path.join(R, "data", "out", "X"))
     rc, res, err = run_op("list", R, dict(out="out/X", marker=".taskq/done/1", rw_targets=[], key="X/tr"))
     assert rc == 0 and sorted(os.path.basename(i[0]) for i in res["items"]) == sorted(mine), (rc, res, err)
-    rc, n, err = run_op("drop", R, dict(paths=[], logs=S.safe("X/tr")))
+    import ws
+    out = ws.mounted_copy("X/tr")
+    os.makedirs(os.path.join(R, "data", out))
+    fixture.delivered(R, out, 5)
+    rc, n, err = run_op("drop", R, dict(key="X/tr", added=5))
     assert rc == 0 and sorted(os.listdir(L)) == sorted(other), (rc, err, os.listdir(L))
     ok("part logs are recognized as <key>__<job>_part<N>.log: logs of a key that extends the prefix (a/b and a/b/c) are not fetched or removed")
 

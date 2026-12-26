@@ -308,6 +308,9 @@ class Inventory:
             for p, v in (rows or {"": None}).items():
                 yield b, join(b, p), v
 
+    def slots(self):
+        return {r: str(i) for i, r in enumerate(sorted(r for r, *_ in self.files))}
+
     @property
     def files(self):
         return [[r, *v[:3]] for _, r, v in self.members() if isinstance(v, list)]
@@ -437,29 +440,6 @@ def matches(actual, recorded, *, baseline=False):
     return actual == recorded
 
 
-def recover_part(journal, proof, targets):
-    """Only reclaim the exact cross-filesystem temporary inode owned by this publication."""
-    try:
-        with open(journal) as f:
-            owner, rel, name, dev, ino = json.load(f)
-    except FileNotFoundError:
-        return
-    if owner != proof or rel not in targets or not name.startswith(".taskq-") or os.path.basename(name) != name:
-        raise ValueError("unverified publication temporary file")
-    parent = os.path.dirname(targets[rel])
-    if os.path.realpath(parent) != parent:
-        raise ValueError("linked publication temporary directory")
-    path = join(parent, name)
-    try:
-        st = os.lstat(path)
-        if (st.st_dev, st.st_ino, st.st_uid, st.st_nlink) != (dev, ino, os.geteuid(), 1):
-            raise ValueError("publication temporary file replaced")
-        os.unlink(path)
-    except FileNotFoundError:
-        pass  # rename already committed
-    os.unlink(journal)
-
-
 def protect_version(fd, stamp):
     """Guard a digest across an intentional ctime change (utime or rename).
 
@@ -502,8 +482,46 @@ def rename_verified(src, dst, row):
     return None
 
 
-def install(src, rel, dst, link, journal, proof, row):
-    """Rename the verified file directly when possible. Journal only a cross-volume copy."""
+def volume(path):
+    """Find the destination mount, including bind mounts, even before its parent exists."""
+    p = os.path.dirname(path)
+    while not os.path.isdir(p):
+        p = os.path.dirname(p)
+    if os.path.realpath(p) != p:
+        raise ValueError(f"linked destination: {p}")
+    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with open(f"/proc/self/fdinfo/{fd}") as info:
+            return next(int(line.split()[1]) for line in info if line.startswith("mnt_id:"))
+    finally:
+        os.close(fd)
+
+
+def receiving_volume(root, inbox, targets, sizes, proof):
+    """Check the whole operation before removing anything. Only use the configured private tmp volume."""
+    local = volume(join(inbox, "probe"))
+    tmp = join(root, P.ROOT["tmp"])
+    need = {}
+    for path, size in sizes:
+        mount = volume(path)
+        if mount != local:
+            need[mount] = need.get(mount, 0) + size
+    if not need:
+        return tmp
+    os.makedirs(tmp, exist_ok=True)
+    W.identity(tmp)
+    if need.keys() != {volume(join(tmp, "probe"))} or any(C.under(tmp, p) or C.under(p, tmp) for p in targets):
+        raise ValueError(f"no private staging on destination mounts {sorted(need)}")
+    if shutil.disk_usage(tmp).free < sum(need.values()):
+        raise ValueError(f"not enough space for cross-volume publication at {tmp}")
+    with tempfile.TemporaryDirectory(dir=tmp, prefix=".fetch-" + proof + "-") as probe:
+        with tempfile.NamedTemporaryFile(dir=probe, delete=False) as f:
+            os.replace(f.name, join(probe, "probe"))
+    return tmp
+
+
+def install(src, dst, link, tmp, proof, row):
+    """Cross mounts through a private same-volume inode, never through the user's tree."""
     if link is not None:
         os.makedirs(os.path.dirname(src), exist_ok=True)
         os.symlink(link, src)
@@ -513,18 +531,30 @@ def install(src, rel, dst, link, journal, proof, row):
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
-    name = ".taskq-" + os.urandom(16).hex() + P.TMP
-    tmp = join(os.path.dirname(dst), name)
-    if link is not None:
-        os.symlink(link, tmp)
-    else:
-        os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    st = os.lstat(tmp)
-    C.atomic_write(journal, json.dumps([proof, rel, name, st.st_dev, st.st_ino]), mode=0o600)
+    os.makedirs(tmp, exist_ok=True)
+    W.identity(tmp)
+    base = tempfile.mkdtemp(dir=tmp, prefix=".fetch-" + proof + "-")
+    part = join(base, "member")
     if link is None:
-        shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
-    os.unlink(journal)
+        os.close(os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    else:
+        os.symlink(link, part)
+    st = os.lstat(part)
+    try:
+        if link is None:
+            shutil.copy2(src, part)
+            C.fsync_paths([part])
+            if not row or C.sha256(part) != row[-1]:
+                raise ValueError("cross-volume copy changed")
+        if not os.path.samestat(st, os.lstat(part)):
+            raise ValueError("publication temporary file replaced")
+        os.replace(part, dst)
+    finally:
+        if os.path.lexists(part):
+            if not os.path.samestat(st, os.lstat(part)):
+                raise ValueError("publication temporary file replaced")
+            os.unlink(part)
+        os.rmdir(base)
 
 
 def destinations(a, sp, rw):
@@ -649,7 +679,6 @@ def publish(a, data, sp, tunnel, ops):
         C.atomic_write(join(root, P.WS_SENT), json.dumps(sent))
         C.fsync_paths([meta])
 
-    journal = join(meta, "publishing.tmp.json")
     retry = bool(sent.get("publishing"))
     cache = Verified(ops.root(), root)
     previous_commit = sent.get("published") or {}
@@ -658,8 +687,6 @@ def publish(a, data, sp, tunnel, ops):
             recheck()
             if retry and sent["publishing"] != proof:
                 raise ValueError("a different result publication is incomplete")
-            if retry:
-                recover_part(journal, proof, targets)
             stamp = marker_stamp()
             if not retry and previous_commit.get("receipt") == proof:
                 if stamp != previous_commit["marker"]:
@@ -749,8 +776,11 @@ def publish(a, data, sp, tunnel, ops):
                 old.update(join(src, rel) for rel in (*fs, *ls))
                 old_dirs.update(join(src, d) for d in ds)
             elapsed("conflict check")
+            sizes = ((targets[r], want[r][0] if r in incoming else 0) for r in (*incoming, *links, *dirs))
+            tmp = receiving_volume(ops.root(), inbox, rw.values(), sizes, proof)
             sent["publishing"] = proof
             C.atomic_write(join(root, P.WS_SENT), json.dumps(sent))
+            C.fsync_paths([meta])
             new_dirs = {targets[d] for d in dirs}
             new = {targets[r] for r in (*want, *links)}
             gone = sorted(old - new)
@@ -767,7 +797,7 @@ def publish(a, data, sp, tunnel, ops):
                 cache.current.pop(dst, None)
                 cache.previous.pop(dst, None)
                 src = paths[r] if r in incoming else join(inbox, r)
-                row = install(src, r, dst, links.get(r), journal, proof, staged.current.get(src))
+                row = install(src, dst, links.get(r), tmp, proof, staged.current.get(src))
                 if row:
                     cache.current[dst] = row
                     carried += 1

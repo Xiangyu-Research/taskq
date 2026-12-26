@@ -49,6 +49,15 @@ def plan(state, queue=snap):
     return fixture.relay_plan(queue, site, report(state), st), st
 
 
+for suspect in (deleting, dict(good, claim_token="different"), dict(good, accepted="invalid")):
+    put(suspect)
+    from unittest import TestCase
+    with TestCase().assertRaises(R.RT.RelayError):
+        R.RT.check_claim(site, k, "tok", transfer=True)
+put(good)
+R.RT.check_claim(site, k, "tok", transfer=True)
+ok("a historical null alone does not freeze an intact assignment; removal and unknown records still block", True)
+
 for bad in (dict(deleting, drop_pending="other"), dict(deleting, drop_if_idle=[456., "free"]),
             dict(deleting, drop_if_held="other"), dict(good, drop_if_idle=[123., "free"]),
             dict(deleting, dropped=time.time())):

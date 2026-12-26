@@ -238,7 +238,8 @@ def site_op(what, root, data=None, env=None, **kw):
     if os.path.dirname(FIX) not in sys.path:
         sys.path.insert(0, os.path.dirname(FIX))
     import common
-    r = run(os.path.join(os.path.dirname(FIX), "site_ops.py"), what, input=json.dumps(data),
+    import proto
+    r = run(os.path.join(os.path.dirname(FIX), "site_ops.py"), *proto.site_args(what), input=json.dumps(data),
             env=dict(os.environ, TASKQ_ROOT=root, **(env or {})), **kw)
     return r.returncode, common.json_frame(r.stdout) if not r.returncode else None, r.stderr
 
@@ -288,4 +289,38 @@ def relay_plan(s, name, rs, st, **kw):
 def copy_request(key, out, files=()):
     """A private root with regular files and no mounts."""
     rows = [["", None]] + [[os.path.relpath(r, out), [*meta, 1]] for r, *meta in files]
-    return dict(key=key, out=out, roots=[[out, "private", rows]])
+    return dict(key=key, out=out, proof="a"*64, users={}, roots=[[out, "private", rows]])
+
+
+def crash_at(fn, code=72):
+    """Execute a precise crash cut with no Python cleanup in the child."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            fn(lambda: os._exit(code))
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+    status = os.waitpid(pid, 0)[1]
+    assert os.waitstatus_to_exitcode(status) == code, status
+
+
+def receive(root, request, inventory, spec):
+    import delivery
+    import mounted
+    inv = mounted.Inventory(inventory)
+    slots = inv.slots()
+    dst = delivery.inbox(str(root), inv.out, request["inbox"])
+    for rel in request["files"]:
+        shutil.copy2(inv.sources(spec)[rel][0], os.path.join(dst, slots[rel]))
+
+
+def delivered(root, out, added=None, proof="a"*64):
+    import proto
+    import ws_files
+    row = dict(proof=proof, root=ws_files.identity(os.path.join(root, proto.ROOT["data"], out)))
+    if added:
+        row["added"] = added
+    ws_files.save_owner(root, out, row)

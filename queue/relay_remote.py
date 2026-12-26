@@ -152,8 +152,8 @@ def edit(name, action, key, **args):
     return _edits(name, action, {key: args})[key]
 
 
-def verify(name, specs):
-    return _edits(name, "verify", {spec["key"]: dict(spec=spec) for spec in specs})
+def verify(name, specs, identities=None):
+    return _edits(name, "verify", {spec["key"]: dict(spec=spec, **(identities or {}).get(spec["key"], {})) for spec in specs})
 
 
 def op(name, what, data=None, timeout=600, say=None, on_items=None, check="precheck"):
@@ -165,7 +165,7 @@ def op(name, what, data=None, timeout=600, say=None, on_items=None, check="prech
     sh = cfg.bundle_rel("queue", "site_ops.py")
     cd = code_dir(name)
     guard = f"[ -f {shlex.quote(sh)} ] || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
-    cmd = f"{prefix(name, guard)} python3 {sh} {what}"
+    cmd = f"{prefix(name, guard)} python3 {sh} {shlex.join(proto.site_args(what))}"
     import transfer_job
     release = transfer_job.on_received(data["frm"], data.get("transfer_session")) if what == "publish" else None
     if what == "prepare_copy":

@@ -76,7 +76,9 @@ def check_claim(name, key, token, *, transfer=False):
     if token and not proto.owns_assignment(lease, name, token):
         raise RelayError(f"{key}: {name} no longer holds this claim")
     if transfer and lease and proto.KEPT_FAILURE in lease:
-        raise RelayError(f"{key}: removal decision pending reconciliation")
+        row = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
+        if ST.removal_guard(key, row, lease, token):
+            raise RelayError(f"{key}: removal decision pending reconciliation")
 
 
 def accept(name, sent):
@@ -154,6 +156,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
     roots = [private, *shared]
     request = dict(key=key, marker=real["done"][0], **ex.wire)
     inventory = proto.digest(ex.wire)
+    request["proof"] = proto.delivery_proof(name, key, token, inventory)
 
     with transfer_job.scope(name, sending=True), target_lock(name, say, who=key, give_up=cancelled) as held:
         if not held or cancelled():
@@ -184,11 +187,12 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                 def protect(st):
                     ST.keys_of(st, name)[key]["shared"] = sorted(previous.union(shared))
                 ST.update_state(protect, "keys", site=name, key=key)
-            users = {p: [r for r, k in staged.items() if r != key and p in ST.inputs_of(k)] for p in shared}
+            users = {p: {r: peer.remote_added if (peer := ST.record(r, k)) and peer.accepted and not peer.dropping else None
+                         for r, k in staged.items() if r != key and p in ST.inputs_of(k)} for p in shared}
             request["repair"] = dict(added=idle[0], input_since=idle[1], users=users, previous=sorted(previous))
         elif old is not None:
             # A concurrent stage may have queued this task after the planner saw an empty queue.
-            reply = RM.edit(name, "verify", key, spec=submitted)
+            reply = RM.edit(name, "verify", key, spec=submitted, **admission(name, key, old))
             if reply.status == "ok":
                 if proto.same_claim(old, token):
                     verify_baseline(name, old, real, ex)
@@ -220,6 +224,8 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             if reply.status != "absent" or current.accepted or not proto.same_claim(old, token):
                 raise RelayError(f"{key}: cannot confirm the earlier placement: {reply.message}")
 
+        if idle is None:
+            request["users"] = {p: [r for r, k in staged.items() if r != key and p in ST.inputs_of(k)] for p in shared}
         prepared = meta_op(name, "prepare_copy", request, len(ex.files))
         if users := prepared.get("busy"):
             if key not in users:
@@ -227,7 +233,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             return outcome("deferred")
         kept = False
         try:
-            reply = place_inputs(name, key, real, request, ex, prepared, staged, cancelled, say)
+            reply = place_inputs(name, key, real, request, ex, prepared, cancelled, say)
             if not reply:
                 return
             staged_at = time.time()
@@ -244,13 +250,13 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             kept = True
         finally:
             if not kept:
-                ST.update_state(lambda st: ST.chill(st, name, roots), "keys", "cold", site=name)
+                ST.update_state(lambda st: ST.chill(st, name, set(shared)), "keys", "cold", site=name)
         if idle is None:
             confirm_sent(name, real, token, ex)
         if cancelled():
             return outcome("cancelled")
         if idle is None:
-            reply = RM.edit(name, "add", key, spec=submitted, nice=int(nice), **({"first": True} if first else {}))
+            reply = RM.edit(name, "add", key, spec=submitted, nice=int(nice), proof=request["proof"], **({"first": True} if first else {}))
             if reply.status == "spec_refused":
                 task = taskq.find_task(key)
                 check_claim(name, key, token, transfer=True)
@@ -266,7 +272,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
         return key
 
 
-def place_inputs(name, key, real, request, ex, check, staged, cancelled, say):
+def place_inputs(name, key, real, request, ex, check, cancelled, say):
     """An intact cache costs one scan. Never skip the second check after a push."""
     import budget
     files, miss = ex.files, check["missing"]
@@ -275,14 +281,8 @@ def place_inputs(name, key, real, request, ex, check, staged, cancelled, say):
         raise RelayError(f"{key}: {issue} on {M.label(name)} before transfer")
     if cancelled():
         return outcome("cancelled")
-    if "repair" not in request:
-        changed = set(check["changed"]) & set(ex.shared)
-        users = sorted(r for r, k in staged.items() if r != key and changed & ST.inputs_of(k))
-        if users:
-            hold(name, key, users, say)
-            return outcome("deferred")
     if miss:
-        bad = RM.store_op("send", dict(to=name, files=miss, into="data", spec=real, inventory=ex.wire),
+        bad = RM.store_op("send", dict(to=name, files=miss, into="data", spec=real, inventory=ex.wire, inbox=check["inbox"]),
                           timeout=proto.MOVE_TIMEOUT, say=say)
         if bad:
             raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
@@ -292,7 +292,7 @@ def place_inputs(name, key, real, request, ex, check, staged, cancelled, say):
     if cancelled():
         return outcome("cancelled")
     started = time.monotonic()
-    reply = meta_op(name, "prepare_copy", request, len(files), check="recheck")
+    reply = meta_op(name, "prepare_copy", dict(request, inbox=check["inbox"]), len(files), check="recheck")
     say(f"input verification after transfer: {time.monotonic() - started:.3f}s")
     if reply.get("busy"):
         return outcome("deferred")
@@ -467,6 +467,15 @@ def unhold(st, name, key):
             st.pop("in_use")
 
 
+def admission(name, key, row):
+    copy = ST.record(key, row)
+    if copy is None:
+        raise RelayError(f"{key}: invalid copy")
+    if copy.accepted:
+        return dict(added=copy.remote_added)
+    return dict(proof=proto.delivery_proof(name, key, copy.placement.claim_token, row.get("inventory")))
+
+
 def verify_baseline(name, row, real, ex):
     if not row.get("inventory") or proto.digest(ex.wire) != row["inventory"]:
         raise RelayError(f"{real['key']}: no matching inventory; keeping the executor copy")
@@ -499,7 +508,7 @@ def resend(name, say=print, *, only=None, token=None):
         if not specs:
             say("no staged tasks to verify")
             return
-        replies = RM.verify(name, specs)
+        replies = RM.verify(name, specs, {s["key"]: admission(name, s["key"], rows[s["key"]]) for s in specs})
         matched = {}
         for key, reply in replies.items():
             if reply.status == "ok":
@@ -867,8 +876,11 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
                 return f"task not removed, paths left: {reply.message or reply.status}"
             current = ST.record(key, keys[key])
         try:
-            paths = ST.droppable(keys, key, ST.paths_of(keys[key]) - ST.inputs_of(keys[key]))
-            if RM.op(name, "drop", dict(paths=paths, logs=proto.safe(key))) is not True:
+            row = keys[key]
+            witness = dict(added=current.remote_added)
+            if not current.accepted and row.get("inventory"):
+                witness.update(admission(name, key, row))
+            if RM.op(name, "drop", dict(key=key, **witness)) is not True:
                 raise RelayError("executor did not confirm cleanup")
         except (RuntimeError, OSError, RelayError) as e:
             finish_removal(name, key, current, note, paths_left=True)

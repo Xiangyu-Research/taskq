@@ -55,8 +55,9 @@ def place(tmp):
     a = put(D, out + "/a", 100)
     digest = sha256(b"x"*100).hexdigest()
     request = fixture.copy_request("hp", out, [[*a, digest]])
+    fixture.delivered(R, out)
     hit = rpy("x", "prepare_copy", request)
-    assert hit["missing"] == [] and hit["free"] >= 0 and hit["private_bytes"] > 0
+    assert hit["missing"] == [] and hit["free"] >= 0 and not hit["changed"]
     path = os.path.join(D, a[0])
     with open(path, "wb") as f:
         f.write(b"y"*100)
@@ -80,6 +81,12 @@ def gc_local(tmp):
     os.link(os.path.join(data, hard), outside)
     os.symlink(outside, os.path.join(data, link))
 
+    import mounted
+    for b in (old, hard, link, new):
+        idx = mounted.Verified(root, b)
+        st = os.lstat(os.path.join(data, b))
+        idx.current = {"": [st.st_dev, st.st_ino]}
+        idx.save()
     def gc(*free):
         with patch.object(SO, "root", return_value=root), \
                 patch.object(shutil, "disk_usage", side_effect=[SimpleNamespace(free=n) for n in free]) as usage:
@@ -100,7 +107,7 @@ def gc_local(tmp):
     rpy = local_rpy(root)
     invalid = ["unknown/root", "../a/b", new + "/child", "mounted", "mounted/../mounted/x"]
     assert not rpy("x", "gc", dict(soft_gb=10**9, cold=invalid))["removed"]
-    private = "mounted/" + "a" * 64
+    private = ws.mounted_copy("fixture")
     put(data, private + "/file", 1)
     for bad in [*invalid, new]:
         rc, _, _ = fixture.site_op("drop", root, dict(paths=[bad], logs="fixture"), cwd=REPO)
@@ -108,9 +115,10 @@ def gc_local(tmp):
     assert os.path.exists(os.path.join(data, "unknown/root")) and os.path.exists(os.path.join(data, new))
     path = os.path.join(data, "mounted")
     moved = os.path.join(tmp, "relocated")
+    fixture.delivered(root, private, 5)
     os.rename(path, moved)
     os.symlink(moved, path)
-    drop = dict(paths=[private], logs="fixture")
+    drop = dict(key="fixture", added=5)
     assert fixture.site_op("drop", root, drop, cwd=REPO)[0]
     assert os.path.isfile(os.path.join(data, private, "file"))
     os.unlink(path)
@@ -294,28 +302,11 @@ def test_workspace_place_rejects_retired_files():
         rc, _, err = fixture.site_op("prepare_copy", root, request, cwd=REPO)
         assert rc != 0 and "unexpected entries" in err and os.path.isdir(path)
         shutil.rmtree(os.path.join(data, out, extra.split("/")[0]))
-    os.makedirs(os.path.join(data, out, ".taskq/done"))
-    rc, result, err = fixture.site_op("prepare_copy", root, request, cwd=REPO)
-    assert rc == 0 and result["private_bytes"] >= 0 and result["missing"] == [], err
-    ok("a workspace staging operation refuses unlisted old files and links without deleting them, and succeeds once clean")
-    request["marker"] = ".taskq/done/1"
-    pending = os.path.join(data, out, request["marker"] + ".tmp")
-    for invalid in ("", "a"*31, "a"*33, "A"*32, "g"*32):
-        with open(pending, "w") as f:
-            f.write(invalid)
-        assert fixture.site_op("prepare_copy", root, request, cwd=REPO)[0] != 0 and os.path.isfile(pending)
-    assert fixture.site_op("prepare_copy", root, dict(request, marker=".taskq/done/2"), cwd=REPO)[0] != 0
-    with open(pending, "w") as f:
-        f.write(os.urandom(16).hex())
-    rc, result, err = fixture.site_op("prepare_copy", root, request, cwd=REPO)
-    assert rc == 0 and not result["missing"] and os.path.isfile(pending), err
-    with open(pending, "w") as f:
-        f.write("unrelated")
-    assert fixture.site_op("prepare_copy", root, request, cwd=REPO)[0] != 0
-    os.unlink(pending)
-    os.symlink("missing", pending)
-    assert fixture.site_op("prepare_copy", root, request, cwd=REPO)[0] != 0
-    ok("only the exact step's completion reservation (one launch nonce) can survive a restage")
+    assert fixture.site_op("prepare_copy", root, request, cwd=REPO)[0]
+    fixture.delivered(root, out)
+    assert not fixture.site_op("prepare_copy", root, request, cwd=REPO)[0]
+    ok("unowned directories are never adopted, even when empty")
+
 
 if __name__ == "__main__":
     main()

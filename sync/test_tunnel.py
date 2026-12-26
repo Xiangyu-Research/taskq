@@ -578,7 +578,8 @@ except OSError as e:
 
 wide = Path(T, "wide")
 user_files = {"first": 1, "second": 2, "third": 3, "last.tunnelpart": 4, "d/a.tunnelpart": 5, "e/last": 6}
-make(wide, {**user_files, tunnel.part_path("first", "owner"): 7})
+user_files.update({tunnel.part_path("first", "owner"): 7, "d/alias.123.tmp": 1})
+make(wide, user_files)
 ok("listing retains user .tunnelpart files while excluding staging", tunnel.scan(wide)[1].keys() == user_files.keys())
 namespace = {}
 exec(tunnel.remote_source(tunnel.walk_files), namespace)

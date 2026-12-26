@@ -326,7 +326,7 @@ def test_in_bundle(T, bid, path):
     ops = os.path.join(cur, BQ, "site_ops.py")
 
     def op(what, data, **kw):
-        r = run(["python3", ops, what], dict(env, **kw), input=json.dumps(data))
+        r = run(["python3", ops, *proto.site_args(what)], dict(env, **kw), input=json.dumps(data))
         out = [ln for ln in r.stdout.splitlines() if ln.startswith(proto.JSON_MARK)]
         return r.returncode, json.loads(out[-1][len(proto.JSON_MARK):]) if out else None, r.stderr
     rc, st, err = op("status", {})

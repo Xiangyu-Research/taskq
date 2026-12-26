@@ -278,6 +278,9 @@ def owned_parent(root, rel, create=False):
                 next_fd = os.open(component, flags, dir_fd=fd)
             os.close(fd)
             fd = next_fd
+        if create:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_SH)
         yield fd, nodes[-1]
     finally:
         os.close(fd)
@@ -486,6 +489,7 @@ def receive_file(root, rel, size, mtime, mode, inp, owner, *, corrupt=False, evi
             staging = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
             try:
                 with os.fdopen(staging, "wb") as out:
+                    fcntl.flock(out, fcntl.LOCK_SH)
                     for _, data in read_chunks(inp.read, size):
                         left -= len(data)
                         out.write(data)
@@ -902,6 +906,7 @@ def handler(reg, key, box=None, web=None):
             S.parts.add(rel)
             fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
             try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
                 got = 0
                 if n:
                     S.begin_body()
@@ -1445,12 +1450,13 @@ def local_copy(src, dst, files, rule=COPY, progress=None, verified=None):
                     outcomes[r] = SKIPPED
                     continue
                 part = part_path(leaf, RUN + secrets.token_hex(4))
+                owned = False
                 try:
                     linked = False
                     if rule.link and os.fstat(fd).st_dev == st.st_dev:
                         try:
                             os.link(os.path.realpath(a), part, follow_symlinks=False, dst_dir_fd=fd)
-                            linked = True
+                            linked = owned = True
                         except OSError:
                             pass
                     if linked:
@@ -1462,6 +1468,8 @@ def local_copy(src, dst, files, rule=COPY, progress=None, verified=None):
                         with open(a, "rb") as inp:
                             with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                                    0o600, dir_fd=fd), "wb") as out:
+                                owned = True
+                                fcntl.flock(out, fcntl.LOCK_SH)
                                 expected = copy_body(inp, out, progress)
                             for current in (os.fstat(inp.fileno()), os.stat(a)):
                                 if not os.path.samestat(st, current) or st.st_ctime_ns != current.st_ctime_ns:
@@ -1474,7 +1482,8 @@ def local_copy(src, dst, files, rule=COPY, progress=None, verified=None):
                 except Kept:
                     outcomes[r] = SKIPPED
                 finally:
-                    clear_at(fd, part)
+                    if owned:
+                        clear_at(fd, part)
         except OSError as e:
             log(f"failed {r}: {e}")
             outcomes[r] = FAILED
@@ -1706,18 +1715,38 @@ def pull(name, src, dst, items, *, have=None, verified=None):
     return transfer(name, src, dst, [(r, (int(n), int(m))) for r, n, m in items], sending=False, verified=verified).failed
 
 
-def walk_files(top):
-    """Visit each directory once, without sorting, following links or restarting a directory cursor."""
+def active_part(path):
+    """A name is only a hint. Exclude an actual locked transfer, including in the standalone scanner."""
+    import fcntl
     import os
     import re
     import stat
-    staging = re.compile(r"\.tq-[0-9a-f]{40}\.tunnelpart")
+    if not re.fullmatch(r"\.tq-[0-9a-f]{40}\.tunnelpart", os.path.basename(path)):
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def walk_files(top):
+    """Visit each directory once, without sorting, following links or restarting a directory cursor."""
+    import os
+    import stat
 
     def walk(directory):
         metadata = os.path.basename(os.path.join(top, directory).rstrip("/")) == ".taskq"
         with os.scandir(os.path.join(top, directory)) as entries:
             for item in entries:
-                if staging.fullmatch(item.name):
+                if active_part(item.path):
                     continue
                 rel = os.path.join(directory, item.name)
                 try:
@@ -1875,13 +1904,11 @@ def peer_files(name, top, stop, rows=None):
 def scan(top, rels=None, links=False, regular=False):
     """Stat a specified file list or tree for listing and comparison commands."""
     import os
-    import re
     import stat
     entries = {}
-    staging = re.compile(r"\.tq-[0-9a-f]{40}\.tunnelpart")
 
     def entry(rel, required=False):
-        if rels is None and staging.fullmatch(os.path.basename(rel)):
+        if rels is None and active_part(os.path.join(top, rel)):
             return
         path = os.path.join(top, rel) if rel or rels is not None else top
         try:
@@ -1924,6 +1951,8 @@ def remote_source(fn):
             return "".join(inspect.getblock(_SOURCE.splitlines(keepends=True)[f.__code__.co_firstlineno - 1:]))
         return inspect.getsource(f)
     plain = source(fn)
+    if fn in (walk_files, scan):
+        plain = source(active_part) + "\n" + plain
     if fn is put_links:
         prefix = ("import hashlib, os, secrets, stat\nfrom contextlib import contextmanager, suppress\n"
                   f"PART_SUFFIX = {PART_SUFFIX!r}\n")

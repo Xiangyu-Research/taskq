@@ -642,6 +642,11 @@ def step_stop():
     D = os.path.join(RROOT, "data")
     old = proto.WS_COPIES + "/input-" + "a" * 64
     wb(os.path.join(D, old, "a.txt"), text_of(1))
+    import mounted
+    stale = mounted.Verified(os.path.realpath(RROOT), old)
+    st = os.lstat(os.path.join(D, old))
+    stale.current[""] = [st.st_dev, st.st_ino]
+    stale.save()
     used = sorted({p for k in keys().values() for p in ST.inputs_of(k)})
     before = input_files()
     ST.update_state(lambda st: st.setdefault("cold", {}).setdefault(NAME, {}).update({p: 0 for p in used + [old]}))
@@ -749,7 +754,7 @@ def step_stop_in_transfer():
     finally:
         RM.store_op = push
     step("copied halfway (the push brought one of its two files): place finds the other missing, the stage fails (to be retried), nothing is recorded or added over there",
-         err and "missing after transfer" in err and len(there()) == 1 and absent(), lambda: (err, there(), keys().get(K8)))
+         err and "missing after transfer" in err and not there() and absent(), lambda: (err, there(), keys().get(K8)))
 
     def stop_after(what, data, *a, **kw):
         r = push(what, data, *a, **kw)
@@ -763,8 +768,8 @@ def step_stop_in_transfer():
     finally:
         RM.store_op = push
     t = hub_tasks()[K8]
-    step("the next pass sends only the file not there yet; stopped in the hub queue while it was moving: it arrived, nothing was placed or added over there",
-         stages(n0) == [(K8, 2, 1)] and there() == list(ins) and absent() and ops()[nops:].count((NAME, "prepare_copy")) == 1
+    step("the next pass sends a fresh inbox; stopped in the hub queue while it was moving: it arrived, nothing was placed or added over there",
+         stages(n0) == [(K8, 2, 2)] and not there() and absent() and ops()[nops:].count((NAME, "prepare_copy")) == 1
          and t["state"] == "stopped" and t["assigned"] == NAME and any(f"{K8} is stopped" in x and "not sending it" in x for x in LOG[n0:]),
          lambda: (t, stages(n0), there(), keys().get(K8), LOG[n0:][-10:]))
     check()
@@ -773,8 +778,8 @@ def step_stop_in_transfer():
     central(f"resume {K8}")
     n0 = len(LOG)
     wait(lambda: hub_tasks()[K8]["state"] == "done", 300, "after resume t8 is sent, runs and is fetched back", every=2, act=check)
-    step("resumed: its stage sends nothing (every file is there already) and place finds them all",
-         stages(n0) == [(K8, 2, 0)], lambda: (stages(n0), LOG[n0:][-20:]))
+    step("resumed: no unpublished receiver was reused",
+         stages(n0) == [(K8, 2, 2)], lambda: (stages(n0), LOG[n0:][-20:]))
     res = json.load(open(os.path.join(HD, "guest/e2e/r/t8/result.json")))
     step("resumed: sent, run and fetched with the right result", res["text"] == text_of(3) and res["total"] == 3 * sum(text_of(3).encode()), res)
     wait(lambda: K8 not in keys(), 60, "t8 is removed over there after the fetch", every=2, act=check)

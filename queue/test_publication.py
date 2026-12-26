@@ -163,7 +163,7 @@ copy = shutil.copy2
 
 
 def crash(src, dst):
-    if str(dst).startswith(str(local)):
+    if Path(dst).name == "member":
         fixture.write(dst, "half")
         raise RuntimeError("killed")
     return copy(src, dst)
@@ -171,20 +171,26 @@ def crash(src, dst):
 
 with patch.object(M.os, "replace", cross_device), patch.object(M.shutil, "copy2", crash), raises(RuntimeError, "killed"):
     publish(req)
-part, = local.glob(".taskq-*.tmp")
-assert part.read_text() == "half"
-held = local / "saved"
-part.rename(held)
-fixture.write(part, "user")
-with raises(ValueError, "temporary file replaced"):
+assert not list(local.glob(".taskq-*.tmp"))
+
+
+def substitute(src, dst):
+    if Path(dst).name == "member":
+        Path(dst).rename(Path(dst).with_name("held"))
+        fixture.write(dst, "user")
+    else:
+        return copy(src, dst)
+
+
+with patch.object(M.os, "replace", cross_device), patch.object(M.shutil, "copy2", substitute), raises(ValueError, "temporary file replaced"):
     publish(req)
+part, = (remote / "tmp").glob(".fetch-*/member")
 assert part.read_text() == "user"
-held.replace(part)
 extra = local / "second.1234.tmp"
 fixture.write(extra, "user")
 with raises(ValueError, "changed outside"):
     publish(req)
-assert extra.read_text() == "user" and not part.exists()
+assert extra.read_text() == "user" and part.read_text() == "user"
 extra.unlink()
 with patch.object(M.os, "replace", cross_device), patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
     publish(req)
