@@ -413,8 +413,6 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
             ast = None
         if tstate == "done":
             return steps + placed_done(t, key, k, a, since)
-        if not a and k and k.get("dropped") and k.get("claim_token") in (None, t.get("claim_token")):
-            return steps + [act("drop", key, gone=True, release="remote task already removed")]
         if not a and k is not None and (fate := unlisted(k, key in history.staging)) == RECONCILE:
             reconcile_alert(key, k)
             return steps
@@ -424,7 +422,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
         held = ast == proto.S_STOPPED and (tstate == proto.S_CLAIMED and proto.ready_held(a.get("stopped"))
                                            or winding and tstate == proto.S_STOPPED)
         retire = winding and (ast == proto.S_STOPPED and tstate == proto.S_STOPPED or ast == proto.S_FAILED and (
-            asked or t.get("fail_tail") and not newer_tail(name, a.get("fail_tail"), t.get("fail_tail"))))
+            asked or taskq.same_failure(name, a.get("fail_tail"), t.get("fail_tail"))))
         sync = None
         if held or winding and ast == proto.S_FAILED or (
                 mounted and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"])):
@@ -440,7 +438,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                 return steps + [act("drop", key, held_stop=a["stopped"], synced=sync, release="progress returned to Store")]
         if retire:
             kept = "failure kept" if ast == proto.S_FAILED and not asked else "stopped" if ast == proto.S_STOPPED else "taskq retry"
-            return steps + [act("drop", key, synced=sync, release=f"{L} is pausing ({winding['why']}); {kept}, handed back to the hub queue")]
+            return steps + [act("drop", key, synced=sync, pause_at=winding["t"], attempt=fid if ast == proto.S_FAILED else None, release=f"{L} is pausing ({winding['why']}); {kept}, handed back to the hub queue")]
         if tstate == "stopped" and ast != "done":
             if a and ast != "stopped":
                 return steps + [act("rstop", key)]
@@ -568,7 +566,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
         fid = proto.failure_id(a.get("fail_tail"), name) if a["state"] == proto.S_FAILED else None
         sync = progress_receipt(a, fid[2] if fid else None, k["staged"], a["state"] == proto.S_STOPPED)
         if k.get("synced_failure") == sync:
-            return [act("drop", key, synced=sync)]
+            return [act("drop", key, synced=sync, pause_at=winding["t"])]
         placement = ST.placement_id(name, key, k)
         phase, job = history.status(FETCH, key, k["staged"], now, recovery_job(placement, sync))
         if phase in (Phase.START, Phase.DONE):
@@ -597,7 +595,17 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                     " until it is handled", state=(a or {}).get("state"))
                 continue
             rel = ST.copy_of(key, k, a) if a and k is not None else ST.SAME
-            if ((rel == ST.DROPPING or not a and k is not None and k.get("drop_pending"))
+            if key in mine:
+                deleting = k and unlisted(k, False) == REMOVED and proto.same_claim(k, t.get("claim_token"))
+                if (deleting and proto.KEPT_FAILURE not in t or proto.KEPT_FAILURE in t and
+                        (not k or not proto.same_claim(k, t.get("claim_token")))):
+                    stuck[alert_id("site", name, "removal", key)] = alert(
+                        f"{key} on {L}: incomplete removal evidence; reconcile the claim, placement and executor", reconcile=True)
+                    continue
+                if deleting and k.get("dropped") and a:
+                    reconcile_alert(key, k)
+                    continue
+            if ((rel == ST.DROPPING or not a and k is not None and unlisted(k, False) == REMOVED)
                     and (key not in mine or proto.same_claim(k, t.get("claim_token")))):
                 acts.extend(removing(t, key, k, a))
                 continue
@@ -801,7 +809,7 @@ def site_for(name, c, s, now, entered=()):
         cl = classes[kind]
         if inbound:
             cl["inbound"].append(key)
-            if job.get("id") is not None and t.get("claim_token") and not t.get("control_error") and key not in c["editing"]:
+            if job.get("id") is not None and t.get("claim_token") and not t.get("control_error") and key not in c["editing"] and proto.KEPT_FAILURE not in t:
                 hold = rec is not None and bool(refill.site_progress(c["view"].get(key)) or refill.store_progress(s, key) is not False)
                 cl["retractable"].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold, transfer=job["id"]))
         elif not confirmed:
@@ -1156,13 +1164,13 @@ def stranded(s, ctxs, now=None):
         pause = controls.pausing(n)
         for t in mine:
             key = t["key"]
-            if key in c["editing"] or t.get("control_error"):
+            if key in c["editing"] or t.get("control_error") or proto.KEPT_FAILURE in t:
                 continue
             if key in s["moving"]:
                 job = s["moving"][key]
                 if (pause and job.get("to") == n and job.get("step") == STAGE.step and job.get("id") is not None
                         and t.get("claim_token")):
-                    back.setdefault(n, []).append(dict(op="withdraw", key=key, transfer=job["id"], unstaged=True, token=t["claim_token"],
+                    back.setdefault(n, []).append(dict(op="withdraw", key=key, pause_at=pause["t"], transfer=job["id"], unstaged=True, token=t["claim_token"],
                                                        why=f"{L} is pausing ({pause['why']}); handed back to the hub queue"))
                 continue
             unstaged = key not in keys and key not in c["rt"]
@@ -1173,14 +1181,14 @@ def stranded(s, ctxs, now=None):
                 rec = keys[key]
                 if (t.get("claim_token") and not c["rs"]["taskq"].get("unreadable_rows") and ST.record(key, rec) is not None
                         and rec.get("claim_token") == t["claim_token"] and unlisted(rec, key in s["moving"]) == ABANDON):
-                    back.setdefault(n, []).append(dict(op="abandon", key=key, placement=Placement.of(rec), token=t["claim_token"],
+                    back.setdefault(n, []).append(dict(op="abandon", key=key, placement=Placement.of(rec), token=t["claim_token"], pause_at=pause["t"],
                                                        release=f"{L} is pausing ({pause['why']}); never queued there, handed back to the hub queue"))
                 continue
             elif not retractable(t, c, n, now):
                 continue
             if pause:
                 half = not unstaged and ran_there(view.get(key), c["rt"][key])
-                back.setdefault(n, []).append(dict(op="rhold" if half else "withdraw", key=key, unstaged=unstaged, token=t.get("claim_token"),
+                back.setdefault(n, []).append(dict(op="rhold" if half else "withdraw", key=key, pause_at=pause["t"], unstaged=unstaged, token=t.get("claim_token"),
                                                    why=f"{L} is pausing ({pause['why']}); {'being handed' if half else 'handed'} back to the hub queue"))
                 continue
             k = refill.kind_of(t["spec"])
@@ -1332,9 +1340,30 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                            kind=None if action.get("asked") else proto.EV_RETRY, key=key, site=name)
         return done
 
-    def release(key, why):
-        line = events.KeyedLine(f"{L} released {key}: {why}", key, proto.EV_RETURNED, recorded=True)
-        if err := taskq.release_assignment(name, key, tokens.get(key), line):
+    def recheck(a):
+        key = a["key"]
+        planned = rows.get(key)
+        if planned:
+            if not proto.same_submission(taskq.find_task(key), planned.get("added")):
+                return "submission changed"
+            if (planned.get("state") == proto.S_STOPPED) != (taskq.stopped_info(key, strict=True) is not None):
+                return "stop changed"
+            if planned.get("assigned") == name and (tail := taskq.fail_tail(key, strict=True)) is not None:
+                if proto.failure_id(tail) != (a.get("attempt") or proto.failure_id(planned.get("fail_tail"))):
+                    return "failure changed"
+        if "pause_at" in a:
+            pause = switches.Controls.read(db=taskq.ST().conn()).pausing(name)
+            if not pause or pause["t"] != a["pause_at"]:
+                return "pause changed"
+        if a["op"] in ("withdraw", "rhold"):
+            return superseded(a)
+
+    def returned(key, why):
+        return events.KeyedLine(f"{L} released {key}: {why}", key, proto.EV_RETURNED, recorded=True)
+
+    def release(a, key, why):
+        line = returned(key, why)
+        if err := taskq.release_assignment(name, key, tokens.get(key), line, validate=lambda: recheck(a)):
             msgs.append(f"{L} failed to release {key}: {err}")
             return False
         msgs.append(line)
@@ -1398,7 +1427,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             store = taskq.ST()
             with store.read_snapshot() if store.db else taskq.Lock():
                 rec = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
-                if (not remote_edit_current(name, a, rows.get(key)) or a["placement"].claim_token != a["token"]
+                if (recheck(a) or not remote_edit_current(name, a, rows.get(key)) or a["placement"].claim_token != a["token"]
                         or not a["placement"].matches(rec or {})):
                     msgs.append(f"{L}: skipped outdated hold for {key}")
                     return False
@@ -1412,21 +1441,16 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             return True
         if a.get("transfer") is not None and not stop_transfer(key, a["transfer"], token):
             return False
-        if why is not None:
-            rec = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
-            removal = bool(rec.get("drop_pending") or rec.get("dropped")) if proto.same_claim(rec, token) else None
-            if err := taskq.settle_failure(name, key, token, removal):
-                msgs.append(f"kept {key} on {L}: {err}")
-                return False
+        note = returned(key, why) if why is not None else None
         if a.get("unstaged"):
             with RT.target_lock(name, wait=False) as held:
                 if not held or key in ST.keys_of(ST.load_state("keys", site=name, key=key), name):
                     if a.get("transfer") is not None:
                         msgs.append(f"stopped the input transfer of {key} to {L}; its partial copy is checked next pass")
                     return False
-                return release(key, why)
+                return release(a, key, why)
         if a["op"] == "abandon":
-            RT.abandon(name, key, a["placement"])
+            RT.abandon(name, key, a["placement"], note=note, validate=lambda: recheck(a))
             msgs.append(events.KeyedLine(f"retired an unqueued stage of {key} on {L}", key))
         else:
             expected = a["placement"]
@@ -1435,17 +1459,19 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             try:
                 err = RT.drop_remote(name, key, gone=a.get("gone"), expected=expected, idle=a.get("idle"),
                                      added=a.get("added"), held_stop=a.get("held_stop"), retry_of=a.get("retry_of"),
-                                     synced=a.get("synced"))
+                                     synced=a.get("synced"), attempt=a.get("attempt"), note=note, validate=lambda: recheck(a))
             except RT.PathsLeft as e:
                 msgs.append(f"dropped the task for {key} on {L} but not its results ({e}); will retry next pass")
-                if why is not None:
-                    release(key, why)
+                if note:
+                    msgs.append(note)
                 return False
             if err:
                 msgs.append(f"kept {key} on {L}: {err}")
                 return False
             msgs.append(events.KeyedLine(f"dropped the task and results for {key} on {L}", key))
-        return why is None or release(key, why)
+        if note:
+            msgs.append(note)
+        return True
 
     # A new stage takes the same executor lock as a withdrawal. Complete
     # all queue edits first so our own first transfer cannot block a withdrawal.
@@ -1465,10 +1491,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             token = tokens.get(k)
             RT.check_claim(name, k, token)
             if op == "release":
-                if err := taskq.settle_failure(name, k, token, False):
-                    msgs.append(f"kept {k} on {L}: {err}")
-                else:
-                    release(k, a["why"])
+                release(a, k, a["why"])
             elif op == "failtail":
                 with taskq.Lock():
                     if not remote_edit_current(name, a, rows.get(k)):
@@ -1536,7 +1559,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
     for transfer, a in transfers:
         k = a["key"]
         try:
-            RT.check_claim(name, k, tokens.get(k))
+            RT.check_claim(name, k, tokens.get(k), transfer=True)
             doing = transfer.doing.format(key=k, label=L)
             job = add(transfer, k, transfer.command(name, k, a), doing, a.get("placement_id"), a.get("partial"))
             if a.get("partial"):

@@ -260,9 +260,9 @@ def _relay(db, fields, site, key, before=None):
     return st
 
 
-def relay(*fields, site=None, key=None):
+def relay(*fields, site=None, key=None, connection=None):
     """Return a single snapshot. site and key restrict only the placements under keys."""
-    with _db() as db:
+    with (nullcontext(connection) if connection is not None else _db()) as db:
         return _relay(db, fields, site, key) if db else {}
 
 

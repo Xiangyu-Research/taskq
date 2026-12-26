@@ -25,6 +25,7 @@ site = "site-res"
 fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
 k = sample.enqueue("removal/copy")
 assert not Q.run(["take", "--worker", site, "--token", "tok", k])[0]
+Q.ST().claim_put(k, dict(Q.claim_info(k), kept_failure=None))
 t = next(x for x in Q.local_status()["tasks"] if x["key"] == k)
 snap = dict(taskq={Q.queue_host(): dict(tasks=[t], enabled=True)}, jobs={R.M.hub(): []})
 worker = R.S.sendable(t["spec"])
@@ -89,7 +90,7 @@ with patch.object(R.RM, "edit", side_effect=answer), patch.object(R.RM, "op", re
     (retry, _), _ = plan("free")
     retry = [dict(a, placement=R.Placement.of(good), added=123.) for a in retry]
     replies = [R.RM.Edit("refused", "not idle")]
-    msg = R.RT.drop_remote(site, k)
+    msg = R.RT.drop_remote(site, k, note="test")
     rec = G.load_state("keys")["keys"][site].get(k)
     ok("the retry keeps the original idle condition; refused once the copy is no longer idle, the removal record is cleared",
        calls[-1] == ("remove", dict(idle=[123.0, "free"])) and msg and rec and "drop_pending" not in rec, (calls, msg, rec))
@@ -97,9 +98,10 @@ with patch.object(R.RM, "edit", side_effect=answer), patch.object(R.RM, "op", re
     R.execute(site, retry, snap)
     ok("a refused retry cannot be replayed as an unconditional removal", len(calls) == 1 and Q.claim_info(k), calls)
     put(deleting)
+    Q.ST().claim_put(k, dict(Q.claim_info(k), kept_failure=None))
     replies = [R.RM.Edit("absent")]
     ok("a copy already gone confirms the removal and retires the placement",
-       R.RT.drop_remote(site, k, gone=True) is None and k not in G.load_state("keys")["keys"].get(site, {}))
+       R.RT.drop_remote(site, k, gone=True, note="test") is None and k not in G.load_state("keys")["keys"].get(site, {}))
 
 put(good)
 with patch.object(R.RM, "edit") as edit:

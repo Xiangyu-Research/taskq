@@ -70,10 +70,13 @@ def saved_definition(key, k, *, worker):
     return c.spec(worker=worker)
 
 
-def check_claim(name, key, token):
+def check_claim(name, key, token, *, transfer=False):
     """A queued transfer belongs to one hub assignment, even when its successor uses the same machine."""
-    if token and not proto.owns_assignment(taskq.claim_info(key), name, token):
+    lease = taskq.claim_info(key) if token else None
+    if token and not proto.owns_assignment(lease, name, token):
         raise RelayError(f"{key}: {name} no longer holds this claim")
+    if transfer and lease and proto.KEPT_FAILURE in lease:
+        raise RelayError(f"{key}: removal decision pending reconciliation")
 
 
 def accept(name, sent):
@@ -129,7 +132,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
     real = lookup(key)
 
     def cancelled():
-        check_claim(name, key, token)
+        check_claim(name, key, token, transfer=True)
         if why := taskq.assignment_block(name, real):
             say(f"{key}: staging paused before queueing: {why}")
             return True
@@ -209,7 +212,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                 confirm_sent(name, real, old["claim_token"], ex, new_token=token)
                 def rebind(st):
                     row = ST.keys_of(st, name)[key]
-                    check_claim(name, key, token)
+                    check_claim(name, key, token, transfer=True)
                     row.update(accepted=True, claim_token=token, remote_added=reply.added, staged=time.time(), inventory=inventory)
                     row["shared"] = shared
                     for field in ("synced_failure", "fetch_status", "orphan_receipt"):
@@ -254,7 +257,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             reply = RM.edit(name, "add", key, spec=submitted, nice=int(nice), **({"first": True} if first else {}))
             if reply.status == "spec_refused":
                 task = taskq.find_task(key)
-                check_claim(name, key, token)
+                check_claim(name, key, token, transfer=True)
                 refuse(name, key, RM.err_tail(reply.message), say, bundle=reply.bundle, task=task)
                 return outcome("refused")
         else:
@@ -499,7 +502,7 @@ def resend(name, say=print, *, only=None, token=None):
                 current = ST.record(key, row)
                 if current is None or current.dropping:
                     raise RelayError("no verifiable placement")
-                check_claim(name, key, row["claim_token"])
+                check_claim(name, key, row["claim_token"], transfer=True)
                 real, spec = current.spec(), S.sendable(current.spec(worker=True))
                 verify_baseline(name, row, real, meta_op(None, "inventory", dict(spec=real), None))
             except (RelayError, RuntimeError, S.SpecError, KeyError) as e:
@@ -622,7 +625,7 @@ def _fetch(name, key, say, token, placement, partial, stack):
     copy = ST.fetchable(key, k)
     if placement and ST.placement_id(name, key, k) != placement:
         raise RelayError(f"{key}: the orphan result's placement is no longer current")
-    check_claim(name, key, token)
+    check_claim(name, key, token, transfer=True)
     if token and not proto.same_claim(k, token):
         raise RelayError(f"{key}: the staging record belongs to a different claim")
     real = copy.spec()
@@ -644,7 +647,7 @@ def _fetch(name, key, say, token, placement, partial, stack):
     # the assignment cannot change while the store verifies and commits the results.
     full_fetch = not partial and bool(token)
     with taskq.Lock():
-        check_claim(name, key, token)
+        check_claim(name, key, token, transfer=True)
         if not token and (taskq.claim_info(key) or {}).get("token"):
             raise RelayError(f"{key}: results belong to a previous claim")
         if placement and partial and not ST.recoverable(taskq.find_task(key), copy):
@@ -688,13 +691,13 @@ def _fetch(name, key, say, token, placement, partial, stack):
             row["synced_failure"] = partial
 
         with taskq.Lock():
-            check_claim(name, key, token)
+            check_claim(name, key, token, transfer=True)
             if placement and taskq.claim_info(key) is not None:
                 raise RelayError(f"{key}: the task was claimed again before its progress receipt; retaining the executor copy")
             store = taskq.ST()
             ST.update_state(mark_sync, "keys", site=name, key=key, connection=store.conn() if store.db else None)
     if full_fetch:
-        check_claim(name, key, token)
+        check_claim(name, key, token, transfer=True)
         ST.fetch_receipt(name, key, copy, confirmed=True)
     outcome("partial" if partial else "published")
     say(f"{key} fetched {r['files']} files and {r['links']} links" + (f", deleted {len(r['deleted'])}" if r.get("deleted") else ""))
@@ -709,36 +712,69 @@ class PathsLeft(Exception):
     """The remote task was dropped but its paths were not: mark it dropped in the record and relay.plan retries next pass."""
 
 
-def retire_placement(name, key, placement):
-    """Under target_lock, release only the original placement and its unused cache entries."""
-    def retire(st):
-        keys = ST.keys_of(st, name)
-        rec = keys.get(key)
-        if not placement.matches(rec):
-            raise RelayError(f"{key}: placement on {name} changed; retry next pass")
-        del keys[key]
-        unhold(st, name, key)
-        ST.chill(st, name, ST.inputs_of(rec))
-    ST.update_state(retire, "keys", "in_use", "cold", site=name)
-
-
 def executor_absent(name, key):
     states = RM.op(name, "states", None)
     return isinstance(states, dict) and key not in states
 
 
-def abandon(name, key, placement):
-    """A cancelled stage ended without queueing its task. Never touch a successor or delete results."""
+def _edit_copy(name, key, copy, note, edit):
+    """Caller holds target_lock. Reopen the whole site's path references inside the queue writer."""
+    def apply(st):
+        keys = ST.keys_of(st, name)
+        row = keys.get(key)
+        if not copy.same(key, row):
+            raise RelayError(f"{key}: placement on {name} changed; retry next pass")
+        lease = taskq.claim_info(key)
+        if note is not None:
+            if not proto.owns_assignment(lease, name, copy.placement.claim_token):
+                raise RelayError(f"{key}: assignment changed during removal")
+            if why := taskq.ST().check_keys([key]):
+                raise RelayError(why)
+        elif (lease or {}).get("assigned") == name or lease is None and not taskq.ST().no_claim(key):
+            raise RelayError(f"{key}: cannot retire a claimed copy without returning it")
+        if why := taskq.assignment_release_block(key):
+            raise RelayError(why)
+        if edit(row, lease if note is not None else None):
+            del keys[key]
+            unhold(st, name, key)
+            ST.chill(st, name, ST.inputs_of(row))
+        return keys
+    store = taskq.ST()
+    with taskq.Lock() if store.db else contextlib.nullcontext():
+        return ST.update_state(apply, "keys", "in_use", "cold", site=name, connection=store.conn() if store.db else None)
+
+
+def finish_removal(name, key, copy, note, *, paths_left=False):
+    def finish(row, lease):
+        if not row.get("dropped"):
+            raise RelayError(f"{key}: missing removal confirmation")
+        if lease:
+            if why := taskq.return_assignment(name, key, lease, note, removed=copy):
+                raise RelayError(why)
+        return not paths_left
+    _edit_copy(name, key, copy, note, finish)
+
+
+def abandon(name, key, placement, *, note=None, validate=None):
+    """An unaccepted send that never queued anything has no results to delete."""
     with target_lock(name, wait=False) as held:
         rec = ST.keys_of(ST.load_state("keys", site=name, key=key), name).get(key)
-        if (rec or {}).get("accepted") is not False:
-            raise RelayError(f"{key}: {name} accepted this placement; it is kept until checked there")
+        copy = ST.record(key, rec)
+        if not copy or copy.placement != placement or copy.accepted or copy.dropping:
+            raise RelayError(f"{key}: {name} accepted or changed this placement; check it there")
         if not held or not executor_absent(name, key):
             raise RelayError(f"{key}: staging may have queued it on {name}; retry next pass")
-        retire_placement(name, key, placement)
+
+        def retire(row, lease):
+            if validate and (why := validate()):
+                raise RelayError(why)
+            if lease and (why := taskq.return_assignment(name, key, lease, note)):
+                raise RelayError(why)
+            return True
+        _edit_copy(name, key, copy, note, retire)
 
 
-def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, held_stop=None, retry_of=None, synced=None):
+def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, held_stop=None, retry_of=None, synced=None, attempt=None, note=None, validate=None):
     """Remove this executor row, then its private files. Failed cleanup retains the placement. synced: the partial-return
     receipt the placement must hold first."""
     with target_lock(name, wait=False) as held:
@@ -763,10 +799,15 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
         if retry:
             idle = list(removal.idle) if removal.idle else None
             held_stop = removal.held
+            attempt = rec.get("drop_attempt")
+            synced = rec.get("drop_sync")
         if held_stop is not None and rec.get("synced_failure") != partial_return(None, held_stop):
             return "missing Store acknowledgement for the capacity stop"
-        if synced is not None and not retry and rec.get("synced_failure") != synced:
+        if synced is not None and rec.get("synced_failure") != synced:
             return "missing Store acknowledgement of its progress"
+        if attempt is not None and (not isinstance(attempt, (list, tuple)) or len(attempt) != 3 or attempt[0] != name
+                                    or not proto.attempt(dict(job=attempt[1], occurred=attempt[2]))):
+            return "invalid executor failure condition"
         if idle is not None:
             if held_stop is not None or not isinstance(idle, (list, tuple)) or len(idle) != 2:
                 return "invalid idle check"
@@ -779,51 +820,72 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
         if added is None:
             added = original
 
-        def mark(phase):
-            def update(st):
-                row = ST.keys_of(st, name).get(key)
-                if not placement.matches(row):
-                    raise RelayError(f"{key}: placement changed during removal")
-                if phase == "pending":
-                    row["drop_pending"] = token
-                    row["remote_added"] = added
-                    if idle is not None:
-                        row["drop_if_idle"] = idle
-                    if held_stop is not None:
-                        row["drop_if_held"] = held_stop
-                else:
-                    row.pop("drop_pending", None)
-                    row.pop("drop_if_idle", None)
-                    row.pop("drop_if_held", None)
-                    if phase == "refused" and not row["accepted"]:
-                        row.pop("remote_added", None)
-                    if phase == "dropped":
-                        row["dropped"] = time.time()
-            ST.update_state(update, "keys", site=name, key=key)
+        send = not gone or retry or idle is not None
+        if send and not proto.valid_stamp(added):
+            return "cannot confirm the executor task"
+        if not send and not executor_absent(name, key):
+            return "cannot confirm the executor task is gone"
 
-        if not gone or retry or idle is not None:
-            if not proto.valid_stamp(added):
-                return "cannot confirm the executor task"
-            mark("pending")
-            guard = dict(idle=idle) if idle is not None else dict(added=added)
+        def prepare(row, lease):
+            if not removal:
+                if validate and (why := validate()):
+                    raise RelayError(why)
+                if row.get("synced_failure") != rec.get("synced_failure") or row.get("fetch_status") != rec.get("fetch_status"):
+                    raise RelayError(f"{key}: publication changed after planning")
+            if lease:
+                kept, context = taskq.failure_decision(name, key, lease, row)
+                if not removal:
+                    row["drop_context"] = context
+                    taskq.ST().claim_put(key, dict(lease, **{proto.KEPT_FAILURE: kept}))
+            if removal:
+                return
+            if send:
+                row.update(drop_pending=token, remote_added=added)
+                if attempt is not None:
+                    row["drop_attempt"] = list(attempt)
+                if synced is not None:
+                    row["drop_sync"] = synced
+                if idle is not None:
+                    row["drop_if_idle"] = idle
+                if held_stop is not None:
+                    row["drop_if_held"] = held_stop
+            else:
+                row["dropped"] = time.time()
+
+        keys = _edit_copy(name, key, current, note, prepare)
+        current = ST.record(key, keys[key])
+        if send:
             if held_stop is not None:
                 reply = RM.edit(name, "remove-held", key, added=added, stopped=held_stop)
             else:
+                guard = dict(idle=idle) if idle is not None else dict(added=added)
+                if attempt is not None:
+                    guard["failure"] = dict(job=attempt[1], occurred=attempt[2])
                 reply = RM.edit(name, "remove", key, **guard)
-            if reply.status == "unknown":
+            if reply.status not in ("ok", "absent", "refused"):
                 raise Unconfirmed(f"{key}: executor did not confirm removal")
-            if reply.status != "ok" and not (reply.status == "absent" and (idle is None or retry)):
-                mark("refused")
-                return f"task not removed, paths left: {reply.message or reply.status}"
-        elif not executor_absent(name, key):
-            return "cannot confirm the executor task is gone"
-        mark("dropped")
-        try:
-            paths = ST.droppable(keys, key, ST.paths_of(rec) - ST.inputs_of(rec))
-            if RM.op(name, "drop", dict(paths=paths, logs=proto.safe(key))) is not True:
-                raise PathsLeft("executor did not confirm cleanup")
-        except (RuntimeError, OSError, RelayError) as e:
-            raise PathsLeft(str(e)[-150:]) from e
+            confirmed = reply.status == "ok" or reply.status == "absent" and (idle is None or retry)
 
-        retire_placement(name, key, placement)
-        return None
+            def acknowledge(row, lease):
+                for field in ("drop_pending", "drop_if_idle", "drop_if_held", "drop_attempt", "drop_sync"):
+                    row.pop(field, None)
+                if confirmed:
+                    row["dropped"] = time.time()
+                else:
+                    row.pop("drop_context", None)
+                    if not row["accepted"]:
+                        row.pop("remote_added", None)
+                    if lease:
+                        taskq.ST().claim_put(key, {k: v for k, v in lease.items() if k != proto.KEPT_FAILURE})
+            keys = _edit_copy(name, key, current, note, acknowledge)
+            if not confirmed:
+                return f"task not removed, paths left: {reply.message or reply.status}"
+            current = ST.record(key, keys[key])
+        try:
+            paths = ST.droppable(keys, key, ST.paths_of(keys[key]) - ST.inputs_of(keys[key]))
+            if RM.op(name, "drop", dict(paths=paths, logs=proto.safe(key))) is not True:
+                raise RelayError("executor did not confirm cleanup")
+        except (RuntimeError, OSError, RelayError) as e:
+            finish_removal(name, key, current, note, paths_left=True)
+            raise PathsLeft(str(e)[-150:]) from e
+        finish_removal(name, key, current, note)

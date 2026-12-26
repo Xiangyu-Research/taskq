@@ -174,7 +174,7 @@ def retry_times(sites, now=None, *, added=None):
     return {k: v["done"] for k, v in retry_log(sites, now, added=added).items()}
 
 
-def retry_log(sites, now=None, *, added=None):
+def retry_log(sites, now=None, *, added=None, db=None):
     """{task key: executor} → {key: dict(done=automatic retry times since the last taskq retry, asked=[the failure each taskq
     retry of this submission named])}; one connection, exact indexed keys only. Only the budget is limited to RETRY_KEEP: a retry
     resets it, but only the failure it named, on the submission it named (read back to that submission's entry), may be cleared
@@ -183,7 +183,7 @@ def retry_log(sites, now=None, *, added=None):
     added = added or {}
     if not sites:
         return out
-    with D.reader() as db:
+    with D.reader(db) as db:
         if db is None:
             return out
         since = (time.time() if now is None else now) - proto.RETRY_KEEP

@@ -983,83 +983,99 @@ def _finish_lease(key, worker, why):
     ST().claim_drop(key)
 
 
-def _kept_id(tail):
-    """The identity a kept failure is recorded by: its complete one, else what an older record names (taskq retry removes it)."""
-    fid = proto.failure_id(tail) if tail else None
-    return list(fid) if fid else [tail.get("machine"), tail.get("job"), tail.get("time")] if tail else None
-
-
-def _keep_rule(site, key, tail, removal):
-    """Whether a release from site should keep tail, the task's Hub failure record: one the Hub copied from site that no taskq
-    retry named, while site has a pause in force or after a removal recorded with no decision."""
+def failure_decision(site, key, lease, row):
+    """Under the Hub writer. A removal freezes both the decision and the identity it can affect."""
+    import events
     import switches
-    return (bool(tail) and tail.get("machine") == site and _DB is not None
-            and (removal or switches.Controls.read(db=_DB.conn()).pause(site) is not None) and not _retried(site, key, tail))
+    db = _DB.conn() if _DB else None
+    tail = fail_tail(key, strict=True)
+    current = proto.failure_id(tail)
+    if tail is not None and current is None:
+        raise ValueError(f"{key}: incomplete failure identity")
+    added = (find_task(key) or {}).get("added")
+    if not proto.valid_stamp(added):
+        raise ValueError(f"{key}: cannot confirm submission")
+    removing = "drop_pending" in row or "dropped" in row
+    if removing:
+        if proto.KEPT_FAILURE not in lease:
+            raise ValueError(f"{key}: removal lacks its failure decision")
+        kept = lease[proto.KEPT_FAILURE]
+        context = row.get("drop_context", {})
+        if "drop_context" in row and (not isinstance(context, dict) or not proto.same_submission(context, added)
+                                      or "failure" not in context or context.get("synced") != row.get("synced_failure")):
+            raise ValueError(f"{key}: removal evidence changed")
+        original = context.get("failure", kept)
+        if original is not None:
+            if not isinstance(original, list) or len(original) != 3 or proto.failure_id(
+                    dict(zip(("machine", "job", "occurred"), original))) != tuple(original):
+                raise ValueError(f"{key}: invalid original failure")
+            original = tuple(original)
+        if kept is not None and (not original or original[0] != site or list(original) != kept):
+            raise ValueError(f"{key}: invalid failure decision")
+        if current and current != original:
+            raise ValueError(f"{key}: failure changed during removal")
+    else:
+        if proto.KEPT_FAILURE in lease and not row:
+            raise ValueError(f"{key}: decision without placement, reconcile before release")
+        controls = switches.Controls.read(db=db)
+        if controls.error:
+            raise ValueError(f"{key}: cannot confirm pause")
+        original = current
+        kept = list(current) if current and current[0] == site and controls.pause(site) else None
+    if original:
+        asked = events.retry_log({key: site}, added={key: added}, db=db)[key]["asked"]
+        if any(proto.failure_id(a) == original for a in asked):
+            kept = None
+        elif not current:
+            raise ValueError(f"{key}: original failure missing without matching retry")
+    return kept, dict(added=added, failure=list(current) if current else None, synced=row.get("synced_failure"))
 
 
-def _retried(site, key, tail):
+def return_assignment(site, key, lease, note=None, *, removed=None):
+    """Only Hub assignment exit, called under Lock. removed is the confirmed copy being settled."""
     import events
-    return any(same_failure(site, tail, a) for a in events.retry_log(
-        {key: site}, added={key: (find_task(key) or {}).get("added")})[key]["asked"])
-
-
-def settle_failure(site, key, token, removal):
-    """Before this Hub assignment's copy is removed or the assignment released, record in its claim whether the release keeps the
-    failure record (keeps_failure reads it), so a release redone later (a Hub restart, a lost reply, the pause cleared or expired
-    meanwhile) does what this pass decided. removal: the placement shows a removal under way or done (True), none (False), or there
-    is no placement (None); a decision is made again only while it provably removed nothing (False)."""
+    import relay_store as store
+    if why := assignment_release_block(key):
+        return why
+    row = {}
+    if _DB:
+        st = store.load_state("keys", site=site, key=key, connection=_DB.conn())
+        row = store.keys_of(st, site).get(key, {})
+        if row and store.record(key, row) is None:
+            return f"{key}: cannot verify placement"
+        if removed is not None:
+            if (not removed.same(key, row) or not row.get("dropped")
+                    or not proto.same_claim(row, lease["token"])):
+                return f"{key}: removal no longer confirmed"
+        elif "drop_pending" in row or "dropped" in row:
+            return f"{key}: removal still in progress"
     try:
-        with Lock():
-            lease = claim_info(key)
-            if not proto.owns_assignment(lease, site, token):
-                return "the original assignment is no longer current"
-            if proto.KEPT_FAILURE in lease and removal is not False:
-                return None
-            tail = fail_tail(key)
-            kept = _kept_id(tail) if _keep_rule(site, key, tail, removal) else None
-            if proto.KEPT_FAILURE not in lease or lease[proto.KEPT_FAILURE] != kept:
-                with _commit(key, lease):
-                    ST().claim_put(key, dict(lease, **{proto.KEPT_FAILURE: kept}))
-    except SystemExit as e:
+        keep, _ = failure_decision(site, key, lease, row)
+    except ValueError as e:
         return str(e)
-    return None
+    with _commit(key, lease):
+        if not keep:
+            ST().drop("failtail", key)
+        _finish_lease(key, site, "back")
+        if note:
+            event = events._row("relay", note, kind=proto.EV_RETURNED, key=key, site=site)
+            if _DB:
+                events.record(_DB.conn(), [event])
+            else:
+                events.add_many([event])
 
 
-def keeps_failure(key, site, lease):
-    """Under the queue lock: whether a release of lease from site keeps the task's failure record: the one settle_failure decided to
-    keep, while it is still the Hub's record and no taskq retry named it; without a decision, as _keep_rule decides now."""
-    tail = fail_tail(key)
-    if proto.KEPT_FAILURE not in lease:
-        return _keep_rule(site, key, tail, False)
-    kept = lease[proto.KEPT_FAILURE]
-    return isinstance(kept, list) and _kept_id(tail) == kept and not _retried(site, key, tail)
-
-
-def release_assignment(site, key, token, note=None):
-    """Release only this Hub assignment. A stale or missing token cannot release it. Its failure record goes unless keeps_failure.
-    note: the proto.EV_RETURNED event, written in the same transaction."""
-    import events
+def release_assignment(site, key, token, note=None, *, validate=None):
     try:
         with Lock():
             lease = claim_info(key)
             if not proto.owns_assignment(lease, site, token):
                 return "the original assignment is no longer current"
-            if why := ST().check_keys([key]) or assignment_release_block(key):
+            if why := ST().check_keys([key]) or (validate and validate()):
                 return why
-            keep = keeps_failure(key, site, lease)
-            with _commit(key, lease):
-                if not keep:
-                    ST().drop("failtail", key)
-                _finish_lease(key, site, "back")
-                if note:
-                    row = events._row("relay", note, kind=proto.EV_RETURNED, key=key, site=site)
-                    if ST().db:
-                        events.record(ST().conn(), [row])
-                    else:
-                        events.add_many([row])
+            return return_assignment(site, key, lease, note)
     except SystemExit as e:
         return str(e)
-    return None
 
 
 def _uncertain_lease(key, lease):
@@ -1088,15 +1104,18 @@ def _release(a, key, lease):
         if lease is None and (a.failed or a.skip):
             print(f"{key}: this round's claim is gone (expired and claimed elsewhere, or already released); not recording failure / skip")
         return
-    if lease.get("assigned") and (why := assignment_release_block(key)):
-        return _err(why, REFUSED)
+    if lease.get("assigned"):
+        if a.failed or a.skip:
+            return _err(f"{key}: failure and skip require a local worker lease", REFUSED)
+        if why := return_assignment(a.worker, key, lease):
+            return _err(why, REFUSED)
+        return
     tail = _record_tail(key, lease, a) if a.failed else None
-    keep = not tail and lease.get("assigned") and keeps_failure(key, a.worker, lease)
     with _commit(key, lease):
         if tail:
             if not write_fail_tail(key, tail):
                 return _err(f"{key}: could not save failed run; the lease was not released", REFUSED)
-        elif not keep:
+        else:
             ST().drop("failtail", key)
         if a.skip:
             why = a.skip.replace("\t", " ").replace("\n", " ")
@@ -1516,7 +1535,7 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
     if action in ("remove", "remove-held"):
         if action == "remove-held" and not proto.ready_held(stopped):
             raise ValueError("missing capacity stop")
-        rc = remove_keys([key], idle=idle, added=added, held_stop=stopped if action == "remove-held" else None)
+        rc = remove_keys([key], idle=idle, added=added, held_stop=stopped if action == "remove-held" else None, failure=failure)
         return dict(status={0: "ok", GONE: "absent", REFUSED: "refused"}[rc], added=added,
                     message="task not removed" if rc == REFUSED else "")
     if action == "hold":
@@ -1653,7 +1672,7 @@ class _NotRecorded(Exception):
     pass
 
 
-def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None, added=None, held_stop=None, cancel=False):
+def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None, added=None, held_stop=None, cancel=False, failure=None):
     """Check files outside the lock and revalidate the whole selection and ownership before deleting. On the Hub each removed
     submission gets its end in the same transaction, or nothing is removed: done when its results are there, cancelled when
     cancel (a user's taskq rm) removes an unfinished one."""
@@ -1677,12 +1696,12 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
             return _err(f"not removed: {key} has progress", REFUSED)
     try:
         return _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease if idle is not None and by else None,
-                              cancel)
+                              cancel, failure)
     except _NotRecorded as e:
         return _err(f"not removed: cannot record its end ({e})", REFUSED)
 
 
-def _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease, cancel):
+def _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease, cancel, failure):
     with Lock():
         if added is not None and not have_queue():
             raise DiskError("executor queue unavailable")
@@ -1704,6 +1723,9 @@ def _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, 
                 bad.append(f"{k}: assigned to {ci['assigned']}, stop it first, remove after it is released")
             elif cs and cs[0] == "claimed":
                 bad.append(f"{k}: claimed ({cs[1]}), someone holds it")
+            elif failure is not None:
+                if (not proto.attempt(failure) or state(t, f, ci, m)[0] != proto.S_FAILED or proto.attempt(m.fail) != proto.attempt(failure)):
+                    bad.append(f"{k}: executor failure changed")
             elif held_stop is not None:
                 if (ci and (not cs or cs[0] != "stale") or state(t, f, ci, m)[0] != "stopped" or m.stop != held_stop):
                     bad.append(f"{k}: capacity stop changed")
@@ -1910,6 +1932,8 @@ def status_rows(tasks, full=(), snapshot=None, seen=None):
             row["idle_since"] = ci["idle_since"]
         if ci.get("assigned") and ci.get("token"):
             row["claim_token"] = ci["token"]
+            if proto.KEPT_FAILURE in ci:
+                row[proto.KEPT_FAILURE] = ci[proto.KEPT_FAILURE]
         out.append(row)
         if full is not None and t["key"] not in full:
             continue
@@ -2004,6 +2028,7 @@ def public_status():
         raise DiskError(f"cannot read queue state: {e}") from e
     for row in s["tasks"]:
         row.pop("claim_token", None)
+        row.pop(proto.KEPT_FAILURE, None)
     return {"version": proto.VERSION, **s}
 
 

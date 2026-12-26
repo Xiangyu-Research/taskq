@@ -80,11 +80,13 @@ def script(where):
     rcs = [tq(where, *toy(f))[0] for f in range(4)]
     keys = sorted(t["key"] for t in status(where)["tasks"])
     k0, k1, k2, k3 = keys
+    def local(worker):
+        rc, reply = tq(where, "next", "--worker", worker, "--envs", "base")
+        assert not rc, reply
+        return json.loads(reply)["token"]
     steps = [("stop", "--why", "paused by hand", k0),
-             ("take", "--worker", "siteA", "--token", "first", k1),
              ("beat", "--worker", "siteA", "--token", "first", k1),
              ("release", "--worker", "siteA", "--token", "first", "--failed", "boom: exit 1", k1),
-             ("take", "--worker", "siteB", "--token", "second", k2),
              ("release", "--worker", "siteB", "--token", "second", "--skip", "no such env here", k2),
              ("take", "--worker", "siteA", "--token", "third", k3),
              ("missing", "--worker", "siteA", "--token", "third", "--why", "input x not found", k3),
@@ -96,7 +98,12 @@ def script(where):
              ("input-ok", k3),
              ("take", "--worker", "siteA", k1),
              ("rm", k3)]
+    tokens = {}
     for a in steps:
+        if a[0] in ("beat", "release"):
+            if a[2] not in tokens:
+                tokens[a[2]] = local(a[2])
+            a = (*a[:4], tokens[a[2]], *a[5:])
         rcs.append(tq(where, *a)[0])
     return keys, rcs
 
@@ -276,6 +283,7 @@ with patch.object(taskq, "_DB", retry_store), patch.object(taskq, "here", return
     import jobs
     stamp = time.time()
     for k in ("release/first", "release/busy"):
+        fixture.submitted(retry_store.conn(), (k, stamp - 5))
         retry_store.claim_put(k, dict(worker="site-res", assigned="site-res", token="fixture", since=stamp, beat=stamp))
     def blocked(message):
         rc, _, err = fixture.capture(taskq.main, ["release", "--worker", "site-res", "--token", "fixture",

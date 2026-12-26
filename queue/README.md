@@ -213,8 +213,11 @@ cannot read, or unreadable controls, is "cannot verify". `<back>` counts the rel
 can start or write a task and it confirms the pushed controls (`overrides_digest`); any machine until no hub job reads from or
 writes to it (a backup by the sources and target it recorded; one with no recorded sources counts); the Store also as above. A
 failed copy returns its writable mounts first, then is released with its failure record kept (it shows failed until `taskq
-retry`; no automatic retry starts on the sealed machine). The pass records that decision in the Hub claim before it removes the
-copy (`taskq.settle_failure`), so a release redone after a Hub restart keeps it even if the pause has ended meanwhile; a copy stopped on the hub is released stopped; from then on `taskq
+retry`; no automatic retry starts on the sealed machine). The pass commits `taskq.failure_decision` with the placement's pending removal before contacting the executor.
+It retains the original conditions across lost replies. Once confirmed, `dropped` protects the copy until path cleanup.
+The Hub transaction returns the assignment, records the event and retires the cleaned placement together. A path failure
+can leave a confirmed copy for later cleanup. A restart or a change to the pause preserves the decision. Only an exact retry
+can clear that retained failure. A copy stopped on the hub is released stopped; from then on `taskq
 retry`, `stop`, `rm` and `move` act on the hub alone. When the hub claims, read again under the hub queue lock, hold none there,
 the request is marked complete in the same lock (`switches.settle_pause`: only the request with that `t` still pausing, so a late
 confirmation never ends a newer request; event `paused`). Pausing a pausing or paused machine again keeps the request. A pause

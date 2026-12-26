@@ -24,7 +24,7 @@ with patch.object(jobs, "require_idle", side_effect=RuntimeError("indeterminate"
 assert taskq.claim_info(old)["token"] == "first"
 fixture.passed("only an exact assignment with no pending fetch can be released")
 
-tasks = [dict(taskq.find_task(k), assigned=site, claim_token="first") for k in (old, other)]
+tasks = [dict(taskq.find_task(k), state="claimed", assigned=site, claim_token="first") for k in (old, other)]
 snapshot = dict(taskq={"hub": dict(tasks=[*tasks, taskq.find_task(new)])})
 withdraw = dict(op="withdraw", key=old, token="first", placement=R.Placement("first", 2), idle=(1, "free"), why="ready limit")
 later = dict(op="release", key=other, why="finished")
@@ -70,28 +70,26 @@ fixture.passed("holding excess work retains the assignment for partial return")
 
 
 def replace(*args, **kwargs):
-    assert taskq.release_assignment(site, old, "first") is None
-    assert taskq.take(site, old, "new")[0] == 0
+    assert taskq.release_assignment(site, old, "first")  # pending is protected
+    taskq.ST().claim_put(old, dict(assigned=site, token="new"))
+    return R.RM.Edit("ok")
 
 
-with patch.object(R.RT, "drop_remote", side_effect=replace), patch.object(jobs, "add") as add:
+row = dict(claim_token="first", staged=2, accepted=True, remote_added=1, frozen=sample.frozen(old))
+R.ST.update_state(lambda st: st.update(keys={site: {old: row}}), "keys")
+with patch.object(R.RM, "edit", side_effect=replace) as edit, patch.object(R.RM, "op") as cleanup:
     messages = R.execute(site, [withdraw], snapshot)
-    add.assert_not_called()
+    edit.assert_called_once()
+    cleanup.assert_not_called()
 assert taskq.claim_info(old)["token"] == "new" and taskq.ST().no_claim(new), messages
-assert any("failed to release" in m for m in messages), messages
+assert any("assignment changed" in m for m in messages), messages
 fixture.passed("a claim replaced during removal cannot silently authorize the replacement")
-
-
-def cancel(*args, **kwargs):
-    assert taskq.release_assignment(site, old, "new") is None
-    assert taskq.remove_keys([old], cancel=True) == 0
-
-
-snapshot = dict(taskq={"hub": dict(tasks=[dict(taskq.find_task(old), assigned=site, claim_token="new")])})
-with patch.object(R.RT, "drop_remote", side_effect=cancel), patch.object(jobs, "add") as add:
-    messages = R.execute(site, [dict(withdraw, token="new", placement=R.Placement("new", 2))], snapshot)
-    add.assert_not_called()
-assert taskq.find_task(old) is None and taskq.ST().no_claim(old), messages
-assert any("failed to release" in m for m in messages), messages
-fixture.passed("a cancel landing while a withdrawal runs wins: the task stays cancelled and no claim comes back")
+assert taskq.release_assignment(site, old, "new")
+taskq.ST().claim_drop(old)
+assert taskq.remove_keys([old], cancel=True) == 0
+with patch.object(R.RM, "edit") as edit:
+    R.execute(site, [withdraw], snapshot)
+    edit.assert_not_called()
+assert taskq.find_task(old) is None and taskq.ST().no_claim(old)
+fixture.passed("a cancelled task cannot be acted on by a stale withdrawal")
 fixture.finish()
