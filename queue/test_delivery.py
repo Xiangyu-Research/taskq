@@ -41,18 +41,17 @@ class Delivery(TestCase):
         self.prepare()
 
     def prepare(self):
-        self.ex = O.op_inventory(dict(spec=self.sp, data=str(self.store)))
-        self.req = dict(key=self.sp["key"], rw_targets=["out"], files=[[r, n, mt, h] for r, n, mt, _, h, _ in self.ex["files"]],
-                        **{k: self.ex[k] for k in ("out", "shared", "dirs", "links", "rw_links")})
+        self.ex = M.Inventory(O.op_inventory(dict(spec=self.sp, data=str(self.store))))
+        self.req = dict(key=self.sp["key"], **self.ex.wire)
 
     def deliver(self):
         missing = O.op_prepare_copy(self.req)["missing"]
-        for r, _, _, src, *_ in self.ex["files"]:
+        for r, (src, _) in self.ex.sources(self.sp).items():
             if r in missing:
                 (self.data / r).parent.mkdir(exist_ok=True, parents=True)
                 shutil.copy2(src, self.data / r)
-        self.assertFalse(O.op_prepare_copy(self.req)["missing"])
-        M.remember(dict(ws=str(self.home), to="site", step=1, token="test", writable=self.ex["writable"]))
+        self.assertFalse(O.op_prepare_copy(dict(self.req, check="recheck"))["missing"])
+        M.remember(dict(ws=str(self.home), to="site", step=1, token="test", writable=self.ex.writable))
 
     def publish(self, partial):
         def pull(frm, src, inbox, items, *, verified):
@@ -91,6 +90,26 @@ class Delivery(TestCase):
         self.deliver()
         self.assertEqual((self.private / self.names[0]).read_text(), "user")
         self.assertFalse(O.op_prepare_copy(self.req)["missing"])
+
+    def test_precheck_is_read_only(self):
+        self.deliver()
+        (self.private / "ro/empty").rmdir()
+        diff = O.op_prepare_copy(self.req)
+        self.assertFalse((self.private / "ro/empty").exists())
+        self.assertTrue(diff["changed"])
+
+    def test_duplicate_inventory(self):
+        with self.assertRaises((ValueError, O.Bad)):
+            O.op_prepare_copy(dict(self.req, roots=self.req["roots"] * 2))
+
+    def test_manifest(self):
+        for name, v in [("bad/child", None), ("../bad", None), ("", None), ("bad", [True, 1, "a"*64, 2]),
+                        ("bad", [1, 1, None, 2]), ("bad", "/outside")]:
+            invalid = self.ex.wire
+            invalid["roots"][0][2].append([name, v])
+            with self.assertRaises(ValueError):
+                M.Inventory(invalid)
+        self.assertFalse(self.private.exists())
 
     def test_final_verification(self):
         symlink = os.symlink

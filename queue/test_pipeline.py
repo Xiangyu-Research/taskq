@@ -150,13 +150,13 @@ for order in [mounts, mounts[::-1]]:
     step = pipeline.freeze(str(local), pipeline.load(str(local), str(data), doc), {})["steps"][0]
     assert "echo {data} {repo}" in spec.shell_lines(spec.sendable(step), str(data))
     ex = mounted.export(step, str(data))
-    mounted.check_copy(ex, step["params"]["mounted"]["mounts"])
-    for field in ("files", "dirs", "rw_links"):
-        with raises(ValueError, "incomplete writable mount"):
-            mounted.check_copy(dict(ex, **{field: []}), step["params"]["mounted"]["mounts"])
+    inv = mounted.Inventory(ex, step["params"]["mounted"]["mounts"])
+    for group in ex["roots"]:
+        with raises(ValueError, "incomplete|missing"):
+            mounted.Inventory(dict(ex, roots=[x for x in ex["roots"] if x != group]), mounts)
     item = step["out"] + "/first/item"
-    assert {r: f for r, _, _, f, _, _ in ex["files"]}[item] == str(external / "item")
-    assert {r: [n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]}[item] == ex["writable"]["first"][0]["item"]
+    assert inv.sources(step)[item][0] == str(external / "item")
+    assert {r: v for r, *v in inv.files}[item] == inv.writable["first"][0]["item"]
 assert (external / "item").read_text() == "preserved"
 fixture.ok("mount order cannot erase a private copy, staging rejects omissions and braces remain literal", True)
 

@@ -72,8 +72,8 @@ with patch.object(relay.refill, "blocked", return_value=[dict(t=0)]):
 fixture.passed("an unstaged claim cannot start empty transfer jobs while every eligible worker is drained")
 
 export = mounted.export(spec, str(data))
-cache, = export["shared"]
-missing = next(f[0] for f in export["files"] if f[0].startswith(cache + "/"))
+cache, = mounted.Inventory(export).shared
+missing = next(f[0] for f in mounted.Inventory(export).files if f[0].startswith(cache + "/"))
 placements = {t["key"]: dict(shared=[cache], claim_token="fresh", staged=1, accepted=True, remote_added=t["added"],
                               frozen=RT.frozen_placement(t["spec"], t["spec"]))
               for t in (left, right)}
@@ -98,7 +98,7 @@ def meta(name, what, request, n, check="precheck"):
     if what == "inventory":
         return export
     assert what == "prepare_copy"
-    rc, result, error = fixture.site_op(what, str(executor), request, env=dict(
+    rc, result, error = fixture.site_op(what, str(executor), dict(request, check=check), env=dict(
         TASKQ_QSTORE="files", TASKQ_MACHINE=site, TASKQ_DIR=other.d, TASKQ_DATA=str(executor / "data")))
     assert not rc, error
     return result
@@ -110,7 +110,8 @@ def send(what, request, **kw):
         return True
     import shutil
     assert what == "send"
-    for rel, source in request["files"]:
+    for rel in request["files"]:
+        source = mounted.Inventory(request["inventory"]).sources(spec)[rel][0]
         dst = executor / "data" / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, dst)

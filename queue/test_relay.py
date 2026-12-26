@@ -3012,7 +3012,7 @@ def test_e2e():
         if what != "send":
             return real_store(what, data, **kw)
         half = data["files"][:len(data["files"]) // 2]
-        sent.extend(r for r, _ in half)
+        sent.extend(half)
         real_store(what, dict(data, files=half), **kw)
         return []
     with patched(RM, store_op=short), raises_regex(RT.RelayError, "missing after transfer"):
@@ -3021,14 +3021,18 @@ def test_e2e():
     assert sp["out"] in ST.cold_of(ST.load_state(), NAME)
     assert RT.stage(NAME, sp["key"], nice=5, token=token) == sp["key"]
     row = ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]]
-    assert row["inventory"] == RT.inventory_id(real_store("inventory", dict(spec=sp)))
+    assert row["inventory"] == proto.digest(real_store("inventory", dict(spec=sp)))
     assert row["private_bytes"] > 0 and row["accepted"]
     with patched(RT, lookup=lambda _: dict(sp, cmd="false")), raises_regex(RT.RelayError, "different frozen definition"):
         RT.stage(NAME, sp["key"], nice=5, token=token)
     assert ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]] == row
     ST.update_state(lambda st: (ST.keys_of(st, NAME)[sp["key"]].update(accepted=False), ST.keys_of(st, NAME)[sp["key"]].pop("remote_added")), "keys")
     with patch.object(RM, "verify", side_effect=AssertionError("must not verify a changed inventory or claim")):
-        with patched(RM, store_op=lambda *a, **kw: dict(real_store(*a, **kw), dirs=["changed"])):
+        def different(*a, **kw):
+            doc = real_store(*a, **kw)
+            next(rows for _, mode, rows in doc["roots"] if mode == "private").append(["extra", None])
+            return doc
+        with patched(RM, store_op=different):
             RT.resend(NAME)
         with patched(relay.taskq, claim_info=lambda _: dict(assigned=NAME, token="other")):
             RT.resend(NAME)
@@ -4012,7 +4016,7 @@ def test_place_lock():
     fcntl.flock(lk, fcntl.LOCK_EX)
     files = [[root + "/a.dat", x.st_size, x.st_mtime_ns, hashlib.sha256(b"a").hexdigest()],
              [root + "/b.dat", 1, 1, hashlib.sha256(b"b").hexdigest()]]
-    p = run_op("prepare_copy", R, dict(key="D1", out=root, dirs=[root], links=[], shared=[], files=files), wait=False)
+    p = run_op("prepare_copy", R, fixture.copy_request("D1", root, files), wait=False)
     t0 = time.time()
     while p.poll() is None and time.time() - t0 < 30 and not blocked_on_lock(p.pid):
         time.sleep(0.05)
@@ -4139,7 +4143,7 @@ def test_stage_limits(sp):
         with patched(RM, op=op):
             RT.stage(NAME, sp["key"], nice=5, token="test", say=lambda m: None)
         t = {w: (to, d) for w, to, d in calls}
-        n = len(t["prepare_copy"][1]["files"])
+        n = len(RT.Inventory(t["prepare_copy"][1]).files)
         assert t["inventory"][0] == proto.META_MAX and n > 0, calls
         assert t["prepare_copy"][0] == min(proto.META_MAX, proto.META_TIMEOUT + proto.META_PER_FILE * n), calls
         assert all(to == proto.MOVE_TIMEOUT for w, to, _ in calls if w == "send") and "send" in t, calls

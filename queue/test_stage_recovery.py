@@ -47,8 +47,12 @@ ops = []
 
 def request(name, what, data=None, timeout=600, **kw):
     ops.append(what)
+    if what == "prepare_copy":
+        data = dict(data, check=kw["check"])
     if what == "send":
-        for rel, source in data["files"]:
+        import mounted
+        for rel in data["files"]:
+            source = mounted.Inventory(data["inventory"]).sources(data["spec"])[rel][0]
             dest = executor / "data" / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, dest)

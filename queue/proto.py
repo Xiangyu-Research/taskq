@@ -244,12 +244,15 @@ SAFE = "__"
 
 def result_receipt(token, site, spec, items, links, dirs, *, partial=None):
     """Bind one exact result listing to its assignment or orphan and, for partials, its failure."""
-    import hashlib
-    import json
-
     fields = [token, site, spec, sorted(items), sorted(links), sorted(dirs)]
     if partial:
         fields.append(partial)
+    return digest(fields)
+
+
+def digest(fields):
+    import hashlib
+    import json
     encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     return hashlib.sha256(encoded).hexdigest()
 

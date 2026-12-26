@@ -62,7 +62,7 @@ class BudgetTests(unittest.TestCase):
         data = SO.sub(root, "data")
         os.makedirs(data)
         out = ws.mounted_copy("test")
-        request = dict(key="test", out=out, shared=[], links=[], dirs=[out], files=[])
+        request = fixture.copy_request("test", out)
         with patch.object(SO, "root", return_value=root), patch.object(SO, "local_status", return_value={"tasks": []}), \
                 patch.object(SO.shutil, "disk_usage", return_value=SimpleNamespace(free=GB)) as usage, \
                 patch("spec.collect", return_value={}):
@@ -86,8 +86,7 @@ class BudgetTests(unittest.TestCase):
     def test_input_grew_before_push(self):
         out = ws.mounted_copy("test")
         spec = dict(out=out, out_gb=1, done=[proto.WS_DONE + "/1"])
-        export = dict(out=out, shared=[], dirs=[out], links=[], writable={},
-                      files=[[out + "/new", 8 * GB, 0, "src", None, None]])
+        export = fixture.copy_request("test", out, [[out + "/new", 8 * GB, 0, "a"*64]])
         have = dict(free=8 * GB, missing=[out + "/new"])
         with patch.multiple(RT, lookup=lambda _: spec, pipeline_mounts=lambda _: dict(mounts=[]),
                             waiting=lambda *_: False, check_claim=lambda *_, transfer: None, unwanted=lambda *_: False,

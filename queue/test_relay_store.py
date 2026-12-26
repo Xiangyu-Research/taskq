@@ -54,7 +54,7 @@ def place(tmp):
     out = ws.mounted_copy("hp")
     a = put(D, out + "/a", 100)
     digest = sha256(b"x"*100).hexdigest()
-    request = dict(key="hp", out=out, files=[[*a, digest]], shared=[], dirs=[out], links=[])
+    request = fixture.copy_request("hp", out, [[*a, digest]])
     hit = rpy("x", "prepare_copy", request)
     assert hit["missing"] == [] and hit["free"] >= 0 and hit["private_bytes"] > 0
     path = os.path.join(D, a[0])
@@ -247,17 +247,9 @@ def push_local(tmp):
     def push(fs, into="data", **opts):
         return fixture.site_op("send", os.path.join(tmp, "push_root"), dict(to=M.hub(), files=fs, into=into, **opts), env=dict(HOME=home),
                                cwd=REPO, timeout=120)
-    put(os.path.join(troot, "data"), "ds/p/b.bin", 17)
-    rc, res, err = push(files, versions={a[0]: 0})
-    assert rc and "read-only source changed" in err
-    rc, res, err = push(files)
-    assert rc == 0 and res == [], (rc, res, err[-300:])
-    assert all(os.stat(os.path.join(troot, "data", r)).st_size == n for r, n, _ in (a, b))
-    assert not os.path.samefile(os.path.join(troot, "data", a[0]), os.path.join(srcd, a[0]))
-    assert not os.path.exists(os.path.join(tmp, "push_root", "tmp"))
-    assert push(files + files[:1])[0] != 0
-    ok("push: files land at their relative paths under the target's data dir as independent copies, a partial file there "
-       "(copied halfway) is replaced, without building a temp link tree")
+    assert push(files)[0] != 0
+    assert not os.path.exists(os.path.join(troot, "data", a[0]))
+    ok("a path list alone cannot authorize a workspace transfer")
     rc, res, err = push(files[:1], into="pkgs")
     assert rc == 0 and res == [] and os.path.isfile(os.path.join(troot, "pkgs", a[0])), (rc, res, err[-300:])
     assert os.path.samefile(os.path.join(troot, "pkgs", a[0]), os.path.join(srcd, a[0]))
@@ -289,7 +281,7 @@ def test_workspace_place_rejects_retired_files():
         f.write("fixture")
     link = os.path.join(data, out, "renamed-link")
     os.symlink("former-input.txt", link)
-    request = dict(key="isolated", files=[], out=out, dirs=[out], links=[], shared=[])
+    request = fixture.copy_request("isolated", out)
     rc, result, err = fixture.site_op("prepare_copy", root, request, cwd=REPO)
     assert rc != 0 and result is None and "unexpected entries" in err
     assert os.path.isfile(retired) and os.path.islink(link)

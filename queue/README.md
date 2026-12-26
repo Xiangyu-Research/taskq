@@ -974,6 +974,10 @@ advancement. Only submission reads pipeline files to discover prerequisites.
 * Unmounted files belong to the step. Keep cross-step outputs and checkpoints under `rw`.
   A pipeline with no mounts only returns task metadata and logs.
 
+The Store inventories each declared root once. Each entry is a directory, a link target or a versioned file.
+Comparison reports changed roots even when no file bytes need sending. Preflight leaves the business trees untouched.
+An absent writable source remains absent in the baseline and starts as an empty directory on the executor.
+
 When a step becomes eligible for dispatch, the hub measures the same inventory used for transfer.
 It budgets ordinary files, each private writable copy, uncached read-only inputs and the step's
 output allowance. Missing read-only inputs block dispatch. An accepted shared copy is charged once.

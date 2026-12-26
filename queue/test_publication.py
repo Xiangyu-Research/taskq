@@ -93,8 +93,8 @@ assert {(e["verified"], e["verify_total"]) for e in events if e["phase"] == "fin
 assert first["deleted"] == [str(local / "old")] and (local / "link").read_text() == "one"
 replay(req, first["receipt"])
 import ws  # noqa: E402
-copy = M.export(dict(spec, out=ws.mounted_copy(key)), str(data))
-assert [ws.mounted_copy(key) + "/out/first", 3] == [r[:2] for r in copy["files"] if r[0].endswith("/first")][0] and "first" in copy["writable"]["out"][0], copy
+copy = M.Inventory(M.export(dict(spec, out=ws.mounted_copy(key)), str(data)))
+assert [ws.mounted_copy(key) + "/out/first", 3] == [r[:2] for r in copy.files if r[0].endswith("/first")][0] and "first" in copy.writable["out"][0], copy
 fixture.passed("a partial return is what the next staging sends: the returned outputs are in the copy's writable baseline, so a "
                "run on any executor resumes from them")
 with patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
@@ -130,11 +130,11 @@ def edit_while_fetching(*args, **kw):
 
 with raises(ValueError, "changed during sync"):
     publish(dict(req, partial="failed-4"), edit_while_fetching)
-assert not index.exists() and (local / "first").read_text() == "two"
+assert index.exists() and (local / "first").read_text() == "two"
 with raises(ValueError, "changed outside"):
     publish(dict(req, partial="failed-4"))
 shutil.copy2(files / "first", local / "first")
-fixture.passed("same-size edits with restored mtime during or before transfer block publication and discard the index")
+fixture.passed("same-size edits with restored mtime during or before transfer block publication despite a saved index")
 
 fixture.write(files / "second", "two")
 req = request("stopped-3")

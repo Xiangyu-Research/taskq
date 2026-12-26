@@ -1,6 +1,5 @@
 """Transfer private workspace copies and versioned shared mounts. Only rw results and logs return."""
 import contextlib
-import hashlib
 import fcntl
 import json
 import os
@@ -14,6 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
+from mounted import Inventory  # noqa: E402
 cfg.use_config()
 import proto  # noqa: E402
 sys.path.insert(0, os.path.join(CORE, "sites"))
@@ -105,7 +105,7 @@ def unwanted(name, key, say=print):
 
 def confirm_sent(name, real, token, ex, **opts):
     record = dict(ws=real["ws"], step=real["params"]["step"], to=name, token=token,
-                  virtual=real["params"]["mounted"]["virtual"], writable=ex["writable"], **opts)
+                  virtual=real["params"]["mounted"]["virtual"], writable=ex.writable, **opts)
     if RM.store_op("baseline", record) is not True:
         raise RelayError(f"{real['key']}: Store could not confirm the writable baseline")
 
@@ -114,9 +114,9 @@ def check_stopped(name, request, ex):
     """The last partial fetch must have published every checkpoint before we rebind a stopped copy."""
     from mounted import entries, flatten, matches
     key, out = request["key"], request["out"]
-    result = meta_op(name, "list", {k: request[k] for k in ("key", "out", "marker", "rw_targets")}, None)
+    result = meta_op(name, "list", dict(key=key, out=out, marker=request["marker"], rw_targets=list(ex.writable)), None)
     actual = entries({r: v for r, *v in result["items"] if C.under(r, out)}, result["mounted_dirs"], dict(result["links"]))
-    expected = flatten(out, ex["writable"])
+    expected = flatten(out, ex.writable)
     if result["done"] or actual.keys() != expected.keys() or not all(matches(v, expected[r]) for r, v in actual.items()):
         raise RelayError(f"{key}: stopped executor results differ from the Store; keeping the copy")
 
@@ -146,18 +146,14 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
     ex = meta_op(None, "inventory", dict(spec=real), None)
     if ex.get("out") != real["out"]:
         raise RelayError("store did not return a mounted inventory")
-    from mounted import check_copy
     try:
-        check_copy(ex, mounted["mounts"])
-    except (KeyError, ValueError) as e:
+        ex = Inventory(ex, mounted["mounts"])
+    except (KeyError, ValueError, TypeError) as e:
         raise RelayError(f"invalid Store inventory: {e}") from None
-    private = ST.safe_rel(real["out"], shared=False)
-    shared = [ST.safe_rel(r, shared=True) for r in ex["shared"]]
+    private, shared = ex.out, ex.shared
     roots = [private, *shared]
-    request = dict(key=key, out=private, marker=real["done"][0], shared=shared, dirs=ex["dirs"], links=ex["links"],
-                   rw_links=ex.get("rw_links", []), rw_targets=list(ex["writable"]),
-                   files=[[r, n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]])
-    inventory = inventory_id(ex)
+    request = dict(key=key, marker=real["done"][0], **ex.wire)
+    inventory = proto.digest(ex.wire)
 
     with transfer_job.scope(name, sending=True), target_lock(name, say, who=key, give_up=cancelled) as held:
         if not held or cancelled():
@@ -189,7 +185,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                     ST.keys_of(st, name)[key]["shared"] = sorted(previous.union(shared))
                 ST.update_state(protect, "keys", site=name, key=key)
             users = {p: [r for r, k in staged.items() if r != key and p in ST.inputs_of(k)] for p in shared}
-            request["repair"] = dict(added=idle[0], input_since=idle[1], users=users)
+            request["repair"] = dict(added=idle[0], input_since=idle[1], users=users, previous=sorted(previous))
         elif old is not None:
             # A concurrent stage may have queued this task after the planner saw an empty queue.
             reply = RM.edit(name, "verify", key, spec=submitted)
@@ -203,7 +199,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                         or not previous.issuperset(shared)):
                     raise RelayError(f"{key}: cannot identify the stopped copy")
                 request["stopped"] = reply.added
-                verified = meta_op(name, "prepare_copy", request, len(ex["files"]))
+                verified = meta_op(name, "prepare_copy", request, len(ex.files))
                 if verified.get("busy") or verified["missing"]:
                     raise RelayError(f"{key}: cannot confirm the stopped copy")
                 check_stopped(name, request, ex)
@@ -224,7 +220,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             if reply.status != "absent" or current.accepted or not proto.same_claim(old, token):
                 raise RelayError(f"{key}: cannot confirm the earlier placement: {reply.message}")
 
-        prepared = meta_op(name, "prepare_copy", request, len(ex["files"]))
+        prepared = meta_op(name, "prepare_copy", request, len(ex.files))
         if users := prepared.get("busy"):
             if key not in users:
                 hold(name, key, users, say)
@@ -273,32 +269,30 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
 def place_inputs(name, key, real, request, ex, check, staged, cancelled, say):
     """An intact cache costs one scan. Never skip the second check after a push."""
     import budget
-    files, miss = request["files"], check["missing"]
+    files, miss = ex.files, check["missing"]
     say(f"{key}: {len(files)} input files, {len(miss)} not over there yet")
     if issue := budget.transfer_issue(check, files, real, M.machine(name)["budget"][1]):
         raise RelayError(f"{key}: {issue} on {M.label(name)} before transfer")
     if cancelled():
         return outcome("cancelled")
-    if not miss:
-        import jobs
-        jobs.transfer_update(dict(body="none"))
-        return check
     if "repair" not in request:
-        changed = {"/".join(r.split("/")[:2]) for r in miss} & set(request["shared"])
+        changed = set(check["changed"]) & set(ex.shared)
         users = sorted(r for r, k in staged.items() if r != key and changed & ST.inputs_of(k))
         if users:
             hold(name, key, users, say)
             return outcome("deferred")
-    src = {r: (p, ct) for r, _, _, p, _, ct in ex["files"]}
-    bad = RM.store_op("send", dict(to=name, files=[[r, src[r][0]] for r in miss], into="data",
-                                   versions={r: src[r][1] for r in miss if src[r][1] is not None}),
-                      timeout=proto.MOVE_TIMEOUT, say=say)
-    if bad:
-        raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
+    if miss:
+        bad = RM.store_op("send", dict(to=name, files=miss, into="data", spec=real, inventory=ex.wire),
+                          timeout=proto.MOVE_TIMEOUT, say=say)
+        if bad:
+            raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
+    else:
+        import jobs
+        jobs.transfer_update(dict(body="none"))
     if cancelled():
         return outcome("cancelled")
     started = time.monotonic()
-    reply = meta_op(name, "prepare_copy", request, len(src), check="recheck")
+    reply = meta_op(name, "prepare_copy", request, len(files), check="recheck")
     say(f"input verification after transfer: {time.monotonic() - started:.3f}s")
     if reply.get("busy"):
         return outcome("deferred")
@@ -473,17 +467,8 @@ def unhold(st, name, key):
             st.pop("in_use")
 
 
-def inventory_id(ex):
-    """Bind resends to the exact directories, links, paths and file versions used for staging."""
-    members = [[r, n, mt, digest] for r, n, mt, _, digest, _ in ex["files"]]
-    body = [ex["out"], ex["shared"], ex["dirs"], sorted(ex["links"]), sorted(members)]
-    if ex.get("rw_links"):
-        body.append(sorted(ex["rw_links"]))
-    return hashlib.sha256(json.dumps(body, separators=(",", ":")).encode()).hexdigest()
-
-
 def verify_baseline(name, row, real, ex):
-    if not row.get("inventory") or inventory_id(ex) != row["inventory"]:
+    if not row.get("inventory") or proto.digest(ex.wire) != row["inventory"]:
         raise RelayError(f"{real['key']}: no matching inventory; keeping the executor copy")
     confirm_sent(name, real, row["claim_token"], ex, verify=True)
 
@@ -504,7 +489,7 @@ def resend(name, say=print, *, only=None, token=None):
                     raise RelayError("no verifiable placement")
                 check_claim(name, key, row["claim_token"], transfer=True)
                 real, spec = current.spec(), S.sendable(current.spec(worker=True))
-                verify_baseline(name, row, real, meta_op(None, "inventory", dict(spec=real), None))
+                verify_baseline(name, row, real, Inventory(meta_op(None, "inventory", dict(spec=real), None), pipeline_mounts(real)["mounts"]))
             except (RelayError, RuntimeError, S.SpecError, KeyError) as e:
                 if only is not None:
                     raise
@@ -565,7 +550,7 @@ def list_results(name, request, real, stack):
     inbox = stack.enter_context(tempfile.TemporaryDirectory(dir=meta, prefix=".fetch-"))
     tunnel = transfer_job.sync().tunnel()
     cache = mounted.Verified(os.path.expanduser(RM.root(M.store())), root)
-    cache.load(readonly=True)
+    cache.load()
     offered = {}
     result = {}
 

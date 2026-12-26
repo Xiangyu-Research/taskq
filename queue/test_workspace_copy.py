@@ -35,19 +35,17 @@ key = "test"
 out = ws.mounted_copy(key)
 spec = dict(ws=str(workspace), key=key, out=out, params=dict(mounted=dict(mounts=mounts, virtual=False)))
 with patch.object(SO.FileCount, "report", autospec=True, side_effect=lambda c: setattr(c, "next", 0)) as emit:
-    ex = SO.op_inventory(dict(spec=spec, data=str(data)))
-    assert emit.call_args.args[0].count == len(ex["files"])
-mounted.check_copy(ex, mounts)
+    ex = mounted.Inventory(SO.op_inventory(dict(spec=spec, data=str(data))), mounts)
+    assert emit.call_args.args[0].count == len(ex.files)
 with patch.object(SO.C, "sha256", wraps=SO.C.sha256) as digest:
     reverse = dict(spec, params=dict(mounted=dict(mounts=mounts[::-1], virtual=False)))
-    assert SO.op_inventory(dict(spec=reverse, data=str(data)))["writable"] == ex["writable"]
-    assert [Path(c.args[0]) for c in digest.call_args_list] == [workspace / "plain"]
+    assert SO.op_inventory(dict(spec=reverse, data=str(data))) == ex.wire
+    assert not digest.called
 fixture.passed("a read-only mount before a writable mount preserves the Store digest index")
-request = dict(key=key, out=out, dirs=ex["dirs"], shared=ex["shared"], links=ex["links"], rw_links=ex["rw_links"],
-               rw_targets=["rw"], files=[[r, n, m, h] for r, n, m, _, h, _ in ex["files"]])
+request = dict(key=key, **ex.wire)
 dest = data / out
-shared, = ex["shared"]
-expected = {f[0] for f in ex["files"]}
+shared, = ex.shared
+expected = {f[0] for f in ex.files}
 with patch.object(taskq, "find_task", return_value=dict(key=key)), raises(SO.Bad, "queued"):
     SO.op_prepare_copy(request)
 with raises(SO.Bad, "workspace root"):
@@ -55,7 +53,7 @@ with raises(SO.Bad, "workspace root"):
 assert not dest.exists()
 fixture.passed("a fresh send rejects existing queue entries and mismatched copy identities")
 assert set(SO.op_prepare_copy(request)["missing"]) == expected and not dest.exists()
-for r, _, _, src, *_ in ex["files"]:
+for r, (src, _) in ex.sources(spec).items():
     (data / r).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, data / r)
 missing = dest / "rw/x"
@@ -63,7 +61,7 @@ missing.unlink()
 assert SO.op_prepare_copy(request)["missing"] == [out + "/rw/x"]
 shutil.copy2(source / "x", missing)
 with patch.object(SO.C, "sha256", wraps=SO.C.sha256) as digest:
-    assert not SO.op_prepare_copy(request)["missing"]
+    assert not SO.op_prepare_copy(dict(request, check="recheck"))["missing"]
     assert [Path(c.args[0]) for c in digest.call_args_list] == [missing]
     listing = SO.op_list(dict(out=out, key=key, marker=".taskq/done/1", rw_targets=["rw"]))
     assert len(listing["items"]) == 2 and digest.call_count == 1
@@ -112,7 +110,7 @@ with (patch.object(SO, "local_status", return_value=dict(tasks=[task, peer])),
     assert not (dest / "ro").exists()
     fixture.passed("checking a stopped copy never changes its links")
 
-sent = dict(ws=str(workspace), to="site", step=1, token="a", writable=ex["writable"])
+sent = dict(ws=str(workspace), to="site", step=1, token="a", writable=ex.writable)
 assert SO.op_baseline(sent)
 assert SO.op_baseline(dict(sent, verify=True))
 with raises(SO.Bad, "invalid baseline"):

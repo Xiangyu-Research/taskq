@@ -129,7 +129,7 @@ with open(path, "wb") as f:
     f.write(b"12345")
 meta = [5, os.stat(path).st_mtime_ns, C.sha256(path)]
 files = [[copy + "/" + name, *meta] for name in ("a.txt", "absent.txt")]
-res = RM.op(NAME, "prepare_copy", dict(key="ssh/a", out=copy, files=files, dirs=[copy], links=[], shared=[]), timeout=120)
+res = RM.op(NAME, "prepare_copy", fixture.copy_request("ssh/a", copy, files), timeout=120)
 ok("relay_remote.op prepare_copy: the bundle checks a workspace inventory over ssh and returns only the missing path",
    res["missing"] == [copy + "/absent.txt"])
 try:

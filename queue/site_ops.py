@@ -133,7 +133,7 @@ def check_files(items, cache, count=None):
 
 
 def absent(data, files, *, cache=None, check="precheck"):
-    """Coarse disk timestamps are sufficient only inside a versioned shared cache."""
+    """Check regular files in parallel against the source manifest."""
     import mounted
     cache = cache or mounted.Verified()
     if check not in ("precheck", "recheck"):
@@ -145,8 +145,8 @@ def absent(data, files, *, cache=None, check="precheck"):
     return missing
 
 
-def busy_copies(a, missing):
-    """Check the exact queue instance before a repair or read-only stopped-copy handover."""
+def busy_copies(a, changed):
+    """Under the local queue lock, only exact idle holders may change an input."""
     import taskq
     key, repair = a["key"], a.get("repair")
     added = repair["added"] if repair else a["stopped"]
@@ -160,134 +160,132 @@ def busy_copies(a, missing):
         return []
     if not row.get("input_since") or row["input_since"] != repair["input_since"]:
         return [key]
-    touched = {"/".join(r.split("/")[:2]) for r in missing}
-    users = {other for root in touched for other in repair["users"].get(root, ())}
+    users = {other for root in changed for other in repair["users"].get(root, ())}
     return sorted(k for k in users if k not in idle or not taskq.ST().no_claim(k))
 
 
-def op_prepare_copy(a):
-    """Check the inventory under the data lock. Only a complete copy can be placed."""
-    import mounted
+def compare(data, inv, cache, *, inputs=False, check="precheck", marker=None):
+    """Read-only. Report differences grouped by the declaring root, including empty directories."""
+    out = inv.out
+    wanted = {r: (base, v) for base, r, v in inv.members(inputs=inputs)}
+    rw = {b for b, (mode, _) in inv.roots.items() if mode == "rw"}
+    changes = {}
+    files = []
+    def change(path):
+        changes.setdefault(wanted[path][0], []).append(path)
+
+    def inspect(path):
+        p = os.path.join(data, path)
+        if inputs and path in rw:
+            if os.path.islink(p):
+                raise Bad(f"linked writable root: {path}")
+            return
+        if path not in wanted:
+            if path in (os.path.join(out, proto.WS_DIR), os.path.join(out, proto.WS_DONE)) and os.path.isdir(p) and not os.path.islink(p):
+                for n in os.listdir(p):
+                    inspect(os.path.join(path, n))
+                return
+            if marker and path == os.path.join(out, marker + proto.TMP) and os.path.dirname(marker) == proto.WS_DONE:
+                W.reservation(p)
+                return
+            if inputs and C.under(path, out) and not C.under(path, os.path.join(out, proto.WS_DIR)):
+                return
+            raise Bad(f"workspace copy contains unexpected entries: {path}; keeping the copy for inspection")
+        _, value = wanted[path]
+        st = os.lstat(p)
+        if value is None and stat.S_ISDIR(st.st_mode):
+            for n in os.listdir(p):
+                inspect(os.path.join(path, n))
+        elif isinstance(value, str) and stat.S_ISLNK(st.st_mode):
+            if os.readlink(p) != value:
+                change(path)
+        elif isinstance(value, list) and stat.S_ISREG(st.st_mode):
+            files.append([path, *value[:3]])
+        else:
+            raise Bad(f"unexpected mount type: {path}")
+        seen.add(path)
+
+    seen = set()
+    for b in (out, *inv.shared):
+        if C.exists(os.path.join(data, b)) or os.path.islink(os.path.join(data, b)):
+            inspect(b)
+    for r in wanted.keys() - seen:
+        change(r)
+    for r in absent(data, files, cache=cache, check=check):
+        change(r)
+    return changes
+
+
+def authorize(a, inv, diff, data):
     import taskq
+    key = a["key"]
+    if "repair" not in a and "stopped" not in a:
+        if taskq.find_task(key):
+            raise Bad("refusing to replace a queued execution copy")
+        return []
+    if "repair" in a and "stopped" in a:
+        raise Bad("ambiguous copy request")
+    if not os.path.isdir(os.path.join(data, inv.out)):
+        raise Bad("missing execution copy")
+    if busy := busy_copies(a, diff):
+        return busy
+    if "stopped" in a:
+        if diff:
+            raise Bad("stopped workspace file, directory or link changed")
+        return []
+    for r in diff.get(inv.out, ()):
+        p = os.path.join(data, r)
+        if os.path.lexists(p):
+            if not os.path.islink(p):
+                raise Bad("refusing to replace a changed private file")
+            dest = os.path.normpath(os.path.join(os.path.dirname(r), os.readlink(p)))
+            if dest not in a["repair"].get("previous", ()):
+                raise Bad(f"workspace link changed: {r}")
+    return []
+
+
+def op_prepare_copy(a):
+    import mounted
     import ws
     R = root()
     data = sub(R, "data")
-    out = a["out"]
-    if out != ws.mounted_copy(a["key"]) or not all(proto.copy_root(p, shared=True) for p in a["shared"]):
+    if a["out"] != ws.mounted_copy(a["key"]):
         raise Bad("invalid workspace root")
-    roots = {out, *a["shared"]}
-    repair, verify = "repair" in a, "stopped" in a
-    existing = repair or verify
-    if (repair and verify) or (existing and "rw_targets" not in a):
-        raise Bad("ambiguous execution copy request")
-    rw = {os.path.join(out, rel_ok(t)) for t in a.get("rw_targets", ())}
-    def writable(r):
-        return any(C.under(r, target) for target in rw)
-
-    files = {r for r, *_ in a["files"]}
-    links = dict(a["links"])
-    raw = dict(a.get("rw_links", ()))
-    dirs = set(a["dirs"])
-    members = files | links.keys() | raw.keys() | dirs
-    if any(rel_ok(p, 2) != p or "/".join(p.split("/")[:2]) not in roots for p in members):
-        raise Bad("invalid workspace inventory path")
-    dirs.update(d for r in members for d in W.parents(r) if d != proto.WS_COPIES)
-    if (files & (links.keys() | raw.keys()) or dirs & (files | links.keys() | raw.keys()) or out not in dirs
-            or any(not C.under(r, out) or writable(r) or (t not in members and t not in dirs) or C.under(r, t)
-                   for r, t in links.items()) or any(not writable(r) or r in rw for r in raw)):
-        raise Bad("inconsistent workspace inventory")
-    # For a live copy the writable tree is owned by the task. Do not even create
-    # directories there: an intentionally deleted target is part of its result.
-    payload = a["files"]
-    if existing:
-        payload = [row for row in payload if not writable(row[0])]
-        dirs = {d for d in dirs if not writable(d)}
-    else:
-        for top in rw:
-            try:
-                mounted.check_links({os.path.relpath(r, top): dest for r, dest in raw.items() if C.under(r, top)})
-            except ValueError as e:
-                raise Bad(str(e)) from None
+    inv = mounted.Inventory(a)
+    inputs = "repair" in a or "stopped" in a
+    cache = mounted.Verified(R, inv.out)
     with lock(R):
-        if not existing and taskq.find_task(a["key"]):
-            raise Bad("refusing to replace a queued execution copy")
         if os.path.islink(os.path.join(data, proto.WS_COPIES)):
             raise Bad("invalid copy directory")
-        if existing and not os.path.isdir(os.path.join(data, out)):
-            raise Bad("missing execution copy")
-        metadata = {os.path.join(out, p) for p in (proto.WS_DIR, proto.WS_DONE)}
-        required = members | metadata | dirs
-        # A killed runner may leave its reservation. It still blocks completion
-        # and is replaced by begin only after this exact step is allowed to run.
-        marker = rel_ok(a["marker"]) if "marker" in a else ""
-        pending = os.path.join(out, marker + proto.TMP) if os.path.dirname(marker) == proto.WS_DONE else None
-        def inspect(d):
-            with os.scandir(os.path.join(data, d)) as entries:
-                for entry in entries:
-                    rel = os.path.join(d, entry.name)
-                    if existing and rel in rw:
-                        if entry.is_symlink():
-                            raise Bad(f"linked writable root: {rel}")
-                    elif (rel in dirs or rel in metadata) and entry.is_dir(follow_symlinks=False):
-                        inspect(rel)
-                    elif (rel in links or rel in raw) and entry.is_symlink():
-                        continue
-                    elif rel == pending and entry.is_file(follow_symlinks=False):
-                        W.reservation(os.path.join(data, rel))
-                    elif existing and C.under(d, out) and d not in metadata and rel not in required:
-                        continue  # unrelated scratch left by this task
-                    elif rel not in files or not entry.is_file(follow_symlinks=False):
-                        raise Bad(f"workspace copy contains unexpected entries: {rel}; keeping the copy for inspection")
-        for r in roots:
-            path = os.path.join(data, r)
-            if os.path.lexists(path):
-                if os.path.islink(path) or (r in dirs) != os.path.isdir(path):
-                    raise Bad(f"unexpected mount type: {r}")
-                if r in dirs:
-                    inspect(r)
-        cache = mounted.Verified(R, out)
         cache.load()
-        missing = absent(data, payload, cache=cache, check=a.get("check", "precheck"))
-        free = shutil.disk_usage(data).free
-        if existing and (busy := busy_copies(a, missing)):
+        diff = compare(data, inv, cache, inputs=inputs, check=a.get("check", "precheck"), marker=a.get("marker"))
+        if busy := authorize(a, inv, diff, data):
             return dict(busy=busy)
-        if repair and any(C.under(r, out) and os.path.lexists(os.path.join(data, r)) for r in missing):
-            raise Bad("refusing to replace a changed private file")
-        if missing:
-            cache.save()
-            return dict(missing=missing, free=free)
-        for d in sorted(dirs):
-            path = os.path.join(data, d)
-            if not verify:
-                os.makedirs(path, exist_ok=True)
-            elif not os.path.isdir(path):
-                raise Bad(f"missing workspace directory: {d}")
-        targets = {r: os.path.relpath(t, os.path.dirname(r)) for r, t in links.items()}
-        if not existing:
-            targets.update(raw)
-        for r, text in targets.items():
-            path = os.path.join(data, r)
-            if os.path.islink(path) and os.readlink(path) == text:
-                continue
-            if verify or (repair and os.path.lexists(path) and links[r] not in a["shared"]):
-                raise Bad(f"workspace link changed: {r}")
-            if os.path.lexists(path):
-                if not repair or not os.path.islink(path):
-                    raise Bad(f"workspace link changed: {r}")
-                C.atomic_link(text, path, expected=os.readlink(path))
-            else:
-                os.symlink(text, path)
-        for r, text in targets.items():
-            path = os.path.join(data, r)
-            if not os.path.islink(path) or os.readlink(path) != text or not os.path.exists(path):
-                raise Bad(f"dangling or cyclic workspace link: {r}")
-        if not existing:
-            for r in roots & dirs:
-                inspect(r)
-            if any(not os.path.isdir(os.path.join(data, d)) for d in dirs) or absent(data, payload, cache=cache, check="recheck"):
+        paths = {r for group in diff.values() for r in group}
+        missing = [r for _, r, v in inv.members(inputs=inputs) if r in paths and isinstance(v, list)]
+        if not missing and a.get("check") == "recheck":
+            for _, r, value in inv.members(inputs=inputs):
+                if r in paths and value is None:
+                    os.makedirs(os.path.join(data, r), exist_ok=True)
+            for _, r, value in inv.members(inputs=inputs):
+                if r in paths and isinstance(value, str):
+                    p = os.path.join(data, r)
+                    if os.path.lexists(p):
+                        if not inputs:
+                            raise Bad(f"workspace link changed: {r}")
+                        C.atomic_link(value, p, expected=os.readlink(p))
+                    else:
+                        os.symlink(value, p)
+            if compare(data, inv, cache, inputs=inputs, check="recheck", marker=a.get("marker")):
                 raise Bad("workspace changed before acceptance")
+            diff = {}
+        if not diff:
+            for _, r, value in inv.members(inputs=inputs):
+                if isinstance(value, str) and not C.exists(os.path.join(data, r)):
+                    raise Bad(f"dangling or cyclic workspace link: {r}")
         cache.save()
-        return dict(missing=[], free=free, private_bytes=C.du([os.path.join(data, out)])[0])
+        return dict(missing=missing, changed=sorted(diff), free=shutil.disk_usage(data).free,
+                    private_bytes=C.du([os.path.join(data, inv.out)])[0] if not diff else None)
 
 
 def op_list(A):
@@ -758,23 +756,28 @@ def op_inventory(A):
 
 
 def op_send(A):
-    """to: executor; files [[relative path, path here]]; into: "data" or "pkgs" → put each file at that relative path under the
-    executor's R/<into>. Only packages may hard link. Workspace copies are always independent."""
+    """Resolve inventory members here. Only package transfers may hard link."""
     T = mods()[2]
     troot = reach(A["to"])
     if A["into"] not in ("data", "pkgs"):
         raise Bad(f"cannot push into {A['into']}")
     paths = {}
-    versions = A.get("versions", {})
-    for rel, path in A["files"]:
-        r = rel_ok(rel)
-        if r in paths:
-            raise Bad(f"duplicate file: {r}")
-        paths[r] = os.path.realpath(path)
+    versions = {}
+    if A["into"] == "data":
+        import mounted
+        spec = A["spec"]
+        inv = mounted.Inventory(A["inventory"], mounted.config(spec)["mounts"])
+        sources = inv.sources(spec)
+        for r in A["files"]:
+            paths[r], versions[r] = sources[r]
+    else:
+        paths = {rel_ok(r): os.path.realpath(p) for r, p in A["files"]}
+    if len(paths) != len(A["files"]):
+        raise Bad("duplicate transfer member")
     failed = T.push(A["to"], paths, f"{troot}/{proto.ROOT[A['into']]}", paths, link=A["into"] == "pkgs", versions=versions)
-    for rel, path in A["files"]:
-        if rel in versions and os.stat(path).st_ctime_ns != versions[rel]:
-            raise Bad(f"read-only source changed during staging: {path}")
+    for r, ct in versions.items():
+        if os.stat(paths[r]).st_ctime_ns != ct:
+            raise Bad(f"source changed during staging: {r}")
     return failed
 
 

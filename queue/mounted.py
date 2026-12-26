@@ -81,13 +81,9 @@ class Verified:
         with suppress(OSError):
             os.unlink(self.path)
 
-    def load(self, *, readonly=False):
-        # Consume the last complete index before work starts. A crash leaves no
-        # partial evidence for a retry. Concurrent readers can only lose hits.
+    def load(self):
         try:
             with open(self.path, "rb", opener=C.open_log) as f:
-                if not readonly:
-                    os.unlink(self.path)
                 checksum = f.readline(65)
                 body = f.read()
             if checksum == hashlib.sha256(body).hexdigest().encode() + b"\n":
@@ -227,8 +223,109 @@ def readonly(src, *, progress=None):
     return f"{P.WS_COPIES}/input-{digest.hexdigest()}", members, dirs
 
 
+class Inventory:
+    """Canonical wire tree. Each relative member is a directory (null), link text or file version."""
+    def __init__(self, doc, mounts=None):
+        import re
+        self.out = out = doc["out"]
+        if not P.copy_root(out, shared=False):
+            raise ValueError("invalid workspace root")
+        self.roots = {}
+        for base, mode, rows in doc["roots"]:
+            if (base in self.roots or C.rel_under(base) != base or
+                    not (mode == "private" and base == out or mode == "ro" and P.copy_root(base, shared=True)
+                         or mode == "rw" and base != out and C.under(base, out))):
+                raise ValueError(f"invalid inventory root: {base}")
+            members = {}
+            for path, value in rows:
+                if (not isinstance(path, str) or path and C.rel_under(path) != path or path in members
+                        or mode == "private" and C.under(path, P.WS_DIR)):
+                    raise ValueError(f"invalid or duplicate inventory member: {path}")
+                if isinstance(value, list):
+                    if (len(value) != 4 or any(type(value[i]) is not int or value[i] < 0 for i in (0, 1, 3))
+                            or not isinstance(value[2], str) or not re.fullmatch("[0-9a-f]{64}", value[2])):
+                        raise ValueError(f"invalid file version: {path}")
+                elif value is not None and (mode == "ro" or not path or not isinstance(value, str)
+                                            or not value or os.path.isabs(value) or "\0" in value):
+                    raise ValueError(f"invalid link: {path}")
+                members[path] = value
+            if members or mode != "rw":
+                if "" not in members or any(members.get(os.path.dirname(r), False) is not None for r in members if r):
+                    raise ValueError(f"incomplete inventory: {base}")
+            if mode == "rw":
+                check_links({r: v for r, v in members.items() if isinstance(v, str)})
+            self.roots[base] = mode, members
+        if out not in self.roots or self.roots[out][1][""] is not None:
+            raise ValueError("missing private directory")
+        plain = self.roots[out][1]
+        targets = set()
+        for base, (mode, _) in self.roots.items():
+            if mode == "rw":
+                t = os.path.relpath(base, out)
+                if t in plain or plain.get(os.path.dirname(t), False) is not None or C.under(t, P.WS_DIR):
+                    raise ValueError(f"overlapping writable mount: {t}")
+                targets.add(t)
+        aliases = {}
+        for r, text in plain.items():
+            if isinstance(text, str):
+                dest = os.path.normpath(join(os.path.dirname(join(out, r)), text))
+                if text != os.path.relpath(dest, os.path.dirname(join(out, r))) or C.under(join(out, r), dest):
+                    raise ValueError(f"invalid workspace link: {r}")
+                if dest in self.shared:
+                    aliases[r] = dest
+                else:
+                    rel = os.path.relpath(dest, out)
+                    if rel not in plain or isinstance(plain[rel], str):
+                        raise ValueError(f"unknown link target: {r}")
+        if set(aliases.values()) != set(self.shared):
+            raise ValueError("unreferenced input root")
+        if mounts is not None:
+            expected = {m["target"]: m["mode"] for m in mounts}
+            if len(expected) != len(mounts) or expected != dict.fromkeys(targets, "rw") | dict.fromkeys(aliases, "ro"):
+                raise ValueError("incomplete mount list")
+
+    @property
+    def wire(self):
+        return dict(out=self.out, roots=[[b, mode, [[r, v] for r, v in sorted(rows.items())]]
+                                          for b, (mode, rows) in sorted(self.roots.items())])
+
+    @property
+    def shared(self):
+        return sorted(b for b, (mode, _) in self.roots.items() if mode == "ro")
+
+    @property
+    def writable(self):
+        return {os.path.relpath(b, self.out): [
+            {p: v[:3] for p, v in m.items() if isinstance(v, list)},
+            sorted(p for p, v in m.items() if v is None),
+            {p: v for p, v in m.items() if isinstance(v, str)}]
+            for b, (mode, m) in self.roots.items() if mode == "rw"}
+
+    def members(self, *, inputs=False):
+        for b, (mode, rows) in self.roots.items():
+            if inputs and mode == "rw":
+                continue
+            for p, v in (rows or {"": None}).items():
+                yield b, join(b, p), v
+
+    @property
+    def files(self):
+        return [[r, *v[:3]] for _, r, v in self.members() if isinstance(v, list)]
+
+    def sources(self, spec):
+        """Resolve source paths only on the Store."""
+        roots = {self.out: spec["ws"]}
+        for m in config(spec)["mounts"]:
+            t = join(self.out, m["target"])
+            if m["mode"] == "ro":
+                t = os.path.normpath(join(os.path.dirname(t), self.roots[self.out][1][m["target"]]))
+            roots[t] = m["source"]
+        return {r: (os.path.realpath(join(roots[b], os.path.relpath(r, b))), v[3])
+                for b, r, v in self.members() if isinstance(v, list)}
+
+
 def export(spec, data, *, inputs=readonly, measure=False, progress=None, cache=None):
-    """One inventory supplies cache keys, transfer metadata, the budget and the writable baseline."""
+    """Measure without hashing. For delivery bind every member to its declared root."""
     import ws
     mounted, out, root = config(spec), spec["out"], spec["ws"]
     if out != ws.mounted_copy(spec["key"]):
@@ -236,59 +333,46 @@ def export(spec, data, *, inputs=readonly, measure=False, progress=None, cache=N
     directories = set()
     ordinary, internal = workspace(root, data, mounted, directories)
     private, shared = sum(n for n, _ in ordinary.values()), {}
-    cache_keys = {}
-    files, links, writable, rw_links = [], [], {}, []
-    dirs = {out} | {join(out, d) for d in directories}
+    cache_keys, roots = {}, []
+    plain = {"": None, **dict.fromkeys(directories)}
+    def file(p, meta, ct=None):
+        st = os.lstat(p)
+        if ct is not None and st.st_ctime_ns != ct:
+            raise ValueError(f"source changed during inventory: {p}")
+        return [*meta, fingerprint(p, meta, st=st, cache=cache), st.st_ctime_ns]
     if not measure:
-        for r, meta in sorted(ordinary.items()):
-            p = join(root, r)
-            files.append([join(out, r), *meta, p, fingerprint(p, meta), None])
+        for r, meta in ordinary.items():
+            plain[r] = file(join(root, r), meta)
             if progress:
                 progress()
-        links = [[join(out, r), join(out, os.path.relpath(t, root))] for r, t in sorted(internal.items())]
+        for r, dest in internal.items():
+            plain[r] = os.path.relpath(dest, os.path.dirname(join(root, r)))
     for m in mounted["mounts"]:
-        src, target = m["source"], join(out, m["target"])
+        src, t = m["source"], m["target"]
+        target = join(out, t)
+        for d in W.parents(t):
+            plain.setdefault(d, None)
         if m["mode"] == "ro":
-            if src in cache_keys:
-                links.append([target, cache_keys[src]])
-                continue
-            key, members, ds = inputs(src, progress=progress) if progress else inputs(src)
-            cache_keys[src] = key
-            if key not in shared:
+            if src not in cache_keys:
+                key, members, ds = inputs(src, progress=progress) if progress else inputs(src)
+                cache_keys[src] = key
                 shared[key] = sum(row[1] for row in members)
                 if not measure:
-                    dirs.update(join(key, d) for d in ds)
-                    files.extend([join(key, r), n, mt, path, None, ct] for r, n, mt, path, ct in members)
-            links.append([target, key])
+                    rows = [[d, None] for d in ds]
+                    rows.extend([r, file(path, [n, mt], ct)] for r, n, mt, path, ct in members)
+                    roots.append([key, "ro", rows])
+            plain[t] = os.path.relpath(cache_keys[src], os.path.dirname(target))
             continue
         fs, ds, ls = tree(src, hashes=not measure, progress=progress, cache=cache)
         private += sum(v[0] for v in fs.values())
-        if measure:
-            continue
-        writable[m["target"]] = [fs, ds, ls]
-        dirs.update(join(target, d) for d in (ds if fs or ds else [""]))
-        files.extend([join(target, r), n, mt, join(src, r), digest, None] for r, (n, mt, digest) in fs.items())
-        rw_links.extend([join(target, rel), dest] for rel, dest in ls.items())
+        if not measure:
+            rows = [[d, None] for d in ds] + [[r, v] for r, v in ls.items()]
+            rows.extend([r, [*v, os.lstat(join(src, r)).st_ctime_ns]] for r, v in fs.items())
+            roots.append([target, "rw", rows])
     if measure:
         return private, shared
-    return dict(out=out, shared=sorted(shared), files=files, links=links, rw_links=rw_links, dirs=sorted(dirs), writable=writable)
-
-
-def check_copy(ex, mounts):
-    """A missing staged entry must never be interpreted as a deletion by the worker."""
-    targets = {m["target"] for m in mounts if m["mode"] == "rw"}
-    if ex["writable"].keys() != targets:
-        raise ValueError("incomplete writable mount list")
-    if not targets:
-        return
-    files = {r: [n, mt, digest] for r, n, mt, _, digest, _ in ex["files"] if digest}
-    links, dirs = dict(ex["rw_links"]), set(ex["dirs"])
-    for target, (fs, ds, ls) in ex["writable"].items():
-        base = join(ex["out"], target)
-        if (any(files.get(join(base, r)) != v for r, v in fs.items())
-                or any(join(base, d) not in dirs for d in (ds if fs or ds else [""]))
-                or any(links.get(join(base, r)) != dest for r, dest in ls.items())):
-            raise ValueError(f"incomplete writable mount: {target}")
+    roots.append([out, "private", list(plain.items())])
+    return Inventory(dict(out=out, roots=roots), mounted["mounts"]).wire
 
 
 def inventory(data, out, targets, *, progress=None, cache=None, found=None):
@@ -581,7 +665,7 @@ def publish(a, data, sp, tunnel, ops):
                 if stamp != previous_commit["marker"]:
                     raise ValueError("published completion marker changed")
                 ops.received_session(frm)
-                cache.load(readonly=True)
+                cache.load()
                 confirm()
                 return dict(files=0, links=0, deleted=[], receipt=proof)
             if previous_commit.get("marker"):

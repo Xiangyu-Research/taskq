@@ -283,3 +283,9 @@ def relay_plan(s, name, rs, st, **kw):
     kw.setdefault("blocking", dict(keys=ws.blocking_keys(tasks, jobs, st),
                                    failed=relay.failed_keys({name: relay.remote_rows(rs or {})})))
     return relay.plan(s, name, rs, st, **kw)
+
+
+def copy_request(key, out, files=()):
+    """A private root with regular files and no mounts."""
+    rows = [["", None]] + [[os.path.relpath(r, out), [*meta, 1]] for r, *meta in files]
+    return dict(key=key, out=out, roots=[[out, "private", rows]])

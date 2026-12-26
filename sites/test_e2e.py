@@ -724,7 +724,8 @@ def step_stop_in_transfer():
     add_sheets(f"{T}/sheets/job8.json")
     assert not taskq.take(NAME, K8, "transfer-test")[0]
     D = os.path.join(RROOT, "data")
-    ins = {r: p for r, _, _, p, *_ in mounted.export(RT.lookup(K8), SD)["files"]}
+    inv = mounted.Inventory(mounted.export(RT.lookup(K8), SD))
+    ins = {r: p for r, (p, _) in inv.sources(RT.lookup(K8)).items()}
 
     def absent():
         return K8 not in keys() and all(x["key"] != K8 for x in relay.remote_status(NAME)["taskq"]["tasks"])
