@@ -13,6 +13,7 @@ import argparse
 import getpass
 import json
 import os
+import secrets
 import socket
 import sqlite3
 import sys
@@ -25,13 +26,31 @@ import db as D  # noqa: E402
 import events  # noqa: E402
 
 COLS = proto.SWITCH_FIELDS
+READ = f"SELECT {','.join(COLS)}, (SELECT v FROM meta WHERE k='pause:'||target) FROM switch"
+
+
+def new_pause(db, target):
+    """One opaque request per active pause, independent of the display clock and event retention."""
+    request = secrets.token_hex(12)
+    D.set_meta(db, "pause:" + target, request)
+    return request
+
+
+def _row(values):
+    row = dict(zip(COLS, values))
+    if row["name"] == "pause":
+        request = json.loads(values[-1] or "null")
+        if not isinstance(request, str) or not request:
+            raise ValueError(f"{row['target']}: missing pause request")
+        row["request"] = request
+    return row
 
 
 def fresh_rows(db=None, *, required=False):
     """One snapshot. A new installation has no switches, an unreadable Hub cannot authorize work."""
-    sql = f"SELECT {','.join(COLS)} FROM switch ORDER BY name, target"
+    sql = READ + " ORDER BY name, target"
     if db is not None:
-        result = [dict(zip(COLS, r)) for r in db.execute(sql)]
+        result = [_row(r) for r in db.execute(sql)]
         for row in result:
             if row["name"] == "pause":
                 try:
@@ -86,7 +105,7 @@ class Controls:
         return self.active.get((name, target))
 
     def pause(self, machine):
-        """machine's pause: None, or dict(state=proto.PAUSE_STATE value or proto.PAUSE_UNKNOWN, why, t)."""
+        """machine's pause: None, or its state, reason, request time and identity."""
         if self.error:
             return dict(state=proto.PAUSE_UNKNOWN, why=self.error, t=None)
         return pause_of(self.active.get(("pause", machine)))
@@ -131,7 +150,7 @@ def why(r):
 def pause_of(r):
     if not r:
         return None
-    return dict(state=proto.PAUSE_STATE[r["value"]], why=why(r), t=r["t"])
+    return dict(state=proto.PAUSE_STATE[r["value"]], why=why(r), t=r["t"], request=r["request"])
 
 
 def drains_in(active):
@@ -250,13 +269,9 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
             if name == "pause":
                 got = _active(db=c, now=now).get((name, target))
                 if got:
-                    r.update(value=got["value"], t=got["t"])
+                    r.update(value=got["value"], t=got["t"], request=got["request"])
                 else:
-                    import math
-                    last = D.get_meta(c, "pause:" + target, 0)
-                    if now <= last:
-                        r["t"] = math.nextafter(last, math.inf)
-                D.set_meta(c, "pause:" + target, r["t"])
+                    r["request"] = new_pause(c, target)
             if automatic:
                 rows = c.execute("SELECT until FROM switch WHERE name=? AND target IN (?,?)",
                                  (name, target, target.partition("/")[0])).fetchall()
@@ -265,20 +280,21 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
             c.execute(f"INSERT INTO switch({','.join(COLS)}) VALUES({','.join('?' * len(COLS))}) ON CONFLICT(name, target) DO UPDATE SET "
                       + ", ".join(f"{k}=excluded.{k}" for k in COLS[2:]), tuple(r[k] for k in COLS))
             events.record(c, [events._row("switch", f"{name} {target} {value}".replace("  ", " ") + f" ({why(r)}; by {r['by']})",
-                                         kind="set", site=target.partition("/")[0] or None, data=r, t=r["t"] if name == "pause" else now)])
+                                         kind="set", site=target.partition("/")[0] or None, data=r, t=now)])
     finally:
         c.close()
     return r
 
 
-def settle_pause(db, machine, t, done):
-    """Mark the pause request set at t complete, in the caller's transaction (the hub queue lock): a confirmation for an earlier
-    request, one already cleared, or a later one, changes nothing → whether it was marked."""
-    if not db.execute("UPDATE switch SET value=? WHERE name='pause' AND target=? AND t=? AND value=?",
-                      (proto.PAUSE_DONE, machine, t, proto.PAUSE_ON)).rowcount:
+def settle_pause(db, machine, request, done):
+    """Complete only the observed pause in the caller's Hub transaction."""
+    if not request or D.get_meta(db, "pause:" + machine) != request:
+        return False
+    if not db.execute("UPDATE switch SET value=? WHERE name='pause' AND target=? AND value=?",
+                      (proto.PAUSE_DONE, machine, proto.PAUSE_ON)).rowcount:
         return False
     events.record(db, [events._row("switch", f"pause {machine} complete: {done}", kind=proto.EV_PAUSED, site=machine,
-                                   data=dict(t=t), t=time.time())])
+                                   data=dict(request=request), t=time.time())])
     return True
 
 
@@ -291,16 +307,18 @@ def drop(name, target="", reason="cleared", who=None, now=None, *, expected=None
         with D.tx(c):
             if name == "pause":
                 fresh_rows(c)
-            got = c.execute(f"SELECT {','.join(COLS)} FROM switch WHERE name=? AND target=?", (name, target)).fetchone()
+            got = c.execute(READ + " WHERE name=? AND target=?", (name, target)).fetchone()
             if got is None:
                 return None
-            r = dict(zip(COLS, got))
+            r = _row(got)
             # The snapshot used by prune may predate a renewal in another process.
             # BEGIN IMMEDIATE protects this comparison and delete as one operation.
             if expected is not None and (r != expected or proto.switch_live(name, r, now)):
                 return None
             if not c.execute("DELETE FROM switch WHERE name=? AND target=?", (name, target)).rowcount:
                 return None
+            if name == "pause":
+                c.execute("DELETE FROM meta WHERE k=?", ("pause:" + target,))
             events.record(c, [events._row("switch", f"{name} {target} {reason}".replace("  ", " ") + f" (was {r['value']}; by {who or by()})",
                                          kind=reason, site=target.partition("/")[0] or None, data=r,
                                          t=time.time() if now is None else now)])
@@ -416,7 +434,7 @@ def state(r):
 
 
 def json_row(r):
-    return dict(r, state=state(r))
+    return dict({k: r[k] for k in COLS}, state=state(r))
 
 
 def show(rs):

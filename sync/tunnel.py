@@ -260,8 +260,11 @@ def reservation(root, rel):
     reserved = "/data/.receive/"
     if reserved not in os.path.join(path, rel) and reserved not in os.path.join(root, rel):
         return root, None
-    address = re.search(r"/data/\.receive/[0-9a-f]{64}/([0-9]+)-([0-9]+)-[0-9a-f]{64}/inbox\Z", path)
-    if not address or root != path or not rel.isascii() or not rel.isdecimal():
+    base, _, suffix = path.rpartition(reserved)
+    address = re.fullmatch(r"[0-9a-f]{64}/([0-9]+)-([0-9]+)-[0-9a-f]{64}/inbox", suffix)
+    # Resolve the configured site alias, never an alias inside its reserved tree.
+    if (not address or not rel.isascii() or not rel.isdecimal()
+            or root != os.path.realpath(base or "/").rstrip("/") + reserved + suffix):
         raise OSError("invalid delivery address")
     return root, tuple(map(int, address.groups()))
 

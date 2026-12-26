@@ -650,10 +650,10 @@ def step_stop():
     old = proto.WS_COPIES + "/input-" + "a" * 64
     wb(os.path.join(D, old, "a.txt"), text_of(1))
     import mounted
-    stale = mounted.Verified(os.path.realpath(RROOT), old)
-    st = os.lstat(os.path.join(D, old))
-    stale.current[""] = [st.st_dev, st.st_ino]
-    stale.save()
+    import delivery
+    path = os.path.realpath(os.path.join(D, old))
+    files, dirs, _ = mounted.tree(path)
+    delivery.remember_shared(os.path.realpath(RROOT), old, path, files | dict.fromkeys(dirs))
     used = sorted({p for k in keys().values() for p in ST.inputs_of(k)})
     before = input_files()
     ST.update_state(lambda st: st.setdefault("cold", {}).setdefault(NAME, {}).update({p: 0 for p in used + [old]}))

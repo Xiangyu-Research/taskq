@@ -368,6 +368,9 @@ class Delivery(TestCase):
         import tunnel
         first = O.op_prepare_copy(self.req)
         dst = Path(delivery.inbox(str(self.root), self.ex.out, first["inbox"]))
+        alias = self.root.parent / "site-link"
+        alias.symlink_to(self.root)
+        dst = alias / dst.relative_to(self.root)
         name = self.ex.slots()[first["missing"][0]]
         payload = b"late"
         def receive():

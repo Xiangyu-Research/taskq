@@ -258,6 +258,7 @@ def offline_hub(version):
             fixture.submitted(conn, ("chain@1", 12))
             conn.execute("UPDATE task SET params=?", (json.dumps(dict(ws="/chain", step=1, n=2)),))
             conn.execute("INSERT INTO claim VALUES('chain@1','{}',12)")
+            conn.execute("INSERT INTO switch(name,target,value,t) VALUES('pause','site-res','on',9)")
         directory = str(home / proto.JOBS)
         meta = jobs.path(directory, 1, "meta")
         write(meta, json.dumps(dict(id=1, started=10, name="relay_stage:x")))
@@ -294,6 +295,9 @@ def offline_hub(version):
         original, = (home / proto.SNAPSHOTS).iterdir()
         attempt = jobs.attempt(jobs.get(directory, 1, strict=True))
         before = os.stat(meta)
+        with closing(D.connect()) as conn:
+            pause = D.get_meta(conn, "pause:site-res")
+            assert pause
         assert C.format_on_disk() == version
         MG.offline(None, True)
         MG.offline(None, True)
@@ -302,6 +306,7 @@ def offline_hub(version):
         row = jobs.get(directory, 1, strict=True)
         assert jobs.attempt(row) == attempt and bool(row.get("retried")) == (version == 9)
         with closing(D.connect()) as conn:
+            assert D.get_meta(conn, "pause:site-res") == pause
             assert D.get_meta(conn, proto.TRAFFIC_CURSOR)["jobs"] == {attempt: [500, True]}
         with closing(D.connect()) as conn:
             assert conn.execute("SELECT * FROM mark").fetchall() == [(proto.ADVANCE, "chain@1", "unverified")]

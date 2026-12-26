@@ -301,6 +301,10 @@ def offline(root, apply, *, inventories=(), quarantine=()):
             C.fsync_paths([directory])
         if hub:
             with contextlib.closing(db.connect()) as conn, db.tx(conn):
+                import switches
+                for target, in conn.execute("SELECT target FROM switch WHERE name='pause'"):
+                    if db.get_meta(conn, "pause:" + target) is None:
+                        switches.new_pause(conn, target)
                 if positions:
                     db.set_meta(conn, proto.TRAFFIC_CURSOR, cursor)
                 conn.executemany("INSERT OR IGNORE INTO mark(kind,key,body) VALUES(?,?,?)", grants)

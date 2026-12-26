@@ -643,7 +643,8 @@ def activity(now, source=None, site=None, key=None, chain=None, cursor=None):
             issues = [dict(id=r["id"], level=r["level"], text=r["plain"] or r["msg"], since=epoch(r["first"]),
                            active=r["active"]) for r in problems.problem_rows(probs, everything=True)]
             ops = [cut(("id", "key", "kind", "t", "note", "by", "deadline"), r) for r in intents.rows(db)]
-            controls, automatic = switches.rows(db=db), cfg.auto("advance")
+            controls = [cut(P.SWITCH_FIELDS, r) for r in switches.rows(db=db)]
+            automatic = cfg.auto("advance")
         keys = [key]
         if chain:
             import task_detail

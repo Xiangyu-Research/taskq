@@ -122,11 +122,11 @@ with patch.object(SW, "fresh_rows", return_value=[stale]):
 ok("no expiry event for a renewed switch", len(evs()) == n and SW.get("pause", "site-slurm", now + 25) == replacement)
 SW.drop("pause", "site-slurm")
 
-def stop_pause(m, t=None):
+def stop_pause(m, request=None):
     c = SW.D.connect(create=True)
     try:
         with SW.D.tx(c):
-            return SW.settle_pause(c, m, SW.get("pause", m)["t"] if t is None else t, "fixture")
+            return SW.settle_pause(c, m, SW.get("pause", m)["request"] if request is None else request, "fixture")
     finally:
         c.close()
 
@@ -136,8 +136,8 @@ ok("pause: a new request is pausing, nothing new starts and the whole machine is
    SW.pause("site-slurm")["state"] == "pausing" and SW.site_doc("site-slurm", {})["drain"]["*"] == dict(
        value="on", until=None, why="paused (first)", by=proto.PAUSE_BY), SW.site_doc("site-slurm", {}))
 again = SW.put("pause", "site-slurm", "on", why_="second")
-ok("pause again while pausing: the same request (its t kept), so earlier evidence still counts", again["t"] == first["t"], (first, again))
-ok("a confirmation for another request changes nothing", not stop_pause("site-slurm", first["t"] - 1) and SW.pause("site-slurm")["state"] == "pausing")
+ok("pause again while pausing: the same request (its t kept), so earlier evidence still counts", again["request"] == first["request"] and again["t"] == first["t"], (first, again))
+ok("a confirmation for another request changes nothing", not stop_pause("site-slurm", "other") and SW.pause("site-slurm")["state"] == "pausing")
 ok("the confirmation for this request completes it: paused, an event, no contact", stop_pause("site-slurm") and SW.pause("site-slurm")["state"] == "paused"
    and evs()[-1]["kind"] == "paused" and SW.Controls.read().contact("site-slurm") and M.paused("site-slurm"))
 ok("a second confirmation changes nothing", not stop_pause("site-slurm"))
@@ -145,7 +145,7 @@ ok("pause while paused: stays paused", SW.put("pause", "site-slurm", "on")["valu
 SW.drop("pause", "site-slurm")
 newer = SW.put("pause", "site-slurm", "on", now=time.time() + 1)
 ok("cleared and paused again: a late confirmation of the old request does not end the new one",
-   not stop_pause("site-slurm", first["t"]) and SW.pause("site-slurm")["state"] == "pausing" and newer["t"] != first["t"])
+   not stop_pause("site-slurm", first["request"]) and SW.pause("site-slurm")["state"] == "pausing" and newer["t"] != first["t"])
 with patch.object(SW, "rows", side_effect=OSError("fixture db")):
     ok("controls unreadable: the pause state is unknown and the site counts as paused for new work",
        SW.pause("site-slurm")["state"] == proto.PAUSE_UNKNOWN and M.pause_set("site-slurm"))

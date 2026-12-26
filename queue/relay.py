@@ -440,7 +440,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                 return steps + [act("drop", key, held_stop=a["stopped"], synced=sync, release="progress returned to Store")]
         if retire:
             kept = "failure kept" if ast == proto.S_FAILED and not asked else "stopped" if ast == proto.S_STOPPED else "taskq retry"
-            return steps + [act("drop", key, synced=sync, pause_at=winding["t"], attempt=fid if ast == proto.S_FAILED else None, release=f"{L} is pausing ({winding['why']}); {kept}, handed back to the hub queue")]
+            return steps + [act("drop", key, synced=sync, pause_request=winding["request"], attempt=fid if ast == proto.S_FAILED else None, release=f"{L} is pausing ({winding['why']}); {kept}, handed back to the hub queue")]
         if tstate == "stopped" and ast != "done":
             if a and ast != "stopped":
                 return steps + [act("rstop", key)]
@@ -570,7 +570,7 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
             stuck[alert_id("site", name, "orphan", key)] = alert(f"{key}: missing stop or failure identity on {L}", unknown=True)
             return []
         if k.get("synced_failure") == sync:
-            return [act("drop", key, synced=sync, pause_at=winding["t"])]
+            return [act("drop", key, synced=sync, pause_request=winding["request"])]
         placement = ST.placement_id(name, key, k)
         phase, job = history.status(FETCH, key, now, recovery_job(placement, sync))
         if phase in (Phase.START, Phase.DONE):
@@ -1179,7 +1179,7 @@ def stranded(s, ctxs, now=None):
                 job = s["moving"][key]
                 if (pause and job.get("to") == n and job.get("step") == STAGE.step and job.get("id") is not None
                         and t.get("claim_token")):
-                    back.setdefault(n, []).append(dict(op="withdraw", key=key, pause_at=pause["t"], transfer=(job["id"], job.get("ref")), unstaged=True, token=t["claim_token"],
+                    back.setdefault(n, []).append(dict(op="withdraw", key=key, pause_request=pause["request"], transfer=(job["id"], job.get("ref")), unstaged=True, token=t["claim_token"],
                                                        why=f"{L} is pausing ({pause['why']}); handed back to the hub queue"))
                 continue
             unstaged = key not in keys and key not in c["rt"]
@@ -1190,14 +1190,14 @@ def stranded(s, ctxs, now=None):
                 rec = keys[key]
                 if (t.get("claim_token") and not c["rs"]["taskq"].get("unreadable_rows") and ST.record(key, rec) is not None
                         and rec.get("claim_token") == t["claim_token"] and unlisted(rec, key in s["moving"]) == ABANDON):
-                    back.setdefault(n, []).append(dict(op="abandon", key=key, placement=Placement.of(rec), token=t["claim_token"], pause_at=pause["t"],
+                    back.setdefault(n, []).append(dict(op="abandon", key=key, placement=Placement.of(rec), token=t["claim_token"], pause_request=pause["request"],
                                                        release=f"{L} is pausing ({pause['why']}); never queued there, handed back to the hub queue"))
                 continue
             elif not retractable(t, c, n, now):
                 continue
             if pause:
                 half = not unstaged and ran_there(view.get(key), c["rt"][key])
-                back.setdefault(n, []).append(dict(op="rhold" if half else "withdraw", key=key, pause_at=pause["t"], unstaged=unstaged, token=t.get("claim_token"),
+                back.setdefault(n, []).append(dict(op="rhold" if half else "withdraw", key=key, pause_request=pause["request"], unstaged=unstaged, token=t.get("claim_token"),
                                                    why=f"{L} is pausing ({pause['why']}); {'being handed' if half else 'handed'} back to the hub queue"))
                 continue
             k = refill.kind_of(t["spec"])
@@ -1365,9 +1365,9 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             if planned.get("assigned") == name and (tail := taskq.fail_tail(key, strict=True)) is not None:
                 if proto.failure_id(tail) != (a.get("attempt") or proto.failure_id(planned.get("fail_tail"))):
                     return "failure changed"
-        if "pause_at" in a:
+        if "pause_request" in a:
             pause = switches.Controls.read(db=taskq.ST().conn()).pausing(name)
-            if not pause or pause["t"] != a["pause_at"]:
+            if not pause or pause["request"] != a["pause_request"]:
                 return "pause changed"
         if a["op"] in ("withdraw", "rhold"):
             return superseded(a)
@@ -2371,7 +2371,7 @@ def wind_down(s, name, rs, st, dry=False, now=None):
         conn = queue.conn() if queue.db else D.connect(create=True)
         try:
             with D.tx(conn):
-                ok = switches.settle_pause(conn, name, pause["t"], done)
+                ok = switches.settle_pause(conn, name, pause["request"], done)
         finally:
             if not queue.db:
                 conn.close()

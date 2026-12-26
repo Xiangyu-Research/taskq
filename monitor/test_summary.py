@@ -160,7 +160,7 @@ ok("a pausing machine is still read: no news from it is listed, and its machine 
    and next(m for m in _b["machines"] if m["name"] == "site-slurm2")["gpu"] is None)
 _c = _SW.D.connect(create=True)
 with _SW.D.tx(_c):
-    _SW.settle_pause(_c, "site-slurm2", _r["t"], "fixture")
+    _SW.settle_pause(_c, "site-slurm2", _r["request"], "fixture")
 _c.close()
 _b = SU.build(d, NOW)
 ok("a paused machine (taskq pause, complete) is not read, so no news from it is not listed; its row says paused",

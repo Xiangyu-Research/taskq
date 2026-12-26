@@ -36,7 +36,7 @@ def pause(machine, on=True):
     c = SW.D.connect(create=True)
     try:
         with SW.D.tx(c):
-            SW.settle_pause(c, machine, r["t"], "fixture")
+            SW.settle_pause(c, machine, r["request"], "fixture")
     finally:
         c.close()
 
