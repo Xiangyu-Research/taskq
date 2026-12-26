@@ -177,4 +177,20 @@ def requeue(*args, **kwargs):
 with patch.object(jobs, "jobs", requeue):
     rc, _, _ = Q.run(["retry", key])
 ok("retry cannot consume a replacement submission's failure", rc != 0 and [j["id"] for j in jobs.current(scan(directory), claim=Q.claim_info)] == [10])
+
+
+def late_failure(*args, **kwargs):
+    observed = scan(*args, **kwargs)
+    jobs.write_json(jobs.path(directory, 11, "meta"), dict(meta, id=11, claim_token="again"))
+    jobs.write_json(jobs.path(directory, 11, "rc"), dict(rc=1, ended=now))
+    return observed
+
+
+with patch.object(jobs, "jobs", late_failure):
+    rc, _, _ = Q.run(["retry", key])
+ok("a later failure on the same assignment keeps its own budget", rc == 0 and jobs.get(directory, 10)["retried"]
+   and [j["id"] for j in jobs.current(scan(directory), claim=Q.claim_info)] == [11])
+with patch.object(jobs, "jobs", late_failure):
+    rc, _, _ = Q.run(["retry", key])
+ok("a replaced job with identical number and timestamps defeats the old retry", rc != 0 and not jobs.get(directory, 11).get("retried"))
 fixture.finish()

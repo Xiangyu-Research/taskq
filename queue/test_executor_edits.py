@@ -44,6 +44,12 @@ for reason in (taskq.proto.READY_HOLD, taskq.proto.JOB_CUT_WHY):
 fixture.passed("stop_reason: manual notes grant no automatic authority, including identical notes")
 
 sp = spec(key)
+try:
+    taskq.add_tasks([dict(spec=sp, nice=6)])
+except ValueError as e:
+    assert "verified delivery" in str(e) and taskq.find_task(key) is None
+else:
+    raise AssertionError("Hub admission used on an executor")
 other = spec("test/other@1")
 result = admit(site, "add", key, spec=sp, nice=6)
 assert result.status == "ok" and result.bundle and result.added, result

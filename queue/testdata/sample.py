@@ -83,7 +83,7 @@ def seed(text, nice=0, verify=False):
     try:
         rows = json.loads(text)
         batch = [dict(nice=int(nice), spec=x) for x in (rows if isinstance(rows, list) else [rows])]
-        with patch.object(taskq, "_admit"):
+        with patch.object(taskq.cfg, "on_executor", return_value=True), patch.object(taskq, "_admit"):
             rc, msgs, errors = taskq.add_tasks(batch, verify_only=verify, receipts={})
         return rc, "\n".join(msgs), "\n".join(errors.values())
     except (ValueError, SystemExit) as exc:

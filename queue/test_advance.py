@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Advance frozen sequential steps only after confirmed publication."""
 import os
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import time
 from unittest.mock import patch
@@ -94,9 +95,10 @@ with patch.object(A.ST, "load_state", return_value={}) as load:
 preview, errors = A.run(s, dry=True)
 ok("preview does not edit the queue", preview == ["would queue "+key] and not errors and len(TQ.read_tasks()) == 1, (preview, errors))
 touch("work/chain/" + proto.WS_FILE, 'invalid')
-with patch.object(time, "time", return_value=task["added"] - 1):
-    did, errors = A.run(s)
-ok("advance uses frozen definition", did == [key] and not errors, (did, errors))
+with (patch.object(time, "time", return_value=task["added"] - 1),
+      patch.object(A, "plan", return_value=A.plan(s)), ThreadPoolExecutor(2) as pool):
+    replies = list(pool.map(A.run, [s, s]))
+ok("concurrent advancement of the same frozen selection succeeds once", sorted(replies) == [([], {}), ([key], {})], replies)
 last = TQ.read_tasks()[-1]
 ok("priority inherited", last["key"] == key and last["nice"] == 42)
 for state in ("free", "failed", proto.S_DONE):
@@ -127,7 +129,11 @@ errors = TQ.add_tasks([stale], partial=True)[2]
 ok("a candidate planned before the removal is dropped under the queue lock", errors == {key: None} and TQ.find_task(key) is None, errors)
 regenerated = dict(task, state=proto.S_DONE, added=time.time() + 5)
 todo, stuck = A.plan(snap([regenerated]))
-ok("a fabricated predecessor has no grant", not todo and stuck, (todo, stuck))
+ok("a stale submission cannot use the current grant or raise an alert", not todo and not stuck, (todo, stuck))
+with A.D.snapshot(db):
+    db.execute("DELETE FROM mark WHERE key=? AND kind=?", (task["key"], proto.ADVANCE))
+    todo, stuck = A.plan(chain())
+    ok("a live predecessor missing its grant blocks and alerts", not todo and stuck, (todo, stuck))
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
     rc = pipeline.execute(pipeline.parse(["--nice", "42", root]))
 ok("an explicit resubmission queues the removed step", rc == 0 and TQ.find_task(key) is not None, rc)

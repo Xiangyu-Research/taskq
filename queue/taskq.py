@@ -1438,7 +1438,9 @@ def add_tasks(new, *, verify_only=False, partial=False, dry_run=False, receipts=
     """
     import ws
     messages, errors, pending, previous, first = [], {}, {}, {}, set()
-    receive = receipts is not None
+    receive = cfg.on_executor()
+    if receive != (receipts is not None) or verify_only and not receive:
+        raise ValueError("execution copies require verified delivery")
     requests = {}
     for item in new:
         raw = item.get("spec")
@@ -1527,10 +1529,12 @@ def add_tasks(new, *, verify_only=False, partial=False, dry_run=False, receipts=
                     continue
                 return REFUSED, messages, errors
             if key in first:
-                row.update(order=min((t["order"] for t in tasks), default=order + 1) - 1, added=time.time())
+                row["order"] = min((t["order"] for t in tasks), default=order + 1) - 1
             else:
                 order += 1
-                row.update(order=order, added=time.time())
+                row["order"] = order
+            if not _DB:
+                row["added"] = time.time()
             tasks.append(row)
             inserted.append(row)
             verb = "would add" if dry_run else "added"
