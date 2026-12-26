@@ -245,9 +245,9 @@ key = sample.enqueue("control/take")
 
 SW.put("drain", "site-res/gpu1", "soft")
 ok("final assignment refuses when the last matching worker was drained after planning",
-   TQ.take("site-res", key, "fixture")[0] == TQ.PAUSED and TQ.claim_info(key) is None)
+   fixture.take("site-res", key, "fixture")[0] == TQ.PAUSED and TQ.claim_info(key) is None)
 SW.drop("drain", "site-res/gpu1")
-ok("one matching undrained worker still allows assignment", TQ.take("site-res", key, "fixture")[0] == 0)
+ok("one matching undrained worker still allows assignment", fixture.take("site-res", key, "fixture")[0] == 0)
 SW.put("drain", "site-res", "soft")
 with patch.object(relay.RT, "meta_op", side_effect=AssertionError("unexpected transfer")):
     ok("a drain committed after assignment blocks staging while preserving the claim",

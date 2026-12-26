@@ -37,8 +37,8 @@ assert pipeline.execute(pipeline.parse(["--nice", "90", str(data / "other" / "pe
 by_dir = {Path(t["params"]["ws"]).name: t["key"] for t in Q.read_tasks()}
 first = by_dir["chain"]
 solo = by_dir["solo"]
-assert Q.take(res, first, "abc")[0] == 0
-assert Q.take(res, solo, "def")[0] == 0
+assert fixture.take(res, first, "abc")[0] == 0
+assert fixture.take(res, solo, "def")[0] == 0
 fixture.write(work / "chain" / ws.done_rel(1))
 fixture.write(work / "solo" / ws.done_rel(1))
 empty = dict(taskq=dict(tasks=[]), tasks={})

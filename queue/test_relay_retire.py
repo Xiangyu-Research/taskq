@@ -15,7 +15,7 @@ old = sample.enqueue("guard/original", nice=10)
 new = sample.enqueue("guard/replacement", nice=1)
 other = sample.enqueue("guard/other")
 for key in (old, other):
-    assert taskq.take(site, key, "first")[0] == 0
+    assert fixture.take(site, key, "first")[0] == 0
 assert taskq.release_assignment(site, old, None)
 assert taskq.release_assignment("site-slurm", old, "first")
 assert taskq.release_assignment(site, old, "expired")

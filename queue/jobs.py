@@ -669,7 +669,7 @@ def _members(d, jid, main, previous=None):
     return {}
 
 
-def stop_all(d, jid, *, expected=None, withdraw=False):
+def stop_all(d, jid, *, expected=None, withdraw=None):
     """Stop the recorded process group, rechecking its identity before escalating a signal."""
     if not os.path.isdir(d):
         return None
@@ -679,8 +679,12 @@ def stop_all(d, jid, *, expected=None, withdraw=False):
         if not j or expected is not None and expected != ref:
             return None
         pids = read_json(path(d, jid, "pid"), strict=True)
+        if withdraw and (j["state"] != "running" or j["stop"] is not None):
+            return None
         if pids is None and j["state"] == "running":
-            write_json(path(d, jid, "stop"), dict(t=time.time(), signal="TERM", withdraw=withdraw))
+            if withdraw and not withdraw():
+                return None
+            write_json(path(d, jid, "stop"), dict(t=time.time(), signal="TERM", withdraw=bool(withdraw)))
             return j, [], []
         if pids is None:
             return None
@@ -692,7 +696,9 @@ def stop_all(d, jid, *, expected=None, withdraw=False):
         if not members or record(d, jid)[1] != ref:
             return None
         if j["state"] == "running":
-            write_json(path(d, jid, "stop"), dict(t=time.time(), signal="TERM", withdraw=withdraw))
+            if withdraw and not withdraw():
+                return None
+            write_json(path(d, jid, "stop"), dict(t=time.time(), signal="TERM", withdraw=bool(withdraw)))
         try:
             os.killpg(main[0], signal.SIGTERM)
         except ProcessLookupError:

@@ -816,7 +816,7 @@ def site_for(name, c, s, now, entered=()):
             cl["inbound"].append(key)
             if job.get("id") is not None and t.get("claim_token") and not t.get("control_error") and key not in c["editing"] and not ST.removal_guard(key, rec, t, t.get("claim_token")):
                 hold = rec is not None and bool(refill.site_progress(c["view"].get(key)) or refill.store_progress(s, key) is not False)
-                cl["retractable"].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold, transfer=job["id"]))
+                cl["retractable"].append(dict(key=key, nice=t["nice"], order=t["order"], hold=hold, transfer=(job["id"], job.get("ref"))))
         elif not confirmed:
             cl["protected"].append(key)
         elif a["state"] in proto.UNCLAIMED:
@@ -883,6 +883,7 @@ def movers(s, ctxs, sites, entering, moves, stuck):
             idle[n] = {}
             stuck[alert_id("relay", "idle", n)] = f"{M.label(n)}: free workers unreadable: {type(e).__name__}: {e}"[:300]
 
+    @cache
     def openings(n, kind):
         return [w for w in M.workers(n) if w["kind"] == kind for end in idle[n].get(w["name"], ()) if taskq.allocation_fits(end, proto.MIN_LEFT)]
 
@@ -892,6 +893,7 @@ def movers(s, ctxs, sites, entering, moves, stuck):
     def free(n, sp):
         return sum(fits(n, w, sp) for w in openings(n, refill.kind_of(sp)))
 
+    @cache
     def local(n, key):
         """A copy's place in its executor's own claim order (taskq next)."""
         c, t = ctxs[n], s["by_key"].get(key) or {}
@@ -909,7 +911,7 @@ def movers(s, ctxs, sites, entering, moves, stuck):
         r = sites[n].slots[kind]
         mine = proto.rank(task["nice"], progress, arrival(task["key"]))
         before = sum(local(n, k)[:2] + (arrival(k),) < mine for k in r.waiting + r.inbound + r.protected if k != task["key"])
-        left, unplaced = openings(n, kind), 0
+        left, unplaced = openings(n, kind).copy(), 0
         bound = [(s["by_key"].get(k) or {}).get("spec") for k in dict.fromkeys([*r.chosen, *(p["by"] for p in r.promised), *r.reserved])
                  if k != task["key"]]
         for can in sorted(([w for w in left if other and fits(n, w, other)] for other in bound), key=len):
@@ -932,8 +934,8 @@ def movers(s, ctxs, sites, entering, moves, stuck):
                     continue
                 mine = local(n, key) if entry.get("transfer") is None else proto.rank(t["nice"], entry["hold"], float("inf"))
                 ahead = {k for k in r.waiting if k != key and local(n, k) < mine}
-                if free(n, t["spec"]) <= len(ahead):
-                    out[key] = dict(frm=n, ahead=ahead, free=free(n, t["spec"]), progress=entry["hold"], entry=entry)
+                if (available := free(n, t["spec"])) <= len(ahead):
+                    out[key] = dict(frm=n, ahead=ahead, free=available, progress=entry["hold"], entry=entry)
     for key, a in entering.items():
         n, t = a.site, s["by_key"][key]
         c = ctxs[n]
@@ -944,8 +946,8 @@ def movers(s, ctxs, sites, entering, moves, stuck):
         r = sites[n].slots.get(refill.kind_of(t["spec"]))
         progress = bool(refill.store_progress(s, key))
         ahead = {k for k in (r.waiting if r else ()) if local(n, k)[:2] <= proto.rank(t["nice"], progress, None)[:2]}
-        if free(n, t["spec"]) <= len(ahead):
-            out[key] = dict(frm=n, ahead=ahead, free=free(n, t["spec"]), progress=progress, entry=None)
+        if (available := free(n, t["spec"])) <= len(ahead):
+            out[key] = dict(frm=n, ahead=ahead, free=available, progress=progress, entry=None)
     return out, starts
 
 
@@ -1017,11 +1019,12 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     held = {k: v for k, v in held_all(s, ctxs).items() if not moves.get(k, {}).get("restart")}
     routes, base_of = pass_routes(s)
     decisions, sites, why, competing = {}, {}, {}, {}
-    for n, c in ctxs.items():
+    for n, c in sorted(ctxs.items()):
         c["editing"] = {a["key"] for a in c.get("acts", ()) if a["op"] != "rnice"}
         for a in c.get("acts", ()):
             if isinstance(a, Candidate) and a["key"] not in s["moving"]:
                 competing[a["key"]] = a
+    for n, c in sorted(ctxs.items()):
         if c.get("rs") is None:
             why[n] = s.get("status_errors", {}).get(n, "status unavailable")
             continue
@@ -1123,9 +1126,10 @@ def reserve_pinned(s, ctxs, sites, moves, tasks, dry, disks, inputs):
     free = {t["key"] for t in tasks if t["state"] == proto.S_FREE}
     pinned = [t for k, p in moves.items() if p.get("direct") and (t := s["by_key"].get(k)) and t.get("spec")
               and (k in free or t["state"] == proto.S_CLAIMED and t.get("assigned") not in (None, p["to"]))]
+    capacity = pass_capacity(s, ctxs) if pinned else {}
     for t in sorted(pinned, key=lambda t: (t["nice"], t.get("order", 0), t["key"])):
         to = moves[t["key"]]["to"]
-        workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=pass_capacity(s, ctxs))
+        workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=capacity)
         if (pause := controls.pause(to)) and pause["state"] != proto.PAUSE_UNKNOWN:
             why = f"{M.label(to)} is {pause['state']}"
         elif to not in workers:
@@ -1155,6 +1159,7 @@ def stranded(s, ctxs, now=None):
     now = now or time.time()
     s = index_queue(s)
     back, stuck, (routes, base_of) = {}, {}, pass_routes(s)
+    capacity = pass_capacity(s, ctxs)
     controls = pass_controls(s)
     drains = controls.drains()
     for n in M.executors():
@@ -1175,7 +1180,7 @@ def stranded(s, ctxs, now=None):
                 job = s["moving"][key]
                 if (pause and job.get("to") == n and job.get("step") == STAGE.step and job.get("id") is not None
                         and t.get("claim_token")):
-                    back.setdefault(n, []).append(dict(op="withdraw", key=key, pause_at=pause["t"], transfer=job["id"], unstaged=True, token=t["claim_token"],
+                    back.setdefault(n, []).append(dict(op="withdraw", key=key, pause_at=pause["t"], transfer=(job["id"], job.get("ref")), unstaged=True, token=t["claim_token"],
                                                        why=f"{L} is pausing ({pause['why']}); handed back to the hub queue"))
                 continue
             unstaged = key not in keys and key not in c["rt"]
@@ -1197,7 +1202,7 @@ def stranded(s, ctxs, now=None):
                                                    why=f"{L} is pausing ({pause['why']}); {'being handed' if half else 'handed'} back to the hub queue"))
                 continue
             k = refill.kind_of(t["spec"])
-            workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=pass_capacity(s, ctxs))
+            workers, rejected = refill.static_options(t["spec"], routes, base_of=base_of, capacity=capacity)
             rows = refill.blocked(n, workers[n], drains) if n in workers else []
             opens = refill.openings(n, drains, now)
             if n in workers and (not rows or any(opens[w] is not None for w in workers[n])):
@@ -1352,8 +1357,10 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         key = a["key"]
         planned = rows.get(key)
         if planned:
-            if not proto.same_submission(taskq.find_task(key), planned.get("added")):
+            if not proto.same_submission(live := taskq.find_task(key), planned.get("added")):
                 return "submission changed"
+            if a["op"] in ("withdraw", "rhold") and live["nice"] != planned["nice"]:
+                return "priority changed"
             if (planned.get("state") == proto.S_STOPPED) != (taskq.stopped_info(key, strict=True) is not None):
                 return "stop changed"
             if planned.get("assigned") == name and (tail := taskq.fail_tail(key, strict=True)) is not None:
@@ -1377,15 +1384,21 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         msgs.append(line)
         return True
 
-    def stop_transfer(key, jid, token):
+    def stop_transfer(action, token):
         """Stop this assignment's running input transfer and retain its counters until settlement."""
+        key = action["key"]
+        jid, expected = action["transfer"]
         d = cfg.state(proto.JOBS)
         j, ref = jobs.record(d, jid)
-        if (not j or j["state"] != "running" or j["name"] != f"{STAGE.step}:{key}" or j.get("to") != name
+        if (not j or ref != expected or j["state"] != "running" or j["name"] != f"{STAGE.step}:{key}" or j.get("to") != name
                 or j.get("claim_token") != token):
             msgs.append(f"kept {key} on {L}: its input transfer is no longer the one planned")
             return False
-        if jobs.stop_all(d, jid, expected=ref, withdraw=True) is None:
+        def authorized():
+            store = taskq.ST()
+            with store.read_snapshot() if store.db else taskq.Lock():
+                return not recheck(action)
+        if jobs.stop_all(d, jid, expected=ref, withdraw=authorized) is None:
             msgs.append(f"kept {key} on {L}: could not stop its input transfer")
             return False
         deadline = time.monotonic() + jobs.STOP_WAIT
@@ -1407,10 +1420,12 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             return "its claim changed since the pass planned it"
         if by:
             t, claim = taskq.find_task(by["key"]), taskq.claim_info(by["key"]) or {}
-            if t is None or taskq.take_plan(t, by.get("move")) != {k: v for k, v in by.items() if k != "token"}:
+            if t is None or taskq._selected(t) != {k: v for k, v in by.items() if k != "token"}:
                 return f"{by['key']} changed since the pass planned it"
             if not proto.owns_assignment(claim, name, by["token"]) if "token" in by else claim.get("assigned"):
                 return f"{by['key']} is claimed already"
+            if taskq.stopped_info(t["key"], strict=True) or taskq.assignment_block(name, t.get("spec")):
+                return f"{by['key']} can no longer take the slot"
             if copy["nice"] <= t["nice"]:
                 return f"{by['key']} is no longer more urgent"
         if a.get("direct") and (why := taskq.assignment_block(a["direct"], (rows.get(key) or {}).get("spec"))):
@@ -1447,7 +1462,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 return False
             msgs.append(events.KeyedLine(f"held {key} on {L}: {why}", key))
             return True
-        if a.get("transfer") is not None and not stop_transfer(key, a["transfer"], token):
+        if a.get("transfer") is not None and not stop_transfer(a, token):
             return False
         note = returned(key, why) if why is not None else None
         if a.get("unstaged"):

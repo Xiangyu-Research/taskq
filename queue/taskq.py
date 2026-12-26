@@ -1352,25 +1352,16 @@ def _selected(t):
     return take_plan(t, move)
 
 
-def cmd_take(a):
-    rc, msg = take(a.worker, a.key, a.token)
-    print(msg, file=sys.stderr if rc == PAUSED else sys.stdout)
-    return rc
-
-
-def take(site, key, token, *, expected=None):
+def take(site, key, token, *, expected):
     """Recheck the planned selection, controls and eligible workers under the Hub lock, then assign."""
     if not isinstance(token, str) or not token:
         return REFUSED, "missing assignment identity"
-    scheduled = expected is not None
-    if scheduled and (expected.get("added") is None or expected.get("key") != key):
+    if not expected or expected.get("added") is None or expected.get("key") != key:
         return NOTHING, "missing planned submission"
     t = find_task(key)
     if t is None:
         return NOTHING, f"no {key} in the queue"
     try:
-        if not scheduled:
-            expected = _selected(t)
         f = facts([t]).get(key)
         with Lock():
             if find_task(key) != t:
@@ -1392,18 +1383,14 @@ def take(site, key, token, *, expected=None):
                 return NOTHING, f"{key}: move requires {expected['move']['to']}"
             if site in skipped(key):
                 return NOTHING, f"{key}: skipped by {site}"
-            checked = scheduled or _DB and site in cfg.mtab().MACHINES
-            fit = None
-            if checked and cfg.mtab().is_exec(site):
-                import refill
-                fit = refill.eligible(site, t["spec"])
+            import refill
+            if not cfg.mtab().is_exec(site):
+                return NOTHING, f"{site} is not an executor"
+            fit = refill.eligible(site, t["spec"])
             if why := assignment_block(site, t["spec"], fit):
                 return PAUSED, f"{key}: not assigning: {why}"
-            if checked:
-                if fit is None:
-                    return NOTHING, f"{site} is not an executor"
-                if fit[1]:
-                    return NOTHING, f"{key}: {site}: {fit[1]}"
+            if fit[1]:
+                return NOTHING, f"{key}: {site}: {fit[1]}"
             with _commit(key, ci):
                 if ci or st == "stale":
                     ST().claim_clear(key)
@@ -2137,8 +2124,8 @@ def _parser(alias):
     p.add_argument("--gpu-mem", type=float, help="proven GPU memory (GB); tasks with a larger res.gpu_mem, or with one when this is not given, are not claimed")
     p.add_argument("--log-tag", help="job name in the part log (run_task.sh TASK_JOBTAG), given when it differs from --worker; recorded as log in the claim")
     tok = "required: the token of this lease (the `token` of next's JSON line, or the Hub assignment's); - reads it from the first line of stdin"
-    for name, handler in (("beat", cmd_beat), ("release", cmd_release), ("missing", cmd_missing), ("take", cmd_take)):
-        p = route(name, handler, hub=name == "take")
+    for name, handler in (("beat", cmd_beat), ("release", cmd_release), ("missing", cmd_missing)):
+        p = route(name, handler)
         p.add_argument("--worker", required=True)
         p.private = True
         p.add_argument("--token", metavar="-", help=tok)

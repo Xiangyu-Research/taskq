@@ -473,7 +473,7 @@ with patch.object(taskq, "_DB", fate_store):
     assert taskq.add_tasks(toy(0))[0] == 0
     task = taskq.read_tasks()[0]
     key, added = task["key"], task["added"]
-    assert taskq.take("site-A", key, "fixture")[0] == 0
+    assert fixture.take("site-A", key, "fixture")[0] == 0
     original = taskq.claim_info(key)["token"]
     ok("ordinary reassignment condition rejects a stop for a different site, generation, or token",
        not taskq.stop_if_assignment(key, "site-B", original, added, "other site") and

@@ -251,6 +251,12 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
                 got = _active(db=c, now=now).get((name, target))
                 if got:
                     r.update(value=got["value"], t=got["t"])
+                else:
+                    import math
+                    # Preserve the existing request stamp across clear/re-pause at the same clock tick.
+                    while c.execute("SELECT 1 FROM log WHERE source='switch' AND site=? AND kind='set' AND t=?",
+                                    (target, r["t"])).fetchone():
+                        r["t"] = math.nextafter(r["t"], math.inf)
             if automatic:
                 rows = c.execute("SELECT until FROM switch WHERE name=? AND target IN (?,?)",
                                  (name, target, target.partition("/")[0])).fetchall()
@@ -259,7 +265,7 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
             c.execute(f"INSERT INTO switch({','.join(COLS)}) VALUES({','.join('?' * len(COLS))}) ON CONFLICT(name, target) DO UPDATE SET "
                       + ", ".join(f"{k}=excluded.{k}" for k in COLS[2:]), tuple(r[k] for k in COLS))
             events.record(c, [events._row("switch", f"{name} {target} {value}".replace("  ", " ") + f" ({why(r)}; by {r['by']})",
-                                         kind="set", site=target.partition("/")[0] or None, data=r, t=now)])
+                                         kind="set", site=target.partition("/")[0] or None, data=r, t=r["t"] if name == "pause" else now)])
     finally:
         c.close()
     return r

@@ -539,7 +539,7 @@ identified by the accepted row and the exact missing-input event. A scheduler wi
 request. Neither operation removes logs or counters. Only age-based pruning retires settled evidence after verifying
 the original metadata reference, preserving the live retry budget and any unsettled traffic.
 
-Commands that edit the hub queue (`submit`, `nice`, `take`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
+Commands that edit the hub queue (`submit`, `nice`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
 database (`note`, `notify`, `problems post` / `clear`) refuse to run inside a task's command when what they would write is the
 executor's own copy (`TASKQ_TASK` set by `run_task.sh` and `TASKQ_ROOT` pointing at that executor root; `cfg.refuse_in_task`): there
 `taskq submit` would silently go to the executor's queue, where the hub never placed it, and `taskq note` to a database nobody reads. Run them

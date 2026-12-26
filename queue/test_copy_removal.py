@@ -24,7 +24,7 @@ ok = fixture.ok
 site = "site-res"
 fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
 k = sample.enqueue("removal/copy")
-assert not Q.take(site, k, "tok")[0]
+assert not fixture.take(site, k, "tok")[0]
 Q.ST().claim_put(k, dict(Q.claim_info(k), kept_failure=None))
 t = next(x for x in Q.local_status()["tasks"] if x["key"] == k)
 snap = dict(taskq={Q.queue_host(): dict(tasks=[t], enabled=True)}, jobs={R.M.hub(): []})

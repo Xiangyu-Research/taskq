@@ -25,7 +25,7 @@ site = "site-res"
 now = time.time()
 fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
 key = sample.enqueue("audit/retry")
-assert Q.take(site, key, "retry-token")[0] == 0
+assert fixture.take(site, key, "retry-token")[0] == 0
 place = dict(keys={site: {key: dict(accepted=True, claim_token="retry-token", staged=time.time(), remote_added=900.0,
                                     frozen=sample.frozen(key))}})
 legacy = dict(time=time.strftime("%F %T", time.localtime(now - 1)), job="worker", lines=["old error"], why="old error", log="old.txt")
@@ -151,7 +151,7 @@ scan = jobs.jobs
 def replace(*args, **kwargs):
     assert not conn.in_transaction
     assert Q.release_assignment(site, key, "retry-token") is None
-    assert Q.take(site, key, "new-assignment")[0] == 0
+    assert fixture.take(site, key, "new-assignment")[0] == 0
     jobs.write_json(jobs.path(directory, 9, "meta"), dict(meta, id=9, claim_token="new-assignment"))
     jobs.write_json(jobs.path(directory, 9, "rc"), dict(rc=1, ended=now))
     return scan(*args, **kwargs)

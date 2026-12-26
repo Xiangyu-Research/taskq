@@ -473,7 +473,7 @@ def compare_snapshot(previous, q, d, kw):
 import json, sys
 sys.path[:0] = sys.argv[1:]
 import datetime, db, events, proto, relay_flow, telemetry, workload
-jobs = [dict(id=i, state='failed', step=relay_flow.STAGE.step, key='mixed/active', to='site-slurm') for i in range(1, 4)]
+jobs = [dict(id=i, state='failed', step=relay_flow.STAGE.step, key='mixed/active', to='site-slurm', claim_token='fixture') for i in range(1, 4)]
 sample = dict(model=2, sent=12, traffic_bins=[[110,'site-slurm',False,5],[120,'site-slurm',True,7]])
 with db.reader() as c:
     retry = events.retry_log({"historic": "site-slurm"}, now=150, added={"historic": 99})
@@ -526,8 +526,11 @@ assert taskq.take("site-slurm", "mixed/active", "fixture")[0] == 0
        before == status(CORE, q, d, **kw)[1] and before["mixed/active"]["assigned"] == MACHINE)
     for core, key, operation in ((CORE, "mixed/active", "release"), (CORE, "mixed/pending", "take"),
                                  (previous, "mixed/pending", "release")):
-        r = run([os.path.join(core, "queue", "taskq.py"), operation, "--worker", MACHINE, "--token", "-", key],
-                env_for(core, q, d, **kw), stdin="fixture\n")
+        args = [os.path.join(core, "queue", "taskq.py"), operation, "--worker", MACHINE, "--token", "-", key]
+        if operation == "take":
+            args = ["-c", "import sys; sys.path.insert(0, sys.argv[1]); from testdata import fixture; "
+                    "sys.exit(fixture.take(sys.argv[2], sys.argv[3], sys.stdin.readline().strip())[0])", os.path.join(core, "queue"), MACHINE, key]
+        r = run(args, env_for(core, q, d, **kw), stdin="fixture\n")
         assert not r.returncode, (operation, r.stderr)
     ok("rollback releases candidate assignment on the same database",
        all(t["state"] == "free" for t in status(previous, q, d, **kw)[1].values()))

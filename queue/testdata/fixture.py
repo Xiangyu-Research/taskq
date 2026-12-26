@@ -189,10 +189,35 @@ def run(script, *args, **kw):
     return subprocess.run([sys.executable, script, *args], capture_output=True, text=True, **kw)
 
 
+def take(site, key, token):
+    """Capture the actual plan before entering the production assignment transaction.
+    File-queue unit tests also use synthetic machine names and undated rows."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    import taskq
+    import refill
+    with ExitStack() as stack:
+        machines = taskq.cfg.mtab()
+        if site not in machines.MACHINES:
+            stack.enter_context(patch.object(machines, "is_exec", return_value=True))
+            stack.enter_context(patch.object(refill, "eligible", return_value=(["fixture"], None)))
+        find = taskq.find_task
+        if not taskq.ST().db:
+            def dated(k):
+                t = find(k)
+                return dict(t, added=t.get("added") or 1) if t else t
+            stack.enter_context(patch.object(taskq, "find_task", dated))
+        t = taskq.find_task(key)
+        return taskq.take(site, key, token, expected=taskq._selected(t) if t else None)
+
+
 def lease(args, token, *, invoke=None):
     import io
     from unittest.mock import patch
     import taskq
+    if args[0] == "take" and len(args) == 4:
+        rc, text = take(args[2], args[3], token)
+        return rc, text, ""
     with patch.object(sys, "stdin", io.StringIO(token + "\n")):
         return (invoke or taskq.run)([args[0], "--token", "-", *args[1:]])
 

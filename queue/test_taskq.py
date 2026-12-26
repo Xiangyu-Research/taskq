@@ -56,7 +56,9 @@ def runner(base, out="joined"):
             stdin = token + "\n"
         if "TASKQ_DIR" in e:
             with patch.dict(os.environ, e, clear=True), patch.object(taskq, "TQ", e["TASKQ_DIR"]), patch.object(sys, "stdin", io.StringIO(stdin or "")):
-                if args[0] == "seed":
+                if args[0] == "take" and len(args) == 6:
+                    rc, stdout, stderr = fixture.lease(("take", *args[3:]), token)
+                elif args[0] == "seed":
                     from testdata.sample import seed
                     rc, stdout, stderr = seed(stdin, args[1], "verify" in args)
                 else:
@@ -916,7 +918,7 @@ try:
         args = argparse.Namespace(key=many[3]["key"], exclude=[], worker="W9", token="stale", free_slots=1, patience_until=0)
         taskq.write_tasks([many[3]])
         rc_c, _ = taskq._claim(args, lambda t: t["key"])
-        rc_take = taskq.cmd_take(args)
+        rc_take = fixture.take(args.worker, args.key, args.token)[0]
     check("after a key is removed and requeued, old file checks cannot authorize either kind of claim",
           rc_c == rc_take == taskq.NOTHING and taskq.claim_info(args.key) is None)
 finally:

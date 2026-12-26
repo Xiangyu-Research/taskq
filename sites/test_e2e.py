@@ -724,7 +724,7 @@ def step_stop_in_transfer():
         "python3 {data}/guest/e2e/code/toy.py --data {data}/guest/e2e/d3 --out {data}/guest/e2e/r/t8", "guest/e2e/r/t8", NAME)],
         ensure_ascii=False))
     add_sheets(f"{T}/sheets/job8.json")
-    assert not taskq.take(NAME, K8, "transfer-test")[0]
+    assert not fixture.take(NAME, K8, "transfer-test")[0]
     D = os.path.join(RROOT, "data")
     inv = mounted.Inventory(mounted.export(RT.lookup(K8), SD))
     ins = {r: p for r, (p, _) in inv.sources(RT.lookup(K8)).items()}

@@ -41,7 +41,7 @@ ok("the planned selection assigns while it is current", accepted(site, key, orig
 assert not intents.main(["move", key, "--to", other, "--restart"])
 ok("a new move invalidates the planned selection", rejected(key, original))
 old = sample.enqueue("guard/ready", nice=20)
-assert not taskq.take(site, old, "ready")[0]
+assert not fixture.take(site, old, "ready")[0]
 snapshot = dict(taskq={"hub": dict(tasks=[dict(taskq.find_task(old), assigned=site, claim_token="ready"), taskq.find_task(key)])})
 planned = dict(op="take", key=key, nice=2, expected=original)
 with patch.object(relay.RT, "drop_remote") as withdraw:
@@ -49,7 +49,7 @@ with patch.object(relay.RT, "drop_remote") as withdraw:
     ok("a stale move plan cannot evict the Ready task", not withdraw.called and taskq.claim_info(old)["token"] == "ready")
 moved = select(key)
 ok("an active move cannot be ignored by either take entry point",
-   rejected(key, moved) and taskq.take(site, key, "fixture")[0] and taskq.ST().no_claim(key))
+   rejected(key, moved) and fixture.take(site, key, "fixture")[0] and taskq.ST().no_claim(key))
 drop(key)
 ok("cancelling a restart invalidates the old destination even when that site is eligible", rejected(key, moved, other))
 assert not intents.main(["move", key, "--to", other])
@@ -68,7 +68,7 @@ ok("a newly skipped site cannot take the task", rejected(key, current))
 ok("an unrelated skip does not invalidate a healthy destination", accepted(other, key, current))
 other_key = sample.enqueue("guard/location", env="x1")
 ok("static restrictions apply to scheduled and direct assignment",
-   rejected(other_key, select(other_key)) and taskq.take(site, other_key, "fixture")[0] and taskq.ST().no_claim(other_key))
+   rejected(other_key, select(other_key)) and fixture.take(site, other_key, "fixture")[0] and taskq.ST().no_claim(other_key))
 
 key = sample.enqueue("guard/edit")
 expected = select(key)
@@ -196,6 +196,37 @@ with taskq.Lock():
 assert not fixture.lease(["release", "--worker", site, key], "fixture")[0]
 ok("a spare copy is still protected until it can be removed", relay.remote_edit_current(
     site, dict(op="rstop", key=key), dict(planned, assigned=None, claim_token=None)))
-assert not taskq.take(site, key, "replacement")[0]
+assert not fixture.take(site, key, "replacement")[0]
 ok("a stale token cannot edit the successor", not sent("rresume"))
+# Hold a real transfer open until an authoritative withdrawal. A stale action cannot even write its stop file.
+d = relay.cfg.state(relay.proto.JOBS)
+job = relay.jobs.start(d, "relay_stage:"+key, "sleep 30", step=relay.STAGE.step, to=site, key=key, claim_token="replacement")
+try:
+    current = dict(taskq.find_task(key), assigned=site, state="claimed", claim_token="replacement")
+    snapshot = dict(taskq={"hub": dict(tasks=[current])})
+    switch = relay.switches
+    now = relay.time.time()
+    original = switch.put("pause", site, "on", now=now)
+    action = dict(op="withdraw", key=key, why="pausing", pause_at=original["t"], token="replacement",
+                  transfer=(job, relay.jobs.record(d, job)[1]), unstaged=True)
+
+    def attempt(**kw):
+        relay.execute(site, [dict(action, **kw)], snapshot)
+        return relay.jobs.get(d, job).get("stop")
+
+    switch.drop("pause", site)
+    assert not attempt()
+    switch.put("drain", site, "on")
+    assert not attempt()
+    switch.drop("drain", site)
+    fresh = switch.put("pause", site, "on", now=now)
+    assert fresh["t"] != original["t"] and not attempt()
+    assert not attempt(pause_at=fresh["t"], transfer=(job, "previous"))
+    with patch.object(taskq, "find_task", return_value=dict(current, nice=current["nice"]+1)):
+        assert not attempt(pause_at=fresh["t"])
+    ok("cancel, drain, same-time re-pause, reused job and changed priority cannot cancel a live send",
+       relay.jobs.get(d, job)["state"] == "running")
+    ok("the original live pause can withdraw the exact transfer", bool(attempt(pause_at=fresh["t"])))
+finally:
+    relay.jobs.stop_all(d, job)
 fixture.finish()
