@@ -187,7 +187,7 @@ force; `proto.SWITCHES` lists the kinds:
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent and no task is fetched, stopped, removed or brought back (`relay.plan` plans none of these); running tasks keep running and workers are still started for tasks already there; drains (a pause as a whole-machine hard drain) are still pushed (`relay.push_switches` from `relay.finish` and `relay.enforce_drains`), so a hard drain still stops its resident workers (SIGTERM); alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
-| `pause` (`taskq pause`) | machine | one request, in three states (`proto.PAUSE_STATE`; `taskq switches` and `--json` `state`). **pausing** (value `on`): nothing new starts there (takes, sends, resumes, retries, moves, new workers or jobs, environment builds, backups), its whole machine is hard-drained, and the hub keeps contacting it only to stop its workers and bring each task back; **paused** (value `stopped`): every task is back and the hub makes no regular contact; **kept** (value `kept`): a pause carried over by `taskq self migrate`, no contact until issued again or cleared. While a machine or the Store pauses, no assignment reaches it. Unreadable controls count as `unknown`: nothing new starts and the machine is not contacted |
+| `pause` (`taskq pause`) | machine | one request, in two states (`proto.PAUSE_STATE`; `taskq switches` and `--json` `state`). **pausing** (value `on`): nothing new starts there (takes, sends, resumes, retries, moves, new workers or jobs, environment builds, backups), its whole machine is hard-drained, and the hub keeps contacting it only to stop its workers and bring each task back; **paused** (value `stopped`): every task is back and the hub makes no regular contact. While a machine or the Store pauses, no assignment reaches it. Unreadable controls count as `unknown`: nothing new starts and the machine is not contacted |
 
 Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
 (`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time, reason and who set it); a
@@ -220,9 +220,7 @@ can leave a confirmed copy for later cleanup. A restart or a change to the pause
 can clear that retained failure. A copy stopped on the hub is released stopped; from then on `taskq
 retry`, `stop`, `rm` and `move` act on the hub alone. When the hub claims, read again under the hub queue lock, hold none there,
 the request is marked complete in the same lock (`switches.settle_pause`: only the request with that `t` still pausing, so a late
-confirmation never ends a newer request; event `paused`). Pausing a pausing or paused machine again keeps the request. A pause
-carried over by `taskq self migrate` (state `kept`) starts no contact and brings nothing back; `site:<machine>:pausing` says so until
-`taskq pause <machine>` starts a request that brings each task back, or `--clear` lifts it. `taskq pause --clear` or the end time
+confirmation never ends a newer request; event `paused`). Pausing a pausing or paused machine again keeps the request. `taskq pause --clear` or the end time
 removes the request: no further take-back starts; returns already begun (a held
 copy, a fetch, a removal) finish by their own conditions, since their records are the placement and hold, not the pause.
 A resident worker with a `window` (`WORKER_FIELDS`) is drained by each pass, before anything is sent, while the hub's clock is outside
@@ -1182,7 +1180,7 @@ step now (wake kind `git`). Preparation can overlap a pass. The command waits at
 early, saying why, when that step failed or ended without the commit. A checkout of another repo than the one the hub runs is
 refused. Read commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) run at once, and they and `taskq plan`
 never change the hub database (`TASKQ_DRY`, `db.dry_path`: with none yet they use a private one in a temp dir). A database older
-than the code running it is refused (migrate it with an older taskq first); one newer opens read-only. The site settings directory is read as it is. Who typed it (`TASKQ_BY`) goes into the switches and intents it sets.
+than schema 17 requires offline conversion. A newer schema requires matching code. The site settings directory is read as it is. Who typed it (`TASKQ_BY`) goes into the switches and intents it sets.
 
 #### The web console
 
@@ -1351,18 +1349,11 @@ another, a scheduling pass does nothing but say (and push once) that `taskq self
 stage/fetch` refuse, and `taskq worker next` claims nothing (exit code 12, paused; tasks already running keep going); `taskq plan` notes it. Workers
 of older bundles do not read the stamp. A new root made by relay and a new hub (no database yet) are stamped with the current format.
 
-`taskq self migrate` checks the Hub and all configured roots against `proto.FORMAT`. It lists pending database upgrades
-without changing the queue. If a root is unreachable or uses another format, resolve that first with a compatible release.
-With `--apply` it holds the scheduling lock, snapshots the database and format stamp under the Hub state directory and
-runs the pending schema upgrades in one transaction. It keeps the newest `proto.SNAPSHOT_KEEP` snapshots. Repeating
-the command after a successful upgrade leaves the existing database and executor roots untouched.
-Database upgrades preserve claims and frozen placements so existing executor copies finish under their original assignments.
-Rolling back across the schema boundary requires restoring the matching Hub snapshot.
-A step that removes fields from task definitions (schema 16: place, hours, resume, resumable and `res.cpus`) cannot keep a placed
-copy that still carries them, since the copy's identity is its frozen definition: it refuses, changing nothing, and the listing names
-those copies (`cannot apply yet`). Cutover order: run the new code's `taskq self migrate` (it only reads) while the old hub still
-runs, let each copy it names finish and come back under the old hub's passes (they fetch nothing while it is stopped), then stop
-`taskq hub run`, update the code, run `taskq self migrate --apply` and start the loop again.
+`taskq self migrate` checks the Hub and all configured roots against `proto.FORMAT`. Only Hub schema 17 is supported.
+`--apply` initializes a genuinely empty database under the pass lock after a snapshot, with retention set by
+`proto.SNAPSHOT_KEEP`. Existing databases stay unchanged. Convert older backups on an isolated copy using a release
+that supports their schema. Resolve unsupported controls and active constraints there before switching. Preserve the
+original frozen definition of every placed task.
 
 ### Moving a dir tree
 

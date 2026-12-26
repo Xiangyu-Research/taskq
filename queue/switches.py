@@ -31,7 +31,16 @@ def fresh_rows(db=None, *, required=False):
     """One snapshot. A new installation has no switches, an unreadable Hub cannot authorize work."""
     sql = f"SELECT {','.join(COLS)} FROM switch ORDER BY name, target"
     if db is not None:
-        return [dict(zip(COLS, r)) for r in db.execute(sql)]
+        result = [dict(zip(COLS, r)) for r in db.execute(sql)]
+        for row in result:
+            if row["name"] == "pause":
+                try:
+                    proto.switch_live("pause", row, 0)
+                    if not row["target"] or not proto.valid_stamp(row["t"]):
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"{row['target']}: invalid Hub pause, check the raw switch before contact") from None
+        return result
     if not required and (os.environ.get("TASKQ_DIR") or os.environ.get("TASKQ_ROOT")) and not os.environ.get("TASKQ_DB"):
         return []
     with D.reader() as conn:
@@ -239,9 +248,9 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
     try:
         with D.tx(c):
             if name == "pause":
-                got = c.execute("SELECT value, t, until FROM switch WHERE name=? AND target=?", (name, target)).fetchone()
-                if got and got[0] != proto.PAUSE_KEPT and proto.switch_live(name, dict(value=got[0], until=got[2]), now):
-                    r.update(value=got[0], t=got[1])  # the same request goes on; only its end and reason change
+                got = _active(db=c, now=now).get((name, target))
+                if got:
+                    r.update(value=got["value"], t=got["t"])
             if automatic:
                 rows = c.execute("SELECT until FROM switch WHERE name=? AND target IN (?,?)",
                                  (name, target, target.partition("/")[0])).fetchall()
@@ -274,6 +283,8 @@ def drop(name, target="", reason="cleared", who=None, now=None, *, expected=None
         raise OSError(f"cannot open the hub database {D.path()}")
     try:
         with D.tx(c):
+            if name == "pause":
+                fresh_rows(c)
             got = c.execute(f"SELECT {','.join(COLS)} FROM switch WHERE name=? AND target=?", (name, target)).fetchone()
             if got is None:
                 return None

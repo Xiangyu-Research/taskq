@@ -2142,14 +2142,6 @@ def test_pause_return():
         msg, _ = wd(H, [], dry=False)
         assert msg.startswith(f"{M.label(H)} paused") and SW.pause(H)["state"] == proto.PAUSE_STATE[proto.PAUSE_DONE], msg
         SW.drop("pause", H)
-        SW.put("pause", NAME, "on", why_="old")
-        db = HDB.connect(create=True)
-        with HDB.tx(db):
-            db.execute("UPDATE switch SET value=? WHERE name='pause'", (proto.PAUSE_KEPT,))
-        db.close()
-        msg, al = wd(NAME, [])
-        kept = al[proto.alert_id("site", NAME, "pausing")]
-        assert msg is None and kept["data"]["state"] == proto.PAUSE_STATE[proto.PAUSE_KEPT] and f"taskq pause {NAME} --clear" in kept["msg"], al
     finally:
         SW.drop("pause", NAME)
         SW.drop("pause", H)

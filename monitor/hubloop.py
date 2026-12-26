@@ -448,7 +448,7 @@ class Loop:
                                  last_success=self.last_valid, blocked=self.blocker(now), running=self.running,
                                  lock_since=self.lock_since + self.offset if self.lock_since else None,
                                  pending_wakes=sorted(set(self.wakes) | set((self.proc or {}).get("names", ()))),
-                                 wake_cleanup=sorted(self.wake_cleanup), receipts=True,
+                                 wake_cleanup=sorted(self.wake_cleanup),
                                  busy=round(self.busy / max(now - self.started, 1), 3), alerts=dict(self.alerts))
         self.save()
 
@@ -642,7 +642,8 @@ class Loop:
                     try:
                         C.write_json(path, dict(lp, names=[name]), mode=0o600)
                     except OSError as e:
-                        self.log(f"could not save poke receipt: {e}")
+                        lp.setdefault("receipt_errors", []).append(name)
+                        self.log(f"could not save poke receipt {name}: {e}")
         outcome = error or ("done" if rc == 0 else f"exit {rc}")
         self.log(f"pass ({mode}) {outcome} in {took:.0f} s")
         self.publish(now)
@@ -841,27 +842,36 @@ def main(argv):
     end, held = time.monotonic() + 2 * P.PASS_MAX + 120, False
     path = receipt(name)
     while time.monotonic() < end:
-        # Older Hubs acknowledge only in last_pass. Never accept a different nonce.
-        lp = cfg.hub_run_state().get("last_pass") or {}
         try:
             with open(path) as f:
                 lp = json.load(f)
-            os.unlink(path)
-        except (OSError, ValueError):
-            pass
-        if name in (lp.get("names") or []) and lp.get("rc") == P.EXIT["pass_busy"]:
-            if not held:
-                print("taskq hub poke: another pass holds the lock; waiting for it", file=sys.stderr)
-            held = True
-        elif name in (lp.get("names") or []):
+            if (not isinstance(lp, dict) or lp.get("names") != [name] or type(lp.get("rc")) is not int
+                    or lp.get("mode") != "schedule" or lp["rc"] == P.EXIT["pass_busy"]):
+                raise ValueError("invalid or mismatched scheduling receipt")
+        except FileNotFoundError:
+            last = cfg.hub_run_state().get("last_pass") or {}
+            if name in last.get("receipt_errors", []):
+                print(f"taskq hub poke: receipt write failed for {name}", file=sys.stderr)
+                return 1
+            if not held and name in last.get("names", []) and last.get("rc") == P.EXIT["pass_busy"]:
+                print("taskq hub poke: another pass holds the lock, waiting for it", file=sys.stderr)
+                held = True
+        except (OSError, ValueError) as e:
+            print(f"taskq hub poke: cannot verify receipt {name}: {e}", file=sys.stderr)
+            return 1
+        else:
+            try:
+                os.unlink(path)
+            except OSError as e:
+                print(f"taskq hub poke: receipt cleanup failed for {name}: {e}", file=sys.stderr)
             error = decision_error(lp["rc"], lp.get("result"))
-            print(f"pass ({lp['mode']}) for {lp['why']}: {error or 'done'} in {lp['took']} s")
+            print(f"pass (schedule) for {lp.get('why')}: {error or 'done'} in {lp.get('took')} s")
             return 1 if error else 0
         if cfg.hub_run() is None:
             print("taskq hub poke: taskq hub run stopped before the pass ran", file=sys.stderr)
             return 1
         time.sleep(1)
-    print("taskq hub poke: no pass ran in time", file=sys.stderr)
+    print(f"taskq hub poke: timed out waiting for receipt {name}, check the Hub log", file=sys.stderr)
     return 1
 
 

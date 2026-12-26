@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Hub database (db.py) and event log (events.py): never created by readers, refused on a network filesystem, spool when it
-cannot be written, concurrent writers, a newer schema opens read-only, an older one under TASKQ_DRY is migrated in a private copy, progress rows only on
+cannot be written, concurrent writers, only the current schema opens, progress rows only on
 change, no sha256 cache in the hub database (it is on the store: site_ops.hashes), the hub bookkeeping (hubstate.py).
 
     python3 queue/test_db.py
 """
 import json
+from pathlib import Path
 import os
 import sqlite3
 import subprocess
@@ -409,20 +410,10 @@ HS.update_relay(lambda st: st["keys"]["a"].pop("k2"), "keys", site="a", key="k2"
 ok("update_relay: a dropped record goes; other records survive",
    set(HS.relay()["keys"]["a"]) == {"k1"})
 
-# newer schema → read-only
-db.execute(f"PRAGMA user_version={D.VERSION + 1}")
-nd = D.connect(create=True)
-ok("database newer than the code: opened read-only, never migrated down", nd is not None and not D.writable(nd))
-ok("database newer than the code: connect_write gives None, schema_version still reads it",
-   D.connect_write() is None and D.schema_version(D.path()) == D.VERSION + 1)
+# Only the serving version is readable.
+db.execute("PRAGMA user_version=18")
 EV.add("relay", "after newer")
-ok("events.add on a newer database: spooled, not lost", "after newer" in open(EV.spool_path()).read())
-try:
-    HS.put_site("a", {})
-    refused = False
-except RuntimeError as e:
-    refused = "newer" in str(e)
-ok("hubstate writers on a newer database: refused with a clear error (not written to a schema they do not know)", refused)
+ok("a control event on an unsupported database goes to the spool", "after newer" in open(EV.spool_path()).read())
 db.execute(f"PRAGMA user_version={D.VERSION}")
 
 # read-only runs (TASKQ_DRY): no database yet -> a private one, never the real path
@@ -443,132 +434,36 @@ ok("TASKQ_DRY: later opens in this process (by the old path too, read-only too) 
    and not os.path.exists(NEW))
 os.environ.pop("TASKQ_DRY")
 D._DRY.clear()
-OLD = os.path.join(T, "old", "taskq.db")
-os.makedirs(os.path.dirname(OLD))
-c = sqlite3.connect(OLD, isolation_level=None)
-c.executescript(D.SCHEMA)
-c.execute("PRAGMA user_version=10")  # deliberately malformed schema 10, missing its line table
-c.close()
-os.environ["TASKQ_DB"] = OLD
-old_v = lambda: sqlite3.connect(OLD).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
-ok("a schema older than this code: plain and read-only opens get None", D.connect() is None and D.connect(ro=True) is None)
-for dry in ("", "1"):
-    os.environ["TASKQ_DRY"] = dry
-    D._DRY.clear()
-    try:
-        D.connect(create=True)
-        said = ""
-    except RuntimeError as e:
-        said = str(e)
-    ok(f"... create=True{' under TASKQ_DRY' if dry else ''}: refused with what to do, left as it is ({said})",
-       "taskq self migrate" in said and old_v() == 10)
+import hashlib  # noqa: E402
+from unittest import TestCase  # noqa: E402
+
+for v in (0, 9, 15, 16, 17, 18, "damaged"):
+    p = Path(T, f"test-{v}.sqlite")
+    if v == "damaged":
+        p.write_bytes(b"broken SQLite")
+    else:
+        with sqlite3.connect(p) as seed:
+            seed.executescript(D.SCHEMA)
+            seed.execute("INSERT INTO meta VALUES('sentinel','1')")
+            seed.execute(f"PRAGMA user_version={v}")
+        seed.close()
+    digest = hashlib.sha256(p.read_bytes()).digest()
+    for dry in ("", "1"):
+        os.environ.update(TASKQ_DRY=dry, TASKQ_DB=str(p))
+        for opts in ({}, dict(ro=True), dict(create=True)):
+            if v != D.VERSION:
+                with TestCase().assertRaises(sqlite3.DatabaseError):
+                    D.connect(**opts)
+                assert hashlib.sha256(p.read_bytes()).digest() == digest
+            else:
+                cur = D.connect(**opts)
+                assert D.get_meta(cur, "sentinel") == 1
+                cur.close()
+        assert os.environ["TASKQ_DB"] == str(p)
+    if v != "damaged":
+        with sqlite3.connect(p) as verify:
+            assert verify.execute("SELECT * FROM meta").fetchall() == [("sentinel", "1")]
+    ok(f"schema {v}, real and dry, read and write preserve data and reject unsupported inputs", True)
 os.environ.pop("TASKQ_DRY")
-D._DRY.clear()
 os.environ["TASKQ_DB"] = live_db
-
-# Schema 10 had timestamps on every mark and stored key, plus a separate table of skip lines.
-import frozen  # noqa: E402
-import migrate  # noqa: E402
-import qstore  # noqa: E402
-
-path = os.path.join(T, "queue-v10.db")
-old = D.connect(create=True, p=path)
-fixture.schema14(old)
-old.executescript("""
-ALTER TABLE stored ADD COLUMN t REAL NOT NULL;
-ALTER TABLE mark ADD COLUMN t REAL NOT NULL;
-CREATE TABLE line(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, t REAL NOT NULL);
-CREATE INDEX line_name ON line(kind, name);
-INSERT INTO stored VALUES('a', 1);
-INSERT INTO mark VALUES('released', 'a', 'released before upgrade', 2);
-INSERT INTO line VALUES(3,'skips','a','second',4), (1,'skips','a','first',3), (2,'skips','b','other',3);
-INSERT INTO claim VALUES('run__1','{"assigned":"s","token":"original","since":123}',123);
-PRAGMA user_version=10;
-""")
-params = dict(cmd="echo hello", res=dict(gpus=1, wait_gpu=1))
-for i, key in enumerate(("queued", "a", "b", "run/1")):
-    sp = dict(key=key, exp=None, recipe="ws", params=params, **params)
-    old.execute("INSERT INTO task VALUES(?,?,0,NULL,'ws',?,?,1)", (key, i, json.dumps(params), json.dumps(sp)))
-old.execute("INSERT INTO meta VALUES(?,?)", ("ws:/fixture", "broken"))
-
-
-def busy():
-    task = old.execute("SELECT key,ord,nice,params,spec,added FROM task WHERE key='run/1'").fetchone()
-    claim, made = old.execute("SELECT info,t FROM claim").fetchone()
-    return task, json.loads(claim), made
-
-
-before = busy()
-try:
-    migrate.upgrade_db(old, print)
-except ValueError:
-    pass
-ok("a malformed plan rolls back the entire schema change, including skip lines",
-   D.user_version(old) == 10 and len(list(old.execute("SELECT * FROM line"))) == 3 and busy() == before)
-plan = dict(steps=[dict(sp, res={})], needs={})
-old.execute("UPDATE meta SET v=? WHERE k=?", (json.dumps(plan), "ws:/fixture"))
-migrate.upgrade_db(old, print)
-n = old.total_changes
-migrate.upgrade_db(old, print)
-ok("upgrade is idempotent and preserves the active task, lease and creation time",
-   busy() == before and old.total_changes == n and old.execute("SELECT key FROM claim").fetchone() == ("run/1",))
-ok("marks survive without timestamps, obsolete inventory or separate skip lines",
-   old.execute("SELECT * FROM mark WHERE kind='released'").fetchone() == ("released", "a", "released before upgrade")
-   and not old.execute("SELECT name FROM sqlite_master WHERE name IN ('line','line_name','stored')").fetchall()
-   and old.execute("PRAGMA integrity_check").fetchone() == ("ok",))
-store = qstore.DbStore(path)
-row = store.read_tasks(keys=["queued"])[0][0]
-ok("unclaimed task and independent plan restore all but obsolete execution hints",
-   row["params"] == params and row["spec"] == dict(sp, key="queued") and D.get_meta(old, "ws:/fixture") == plan)
-store.add_line("skips", "a", "third")
-with store.status_reads():
-    ok("an old skip list stays ordered across new appends and batched reads", store.lines("skips", "a") == ["first", "second", "third"])
-ok("clear skips selectively without losing another task or another mark",
-   store.keep_lines("skips", "a", lambda line: line == "second") == (3, 1) and store.lines("skips", "a") == ["second"]
-   and store.keep_lines("skips", "a", lambda _: False) == (1, 0) and store.lines("skips") == ["other"]
-   and store.get("released", "a") == "released before upgrade")
-store.conn().close()
-old.close()
-
-# Schema 11 commands contained the shell launcher. A partial conversion must never commit.
-import ws  # noqa: E402
-c = sqlite3.connect(":memory:", isolation_level=None)
-c.executescript(D.SCHEMA)
-fixture.schema14(c)
-c.execute("PRAGMA user_version=11")
-cmd = 'bash -c "$(printf %s ZWNobyB7ZGF0YX0= | base64 -d)" && mkdir -p .taskq/done && : > .taskq/done/1.part && mv -f .taskq/done/1.part .taskq/done/1'
-sp = dict(key="a@1", recipe="ws", exp=None, cmd=cmd, params=dict(step=1, cmd=cmd, ws="/a", n=1), plan_id="v1", names=dict(cmd=cmd, n="1"))
-D.set_meta(c, ws.plan_key("/a"), dict(steps=[sp], needs={}))
-D.set_meta(c, ws.plan_key("/b"), dict(steps=[dict(sp, key="b@1", cmd="?", plan_id="v2")], needs={"/a": 1}))
-c.execute("INSERT INTO task(key,ord,nice,recipe,params,spec) VALUES('a@1',2,3,'ws',?,?)", (json.dumps(sp["params"]), json.dumps(sp)))
-lease = dict(assigned="site", token="token", since=1)
-c.execute("INSERT INTO claim VALUES('a@1',?,1)", (json.dumps(lease),))
-private = ws.mounted_copy("a@1")
-legacy_frozen = dict(store=dict(sp, out=private), version=1)
-placed = dict(frozen=legacy_frozen, outs=[private], cleanup=[private], files="id", views=["mounted/input-directory"],
-              placed=[private + "/data", "mounted/input-file"], claim_token="token", staged=10, fetch_status="pending")
-c.execute("CREATE TABLE linkset(id TEXT PRIMARY KEY, links TEXT NOT NULL)")
-c.execute("INSERT INTO placed VALUES('site','a@1',?)", (json.dumps(placed),))
-try:
-    migrate.upgrade_db(c, print)
-except migrate.Stop:
-    pass
-ok("an unknown launcher rolls back the whole conversion", D.user_version(c) == 11 and D.get_meta(c, ws.plan_key("/a"))["steps"] == [sp])
-D.set_meta(c, ws.plan_key("/b"), dict(steps=[dict(sp, key="b@1", plan_id="v2")], needs={"/a": 1}))
-migrate.upgrade_db(c, print)
-migrate.upgrade_db(c, print)
-params, spec = c.execute("SELECT params,spec FROM task").fetchone()
-submitted = frozen.unpack_task(dict(sp, params=json.loads(params)), json.loads(spec))
-key, raw, made = c.execute("SELECT * FROM claim").fetchone()
-ok("bind the precise upstream plan, recover literal commands and keep the submitted workspace",
-   D.get_meta(c, ws.plan_key("/b"))["needs"] == {"/a": "v1"}
-   and D.get_meta(c, ws.plan_key("/a"))["steps"][0]["cmd"] == "echo {data}"
-   and "names" not in D.get_meta(c, ws.plan_key("/a"))["steps"][0]
-   and "names" not in submitted and submitted["params"]["ws"] == "/a"
-   and (key, json.loads(raw), made) == ("a@1", lease, 1)
-   and json.loads(c.execute("SELECT body FROM placed").fetchone()[0]) == dict(
-       private=private, shared=["mounted/input-directory", "mounted/input-file"], frozen=legacy_frozen,
-       claim_token="token", staged=10, fetch_status="pending")
-   and not c.execute("SELECT name FROM sqlite_master WHERE name='linkset'").fetchall())
-c.close()
 fixture.finish()

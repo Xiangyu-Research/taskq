@@ -110,20 +110,6 @@ def use_hub():
 fails = 0
 
 
-def schema14(db):
-    """Restore the old queue layout in an empty database initialized with db.SCHEMA."""
-    db.executescript("""
-        CREATE TABLE stored(key TEXT PRIMARY KEY);
-        ALTER TABLE mark RENAME COLUMN key TO name;
-        ALTER TABLE claim RENAME COLUMN key TO name;
-        ALTER TABLE progress DROP COLUMN added;
-        DROP TABLE task;
-        CREATE TABLE task(key TEXT PRIMARY KEY, ord INTEGER NOT NULL, nice INTEGER NOT NULL, exp TEXT, recipe TEXT,
-                          params TEXT NOT NULL, spec TEXT, added REAL);
-        PRAGMA user_version=14;
-    """)
-
-
 def submitted(db, *identities):
     """Put bare (key, added) submissions in a Hub database's task table, so history writes for them are current."""
     db.executemany("INSERT OR REPLACE INTO task(key,ord,nice,params,added) VALUES(?,0,0,'{}',?)", identities)

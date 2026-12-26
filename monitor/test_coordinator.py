@@ -157,6 +157,29 @@ with patch.object(L.subprocess, "Popen", side_effect=lambda *a, **kw: SimpleName
     finish(lp, T+1)
     ok("ordinary wakes have no receipt files", not L.receipt(ordinary) and not list(Path(L.cfg.state(P.RECEIPTS)).iterdir()))
 
+    lp = loop()
+    a, b = [L.HS.poke("poke", "wait") for _ in range(2)]
+    lp.poll(T)
+    real_write = L.C.write_json
+
+    def fail_one(path, *args, **kwargs):
+        if path == L.receipt(a):
+            raise OSError("full")
+        real_write(path, *args, **kwargs)
+
+    with patch.object(L.C, "write_json", fail_one):
+        finish(lp, T+1)
+    with (patch.object(L.cfg, "hub_run", return_value=42), patch.object(L.cfg, "hub_run_state", return_value=lp.beat),
+          patch.object(L.HS, "poke", side_effect=[a, b, a, a])):
+        ok("coalesced waiters get independent receipt outcomes on a partial write failure",
+           L.main(["--wait"]) == 1 and L.main(["--wait"]) == 0)
+        real_write(L.receipt(a), dict(lp.beat["last_pass"], names=[b]))
+        ok("another nonce is never consumed as success", L.main(["--wait"]) == 1)
+        os.unlink(L.receipt(a))
+        lp.beat["last_pass"].pop("receipt_errors")
+        with patch.object(L.time, "monotonic", side_effect=[0, 1, 1e9]), patch.object(L.time, "sleep"):
+            ok("even the matching last_pass cannot substitute for a missing receipt", L.main(["--wait"]) == 1)
+
     for reason in ("Hub jobs unavailable", "assignment failed", "wrong round", "missing result"):
         lp = loop()
         name = L.HS.poke("poke", "wait")

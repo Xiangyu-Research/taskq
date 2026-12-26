@@ -1,7 +1,8 @@
 """Hub database (proto.DB under the state dir): event log, problems, progress snapshots, results on the
 store, and the hub's bookkeeping (hubstate.py: what relay read from each executor, relay's placement records).
 
-Only exists on the hub. Only create=True calls (a real pass, `taskq self migrate --apply`) create it; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only; an older one is refused (None, or RuntimeError when creating) until `taskq self migrate --apply` upgrades it (migrate.DB_STEPS). Under TASKQ_DRY (read-only commands, taskq plan) a missing or older one is made or upgraded in a private temp dir, never in place (dry_path).
+Only schema 17 is served. Missing or genuinely empty databases may be initialized.
+Dry runs initialize a private database only when the Hub has none.
 """
 import atexit
 from contextlib import closing, nullcontext, suppress
@@ -76,46 +77,49 @@ _DRY = {}
 
 
 def dry_path(p):
-    """Read-only commands and dry passes change nothing, not even the schema: no database yet (or an empty one) -> a private
-    one in a temp dir; one in an older schema -> a private copy upgraded there (migrate.DB_STEPS; p itself when that fails); made once per process, removed
-    at exit, passed to child processes through TASKQ_DB; otherwise p itself."""
+    """A private empty queue is only valid for a genuinely new Hub."""
     if p in _DRY:
         return _DRY[p]
-    q = p
-    if not on_netfs(os.path.dirname(p) or "."):
-        v = schema_version(p) if os.path.exists(p) else None
-        if not v or v < VERSION:
-            d = tempfile.mkdtemp(prefix="taskq-dry-")
-            atexit.register(shutil.rmtree, d, True)
-            q = os.path.join(d, os.path.basename(p))
-            if v and not _upgraded_copy(p, q, v):
-                q = p
-    if q != p and os.path.abspath(p) == os.path.abspath(path()):
+    if on_netfs(os.path.dirname(p) or ".") or os.path.exists(p) and inspect_schema(p):
+        return p
+    d = tempfile.mkdtemp(prefix="taskq-dry-")
+    atexit.register(shutil.rmtree, d, True)
+    q = os.path.join(d, os.path.basename(p))
+    if os.path.abspath(p) == os.path.abspath(path()):
         os.environ["TASKQ_DB"] = q
     _DRY[p] = _DRY[q] = q
     return q
 
 
-def _upgraded_copy(p, q, v):
-    import migrate
-    if v < migrate.MIN_SCHEMA:
-        return False
-    src = sqlite3.connect(Path(p).absolute().as_uri() + "?mode=ro", uri=True, timeout=30)
-    dst = sqlite3.connect(q, isolation_level=None)
-    try:
-        src.backup(dst)
-        migrate.upgrade_db(dst, lambda x: None)
-        return True
-    except (sqlite3.Error, migrate.Stop, ValueError):
-        return False
-    finally:
-        src.close()
-        dst.close()
+class Unsupported(sqlite3.DatabaseError):
+    """There is a database, but this release cannot serve it."""
+
+
+def validate(db):
+    v = user_version(db)
+    if v == VERSION:
+        # Check the core tables even on an apparently current database.
+        db.execute("SELECT task.added, claim.info, placed.body, switch.value, mark.kind, log.uid, progress.added "
+                   "FROM task, claim, placed, switch, mark, log, progress, problem, meta, site, relay, intent LIMIT 0")
+    elif v:
+        action = "newer than this code, update taskq first" if v > VERSION else "upgrade a copy offline using the archived release"
+        raise Unsupported(f"hub database schema {v}, need {VERSION}: {action}")
+    elif db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+        raise Unsupported("hub database has tables with no schema version")
+    return v
+
+
+def inspect_schema(p, *, check=False):
+    with closing(sqlite3.connect(Path(p).absolute().as_uri() + "?mode=ro", uri=True)) as c:
+        v = validate(c)
+        if check and c.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise Unsupported("hub database integrity check failed")
+        return v
 
 
 def connect(create=False, ro=False, p=None, timeout=30):
     """-> sqlite3 connection (autocommit; use tx() to write); None when the database is absent (and create is False) or on a network filesystem.
-    create=True creates it and applies pending migrations (in a private copy under TASKQ_DRY: dry_path)."""
+    create=True initializes an empty database only."""
     p = p or path()
     if os.environ.get("TASKQ_DRY"):
         p = dry_path(p)
@@ -131,25 +135,17 @@ def connect(create=False, ro=False, p=None, timeout=30):
     else:
         db = sqlite3.connect(p, timeout=timeout, isolation_level=None)
     db.execute(f"PRAGMA busy_timeout={max(0, int(1000 * timeout))}")
-    v = user_version(db)
-    if v > VERSION and not ro:
-        db.close()
-        return connect(ro=True, p=p, timeout=timeout)
-    if v < VERSION:
-        if not create or ro:
-            db.close()
-            return None
-        try:
+    try:
+        if not validate(db):
+            if ro or not create:
+                db.close()
+                return None
             migrate(db)
-        except BaseException:
-            db.close()
-            raise
-    if not ro:
-        try:
+        if not ro:
             db.execute("PRAGMA journal_mode=WAL")
-        except BaseException:
-            db.close()
-            raise
+    except BaseException:
+        db.close()
+        raise
     return db
 
 
@@ -184,26 +180,20 @@ def schema_version(p):
 
 
 def behind(p=None):
-    """The database is in a schema older than this code's -> what to tell the user; else None."""
+    """Diagnostic for scheduling preflight, including unsupported future schemas."""
     p = p or path()
-    if not os.path.exists(p) or on_netfs(os.path.dirname(p) or "."):
-        return None
-    v = schema_version(p)
-    if 0 < v < VERSION:
-        return (f"the hub database {p} is at schema {v}, this taskq needs schema {VERSION}: run `taskq self migrate` on the hub "
-                "(it lists the steps; --apply runs them)")
-    return None
+    if os.path.exists(p):
+        try:
+            inspect_schema(p)
+        except sqlite3.Error as e:
+            return f"cannot use Hub database {p}: {e}"
 
 
 def migrate(db):
     """Fresh database -> SCHEMA; an older schema -> RuntimeError (nothing changed)."""
     with tx(db):
-        cur = user_version(db)
-        if cur == VERSION:
+        if validate(db):
             return
-        if cur or db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
-            raise RuntimeError(f"hub database at schema {cur}, older than this taskq's {VERSION} "
-                               "(taskq self migrate lists how to upgrade it)")
         for stmt in SCHEMA.split(";"):
             if stmt.strip():
                 db.execute(stmt)

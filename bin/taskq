@@ -6,6 +6,7 @@ Select the account or project before importing the scheduler. cfg.py binds REPO 
 import importlib
 import os
 import subprocess
+import sqlite3
 import sys
 
 CORE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -261,7 +262,7 @@ SECTIONS = {
                      sub("switches")),
         "drain": Cmd("stop a machine's or one worker's tasks now and start none (--soft: let them finish; --for / --until: ends by itself; --clear)",
                      sub("switches")),
-        "pause": Cmd("take a machine out: nothing new starts, its workers stop, its tasks come back one by one with their on-disk outputs to run elsewhere (failed ones stay failed until taskq retry), then no contact; a migrated pause shows as kept until re-issued or cleared (--for / --until, --why; --clear)", sub("switches")),
+        "pause": Cmd("take a machine out: nothing new starts, its workers stop, its tasks come back one by one with their on-disk outputs to run elsewhere (failed ones stay failed until taskq retry), then no contact (--for / --until, --why; --clear)", sub("switches")),
     },
     "executors": {
         "site": Group("executors", {
@@ -300,7 +301,7 @@ SECTIONS = {
                           py("layout"), project=False),
             "clean": Cmd("remove generated logs and reports from the default test directory (-n to preview)",
                          py("run_tests", entry="clean"), project=False),
-            "migrate": Cmd("check root formats and preview Hub database upgrades (--apply snapshots and upgrades the database)",
+            "migrate": Cmd("check root formats and Hub schema (--apply snapshots and initializes an empty database)",
                            py("migrate")),
             "repath": Cmd("after a dir tree moved (OLD/x is now NEW/x): rewrite the hub's records and workspace links naming OLD (lists by default, --apply writes)",
                           py("repath")),
@@ -661,6 +662,9 @@ if __name__ == "__main__":
     except ValueError as e:
         say(str(e))
         sys.exit(USAGE)
+    except sqlite3.DatabaseError as e:
+        say(f"cannot use database: {e}")
+        sys.exit(ERR)
     except KeyboardInterrupt:
         sys.exit(130)
     except BrokenPipeError:

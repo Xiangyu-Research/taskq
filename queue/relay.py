@@ -2258,14 +2258,12 @@ def wind_down(s, name, rs, st, dry=False, now=None):
     to it (backups by their recorded sources and target); the Store also until no other machine's transfer runs, no other pause
     still returns tasks through it and no other machine's finished results still have to reach it (a fetch running, due or failed
     awaiting its retry: relay_store.pending_publications). Then the pause request is marked complete under the hub queue lock
-    (switches.settle_pause), after the hub claims and running hub jobs are read again. A pause kept from before hub schema 17 only gets its notice."""
+    (switches.settle_pause), after the hub claims and running hub jobs are read again."""
     controls = pass_controls(s)
     pause = controls.pause(name)
     L, aid = M.label(name), alert_id("site", name, "pausing")
-    if pause and pause["state"] == proto.PAUSE_STATE[proto.PAUSE_KEPT]:
-        return None, {aid: alert(f"{L}: its pause from before this taskq release is kept as it was ({pause['why']}): the hub does not"
-                                 f" contact it and brings nothing back from it. taskq pause {name} starts a pause that brings each task"
-                                 f" back; taskq pause {name} --clear lifts it", machine=name, state=pause["state"], why=pause["why"])}
+    if controls.error:
+        return None, {aid: alert(f"{L}: {controls.error}", machine=name, state=proto.PAUSE_UNKNOWN)}
     if not controls.pausing(name):
         return None, {}
     now = time.time() if now is None else now

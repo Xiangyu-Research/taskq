@@ -637,7 +637,7 @@ MSHOW_TOP = ("version", "hub", "machines", "specs")
 MSHOW_MACHINE = ("name", "label", "scheduler", "roles", "executor", "paused", "kinds", "workers", "worker_cmds", "root",
                  "root_q", "manual_envs", "activate")
 # workers: mtab.workers list; worker_cmds: {worker id: command that starts it} (resident executors);
-# paused: why nothing new starts there for a pause (pausing, paused, a kept older pause, or Hub switches that cannot be read), null
+# paused: why nothing new starts there for a pause (pausing, paused, or Hub switches that cannot be read), null
 # otherwise (the pause's state: taskq switches --json); manual_envs: envs usable without a built marker
 MSHOW_SPEC = ("hash", "base", "torch", "error")  # torch: {variant: index_url}; error: why the description is unreadable, null when fine
 
@@ -941,14 +941,13 @@ SWITCHES = dict(
     queue=dict(scope=None, values=("off",), help="nothing is assigned or sent and no task is fetched, stopped, removed or brought back; running tasks keep running and drains are still pushed"),
     drain=dict(scope="worker", values=("on", "soft"), help="stop workers and release their tasks on the next pass; "
                "with --soft let running tasks finish. Drained workers take no new tasks"),
-    pause=dict(scope="machine", values=("on", "stopped", "kept"), help="nothing new starts there; its workers stop at once and each of its tasks"
+    pause=dict(scope="machine", values=("on", "stopped"), help="nothing new starts there; its workers stop at once and each of its tasks"
                " comes back with what its rw mounts and logs hold on disk to run elsewhere; once all are back the hub stops contacting it"),
 )
 # A pause row's value: "on" while it winds down (pausing), "stopped" once the hub confirmed that request complete (paused); only the
-# hub's confirmation writes "stopped" (switches.settle_pause), a repeated taskq pause keeps the request. "kept": a pause carried
-# over by self migrate: no contact and nothing pulled back until taskq pause renews it as a new request or --clear removes it.
-PAUSE_ON, PAUSE_DONE, PAUSE_KEPT = "on", "stopped", "kept"
-PAUSE_STATE = {PAUSE_ON: "pausing", PAUSE_DONE: "paused", PAUSE_KEPT: "kept"}
+# hub's confirmation writes "stopped" (switches.settle_pause), a repeated taskq pause keeps the request.
+PAUSE_ON, PAUSE_DONE = "on", "stopped"
+PAUSE_STATE = {PAUSE_ON: "pausing", PAUSE_DONE: "paused"}
 PAUSE_UNKNOWN = "unknown"
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")
 SWITCH_JSON = SWITCH_FIELDS + ("state",)  # taskq switches --json rows; state: PAUSE_STATE for a pause, else the value

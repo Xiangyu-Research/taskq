@@ -616,7 +616,7 @@ class Project(unittest.TestCase):
         os.makedirs(os.path.dirname(p))
         c = sqlite3.connect(p, isolation_level=None)
         c.executescript(D.SCHEMA)
-        fixture.schema14(c)
+        c.execute("PRAGMA user_version=16")
         c.close()
         env = dict(ENV, TASKQ_DB=p)
         v = lambda: sqlite3.connect(p).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
@@ -625,6 +625,7 @@ class Project(unittest.TestCase):
         for args in (("events", "--json"), ("problems", "--json"), ("plan",), ("problems", "post", "older", "a problem")):
             r = taskq(*args, env=env)
             self.assertEqual(v(), old, (args, r.stderr[-800:]))
+            self.assertNotEqual(r.returncode, 0, args)
 
     def test_status_help_fields(self):
         """taskq status --json --help lists the --json fields (proto.STATUS_DOC)."""
@@ -679,7 +680,7 @@ class Self(unittest.TestCase):
                 project.preflight(CORE, PROJ, hub=True, live_repo=live)
                 self.assertEqual(path.read_bytes(), before)
                 conn.execute(f"PRAGMA user_version={db.VERSION + 1}")
-                with self.assertRaisesRegex(RuntimeError, "schema does not match"):
+                with self.assertRaisesRegex(RuntimeError, "newer than this code"):
                     project.preflight(CORE, PROJ, hub=True, live_repo=live)
                 conn.execute(f"PRAGMA user_version={db.VERSION}")
                 conn.execute("DROP TABLE claim")

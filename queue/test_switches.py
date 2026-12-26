@@ -159,14 +159,21 @@ ok("clearing the pause keeps that worker's own soft drain", drained("site-slurm"
 SW.drop("drain", "site-slurm/gpu")
 SW.put("pause", "site-slurm", "on", why_="old", now=now - 50)
 c = SW.D.connect(create=True)
-with SW.D.tx(c):
-    c.execute("UPDATE switch SET value=? WHERE name='pause'", (proto.PAUSE_KEPT,))
+for bad in ("kept", "future"):
+    for until in (None, now - 1):
+        c.execute("UPDATE switch SET value=?, until=? WHERE name='pause'", (bad, until))
+        controls = SW.Controls.read()
+        ok("unsupported raw pause blocks contact even when expired",
+           controls.pause("site-slurm")["state"] == proto.PAUSE_UNKNOWN and "site-slurm" in controls.error
+           and controls.contact("site-slurm") and M.pause_set("site-slurm"))
+        for edit in (lambda: SW.put("pause", "site-slurm", "on"), SW.prune, lambda: SW.drop("pause", "site-slurm")):
+            try:
+                edit()
+                raise AssertionError("invalid pause was overwritten")
+            except ValueError:
+                pass
+c.execute("UPDATE switch SET value='on', until=NULL WHERE name='pause'")
 c.close()
-ok("a pause kept from an earlier release: no contact, nothing comes back", SW.pause("site-slurm")["state"] == proto.PAUSE_STATE[proto.PAUSE_KEPT]
-   and SW.Controls.read().contact("site-slurm") and M.pause_set("site-slurm"))
-renewed = SW.put("pause", "site-slurm", "on", why_="again")
-ok("taskq pause on a kept pause starts a new request that brings tasks back", SW.pause("site-slurm")["state"] == "pausing"
-   and renewed["t"] > now - 50 and renewed["why"] == "again")
 SW.drop("pause", "site-slurm")
 store = M.store()
 c = SW.D.connect(create=True)

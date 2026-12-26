@@ -433,13 +433,12 @@
   }
 
   function pauseBadge(m) {
-    return {pausing: badge("lost","暂停中"), paused: badge("stopped","已暂停"), kept: badge("stopped","旧暂停（保持原样）")}[m.pause]
+    return {pausing: badge("lost","暂停中"), paused: badge("stopped","已暂停")}[m.pause]
       || badge("unknown","暂停状态无法确认");
   }
 
   function pauseNote(m) {
-    return {pausing: "暂停中：不再开新任务，正在停掉作业并逐个收回任务", paused: "已暂停：任务已全部收回，调度中心不再联系它",
-      kept: "升级前设下的暂停，保持原样：调度中心不联系它，也不收回任务；重新执行 taskq pause 开始收回，或 --clear 解除"}[m.pause]
+    return {pausing: "暂停中：不再开新任务，正在停掉作业并逐个收回任务", paused: "已暂停：任务已全部收回，调度中心不再联系它"}[m.pause]
       || "无法确认调度中心的开关（" + m.paused + "）：这里不开新任务，进度未知";
   }
 
