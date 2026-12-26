@@ -18,6 +18,7 @@ import hashlib
 import os
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -45,7 +46,7 @@ import common as C  # noqa: E402
 import proto  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import remote as R  # noqa: E402
-import spec as S  # noqa: E402
+from testdata.sample import mounted_step  # noqa: E402
 
 T = fixture.tmpdir(prefix="test_real_ssh_")
 
@@ -122,7 +123,9 @@ fixture.store_bundle(source)
 relay.deploy(NAME, "a" * 16, os.path.join(source, proto.ROOT["current"]))
 rc, out, err = C.run_on(NAME, 'printf "%s|%s" "$(pwd)" "$PATH"', input="")
 ok("common.run_on: runs over ssh in the login dir", rc == 0 and out.split("|")[0] == home)
-copy = proto.WS_COPIES + "/" + hashlib.sha256(b"ssh/a").hexdigest()
+key = "ssh/a@1"
+sp = dict(mounted_step(key), cmd="echo 'hi there' > out.txt")
+copy = sp["out"]
 path = os.path.join(ROOT, proto.ROOT["data"], copy, "a.txt")
 os.makedirs(os.path.dirname(path))
 with open(path, "wb") as f:
@@ -130,24 +133,30 @@ with open(path, "wb") as f:
 meta = [5, os.stat(path).st_mtime_ns, C.sha256(path)]
 files = [[copy + "/" + name, *meta] for name in ("a.txt", "absent.txt")]
 fixture.delivered(ROOT, copy)
-res = RM.op(NAME, "prepare_copy", fixture.copy_request("ssh/a", copy, files), timeout=120)
+request = fixture.copy_request(key, copy, files)
+res = RM.op(NAME, "prepare_copy", request, timeout=120)
 ok("relay_remote.op prepare_copy: the bundle checks a workspace inventory over ssh and requests the whole unaccepted root",
    set(res["missing"]) == {copy + "/absent.txt", copy + "/a.txt"})
+# Both ends are on this machine. Stage the requested files locally, then verify the delivery over ssh.
+workspace = os.path.join(T, "workspace")
+os.mkdir(workspace)
+for rel, *_ in files:
+    shutil.copy2(path, os.path.join(workspace, os.path.basename(rel)))
+fixture.receive(ROOT, dict(res, files=res["missing"]), request, dict(sp, ws=workspace))
+receipt = RM.op(NAME, "prepare_copy", dict(request, inbox=res["inbox"]), timeout=120, check="recheck")
 try:
     RM.op(NAME, "no_such_operation", {}, timeout=120)
     got = None
 except RuntimeError as e:
     got = e
 ok("relay_remote.op: an operation the bundle there lacks -> RuntimeError with site_ops' usage line", got is not None and "usage: site_ops.py" in str(got))
-from testdata.sample import step  # noqa: E402
-sp = S.sendable(step(dict(key="ssh/a", cmd="echo 'hi there' > out.txt", env="base", out="out/ssh", done="out.txt",
-                                          device="cpu")))
-r1 = RM.edit(NAME, "add", sp["key"], nice=0, spec=sp)
-r2 = RM.verify(NAME, [sp])[sp["key"]]
+r1 = RM.edit(NAME, "add", key, nice=0, spec=sp, proof=receipt["proof"])
+r2 = RM.verify(NAME, [sp], {key: dict(added=r1.added)})[key]
 st = RM.op(NAME, "status", dict(sched="resident"))["taskq"]
+keys = [t["key"] for t in st["tasks"]]
 ok("relay_remote.edit: add and verify one frozen definition over ssh, status reads it back",
-   r1.status == r2.status == "ok" and r1.added == r2.added and [t["key"] for t in st["tasks"]] == ["ssh/a"]
-   and st["tasks"][0]["spec"]["cmd"] == sp["cmd"])
+   r1.status == r2.status == "ok" and r1.added == r2.added and keys == [key]
+   and st["tasks"][0]["spec"]["cmd"] == sp["cmd"], (r1, r2, keys))
 
 # ---------------- tunnel.listing: size and mtime of files there, in one ssh command ----------------
 sys.path.insert(0, os.path.join(CORE, "sync"))
