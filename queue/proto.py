@@ -719,10 +719,6 @@ ALERTS = dict(
     backup=("sub", "machine"),  # copying backup_paths to a backup machine failed (failed), could not be started (start), or its step raised (error)
     ws=("sub", "key"),  # a workspace's next step was not queued (pipeline: its pipeline file or dir is not right now; held: its predecessor's copy or results still protect it; add: adding failed; error: the step raised)
 )
-# types found by reading one machine (its probe or its status; the machine: the id's machine part, else the data's): while a pass cannot
-# read that machine, the last pass's ones stand as they were instead of going away (health.update)
-READ_ALERTS = ("disk", "gpulog", "boot", "site", "relayfetch", "relaystage", "relayadd")
-
 
 # how each alert type is pushed (health.update; a type not listed: pushed, its own cause). push=False: only listed by taskq problems
 # (a problem's data push overrides it: alert_push).
@@ -1170,6 +1166,7 @@ DB_COMPACT = (0.5, 64 << 20)  # the daily upkeep pass compacts the database (VAC
 STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one input transfer (prepare_copy → send → verify) at a time
 PASS = "pass"  # in the passes' state dir (<state>/health): pass.lock is held (flock) by the running pass (and by self migrate), one at a time; text "pid start-time"
 HUB_RUN = "hub-run"  # in the state dir: hub-run.json (taskq hub run's heartbeat and loop state), hub-run.lock (one per account)
+RECEIPTS = "poke-results"  # short-lived terminal results for explicit waiters
 WAKE = "wake"  # in the state dir: one empty file per reason to run a pass (hubstate.poke), consumed by taskq hub run
 EVENT_FIELDS = ("id", "time", "t", "source", "kind", "level", "key", "site", "msg", "data")  # taskq events --json, one per line
 EV_SUBMITTED = "submitted"  # event kind (source taskq): a user queued a submission (key; t: its added)
@@ -1260,7 +1257,7 @@ API_DOC = ("name", "needs", "takes", "text")
 # soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it;
 # expires: next time-based change to the current summary. done counts current submissions by their last finish.
 # finish: API_FINISH; running: [API_TASK] including work running on the hub without an executor
-API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "states", "mains", "attention", "machines", "steps", "soon",
+API_SUMMARY = ("version", "now", "checked", "schedule", "hub", "labels", "queue_ok", "words", "states", "mains", "attention", "machines", "steps", "soon",
                "window", "done", "failed", "finish", "running", "recent", "completions", "expires")
 # series: hour, day, week, month, year -> [epoch, cumulative completions, cumulative GPU seconds]
 # at each boundary. incomplete counts completions with missing or partial runtime evidence.

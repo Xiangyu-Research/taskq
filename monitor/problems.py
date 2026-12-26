@@ -110,6 +110,16 @@ def clear(db, name):
 
 
 # ---------------- command line ----------------
+def grouped(rows):
+    """Group (id, record) pairs and choose the same representative for status and delivery."""
+    groups = {}
+    for pid, row in rows:
+        groups.setdefault(row.get("cause") or pid, []).append((pid, row))
+    for cause, items in groups.items():
+        items.sort(key=lambda item: proto.alert_order(item[0], item[1].get("level"), item[1].get("first")))
+        yield cause, items
+
+
 def problem_rows(probs, everything=False):
     """-> [proto.PROBLEM_FIELDS dict] with plain wording; by default only active ones."""
     sys.path.insert(0, HERE)

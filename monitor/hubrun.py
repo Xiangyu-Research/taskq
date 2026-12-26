@@ -15,10 +15,12 @@ import json
 import math
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, contextmanager
+import threading
+from contextlib import ExitStack
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -65,51 +67,42 @@ def start_setup():
                             stdin=subprocess.DEVNULL, start_new_session=True)
 
 
-class SetupLoop:
-    """One supervised setup session. All timings here are monotonic and never block the pass loop."""
-
-    def __init__(self):
-        self.child = None
-        self.deadline, self.kill_after, self.retry = 0.0, None, 0.0
-
-    def signal(self, sig):
-        if self.child is not None:
-            try:
-                os.killpg(self.child.pid, sig)
-            except ProcessLookupError:
-                pass
-
-    def poll(self, me, beat, busy=False):
-        now = time.monotonic()
-        if self.child is not None:
-            rc = self.child.poll()
-            if rc is not None:
-                self.child = None
-                setup_result(me, beat, rc if self.kill_after is None else P.EXIT["timeout"])
-                self.retry = now + P.HUB_STEP
-                return
-            if now >= self.deadline and self.kill_after is None:
-                self.signal(signal.SIGTERM)
-                self.kill_after = now + 3
-            elif self.kill_after is not None and now >= self.kill_after:
-                self.signal(signal.SIGKILL)
-                self.kill_after = float("inf")
-            return
-        if busy or beat["setup"] == 0 or now < self.retry:
-            return
-        log("taskq site setup")
+def clock_allowed():
+    """A clock can start commands too. An incompatible Hub waits for migration."""
+    import db
+    try:
+        if not os.path.exists(db.path()):
+            return not os.path.exists(HL.C.format_path()) or not HL.C.format_problem()
+        if HL.C.format_problem():
+            return False
+        conn = db.connect(ro=True, timeout=0)
+        if conn is None:
+            return False
         try:
-            self.child = start_setup()
-            self.deadline = now + SETUP_TIMEOUT
-            self.kill_after = None
-        except OSError as err:
-            setup_result(me, beat, 1)
-            self.retry = now + P.HUB_STEP
-            log(f"cannot start site setup: {err}")
+            return db.user_version(conn) == db.VERSION and not db.get_meta(conn, P.REPATH_PENDING)
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error, ValueError):
+        return False
 
-    def stop(self):
-        if self.child and not HL.kill(self.child, grace=2):
-            log("site setup is not yet reaped after its stop timeout")
+
+def prepare_clock(me, beat, now):
+    """Only a real clock needs the shell setup. Invalidate ownership before attempting replacement."""
+    beat["clock_paused"] = True
+    try:
+        metadata = A.path("clock", me) + ".owner.json"
+        try:
+            os.unlink(metadata)
+        except FileNotFoundError:
+            pass
+        if cfg.mtab().machine(me).get("gpu_log") or (not cfg.standalone() and cfg.cron(me)):
+            log("taskq site setup")
+            return dict(p=start_setup(), start=now, mode="clock setup")
+        A.set_clock(me, [])
+        setup_result(me, beat, 0)
+    except (OSError, ValueError) as err:
+        setup_result(me, beat, 1)
+        log(f"cannot prepare clock: {err}")
 
 
 def transfer(me):
@@ -164,7 +157,10 @@ def stop_server(bind):
 
 
 def code():
-    r = subprocess.run(["git", "-C", CORE, "rev-parse", "HEAD"], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["git", "-C", CORE, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=1)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     return r.stdout.strip() if r.returncode == 0 else None
 
 
@@ -173,25 +169,19 @@ def argv():
     return [sys.executable, *sys.orig_argv[1:]]
 
 
-def loads():
-    """The actual scheduler entry points load this machine's configuration."""
-    try:
-        HL.project.preflight(CORE, None if cfg.standalone() else cfg.project_dir(), hub=True)
-        return True
-    except RuntimeError:
-        return False
-
-
-@contextmanager
-def update_locks():
-    with ExitStack() as locks:
-        roots = [CORE]
-        if not cfg.standalone() and os.path.realpath(cfg.project_dir()) != os.path.realpath(CORE):
-            roots.append(cfg.project_dir())
-        for root in roots:
-            if os.path.lexists(os.path.join(root, ".git")):
-                locks.enter_context(HL.project.update_lock(root, wait=False))
-        yield
+def configuration():
+    """Identify the inputs cached by cfg and the machine table, including atomic replacements."""
+    paths = [os.path.join(cfg.config_dir(), "machines.py")]
+    if not cfg.standalone():
+        paths.append(os.path.join(cfg.project_dir(), ".taskq.toml"))
+    stamps = []
+    for path in paths:
+        try:
+            st = os.stat(path)
+            stamps.append((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size))
+        except OSError as e:
+            stamps.append(e.errno)
+    return stamps
 
 
 def clock_owner():
@@ -231,25 +221,23 @@ def setup_result(me, beat, rc):
         log(f"taskq site setup: exit {beat['setup']}; again after the retry interval")
 
 
-def step(me, beat, bind, now):
-    """Only tick and start services on a settled checkout."""
+def step(me, beat, now):
+    """Only tick a checked, nonempty clock on a settled checkout."""
     beat["boot"] = beat["boot"] or boot()
     try:
         entries = checked_clock(me)
-        if entries is not None:
+        if entries == []:
+            beat["clock_paused"] = False
+        elif entries is not None and clock_allowed():
             for when, cmd in A.clock_tick(me, now, start=A.clock_start, boot=beat["boot"], entries=entries):
                 log(f"clock {when}: {cmd}")
             beat["clock_paused"] = False
         elif not beat["clock_paused"]:
             beat["clock_paused"] = True
-            log("clock paused: no checked clock for this project and mode")
+            log("clock paused: no checked clock for this project and mode or Hub state unavailable")
     except Exception as e:  # noqa: BLE001  the clock keeps going whatever one step does
+        beat["clock_paused"] = True
         log(f"clock: step failed: {e}")
-    if bind:
-        s = server(bind)
-        if s != "up":
-            log(f"file server on {bind}: {s}")
-        beat["server"] = s
 
 
 def stopping(bind):
@@ -276,6 +264,11 @@ def check():
         print(f"taskq hub run (pid {pid}) last stepped {late:.0f} s ago", file=sys.stderr)
         return 1
     print(f"taskq hub run up (pid {pid}): file server {b.get('server') or 'not here'}")
+    status = cfg.schedule_status(b)
+    if status:
+        stamp = status["last_success"]
+        when = time.strftime("%F %T", time.localtime(stamp)) if stamp else "none"
+        print(f"Last valid schedule: {when}. {status['blocked'] or 'Scheduling current'}")
     return 0
 
 
@@ -289,6 +282,7 @@ def run():
     if me is None or me != hub:
         print(f"taskq hub run: runs on the hub ({hub}); this is {me}", file=sys.stderr)
         return P.EXIT["no_queue"]
+    cfg.settings()  # validate global settings even with explicit state and no clock
     repo = M.machine(me).get("repo")
     if repo and not cfg.standalone() and os.path.realpath(os.path.expanduser(repo)) != os.path.realpath(cfg.REPO):
         print(f"taskq hub run: runs with the project {cfg.REPO}, but {me}'s repo in the machine table is {repo} (the clone its "
@@ -306,7 +300,11 @@ def run():
         os.write(account, f"{os.getpid()}\n".encode())
         fd = _run_lock(cfg.hub_lock_path())  # Keep the older per-state lock, always acquired second.
         try:
-            return locked(me, fd)
+            with ExitStack() as uses:
+                repo = None if cfg.standalone() else cfg.project_dir()
+                for root in HL.publication_roots(repo).values():
+                    uses.enter_context(HL.project.checkout_use(root))
+                return locked(me, fd)
         finally:
             os.close(fd)
     finally:
@@ -323,7 +321,7 @@ def locked(me, fd):
     os.write(fd, f"{os.getpid()}\n".encode())
 
     loop, polling, requested = None, False, False
-    installer = SetupLoop()
+    installer = service = None
 
     def stop(*_):
         nonlocal requested
@@ -331,59 +329,94 @@ def locked(me, fd):
             requested = True
         else:
             raise Stop
-    bind, fp = transfer(me), code()
+    bind, fp, config = transfer(me), code(), configuration()
     beat = dict.fromkeys(HEARTBEAT)
     beat.update(pid=os.getpid(), identity=cfg.process_identity(os.getpid()), started=int(time.time()), code=fp)
     save = lambda: A.write_json(cfg.hub_run_path(), beat, mode=0o644)  # noqa: E731
+    def maintain():
+        try:
+            beat["server"] = server(bind)
+        except Exception as err:  # noqa: BLE001
+            beat["server"] = f"not running: {err}"
+        if beat["server"] != "up":
+            log(f"file server on {bind}: {beat['server']}")
+
     try:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         log(f"up on {me} (pid {os.getpid()}, code {fp and fp[:12]})")
-        loop = Loop(beat, save, log, time.time(), prev=cfg.hub_run_state())
-        next_step, retry_load, moved, deferred = 0, 0, None, False
+        wall, origin = time.time(), time.monotonic()
+        loop = Loop(beat, save, log, wall, prev=cfg.hub_run_state())
+        next_step = clock_retry = 0
+        moved = None
         if not loop.blocked():
             HL.mark_live()
         while True:
-            now = time.time()
-            polling = True  # Wait out process creation so TERM cannot lose an unregistered child.
-            blocked = loop.blocked()
-            due = now >= next_step or (deferred and not blocked)
-            if due and not blocked:
-                new = code()
-                if new and fp and new != fp:
-                    moved = f"scheduler code changed ({fp[:12]} -> {new[:12]})"
-                    loop.restart = True
-            installer.poll(me, beat, busy=bool(loop.proc or loop.blocked()))
+            polling = True  # TERM cannot lose a child between Popen and registration.
+            mono = time.monotonic()
+            now, calendar = wall + (mono - origin), time.time()
+            loop.offset = calendar - now
+            if installer:
+                rc = HL.child_exit(installer, now, SETUP_TIMEOUT, log)
+                if rc is not None:
+                    installer = None
+                    setup_result(me, beat, P.EXIT["timeout"] if rc == "killed" else rc)
+                    clock_retry = now + P.HUB_STEP
+                    if not beat["setup"] and not loop.blocked() and configuration() == config:
+                        step(me, beat, calendar)
+            if service and not service.is_alive():
+                service = None
+            due = now >= next_step
             if due:
-                children = loop.children()
-                if children is not None and installer.child is not None:
-                    children.add(installer.child.pid)
-                reap(children)
-                deferred = loop.blocked()
-                if deferred:
-                    beat["clock_paused"] = True
-                else:
-                    step(me, beat, bind, now)
-                now = time.time()
-                beat["step"] = int(now)
+                if not service:
+                    children = loop.children()
+                    if children is not None and installer:
+                        children.add(installer["p"].pid)
+                    reap(children)
+                if not loop.blocked():
+                    new = code()
+                    if new and fp and new != fp:
+                        moved = f"scheduler code changed ({fp[:12]} -> {new[:12]})"
+                    elif configuration() != config:
+                        moved = "Hub configuration changed"
+                    if moved:
+                        loop.sync_pending = True
+                        loop.timers["git"] = 0
+                beat["step"] = int(calendar)
+                next_step = now + P.HUB_STEP
+            if loop.blocked():
+                beat["clock_paused"] = True
+            elif not loop.ready.is_set():
+                if installer is None and beat["setup"] != 0 and now >= clock_retry:
+                    installer = prepare_clock(me, beat, now)
+                    clock_retry = now + P.HUB_STEP
+                if due:
+                    if beat["setup"] == 0:
+                        step(me, beat, calendar)
+                    if bind and not service:
+                        service = threading.Thread(target=maintain, daemon=True)
+                        service.start()
+            if due:
+                fault = P.alert_id("health", "clock")
+                if beat["setup"] or beat["setup"] == 0 and beat["clock_paused"] and not loop.blocked():
+                    loop.alert(fault, "Hub clock unavailable. Check taskq site setup and restart the Hub after correcting its configuration.", now)
+                elif not beat["clock_paused"]:
+                    loop.clear(fault, now)
                 loop.publish(now)
-                next_step = now - now % P.HUB_STEP + P.HUB_STEP + 1
             if not requested:
-                loop.poll(time.time(), allow_start=installer.child is None)
+                loop.poll(now, local_busy=bool(installer or service))
             polling = False
             if requested:
                 raise Stop
-            if (loop.restart and not loop.proc and loop.git is None and installer.child is None
-                    and not loop.sync_pending and not HL.pending_publication() and now >= retry_load):
+            if loop.restart:
                 try:
-                    with update_locks():
-                        if not HL.pending_publication() and loads():
-                            restart(moved or "the project clone changed")
-                        log("updated checkout does not load; pausing new passes until the next check")
-                except (RuntimeError, OSError) as e:
-                    log(f"cannot switch checkout while its update is unsettled: {e}")
-                retry_load = next_step
-            time.sleep(1 - time.time() % 1)
+                    restart(moved or "verified checkout update")
+                except OSError as e:
+                    log(f"exec failed: {e}")
+                    loop.restart, loop.sync_pending = False, True
+                    beat["git"] = dict(incomplete=True, error=f"exec failed: {e}")
+                    loop.publish(now)
+            time.sleep(max(0, mono + 1 - time.monotonic()))
     except Stop:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -394,10 +427,13 @@ def locked(me, fd):
             save()
         except OSError as e:
             log(f"could not record stopped heartbeat: {e}")
+        if service:
+            service.join(timeout=20)
         stopping(bind)
         return 0
     finally:
-        installer.stop()
+        if installer and not HL.kill(installer["p"], grace=2):
+            log("site setup still awaiting reap")
         if loop is not None and loop.proc:
             loop.stop_pass()
 

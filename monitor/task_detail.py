@@ -1,6 +1,5 @@
 """Read-only projections of the Hub's submitted plans. No table expansion, live probes or dispatch."""
 import json
-import db as D
 import frozen
 import proto as P
 import spec

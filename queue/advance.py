@@ -27,6 +27,7 @@ import ws  # noqa: E402
 def plan(s):
     queue = (s.get("taskq") or {}).get(M.hub())
     if not TS.queue_readable(queue):
+        s.setdefault("unknown", set()).add(("advance", None))
         return [], {}
     tasks = queue["tasks"]
     jobs = (s.get("jobs") or {}).get(M.hub()) or ()
@@ -56,6 +57,7 @@ def plan(s):
         placed = ST.load_state("keys")
         held = ws.staged_dirs(ws.blocking_keys(tasks, jobs, placed))
     except (RuntimeError, OSError, sqlite3.DatabaseError, ValueError) as e:
+        s.setdefault("unknown", set()).add(("advance", None))
         return [], {alert_id("advance", "store"): f"cannot verify published results ({e})"}
     busy = {**held, **busy}
     todo, stuck = [], {}

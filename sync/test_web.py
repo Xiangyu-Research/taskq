@@ -459,6 +459,14 @@ conditional = {**USER, "If-None-Match": h["ETag"]}
 ok("published documents need no subprocess and an unchanged reading needs no response body",
    json.loads(b_) == snap and json.loads(ask(port, API + "summary", **USER)[1])["done"] == 2
    and ask(port, API + "tasks", **conditional)[:2] == (304, b"") and runs() == "")
+beat_path = os.path.join(T, "beat.json")
+web.publish(D, gw.policy(), snap, snap, run_path=beat_path)
+for reason in (None, "pass lock busy"):
+    with open(beat_path, "w") as f:
+        json.dump(dict(loop=dict(last_success=snap["now"], blocked=reason)), f)
+    summary = json.loads(ask(port, API + "summary", **USER)[1])
+    ok("published summary follows scheduling results without exposing the state path or rebuilding",
+       summary["schedule"] == dict(last_success=snap["now"], blocked=reason) and "run_path" not in summary and runs() == "")
 web.publish(D, gw.policy(), snap, dict(snap, tasks=["b"]))
 ok("a new snapshot replaces a fresh reading immediately", json.loads(ask(port, API + "tasks", **conditional)[1])["tasks"] == ["b"])
 ok("requests with parameters still go to the command", ask(port, API + "summary?x=1", **USER)[0] != 200)

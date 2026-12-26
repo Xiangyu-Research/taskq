@@ -335,9 +335,12 @@ def hub_start(d, name, cmd, cwd=None, env=None, **meta):
         assert (a.name, a.key, a.token) == (meta["to"], meta["key"], token)
         RT.stage(a.name, a.key, nice=a.nice, say=LOG.append, token=token, env_pins=a.env_pins, verify=a.verify_only, idle=a.repair)
     elif meta["step"] == "relay_fetch":
-        RT.fetch(meta["to"], meta["key"], say=LOG.append, token=token,
-                 partial=meta.get("placement") if "--partial " in cmd else None,
-                 placement=meta.get("placement") if "--placement " in cmd else None)
+        parser = argparse.ArgumentParser()
+        relay.FETCH.arguments(parser)
+        args = shlex.split(cmd)
+        a = parser.parse_args(args[args.index("fetch") + 1:])
+        assert (a.name, a.key, a.token) == (meta["to"], meta["key"], token)
+        RT.fetch(a.name, a.key, say=LOG.append, token=a.token, partial=a.partial, placement=a.placement)
     else:
         raise AssertionError(f"unexpected hub job {name}")
     LOG.append(f"hub job {name}")

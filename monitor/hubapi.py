@@ -255,6 +255,7 @@ def summary(now, d=None, *, machine=None):
 
 
 def summary_doc(now, d, o, *, row=None, machine=None):
+    import cfg
     if machine is not None and not any(m["name"] == machine for m in o["machines"]):
         raise Refused("not_found", "unknown executor")
     latest = sorted(o["completed"], key=o["completed"].get, reverse=True)[:5]
@@ -291,7 +292,7 @@ def summary_doc(now, d, o, *, row=None, machine=None):
     # Keep the finish time tied to the transition counted in this window.
     recent = [dict(row(o["tasks"][k]), finished=epoch(o["completed"][k])) for k in latest]
     return cut(P.API_SUMMARY, dict(
-        head(now), checked=epoch(o["checked"]), queue_ok=o["queue_ok"],
+        head(now), checked=epoch(o["checked"]), schedule=cfg.schedule_status(), queue_ok=o["queue_ok"],
         attention=[cut(P.API_ATTENTION, dict(id=a["id"], text=a["text"], since=epoch(a.get("since")), more=list(a.get("more") or [])))
                    for a in o["attention"]],
         running=[row(t) for t in o["tasks"].values() if t["word"] in P.ACTIVE_WORDS],

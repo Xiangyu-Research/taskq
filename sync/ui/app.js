@@ -416,7 +416,8 @@
       return notice([key ? h("a", {href:taskLink(key)}, text) : text,
         a.since ? h("span", {class:"muted"}, " · 开始于 ", time(a.since, d.now)) : null]);
     });
-    if (d.checked && d.now - d.checked > 900) issues.unshift(notice("距上次调度已过去 " + span(d.now - d.checked) + "，数据可能已过期。"));
+    if (d.schedule?.blocked) issues.unshift(notice("调度状态 · " + d.schedule.blocked));
+    else if (!d.schedule && d.checked && d.now - d.checked > 900) issues.unshift(notice("距上次调度已过去 " + span(d.now - d.checked) + "，数据可能已过期。"));
     if (!d.queue_ok) issues.unshift(notice("调度中心队列不可用，任务统计可能不完整。"));
     if (blocked.length) {
       const facts = blocked.map(w => `${taskText1({word:w})} ${n[w]} 个`);
@@ -879,7 +880,8 @@
         current.replaceChildren(...issues.slice(0, 2),
           issues.length > 2 ? h("details", {class:"alerts",open:current.querySelector(".alerts")?.open},
             h("summary",null,`另有 ${issues.length-2} 条提醒`), issues.slice(2)) : "",
-          metrics(d,n));
+          metrics(d,n), d.schedule ? h("small",{class:"muted"},"上次有效调度 ",
+            d.schedule.last_success ? full(d.schedule.last_success) : "尚无记录") : "");
       },
       secondary() { charts.refresh(this); },
     };

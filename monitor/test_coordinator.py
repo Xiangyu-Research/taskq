@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Replay the Hub event stream without touching a real queue, remote or notification service."""
+from collections import Counter
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+CORE = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(CORE / d) for d in ("monitor", "queue/testdata", "queue", "sites", "sync")]
+import fixture  # noqa: E402
+
+fixture.use_hub()
+import hubloop as L  # noqa: E402
+import health as H  # noqa: E402
+import agent_box  # noqa: E402
+import relay  # noqa: E402
+P = L.P
+ok = fixture.ok
+T = 1_700_000_000
+
+
+def loop(*timers):
+    return L.Loop({}, lambda: None, lambda msg: None, T, timers=timers)
+
+
+def finish(lp, when, rc=0, *, complete=True, running=1, reason=None, wrong=False):
+    pr = lp.proc
+    pr["p"].poll = lambda: rc
+    pr["output"].write(json.dumps(dict(id="wrong" if wrong else pr["id"], complete=complete, running=running,
+                                      reason=reason, observed=when, seconds=when-pr["start"])).encode())
+    lp.check_pass(when)
+
+
+with patch.object(L.subprocess, "Popen", side_effect=lambda *a, **kw: SimpleNamespace(pid=123, poll=lambda: None)), \
+        patch.object(agent_box, "change_hints", return_value={}) as hints, patch.object(L.PU, "once", return_value=None) as send:
+    lp = loop("progress", "housekeep")
+    lp.running = 1
+    counts, accepted = Counter(), Counter()
+    for i in range(65):
+        at = T + 11*i
+        lp.wakes[f"cmd.submit.{i}"] = at
+        lp.poll(at)
+        counts[lp.proc["mode"]] += 1
+        accepted.update(lp.proc["names"].keys())
+        finish(lp, at + 10)
+    ok("same 715s trace as the old 65/0/0 selection gives both overdue modes a turn",
+       counts == {"schedule": 62, "progress": 2, "housekeep": 1}, counts)
+    ok("all 65 commands are served once, including arrivals during upkeep",
+       accepted == Counter(f"cmd.submit.{i}" for i in range(65)) and not lp.wakes, accepted)
+
+    lp = loop()
+    lp.poll(T)
+    finish(lp, T + 1)
+    for delta in (-3600, 3600):
+        lp.offset = delta
+        ok("wall jumps cannot advance or delay the fallback schedule",
+           lp.select(T + P.PASS_EVERY - 1) is None and lp.select(T + P.PASS_EVERY) == "schedule")
+    lp = loop("git")
+    lp.sync_pending = True
+    lp.git_result = dict(core=False, project=False)
+    lp.git_done(T + 1)
+    ok("an older remote check cannot authorize exec after the live checkout changes",
+       lp.sync_pending and not lp.restart and lp.select(T + 1) == "recover")
+
+    lp = loop()
+    lp.poll(T, local_busy=True)
+    ok("slow setup and local service probes allow startup scheduling", lp.proc["mode"] == "schedule")
+    lp.ready.set()
+    lp.poll(T + 2)
+    ok("a candidate cannot overlap an unreaped pass", not lp.commit.is_set())
+    finish(lp, T+10, running=6)
+    lp.poll(T + 11, local_busy=True)
+    ok("a file-changing setup fences publication", not lp.commit.is_set())
+    lp.poll(T + 12)
+    ok("publication has the next turn once local services drain", lp.commit.is_set())
+
+    lp = loop("progress")
+    lp.running, lp.last_start, lp.last_end, lp.timers["progress"] = 1, T, T + 12, T
+    hints.reset_mock()
+    for i in range(13, 26):
+        lp.poll(T+i)
+    ok("13 ticks sample Agent hints four times and still refresh at 25s",
+       hints.call_count == 4 and lp.proc["mode"] == "progress", hints.call_count)
+    finish(lp, T+26, complete=False)
+
+    lp = loop()
+    name = L.HS.poke("poke", "wait")
+    lp.poll(T)
+    finish(lp, T+1, P.EXIT["pass_busy"])
+    lp.poll(T+2)
+    ok("lock contention has no final receipt or second writer", name in lp.wakes and not lp.proc and not os.path.exists(L.receipt(name)))
+    lp.poll(T+1+P.PASS_GAP)
+    finish(lp, T+22, running=6)
+    lp.start("progress", T+30)
+    finish(lp, T+34, complete=False, running=None)
+    with patch.object(L.cfg, "hub_run", return_value=42), patch.object(L.HS, "poke", return_value=name), \
+            patch.object(L.cfg, "hub_run_state", return_value=lp.beat):
+        ok("late waiter sees its own terminal result after progress and consumes it",
+           L.main(["--wait"]) == 0 and not os.path.exists(L.receipt(name)))
+    lp.start("schedule", T+40)
+    finish(lp, T+42, wrong=True, running=0)
+    ok("a mismatched round never overwrites last valid evidence", lp.running == 6 and lp.last_success == T+22)
+    lp.start("schedule", T+50)
+    finish(lp, T+51, complete=False, running=None, reason="Hub jobs unavailable")
+    ok("exit zero without a global decision cannot renew scheduling or reset active count",
+       lp.running == 6 and lp.last_success == T+22 and lp.beat["loop"]["blocked"] == "Hub jobs unavailable")
+    lp.start("schedule", T+60)
+    finish(lp, T+61, running=0)
+    ok("an authoritative empty queue is healthy", lp.running == 0 and lp.last_success == T+61 and not lp.failure)
+
+    for pending in (False, True):
+        lp = loop()
+        lp.restart = pending
+        if not pending:
+            lp.poll(T)
+            finish(lp, T+1, 1, complete=False)
+        limit = P.PASS_EVERY + P.PASS_SLOW
+        lp.poll(T + limit - 1)
+        ok("startup grace is a full schedule period plus slow threshold", not lp.alerts)
+        lp.poll(T + limit)
+        lp.delivery.join(5)
+        ok("early exit or pending restart is reported independently", "health:stalled" in lp.alerts and send.called)
+        lp.restart = False
+        if lp.proc:
+            finish(lp, T + limit + 1, 1, complete=False)
+        lp.start("housekeep", T+limit+2)
+        finish(lp, T+limit+3, complete=False)
+        ok("upkeep does not clear scheduling failure", "health:stalled" in lp.alerts)
+        lp.start("schedule", T+limit+4)
+        finish(lp, T+limit+5)
+        ok("a real decision clears the stall", not lp.alerts)
+
+    lp = loop()
+    ordinary = L.HS.poke("poke")
+    lp.poll(T)
+    finish(lp, T+1)
+    ok("ordinary wakes have no receipt files", not L.receipt(ordinary) and not list(Path(L.cfg.state(P.RECEIPTS)).iterdir()))
+
+with patch.object(L.PU, "push") as send, patch.object(L.PU, "logged"), patch.object(L.PU, "quiet", return_value=False), \
+        patch.object(H.C, "format_problem", side_effect=["wrong", None, "wrong"]), patch.object(H.PR.D, "behind", return_value=None):
+    ok("a real format recovery rearms the same fault",
+       [H.format_refused(False) for i in range(3)] == [True, False, True] and send.call_count == 2)
+
+ok("unreadable pause controls cannot retire the previous site observations",
+   ("disk", None) in H.coverage(dict(controls=SimpleNamespace(error="read failed"))))
+hub = H.M.hub()
+for enabled in (True, False):
+    s = dict(now=datetime.now(), taskq={hub: dict(enabled=enabled, tasks=[])}, ok={hub: True}, jobs={hub: []})
+    with patch.object(relay, "prepare_pass", return_value=(s, {})), patch.object(relay, "enforce_drains", return_value=([], {})), \
+            patch.object(relay, "wind_down", return_value=(None, {})), patch.object(relay, "assign", return_value=({}, {})):
+        relay.run_all(s, dry=True)
+        ok("idle and deliberately disabled queues still yield a decision", not s["decision"]["reason"])
+        with patch.object(relay, "assign", side_effect=RuntimeError("fixture")):
+            relay.run_all(s, dry=True)
+            ok("an internally caught planning failure withholds success and preserves evidence",
+               s["decision"]["reason"] and ("relay", None) in H.coverage(s))
+fixture.finish()

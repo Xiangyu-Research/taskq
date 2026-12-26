@@ -194,7 +194,8 @@ def cmd_update(argv, prog):
         return ERR
     import project
     try:
-        before, after = project.fast_forward(CORE, tries=5)
+        with project.checkout_use(CORE, manual=True):
+            before, after = project.fast_forward(CORE, tries=5)
     except RuntimeError as e:
         say(f"update failed: {e}")
         return ERR

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from tomllib import loads
 
 import proto
@@ -123,9 +124,48 @@ def origin(root):
     return f"{m.group(1)}/{m.group(2)}".lower() if m else (url.lower() or None)
 
 
+@contextmanager
+def checkout_use(root, *, manual=False):
+    """Fence manual self update only in the actual checkout the Hub is using."""
+    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if manual:
+                raise RuntimeError("checkout in use: taskq hub run updates it automatically; check taskq hub run --check") from None
+            raise RuntimeError("Hub checkout busy with an update") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+_deadline = ContextVar("update_deadline", default=None)
+
+
+@contextmanager
+def budget(seconds):
+    token = _deadline.set(time.monotonic() + seconds)
+    try:
+        yield
+        remaining(seconds)
+    finally:
+        _deadline.reset(token)
+
+
+def remaining(limit):
+    end = _deadline.get()
+    if end is None:
+        return limit
+    left = end - time.monotonic()
+    if left <= 0:
+        raise RuntimeError("Hub update deadline exceeded")
+    return min(left, limit)
+
+
 def _git(root, *args, strip=True):
     try:
-        r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=60)
+        r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=remaining(60))
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"git {args[0]} in {root} timed out") from e
     if r.returncode:
@@ -187,33 +227,42 @@ def update_lock(root, *, wait=True):
         yield
 
 
+def _cleanup(root, *args):
+    # Even a timed-out candidate must release its private ref and worktree.
+    with budget(15):
+        _git(root, *args)
+
+
 @contextmanager
-def prepare(root, tries=1):
-    """Serialize updates; keep the candidate out of both live files and origin/main until it passes."""
-    with update_lock(root), tempfile.TemporaryDirectory(prefix="taskq-check-") as tmp:
-        ref = "refs/taskq-check/" + os.path.basename(tmp)
+def prepare(root, tries=1, *, isolated=False, target=None):
+    """Hub staging uses unique refs and detached previews without holding either live lock."""
+    with ExitStack() as stack:
+        if not isolated:
+            stack.enter_context(update_lock(root))
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="taskq-check-"))
         tracking = _tracking(root)
-        for attempt in range(1, tries + 1):
-            try:
-                _git(root, "fetch", "-q", "--no-write-fetch-head", "--no-tags", "--refmap=", "origin", f"refs/heads/main:{ref}")
-                break
-            except RuntimeError:
-                if attempt == tries:
-                    raise
-                time.sleep(attempt * 5)
-        change = None
+        if target is None:
+            ref = "refs/taskq-check/" + os.path.basename(tmp)
+            stack.callback(_cleanup, root, "update-ref", "-d", ref)
+            for attempt in range(1, tries + 1):
+                try:
+                    _git(root, "fetch", "-q", "--no-write-fetch-head", "--no-tags", "--refmap=", "origin", f"refs/heads/main:{ref}")
+                    break
+                except RuntimeError:
+                    if attempt == tries:
+                        raise
+                    time.sleep(remaining(attempt * 5))
+            target = _git(root, "rev-parse", ref)
+        change = Update(root, target, tracking)
+        change.check()
+        if change.changed:
+            change.preview = os.path.join(tmp, "candidate")
+            _git(root, "worktree", "add", "--quiet", "--detach", change.preview, change.target)
+            stack.callback(_cleanup, root, "worktree", "remove", "--force", change.preview)
         try:
-            with ExitStack() as cleanup:
-                cleanup.callback(_git, root, "update-ref", "-d", ref)
-                change = Update(root, _git(root, "rev-parse", ref), tracking)
-                change.check()
-                if change.changed:
-                    change.preview = os.path.join(tmp, "candidate")
-                    _git(root, "worktree", "add", "--quiet", "--detach", change.preview, change.target)
-                    cleanup.callback(_git, root, "worktree", "remove", "--force", change.preview)
-                yield change
+            yield change
         except Exception as e:
-            if change and change.publishing and not isinstance(e, PublicationError):
+            if change.publishing and not isinstance(e, PublicationError):
                 raise PublicationError(f"could not finish publishing {root}: {e}") from e
             raise
 
@@ -228,6 +277,7 @@ for subdir in ('queue', 'sites', 'monitor', 'sync'):
     sys.path.insert(0, os.path.join(core, subdir))
 import cfg
 cfg.use_config()
+cfg.settings()
 import mtab
 if mtab.whoami() is None or mtab.whoami() != mtab.hub():
     raise SystemExit('the selected configuration does not identify this machine as the hub')
@@ -281,7 +331,7 @@ def preflight(core, repo=None, *, hub=False):
         if hub:
             checks.append(["--here", *mode, "hub", "run", "--help"])
         for args in checks:
-            r = subprocess.run(cmd + args, cwd=core, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            r = subprocess.run(cmd + args, cwd=core, capture_output=True, text=True, timeout=remaining(120), stdin=subprocess.DEVNULL)
             if r.returncode:
                 raise RuntimeError(f"preflight {' '.join(args)} failed: {(r.stderr or r.stdout).strip()[-300:]}")
         if hub:
@@ -295,7 +345,7 @@ def preflight(core, repo=None, *, hub=False):
                 if os.environ.get("TASKQ_STANDALONE") == "1" and os.environ.get("TASKQ_CONFIG"):
                     child_env["TASKQ_CONFIG"] = os.environ["TASKQ_CONFIG"]
             r = subprocess.run([sys.executable, "-B", "-c", _CHECK_HUB_IMPORTS, core], cwd=core, env=child_env,
-                               capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+                               capture_output=True, text=True, timeout=remaining(120), stdin=subprocess.DEVNULL)
             if r.returncode or (r.stdout.strip().splitlines() or [None])[-1] != "taskq-preflight-ok":
                 raise RuntimeError(f"hub entry point preflight failed: {(r.stderr or r.stdout).strip()[-300:]}")
     except (OSError, SyntaxError, subprocess.TimeoutExpired, ValueError) as e:

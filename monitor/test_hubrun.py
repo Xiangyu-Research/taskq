@@ -5,7 +5,7 @@ place are stand-ins, so nothing is started and no machine is contacted.
   2. step: setup at the first step and after a failed one; the clock with @reboot once per boot (the kernel's boot and the
      start of pid 1); the file server; the heartbeat; --check on it;
   3. the main loop (the hub loop a stand-in, polled every second; a step once a minute): code that changed but does not load is
-     not started, code that loads is (in place), as is a loop asking for it (the project clone changed), both once no pass
+     not started, code that loads is (in place), as is a loop asking for it (verified checkout update), both once no pass
      runs; SIGTERM stops the file server, leaves the hub's jobs running and exits 0. The hub loop itself: test_hubloop.py.
     python3 monitor/test_hubrun.py
 """
@@ -16,7 +16,6 @@ import re
 import signal
 import sys
 import time
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -132,36 +131,36 @@ t0 = (time.time() // 60) * 60
 with patch.dict(os.environ, TASKQ_STANDALONE="1"):
     stalled = new_beat()
     quiet(HR.setup_result, "hub", stalled, 3)
-    quiet(HR.step, "hub", stalled, None, t0)
+    quiet(HR.step, "hub", stalled, t0)
     ok("standalone startup cannot run old clock commands if setup fails", not started, started)
 quiet(HR.setup_result, "hub", beat, 3)
-quiet(HR.step, "hub", beat, "127.0.0.1:1", t0)
-ok("first step: setup (its exit code kept), then the clock (the first record of a boot runs no @reboot) and the file server",
-   beat["setup"] == 3 and started == ["echo tick"] and served == ["127.0.0.1:1"], (setups, beat, started, served))
+quiet(HR.step, "hub", beat, t0)
+ok("first step: setup (its exit code kept), then the clock (the first record of a boot runs no @reboot)",
+   beat["setup"] == 3 and started == ["echo tick"], (setups, beat, started, served))
 b = beat.copy()
 ok("the heartbeat: every HEARTBEAT field, setup's exit code, the boot, when it stepped, the file server",
-   tuple(b) == HR.HEARTBEAT and (b["setup"], b["boot"], b["server"]) == (3, "b1/100", "up"), b)
+   tuple(b) == HR.HEARTBEAT and (b["setup"], b["boot"], b["server"]) == (3, "b1/100", None), b)
 started.clear()
 HR.setup_result("hub", beat, 0)
-quiet(HR.step, "hub", beat, "127.0.0.1:1", t0 + 60)
+quiet(HR.step, "hub", beat, t0 + 60)
 ok("after a setup that failed: setup again; the clock's minute entry only", beat["setup"] == 0
    and started == ["echo tick"], (setups, beat, started))
 started.clear()
 boots[0] = "b1/200"
-quiet(HR.step, "hub", beat, None, t0 + 120)
+quiet(HR.step, "hub", beat, t0 + 120)
 ok("setup done: no setup; the boot is read once per hub run (no @reboot within one); no bind, no file server",
-   beat["boot"] == "b1/100" and started == ["echo tick"] and served == ["127.0.0.1:1"] * 2,
+   beat["boot"] == "b1/100" and started == ["echo tick"],
    (setups, beat, started, served))
 started.clear()
 beat, boots[0] = new_beat(), "b1/100"
-quiet(HR.step, "hub", beat, None, t0 + 180)
+quiet(HR.step, "hub", beat, t0 + 180)
 ok("a new hub run on the same boot (started again in place): setup at its first step, no @reboot", started == ["echo tick"], (setups, started))
 started.clear()
 beat, boots[0] = new_beat(), "b1/300"
-quiet(HR.step, "hub", beat, None, t0 + 240)
+quiet(HR.step, "hub", beat, t0 + 240)
 ok("a hub run after its container started again (pid 1 started anew): @reboot once", started == ["echo boot", "echo tick"], started)
 started.clear()
-quiet(HR.step, "hub", beat, None, t0 + 300)
+quiet(HR.step, "hub", beat, t0 + 300)
 ok("not again at its next step", started == ["echo tick"], started)
 b = beat.copy()
 b["step"] = int(time.time())
@@ -202,49 +201,37 @@ with open(os.path.join(different_project, ".taskq.toml"), "w") as f:
 b_switch = new_beat()
 with patch.object(HR.cfg, "project_dir", return_value=different_project):
     quiet(HR.setup_result, "hub", b_switch, 3)
-    _, output, _ = quiet(HR.step, "hub", b_switch, None, t0 + 360)
+    _, output, _ = quiet(HR.step, "hub", b_switch, t0 + 360)
     ok("a project switch with failed setup does not start even one command from the old project",
        not started and b_switch["clock_paused"] and "no checked clock" in output and HR.clock_owner() != old_clock_owner)
 
 with patch.object(HR.cfg, "project_dir", return_value=different_project):
     A.set_clock("hub", [["* * * * *", "echo new-project"]])
     HR.setup_result("hub", b_switch, 0)
-    quiet(HR.step, "hub", b_switch, None, t0 + 360)
-    quiet(HR.step, "hub", b_switch, None, t0 + 360)
+    quiet(HR.step, "hub", b_switch, t0 + 360)
+    quiet(HR.step, "hub", b_switch, t0 + 360)
     ok("recovery runs only the new project's expected command once", started == ["echo new-project"] and not b_switch["clock_paused"], started)
     A.set_clock("hub", [["* * * * *", "echo unchecked-replacement"]])
-    quiet(HR.step, "hub", b_switch, None, t0 + 420)
+    quiet(HR.step, "hub", b_switch, t0 + 420)
     ok("rewritten clock bytes cannot borrow a prior valid ownership record", started == ["echo new-project"] and b_switch["clock_paused"], started)
 
-# Supervised setup is polled off a monotonic deadline; a failed child is not immediately restarted.
-mono = [0.0]
-child_status = [None]
-signals = []
-fixture_child = SimpleNamespace(pid=2 ** 22 + 19, poll=lambda: child_status[0])
+# The same nonblocking timeout policy applies to setup and pass sessions.
+fixture_child = SimpleNamespace(pid=2 ** 22 + 19, poll=lambda: None)
 sb = new_beat()
-supervisor = HR.SetupLoop()
-with (patch.object(HR.time, "monotonic", side_effect=lambda: mono[0]),
-      patch.object(HR, "start_setup", return_value=fixture_child) as spawn,
-      patch.object(supervisor, "signal", side_effect=signals.append)):
-    supervisor.poll("hub", sb)
-    mono[0] = HR.SETUP_TIMEOUT - 1
-    supervisor.poll("hub", sb)
-    ok("a slow setup remains one child while the supervisor polls", spawn.call_count == 1 and supervisor.child is fixture_child and not signals)
-    mono[0] = HR.SETUP_TIMEOUT
-    supervisor.poll("hub", sb)
-    mono[0] += 4
-    supervisor.poll("hub", sb)
-    ok("slow setup receives TERM and then KILL only after the grace interval", signals == [signal.SIGTERM, signal.SIGKILL])
-    child_status[0] = 1
-    mono[0] += 100
-    supervisor.poll("hub", sb)
-    completed = mono[0]
-    mono[0] = completed + P.HUB_STEP - 1
-    supervisor.poll("hub", sb)
-    ok("setup retry delay starts at completion, not the old wall-clock start", sb["setup"] == P.EXIT["timeout"] and spawn.call_count == 1)
-    mono[0] += 1
-    supervisor.poll("hub", sb)
-    ok("without overlapping children, setup retries at the elapsed deadline", spawn.call_count == 2)
+with (patch.object(HR.cfg, "cron", return_value=[]), patch.dict(mtab.MACHINES["hub"], gpu_log=False),
+      patch.object(HR, "start_setup") as spawn, patch.object(A, "clock_tick") as tick):
+    HR.prepare_clock("hub", sb, 0)
+    HR.step("hub", sb, t0)
+    ok("empty clock replaces prior commands and never ticks", HR.checked_clock("hub") == [] and not spawn.called and not tick.called)
+with (patch.dict(mtab.MACHINES["hub"], gpu_log=True), patch.object(HR, "start_setup", return_value=fixture_child),
+      patch.object(HR.os, "killpg") as send):
+    child = HR.prepare_clock("hub", sb, 0)
+    ok("a pending setup invalidates old clock ownership", HR.checked_clock("hub") is None)
+    for at in (1, HR.SETUP_TIMEOUT + 1, HR.SETUP_TIMEOUT + 5):
+        assert HR.HL.child_exit(child, at, HR.SETUP_TIMEOUT, lambda msg: None) is None
+    ok("slow setup receives TERM and KILL without a blocking wait", [c.args[1] for c in send.call_args_list] == [signal.SIGTERM, signal.SIGKILL])
+    fixture_child.poll = lambda: 1
+    ok("setup releases the slot only on reap", HR.HL.child_exit(child, at + 1, HR.SETUP_TIMEOUT, print) == "killed")
 
 kid = os.posix_spawnp("true", ["true"], dict(os.environ))
 HR.time.sleep(0.5)
@@ -261,25 +248,19 @@ HR.reap(keep={kid})
 ok("reap: a child the loop waits for itself is left to it", os.waitpid(kid, os.WNOHANG)[0] == kid)
 
 # ---- 3 ----
-real_locks = HR.update_locks
-HR.update_locks = nullcontext  # timing tests below replace all process calls
 codes, execs, shut, polls, at_exec, setup_gates = [], [], [], [], [], []
-real_execv, real_run, real_time = os.execv, HR.subprocess.run, HR.time
+real_execv, real_time = os.execv, HR.time
 HR.code = lambda: codes.pop(0) if codes else "same"
 HR.stop_server = lambda bind: shut.append(("server", bind))
 
 
-class FakeLoop:
-    restart_at, busy, sync_pending = None, 0, False
+class FakeLoop(HR.HL.Loop):
+    restart_at, busy, pending = None, 0, False
+    loads = staticmethod(lambda: True)
 
     def __init__(self, beat, save, log, now, prev=None):
-        self.save = save
-        self.restart, self.n, self.proc, self.git = False, 0, None, None
-
-    blocked = HR.HL.Loop.blocked
-
-    def publish(self, now):
-        self.save()
+        super().__init__(beat, save, log, now, timers=())
+        self.sync_pending, self.n = self.pending, 0
 
     def children(self):
         return set()
@@ -288,12 +269,20 @@ class FakeLoop:
         shut.append(("pass", self.proc))
         self.proc = None
 
-    def poll(self, now, *, allow_start=True):
+    def publish(self, now):
+        self.save()
+
+    def poll(self, now, *, local_busy=False):
         polls.append(now)
-        setup_gates.append(allow_start)
+        setup_gates.append(local_busy)
         self.n += 1
         self.proc = "pass" if self.n <= FakeLoop.busy else None
-        self.restart = self.restart or self.n == FakeLoop.restart_at
+        if self.n == FakeLoop.restart_at:
+            self.sync_pending = True
+        if self.sync_pending and not self.proc and not local_busy and not self.pending:
+            self.restart = FakeLoop.loads()
+            if not self.restart:
+                HR.log("updated checkout does not load")
 
 
 class Clock:
@@ -317,10 +306,6 @@ class Clock:
             real_time.sleep(5)
 
 
-def fake_run(argv, **kw):
-    shut.append(("run", argv[-1]))
-
-
 def fake_execv(exe, argv):
     execs.append(argv)
     at_exec.append(len(polls))
@@ -332,8 +317,10 @@ jd = HR.cfg.state(P.JOBS)
 jid = JB.start(jd, "relay_fetch:k1", "sleep 60", step="relay_fetch", key="k1", to="site-res", label="fetch k1")
 real_start_setup = HR.start_setup
 HR.start_setup = lambda: SimpleNamespace(pid=2 ** 22 + 19, poll=fake_setup, wait=lambda timeout: 0)
-HR.Loop, HR.subprocess.run, HR.time = FakeLoop, fake_run, Clock(130)
-HR.loads = lambda: False
+HR.Loop, HR.time = FakeLoop, Clock(130)
+old_gpu_log = mtab.machine("hub")["gpu_log"]
+mtab.MACHINES["hub"]["gpu_log"] = True
+FakeLoop.loads = lambda: False
 codes[:] = ["a", "a", "b"]
 try:
     rc, out, _ = quiet(HR.main, [])
@@ -342,7 +329,7 @@ finally:
 ok("the hub loop polled every second, a step once a minute (two in 130 s)", len(polls) == 130 and out.count("taskq site setup") == 1
    and len(codes) == 0, (len(polls), codes))
 ok("code that changed but does not load: stays on the old one, logged; SIGTERM: the file server stopped, nothing else run, "
-   "the hub's jobs still running, exit 0", rc == 0 and "does not load" in out and shut == [("server", "172.18.0.1:18090")]
+   "the hub's jobs still running, exit 0", rc == 0 and "does not load" in out and served and shut == [("server", "172.18.0.1:18090")]
    and JB.get(jd, jid)["state"] == "running", (rc, out, shut, JB.get(jd, jid)))
 FakeLoop.busy, HR.time = 2, Clock(1)
 try:
@@ -355,7 +342,7 @@ JB.stop(jd, jid)
 end = time.time() + 10
 while JB.get(jd, jid)["state"] == "running" and time.time() < end:
     time.sleep(0.05)
-HR.loads, HR.os.execv, HR.time, shut[:] = (lambda: True), fake_execv, Clock(5), []
+FakeLoop.loads, HR.os.execv, HR.time, shut[:] = (lambda: True), fake_execv, Clock(5), []
 codes[:] = ["a", "b"]
 was_argv, sys.argv = sys.argv, ["taskq hub run"]
 try:
@@ -363,10 +350,15 @@ try:
     ok("code that changed and loads: this process's command line again in place (the same interpreter and arguments, although "
        "bin/taskq replaced sys.argv while it ran)", rc == 0 and execs == [[sys.executable, *sys.orig_argv[1:]]]
        and "starting again in place" in out, (rc, execs, out))
+    execs[:], HR.time = [], Clock(5)
+    with patch.object(HR, "configuration", side_effect=[["old"], ["new"]]):
+        rc, out, _ = quiet(HR.main, [])
+    ok("a configuration replacement suspends the old clock before setup or ticks and reloads verified inputs",
+       rc == 0 and len(execs) == 1 and "Hub configuration changed" in out and "taskq site setup" not in out, out)
     execs[:], FakeLoop.restart_at, HR.time = [], 3, Clock(10)
     rc, out, _ = quiet(HR.main, [])
     ok("the hub loop asks to start again (its project clone changed) and the code loads: in place", rc == 0 and len(execs) == 1
-       and "the project clone changed: starting again in place" in out, (rc, execs, out))
+       and "verified checkout update: starting again in place" in out, (rc, execs, out))
     execs[:], polls[:], at_exec[:], FakeLoop.restart_at, FakeLoop.busy, HR.time = [], [], [], None, 4, Clock(10)
     codes[:] = ["a", "b"]
     rc, out, _ = quiet(HR.main, [])
@@ -374,30 +366,31 @@ try:
        and "scheduler code changed (a -> b)" in out, (rc, at_exec, out))
     execs[:], polls[:], at_exec[:], HR.time = [], [], [], Clock(10)
     codes[:] = ["a", "b"]
-    HR.loads = lambda: len(polls) < 5
+    FakeLoop.loads = lambda: len(polls) < 5
     rc, out, _ = quiet(HR.main, [])
     ok("candidate becoming unreadable while a pass drains is rechecked and not executed",
        rc == 0 and not execs and "updated checkout does not load" in out, (rc, execs, out))
-    HR.loads = lambda: True
+    FakeLoop.loads = lambda: True
     execs[:], polls[:], at_exec[:], FakeLoop.restart_at, HR.time = [], [], [], 2, Clock(10)
     rc, out, _ = quiet(HR.main, [])
-    ok("the project clone changed while a pass runs: in place once it has ended", rc == 0 and at_exec == [5]
-       and "the project clone changed" in out, (rc, at_exec, out))
-    execs[:], codes[:], FakeLoop.sync_pending, FakeLoop.busy, HR.time = [], ["a", "b"], True, 0, Clock(5)
+    ok("verified checkout update while a pass runs: in place once it has ended", rc == 0 and at_exec == [5]
+       and "verified checkout update" in out, (rc, at_exec, out))
+    execs[:], codes[:], FakeLoop.pending, FakeLoop.busy, HR.time = [], ["a", "b"], True, 0, Clock(5)
     rc, out, _ = quiet(HR.main, [])
     ok("a changed core cannot trigger a restart, setup, or clock work during an incomplete project update",
        rc == 0 and not execs and "taskq site setup" not in out and HR.cfg.hub_run_state()["clock_paused"], (rc, execs, out))
-    FakeLoop.restart_at, FakeLoop.busy, FakeLoop.sync_pending = None, 0, False
+    FakeLoop.restart_at, FakeLoop.busy, FakeLoop.pending = None, 0, False
     codes.clear()
     polls[:], setup_gates[:], HR.time = [], [], Clock(125)
     HR.start_setup = lambda: SimpleNamespace(pid=2 ** 22 + 19, poll=lambda: None, wait=lambda timeout: 0)
     rc, out, _ = quiet(HR.main, [])
-    ok("an in-flight setup leaves all supervisor polls running but gates new work and keeps heartbeat time fresh",
-       rc == 0 and len(polls) == 125 and not any(setup_gates)
+    ok("an in-flight setup only marks local checkout use and keeps the supervisor polling",
+       rc == 0 and len(polls) == 125 and all(setup_gates)
        and HR.time.time() - HR.cfg.hub_run_state()["step"] < P.HUB_STEP + 2, (rc, len(polls), setup_gates))
 finally:
     sys.argv = was_argv
-    HR.os.execv, HR.time, HR.subprocess.run, HR.update_locks = real_execv, real_time, real_run, real_locks
+    HR.os.execv, HR.time, HR.Loop = real_execv, real_time, HR.HL.Loop
+    mtab.MACHINES["hub"]["gpu_log"] = old_gpu_log
     HR.start_setup = real_start_setup
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)

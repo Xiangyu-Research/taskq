@@ -31,7 +31,6 @@ os.environ.pop("TASKQ_AGENT_HOME", None)
 sys.path.insert(0, HERE)
 import hubloop as HL  # noqa: E402
 import hubstate as HS  # noqa: E402
-import db as D  # noqa: E402
 import jobs as JB  # noqa: E402
 
 P = HL.P
@@ -44,6 +43,8 @@ with open(FAKE, "w") as f:
 c = json.load(open({CTL!r})) if os.path.exists({CTL!r}) else {{}}
 open({REC!r}, "a").write(json.dumps(dict(argv=sys.argv[1:], pass_env=os.environ.get("TASKQ_PASS"))) + "\\n")
 time.sleep(c.get("sleep", 0))
+with os.fdopen(int(sys.argv[sys.argv.index("--result-fd")+1]), "w") as f:
+    json.dump(dict(id=sys.argv[sys.argv.index("--round")+1], complete=True, observed=time.time(), seconds=0), f)
 sys.exit(c.get("rc", 0))
 """)
 
@@ -77,12 +78,18 @@ def run(lp, secs, step=0.05):
         time.sleep(step)
 
 
+def attempt(lp, now):
+    action = lp.select(now)
+    if action:
+        lp.start(action, now)
+
+
 def settle(lp, limit=10):
     """Poll until the loop is idle with nothing waiting (or limit s)."""
     end = time.time() + limit
     while time.time() < end:
         lp.poll(time.time())
-        if lp.proc is None and not lp.dirty:
+        if lp.proc is None and not lp.wakes and not lp.retry_reasons:
             return True
         time.sleep(0.05)
     return False
@@ -140,35 +147,34 @@ for n in os.listdir(HL.cfg.state(P.WAKE)):
 
 # Measure the scheduling gates with a fixed clock. No subprocess or live git calls here.
 gate, state, _ = new_loop(timers=("git",))
-gate.dirty.clear()
+gate.retry_reasons.clear()
 t = gate.last_start = gate.last_end = time.time()
 with patch.object(gate, "start") as start:
-    gate.wakes = {"job.1.n": "job"}
-    gate.dirty = {"hub job 1 ended": t}
-    gate.maybe_start(t + P.DEBOUNCE)
+    gate.wakes = {"job.1.n": t}
+    attempt(gate, t + P.DEBOUNCE)
     ok("a job completion still waits out the gap", not start.called)
-    gate.dirty = {"hub job 2 ended": t + P.PASS_GAP}
-    gate.maybe_start(t + P.PASS_GAP)
+    gate.wakes = {"job.2.n": t + P.PASS_GAP}
+    attempt(gate, t + P.PASS_GAP)
     ok("a job completion still waits for debounce", not start.called)
-    gate.wakes["cmd.submit.n"] = "cmd"
+    gate.wakes["cmd.submit.n"] = t
     gate.retry_at = t + 60
-    gate.maybe_start(t)
+    attempt(gate, t)
     ok("a submission cannot bypass crash backoff", not start.called)
     gate.retry_at = 0
     state["last_pass"] = {"rc": P.EXIT["pass_busy"]}
-    gate.maybe_start(t)
+    attempt(gate, t)
     ok("another submission cannot spin on a busy pass lock", not start.called)
     state["last_pass"] = {"rc": 0}
-    gate.proc = {"start": t}
-    with patch.object(gate, "check_pass", side_effect=lambda now: setattr(gate, "proc", None)), \
-            patch.object(HL.threading.Thread, "start") as sync:
-        gate.poll(t)
-        ok("commands queued during a pass cannot starve automatic updates", sync.called and not start.called)
-    gate.maybe_start(t)
-    ok("a submission waits while git updates the checkout", not start.called)
-    gate.git = None
-    gate.maybe_start(t)
-    ok("the command and job wake together when git finishes", start.call_count == 1 and start.call_args.args == ("schedule", t))
+    gate.git = type("Delayed", (), {"is_alive": lambda self: True})()
+    gate.poll(t)
+    ok("a queued command runs during a remote check", start.call_args.args == ("schedule", t) and not gate.blocked())
+    gate.poll(t + 240)
+    ok("a 240s remote check never fences local services or scheduling", start.call_count == 2 and not gate.blocked())
+    gate.ready.set()
+    gate.poll(t + 241, local_busy=True)
+    ok("a ready candidate waits for setup or service replacement", not gate.commit.is_set())
+    gate.poll(t + 242)
+    ok("only actual publication occupies the writer slot", start.call_count == 2 and gate.commit.is_set() and gate.blocked())
 
 
 # A filesystem cleanup issue does not create a second manual intent or lose the first one.
@@ -198,7 +204,7 @@ with patch.object(HL.os, "unlink", refused_wake_remove), patch.object(HL.subproc
        failed_loop.wake_cleanup == {poke, git_wake})
     open(os.path.join(wake_dir, fresh), "w").close()
     failed_loop.read_wakes(t + 4)
-    ok("a genuinely new manual nonce can still wake a Hub during a saved crash delay", failed_loop.wakes == {fresh: "poke"})
+    ok("a genuinely new manual nonce can still wake a Hub during a saved crash delay", list(failed_loop.wakes) == [fresh])
 for name in (poke, git_wake, fresh):
     os.unlink(os.path.join(wake_dir, name))
 
@@ -208,10 +214,9 @@ nonce = HS.poke("poke")
 wakefile = os.path.join(HL.cfg.state(P.WAKE), nonce)
 fake_child = SimpleNamespace(poll=lambda: 0)
 with (patch.object(HL.subprocess, "Popen", side_effect=[OSError(24, "fixture descriptor limit"), fake_child]) as pop,
-      patch.object(HL.PU, "once", return_value=None) as send, patch.object(HL.PU, "recovered") as recovered,
-      patch.object(spawned, "read_meta")):
+      patch.object(HL.PU, "once", return_value=None) as send, patch.object(HL.PU, "recovered") as recovered):
     spawned.read_wakes(t)
-    spawned.maybe_start(t)
+    attempt(spawned, t)
     ok("failed process creation leaves the original nonce and dirty reasons pending without a false pass receipt",
        spawned.proc is None and os.path.isfile(wakefile) and nonce in spawned.wakes
        and "fixture descriptor limit" in sb["loop"]["alerts"]["health:pass-start"] and sb["last_pass"] is None)
@@ -226,17 +231,18 @@ with (patch.object(HL.subprocess, "Popen", side_effect=[OSError(24, "fixture des
        pop.call_count == 2 and sb["last_pass"]["names"] == [nonce] and sb["last_pass"]["rc"] == 0
        and "health:pass-start" not in sb["loop"]["alerts"] and spawned.spawn_failures == 0)
 
+    spawned.delivery.join(5)
     ok("a launch failure is reported and recovered without depending on a pass",
        send.call_args.args[0] == "health:pass-start" and any(c.args == ("health:pass-start",) for c in recovered.call_args_list))
 
 busy_loop = HL.Loop({}, lambda: None, logs.append, t, timers=())
-busy_loop.wakes[poke] = "poke"
+busy_loop.wakes[poke] = t
 with patch.object(HL.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: P.EXIT["pass_busy"])):
     busy_loop.start("schedule", t)
     busy_loop.check_pass(t + 1)
     saved = json.loads(json.dumps(busy_loop.beat))
 restored = HL.Loop({}, lambda: None, logs.append, t + 2, prev=saved, timers=())
-with patch.object(HL.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: 0)), patch.object(restored, "read_meta"):
+with patch.object(HL.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: 0)):
     restored.start("schedule", t + 3)
     restored.check_pass(t + 4)
 ok("busy then restart preserves the original manual waiter and publishes its satisfactory terminal pass once",
@@ -248,61 +254,60 @@ slow, _, _ = new_loop(timers=("git",))
 slow.timers["git"] = slow.git_start = t
 slow.git_result = RuntimeError("network timeout")
 slow.git = type("Finished", (), {"is_alive": lambda self: False})()
-slow.wakes["poke.test"] = "poke"
+slow.wakes["poke.test"] = t
 end = t + P.GIT_EVERY + 50
 with patch.object(HL.threading.Thread, "start") as sync, patch.object(slow, "start") as start:
-    slow.timers_due(end)
-    slow.maybe_start(end + 1)
+    slow.poll(end)
     ok("a slow Git retry cannot jump ahead of scheduling", not sync.called and slow.timers["git"] == end
-       and start.call_args.args == ("schedule", end + 1))
+       and start.call_args.args == ("schedule", end))
 
 fair, fb, _ = new_loop(timers=("progress", "housekeep"))
 fair.running, fair.last_start = 1, t
-fair.wakes["cmd.test"] = "cmd"
+fair.wakes["cmd.test"] = t
 fb["last_pass"] = dict(mode="schedule", rc=0)
 with patch.object(fair, "start") as start:
-    fair.maybe_start(t)
-    fair.maybe_start(t + P.PASS_EVERY)
+    attempt(fair, t)
+    attempt(fair, t + P.PASS_EVERY)
     fair.timers["housekeep"] = t + P.PASS_EVERY
-    fair.maybe_start(t + P.PASS_EVERY + 1)
+    attempt(fair, t + P.PASS_EVERY + 1)
     ok("continuous commands eventually yield to both due maintenance passes",
        [a.args[0] for a in start.call_args_list] == ["schedule", "housekeep", "progress"])
 
 # Agent hints never become schedule wakes or postpone the all-site timer.
 observing, ob, _ = new_loop(timers=("progress",))
 observing.running, observing.last_start = 2, t
-observing.dirty.clear()
+observing.retry_reasons.clear()
 observing.timers["progress"] = t
 observing.hints = {"one": "a", "two": "b"}
 with patch("agent_box.change_hints", return_value={"one": "new", "two": "b"}) as hints, patch.object(HL.subprocess, "Popen") as spawn:
     spawn.return_value.poll.return_value = 0
-    observing.maybe_start(t + 1)
-    ok("an Agent change reads only that site", spawn.call_args.args[0][-2:] == ["--progress", "one"] and not observing.dirty)
+    attempt(observing, t + 1)
+    ok("an Agent change reads only that site", spawn.call_args.args[0][-2:] == ["--progress", "one"] and not observing.wakes)
     observing.check_pass(t + 2)
-    observing.maybe_start(t + 5)
+    attempt(observing, t + 5)
     ok("unchanged hints are coalesced", spawn.call_count == 1 and observing.timers["progress"] == t)
     hints.return_value = {}
-    observing.maybe_start(t + P.PROGRESS_EVERY)
+    attempt(observing, t + P.PROGRESS_EVERY)
     ok("missing hints still allow all-site refresh", spawn.call_args.args[0][-1] == "--progress" and spawn.call_count == 2)
     observing.check_pass(t + P.PROGRESS_EVERY + 1)
-    observing.wakes["cmd.now"] = "cmd"
-    observing.maybe_start(t + P.PROGRESS_EVERY + 1.1)
+    observing.wakes["cmd.now"] = t
+    attempt(observing, t + P.PROGRESS_EVERY + 1.1)
     ok("refresh does not delay an operator wake", observing.proc["mode"] == "schedule")
 
 independent, ib, _ = new_loop(timers=("progress", "housekeep", "heartbeat"))
 child_rc = iter([1, 0, 0, 2, 0])
 independent.running = 1
-with (patch.object(HL.subprocess, "Popen") as spawn, patch.object(independent, "read_meta"),
+with (patch.object(HL.subprocess, "Popen") as spawn, patch.object(HL, "result_of", return_value=dict(complete=True)),
       patch.object(HL.threading.Thread, "start") as ping):
     # Bind each fake exit code for its process; no actual child is launched.
     spawn.side_effect = lambda *a, **k: SimpleNamespace(poll=(lambda outcome: lambda: outcome)(next(child_rc)))
     independent.start("housekeep", t)
     independent.check_pass(t + 1)
     failed_maintenance = independent.maintenance_retry["housekeep"]
-    independent.maybe_start(t + 2)
+    attempt(independent, t + 2)
     assert independent.proc["mode"] == "schedule"
     independent.check_pass(t + 3)
-    independent.maybe_start(t + 4)
+    attempt(independent, t + 4)
     assert independent.proc["mode"] == "progress"
     independent.check_pass(t + 5)
     ok("a failing upkeep pass backs off separately while scheduling and progress continue", independent.fails == 0
@@ -310,7 +315,7 @@ with (patch.object(HL.subprocess, "Popen") as spawn, patch.object(independent, "
     independent.start("schedule", t + 6)
     independent.check_pass(t + 7)
     independent.timers["progress"] = 0
-    independent.maybe_start(t + 8)
+    attempt(independent, t + 8)
     assert independent.proc["mode"] == "progress"
     independent.check_pass(t + 9)
     independent.timers_due(t + 10)
@@ -318,7 +323,12 @@ with (patch.object(HL.subprocess, "Popen") as spawn, patch.object(independent, "
        independent.fails == 1 and independent.retry_at > t + 10 and not ping.called)
 
 healthy, _, _ = new_loop(timers=("heartbeat",))
-with patch.object(HL.threading.Thread, "start") as ping:
+with patch.object(HL.threading.Thread, "start") as ping, patch.dict(os.environ, TASKQ_HEARTBEAT=""):
+    healthy.last_success = t
+    healthy.timers_due(t)
+    ok("unset heartbeat never starts a thread or advances the timer", not ping.called and "heartbeat" not in healthy.timers)
+    os.environ["TASKQ_HEARTBEAT"] = "fixture"
+    healthy.last_success = None
     healthy.timers_due(t)
     healthy.last_success, healthy.lock_since = t, t
     healthy.timers_due(t + P.PASS_SLOW)
@@ -330,16 +340,12 @@ with patch.object(HL.threading.Thread, "start") as ping:
 
 settled, _, _ = new_loop(timers=("heartbeat", "git"))
 settled.restart, settled.last_success = True, t
-with patch.object(HL.threading.Thread, "start") as spawn, patch.object(settled, "maybe_start") as start:
+with patch.object(HL.threading.Thread, "start") as spawn, patch.object(settled, "start") as start:
     settled.poll(t + 1)
     ok("a pending restart prevents a heartbeat, Git retry or new pass", not spawn.called and not start.called)
 
 # ---- 2 ----
 n0 = len(passes())
-db = D.connect(create=True)
-with D.tx(db):
-    D.set_meta(db, "pass_running", 0)
-db.close()
 jobs_dir = HL.cfg.state(P.JOBS)
 wake_root = HL.cfg.state(P.WAKE)
 gate = os.path.join(HOME, "allow-fixture-job-end")
@@ -347,7 +353,7 @@ local = "import os,time,sys; end=time.monotonic()+25\nwhile not os.path.exists(s
 cmd = " ".join(map(shlex.quote, (sys.executable, "-c", local, gate)))
 jid = JB.start(jobs_dir, "relay_fetch:k1", cmd, step="relay_fetch", key="k1", to="site-res", label="fetch k1", wake=wake_root)
 run(lp, 0.5)
-ok("nothing woke it (a hub job started, files changed elsewhere): no pass", len(passes()) == n0 and not lp.dirty, (whys()[n0:], lp.dirty))
+ok("nothing woke it (a hub job started, files changed elsewhere): no pass", len(passes()) == n0 and not lp.wakes and not lp.retry_reasons, (whys()[n0:], lp.beat["loop"]["dirty"]))
 open(gate, "w").close()
 end = time.monotonic() + 20
 while time.monotonic() < end:
@@ -374,15 +380,15 @@ ctl(rc=1)
 HS.poke("cmd", "set")
 finish_pass(lp)
 ok("a crash: the reasons are kept, one failure counted, the next try waits CRASH_BACKOFF",
-   lp.dirty.get("taskq set") and lp.fails == 1 and lp.retry_at - time.time() > P.CRASH_BACKOFF[0] - 5 and len(passes()) == n0 + 1,
-   (lp.dirty, lp.fails, lp.retry_at - time.time()))
+   "taskq set" in lp.beat["loop"]["dirty"] and lp.fails == 1 and lp.retry_at - time.time() > P.CRASH_BACKOFF[0] - 5 and len(passes()) == n0 + 1,
+   (lp.beat["loop"]["dirty"], lp.fails, lp.retry_at - time.time()))
 lp.poll((lp.last_end + lp.retry_at) / 2)
 ok("no new pass while backing off", lp.proc is None and len(passes()) == n0 + 1)
 ctl(rc=P.EXIT["pass_busy"])
 pk = HS.poke("poke")
 finish_pass(lp, lp.last_end + P.PASS_GAP + 0.01)
 ok("taskq hub poke goes through the backoff; the lock held elsewhere (exit pass_busy): no failure counted, the reasons kept",
-   len(passes()) == n0 + 2 and lp.fails == 1 and "taskq set" in lp.dirty and "taskq hub poke" in lp.dirty, (lp.fails, lp.dirty))
+   len(passes()) == n0 + 2 and lp.fails == 1 and "taskq set" in lp.beat["loop"]["dirty"] and "taskq hub poke" in lp.beat["loop"]["dirty"], (lp.fails, lp.beat["loop"]["dirty"]))
 ctl()
 lp.retry_at = 0
 finish_pass(lp, lp.last_end + P.PASS_GAP + 0.01)
@@ -395,8 +401,11 @@ HS.poke("cmd", "drain")
 lp.poll(lp.last_end + P.PASS_GAP + 0.01)
 assert lp.proc is not None, "the hang test must run a real child"
 lp.poll(lp.proc["start"] + P.PASS_MAX + 0.01)
+lp.proc["p"].wait(5)
+lp.delivery.join(5)
+lp.poll(lp.proc["start"] + P.PASS_MAX + 1)
 ok("a hang: killed at PASS_MAX, pushed once, counted as a failure with the reasons kept", lp.proc is None and len(pushed) == 1
-   and "stopped" in pushed[0] and lp.fails == 1 and "taskq drain" in lp.dirty and beat["last_pass"]["rc"] == "killed", (pushed, lp.fails, lp.dirty))
+   and "stopped" in pushed[0] and lp.fails == 1 and "taskq drain" in lp.beat["loop"]["dirty"] and beat["last_pass"]["rc"] == "killed", (pushed, lp.fails, lp.beat["loop"]["dirty"]))
 ctl()
 lp.retry_at, lp.fails = 0, 0
 settle(lp)
@@ -428,21 +437,21 @@ ok("a restart: a pass again, the timers' last runs carried over (no housekeep or
 # Failed periodic passes carry no wake file. Only success consumes a timer.
 for mode, rc in (("housekeep", P.EXIT["pass_busy"]), ("progress", 1), ("schedule", P.EXIT["pass_busy"])):
     loop, _, _ = new_loop(timers=(mode,))
-    loop.dirty.clear()
+    loop.retry_reasons.clear()
     loop.running = 1
     now = time.time()
     if mode != "schedule":
         loop.last_start = now
     ctl(rc=rc)
-    loop.maybe_start(now)
+    attempt(loop, now)
     loop.proc["p"].wait(5)
     loop.check_pass(now + 1)
     ctl()
-    loop.maybe_start(now + 1 + P.PASS_GAP + 0.1)
+    attempt(loop, now + 1 + P.PASS_GAP + 0.1)
     if rc == 1:
         after = loop.retry_at if mode == "schedule" else loop.maintenance_retry[mode][1]
         ok("failed mode respects its own backoff", loop.proc is None and after > now)
-        loop.maybe_start(after)
+        attempt(loop, after)
     ok(f"{mode} is retried without a wake after {rc}", loop.proc and loop.proc["mode"] == mode)
     loop.proc["p"].wait(5)
     loop.check_pass(loop.proc["start"] + 1)
@@ -458,8 +467,9 @@ with (patch.object(HL.subprocess, "Popen") as spawn, patch.object(HL.os, "killpg
     stuck_loop.start("schedule", t)
     stuck_loop.poll(t + P.PASS_MAX + 1)
     stuck_loop.poll(t + P.PASS_MAX + 12)
+    stuck_loop.delivery.join(5)
     ok("KILL still pending: bounded waits, one alert, one child",
-       all(c.kwargs.get("timeout") for c in child.wait.call_args_list) and send.call_count == 2
+       not child.wait.called and send.call_count == 2
        and spawn.call_count == notify.call_count == 1 and stuck_loop.proc is not None)
     child.poll.return_value = -9
     stuck_loop.poll(t + P.PASS_MAX + 13)
@@ -477,12 +487,12 @@ ctl()
 # ---- 5 ----
 import subprocess  # noqa: E402
 import threading  # noqa: E402
-lp.dirty.clear()
+lp.retry_reasons.clear()
 lp.timers["git"] = time.time()
 HS.poke("git")
 lp.read_wakes(time.time())
 ok("a git wake: no reason for a pass, the git step due now, the file consumed",
-   not lp.dirty and not lp.wakes and lp.timers["git"] == 0 and not os.listdir(HL.cfg.state(P.WAKE)), (lp.dirty, lp.wakes))
+   not lp.wakes and not lp.retry_reasons and lp.timers["git"] == 0 and not os.listdir(HL.cfg.state(P.WAKE)), (lp.beat["loop"]["dirty"], lp.wakes))
 CLONE = os.path.join(HOME, "clone")
 G = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 
@@ -579,6 +589,7 @@ ok("each git step's start, end and error go into hub-run.json (reach reads them)
    g1 == dict(start=100.0, end=105.0, error=None) and beat["git"]["error"] == "no network", (g1, beat["git"]))
 with patch.object(HL.PU, "once", return_value=None) as report:
     lp.git_done(107.0 + P.GIT_ALERT)
+    lp.delivery.join(5)
     ok("a blocked Git sync immediately publishes the supervisor alert", "health:git" in beat["loop"]["alerts"] and report.called)
     lp.git_result = dict(core=False, project=False)
     lp.git_done(108.0 + P.GIT_ALERT)
@@ -594,12 +605,12 @@ subprocess.run(["git", "-C", OTHER, "commit", "-q", "--allow-empty", "-m", "c"],
 subprocess.run(["git", "-C", OTHER, "push", "-q", "origin", "HEAD:main"], env=G, check=True, capture_output=True)
 C = subprocess.run(["git", "-C", OTHER, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 real_core = HL.CORE
-with patch.dict(os.environ, TASKQ_STANDALONE="1"), patch.object(HL.project, "fast_forward", return_value=(C, C)) as heads:
+with patch.dict(os.environ, TASKQ_STANDALONE="1"), patch.object(HL, "CORE", OTHER):
     solo = HL.Loop({}, lambda: None, lambda _: None, time.time())
+    solo.commit.set()
     solo._git()
     ok("standalone hub starts passes without a project and updates only taskq",
-       solo.pass_cmd[1:] == ["--no-project", "internal", "pass"] and solo.git_result == dict(core=False, project=False)
-       and heads.call_count == 1 and heads.call_args.args == (HL.CORE,), (solo.pass_cmd, solo.git_result))
+       solo.pass_cmd[1:] == ["--no-project", "internal", "pass"] and solo.git_result == dict(core=False, project=False), solo.git_result)
     ok("a project without a git checkout is left alone", HL.git_sync(HOME) == dict(core=False, project=False))
 HL.CORE = OTHER  # core and project both use a local origin
 with HL.project.prepare(CLONE) as change:
@@ -615,7 +626,7 @@ with HL.project.prepare(CLONE) as change:
 moved = HL.git_sync(CLONE)
 ok("git step: the project clone fetched and fast-forwarded to its origin's main when behind, left alone when not",
    moved == dict(core=False, project=True) and git("rev-parse", "HEAD") == C and HL.git_sync(CLONE)["project"] is False, moved)
-HL.clear_publication(CLONE, HL.validate_publication(CLONE))
+assert not HL.pending_publication()
 
 
 def refuses_sync(why):
@@ -668,6 +679,7 @@ def interrupted(change):
 pending, pending_beat, _ = new_loop(timers=())
 with patch.object(HL.cfg, "project_dir", return_value=new_app), patch.object(HL.cfg, "standalone", return_value=False):
     old_pair = [subprocess.check_output(["git", "-C", d, "rev-parse", "HEAD"], text=True) for d in (OTHER, new_app)]
+    pending.commit.set()
     with patch.object(HL, "write_publication", side_effect=OSError("fixture journal write refused")):
         pending._git()
     ok("no durable journal means neither real fixture revision is moved",
@@ -677,7 +689,7 @@ with patch.object(HL.cfg, "project_dir", return_value=new_app), patch.object(HL.
         pending._git()
     early = HL.Loop({}, lambda: None, lambda _: None, t0, prev={}, timers=("heartbeat",))
     early.last_success = t0
-    with patch.object(early, "maybe_start") as start, patch.object(HL.threading.Thread, "start") as thread:
+    with patch.object(early, "start") as start, patch.object(HL.threading.Thread, "start") as thread:
         early.poll(t0 + 1)
     ok("crash before a heartbeat records partial publication: durable pair blocks scheduling and success heartbeat",
        early.sync_pending and HL.pending_publication() and early.timers["git"] == 0
@@ -688,22 +700,64 @@ with patch.object(HL.cfg, "project_dir", return_value=new_app), patch.object(HL.
     again = HL.Loop({}, lambda: None, lambda _: None, t0, prev=pending_beat, timers=())
     again.git_result = RuntimeError("offline")
     again.git_done(t0 + 1)
-    with patch.object(again, "read_wakes"), patch.object(again, "maybe_start") as start:
+    with patch.object(again, "read_wakes"), patch.object(again, "start") as start:
         again.poll(t0 + 2)
         ok("an interrupted update pauses scheduling through a restart and an ordinary fetch failure",
            again.sync_pending and not start.called)
     with patch.object(HL.project, "preflight", wraps=HL.project.preflight) as checks:
-        again._git()
+        again.commit.set()
+        with patch.object(HL, "clear_publication", side_effect=OSError("crash before journal cleanup")):
+            again._git()
         after_both = HL.Loop({}, lambda: None, lambda _: None, t0 + 3, prev={}, timers=("heartbeat",))
         after_both.last_success = t0
-        with patch.object(after_both, "maybe_start") as start, patch.object(HL.threading.Thread, "start") as thread:
+        with patch.object(after_both, "start") as start, patch.object(HL.threading.Thread, "start") as thread:
             after_both.poll(t0 + 4)
         ok("crash after both moves but before the supervisor accepts them still preserves the journal",
            after_both.sync_pending and HL.pending_publication() and not start.called and not thread.called)
+        again._git()
         again.git_done(t0 + 5)
         ok("recovery verifies both live checkouts before allowing restart and clearing the durable pair",
            not again.sync_pending and again.restart and not HL.pending_publication()
            and checks.call_args.args == (OTHER, new_app), again.git_result)
+HL.CORE = real_core
+
+# Kill the publisher at each durable boundary. Recovery must require no network.
+import signal  # noqa: E402
+for boundary in ("journal", "core", "project", "standalone"):
+    pair = []
+    for label in ("core", "project"):
+        path = os.path.join(HOME, boundary + "-" + label)
+        subprocess.run(["git", "clone", "-q", ORIGIN, path], check=True)
+        subprocess.run(["git", "-C", path, "reset", "-q", "--hard", C], check=True)
+        pair.append(path)
+    HL.CORE, repo = pair
+    if boundary == "standalone":
+        repo = None
+    crash = """
+import os, signal, sys
+sys.path.insert(0, sys.argv[1])
+import hubloop as L
+L.CORE, repo, boundary = sys.argv[2:]
+publish = L.project.Update.publish
+def interrupt(c):
+    if boundary == "journal":
+        os.kill(os.getpid(), signal.SIGKILL)
+    result = publish(c)
+    if c.root == (repo if boundary == "project" else L.CORE):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+L.project.Update.publish = interrupt
+L.git_sync(repo or None)
+"""
+    rc = subprocess.run([sys.executable, "-B", "-c", crash, HERE, HL.CORE, repo or "", boundary], timeout=30).returncode
+    assert rc == -signal.SIGKILL and HL.pending_publication(), (rc, boundary)
+    recorded = HL.read_publication(repo)
+    with patch.object(HL.project, "_git", wraps=HL.project._git) as commands:
+        HL.git_sync(repo)
+    ok(f"offline recovery after SIGKILL at {boundary} verifies the recorded targets",
+       not HL.pending_publication() and all(HL.project._git(row["root"], "rev-parse", "HEAD") == row["target"]
+                                            for row in recorded.values())
+       and not any(c.args[1] == "fetch" for c in commands.call_args_list))
 HL.CORE = real_core
 
 # ---- 6 ----

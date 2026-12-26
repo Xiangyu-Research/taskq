@@ -80,7 +80,7 @@ def hub_sources():
                for module, names in entries.items()}
     sources.update({
         "queue/taskq.py": "", "queue/project.py": "", "monitor/hubloop.py": "",
-        "queue/cfg.py": "def use_config(): pass\n",
+        "queue/cfg.py": "def use_config(): pass\ndef settings(): return {}\n",
         "sites/mtab.py": "def whoami(): return 'hub'\ndef hub(): return 'hub'\n",
     })
     sources["queue/db.py"] = """import os

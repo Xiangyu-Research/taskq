@@ -290,7 +290,10 @@ Wake files, in `<state>/wake/` (each a reason, logged and given to the pass as `
 
 - **commands**: a command that may change the queue (a `change` of `proto.HUB_COMMANDS`, not a dry run, not run by a pass:
   `TASKQ_PASS`), run on the hub, writes one when it ends (`cmd.<command>.<nonce>`, `hubstate.poke`); so does `taskq hub poke`
-  (`poke.<nonce>`).
+  (`poke.<nonce>`). Only `--wait` uses `poke.wait.<nonce>`. The Hub writes its terminal receipt atomically in
+  `<state>/poke-results/`. Reading consumes it. Unread results expire after the wait timeout.
+  A pass claims only its initial batch, recorded in `loop.pending_wakes` before unlinking. Busy batches retry with the
+  same names. A failed unlink remains in `loop.wake_cleanup` and cannot create another request.
 - **Hub jobs** started through `jobs.add` (transfers, fetches, backups and environment builds)
   write `job.<id>.<nonce>` when they end.
 - A wake of kind `git` (`git.<nonce>`: a command waiting for the hub's clone, "Commands on the hub") makes no pass: it makes the git
@@ -314,28 +317,46 @@ A running pass finishes first. Background wakes gather for `DEBOUNCE` and wait a
 is reported (`health:slow`), and one still running after `PASS_MAX` is killed and reported. A pass that fails or is killed keeps its
 reasons and is tried again after `CRASH_BACKOFF`, doubling each time (sooner for `taskq hub poke`).
 
+The supervisor collects wake files and child exits before each decision. `hubloop.choose` selects at most one
+writer, including publication or recovery. A progress or upkeep pass overdue by `PASS_EVERY` can take the slot
+between two schedules even under continuous commands. A new command may then wait one extra pass.
+Background passes are limited to `PASS_EVERY`. A timed-out writer keeps its slot until reaped.
+Short deadlines use monotonic time. Calendar operations and saved timestamps use wall time.
+
+Each child has a private result descriptor and round ID. `last_pass` records the first request, selection, startup and
+exit times. Its `result` includes the verified observation time, duration, decision, reason and active claim count.
+An unknown count preserves the last verified value. Only a successful schedule with a confirmed global decision
+advances `loop.last_success`. Confirmed idle and deliberately disabled queues count. A missing inventory, unreadable
+queue or failed assignment does not. `loop.blocked` explains the current obstacle. After `PASS_EVERY + PASS_SLOW`
+without a decision, including at startup, the supervisor reports `health:stalled` independently. A progress refresh
+cannot clear it. `taskq hub run --check` reports both liveness and scheduling, and its exit code tracks liveness alone.
+
 The loop's own timers (last runs in `<state>/hub-run.json`, carried across restarts):
 
 - **progress** reads active assignments in parallel every `PROGRESS_EVERY`. A change to an executor's claims reported by its
-  Agent can request an earlier read of that site. Only verified executor observations supply task state. The progress pass updates
+  Agent can request an earlier read of that site. The Hub samples hints at most once per `PROGRESS_GAP`. Only verified executor observations supply task state. The progress pass updates
   history and the console without scheduling, collecting GPU logs, launching work or sending notifications.
   History records only assigned tasks during this pass. With the console enabled, history and both Web documents
   share one projection of the whole queue. Otherwise only assigned tasks need a projection.
-- **git**, every `GIT_EVERY`, between passes: fetch pinned revisions and check the candidate core and project together in temporary
-  worktrees before fast-forwarding either live checkout. Preflight loads the modules used on demand and checks the
-  existing Hub database schema in read-only mode. Failed preflight leaves the old pair in use. If publication itself is
-  interrupted, pause scheduling, clock launches and heartbeats until a retry verifies both live checkouts.
-  A changed core also runs `skills/link.sh`. A failed link is logged separately. In either case,
-  changing either checkout restarts `taskq hub run` in place.
+- **git** fetches pinned revisions every `GIT_EVERY` and checks candidates in temporary worktrees while passes continue.
+  Preparation has a total `GIT_WAIT` budget. Standalone mode checks only the core. Preflight imports deferred modules
+  and reads the database schema. A bad candidate leaves the running revision in use. Publication waits for in-flight
+  writers, setup, service replacement, ETA and heartbeat. It takes the pass lock, core update lock and any project
+  update lock in order, rechecks identity, clean revisions and database, then journals the targets before moving either
+  checkout. Recovery uses those pinned local commits even offline. The journal fences scheduling, clock launches
+  and health confirmation until both live checkouts pass verification. The Hub then restarts in place.
+  A changed core also runs `skills/link.sh`. A failed link is logged separately.
   Local changes, divergent history or commits ahead of the remote block the update and are reported. Each step's start, end and error go into `hub-run.json` (`git`). Checks that keep failing are reported after `GIT_ALERT`
   (`health:git`).
 - **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass drops input file lists no record names, compacts the hub database and prunes old bundles on the hub.
-- **heartbeat**, every `HEARTBEAT_EVERY` while passes succeed: fetch `TASKQ_HEARTBEAT` when the hub's deployment sets it.
+- **heartbeat** fetches `TASKQ_HEARTBEAT` every `HEARTBEAT_EVERY` only when configured and scheduling is healthy.
 - **eta**, every `ETA_EVERY` while passes succeed and a Slurm executor has a GPU partition: run `taskq site eta` in the
   background (stopped after `ETA_TIMEOUT`); the console shows its latest prediction for each queued job while it is younger than `ETA_KEEP`.
 
 The loop records faults in `hub-run.json` (`loop.alerts`). A failure that prevents a pass from starting can be
-reported independently, with repeated reports suppressed until recovery. Pushes follow `.taskq.toml`'s `quiet_hours` (hub time): in those hours only urgent problems are pushed, the
+reported independently, with repeated reports suppressed until recovery. A failed delivery stays eligible for retry.
+Each check records its scope. Unknown observations retain the previous evidence. Only two confirmed misses retire
+a problem. Only currently confirmed members count toward a notification group's doubling or escalation. Pushes follow `.taskq.toml`'s `quiet_hours` (hub time): in those hours only urgent problems are pushed, the
 rest by the first pass after they end.
 
 ### Timings
@@ -1118,13 +1139,14 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
   `echo '[]' | python3 "$(taskq path core)/sync/agent.py" clock <hub>` on the hub (in its container: `docker exec`), start it again
   with `taskq site setup`.
 - The hub takes no agent: `taskq hub run` (`monitor/hubrun.py`) runs its clock and the hub loop ("The hub loop"), in the foreground,
-  as the main process of its container (`deploy/hub/`) or of a service on a bare host. Every `HUB_STEP` it runs `taskq site setup` when
-  needed (the first step, after one that failed), steps the clock (`@reboot` once per boot of its host or start of its container),
-  starts the file server again when it does not answer on the transfer bind as ours, and
+  as the main process of its container (`deploy/hub/`) or of a service on a bare host. Only local GPU logging or
+  project cron entries require `taskq site setup`. Otherwise startup publishes a checked empty clock. Setup failure
+  pauses the clock and retries independently. Each `HUB_STEP` the Hub steps a nonempty verified clock
+  (`@reboot` once per boot of its host or start of its container), checks the file server on a separate thread and
   records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check, fails once that is older than `HUB_LATE`);
-  a part that fails is logged and tried again at the next step. When `taskq self update`
-  brings new code it starts itself again in place, once the new code loads and no pass or git step runs (it starts no new pass
-  meanwhile); the file server and the hub's jobs keep running. SIGTERM
+  a part that fails is logged and tried again at the next step. The running Hub refuses manual `taskq self update`
+  on its live checkout. Independent development checkouts can update normally. An in-place restart keeps the file
+  server and detached Hub jobs running. SIGTERM
   (or SIGINT) stops the running pass and the file server and exits 0; independent hub jobs keep running (a container stop ends them, and the next passes start
   the lost ones again). One runs per account (`hub-run.lock`), and it refuses to start where this machine is not the hub or the
   project is not the hub's repo in the machine table. While it is up, only it starts or replaces the file server on the hub: transfers and dry runs do not start
@@ -1150,7 +1172,7 @@ and `write` for commands that need matching code without a scheduling wakeup. Op
 `site env MACHINE --build` and `jobs stop ID` can raise the required access. For `change` and `write`, taskq refuses to proceed unless
 the checkout's HEAD is on origin/main (`push it first`); otherwise it carries the checkout's origin and commit (`TASKQ_AT`), and
 in the container it first waits until the hub's clone has that commit: when it does not yet, it asks `taskq hub run` for its git
-step now (wake kind `git`), which runs at once or when the running pass ends, and waits for it, at most `GIT_WAIT`; it stops
+step now (wake kind `git`). Preparation can overlap a pass. The command waits at most `GIT_WAIT` and stops
 early, saying why, when that step failed or ended without the commit. A checkout of another repo than the one the hub runs is
 refused. Read commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) run at once, and they and `taskq plan`
 never change the hub database (`TASKQ_DRY`, `db.dry_path`: with none yet they use a private one in a temp dir). A database older

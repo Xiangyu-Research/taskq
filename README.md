@@ -58,11 +58,14 @@ bash install.sh      # in a clone of taskq; to curl install.sh without cloning f
 ```
 
 It clones to `${TASKQ_HOME:-~/.taskq/core}` and links `~/.local/bin/taskq` to its `bin/taskq`; `TASKQ_ORIGIN` changes the clone
-source. Repeating is fine: an existing install is updated (`taskq self update`, pulls `origin/main`).
+source. Repeating the installation uses `taskq self update` to pull `origin/main`. A running Hub owns updates to its
+active checkout. Use `taskq hub run --check` there to see process liveness, the last verified scheduling decision and
+any current blocker. The exit code only checks liveness. `taskq hub get summary` exposes the same scheduling information
+in `schedule`, and the Web overview shows it above the history charts.
 
 Claude Code skills for operating taskq are in [`skills/`](skills/): `taskq-check` (check, alerts and failures), `taskq-ship` (releasing
-changes), `taskq-add` (adding work to the queue) and `taskq-slurm` (Slurm executors: next GPU, utilisation, cancellation risk, priority). `install.sh` runs `skills/link.sh`, which links them into `~/.claude/skills` when `~/.claude` exists;
-run it again after an update that adds or removes a skill (on the hub, `taskq hub run` runs it after each `taskq self update` it does). The skills hold only what
+changes), `taskq-add` (adding work to the queue) and `taskq-slurm` (Slurm executors: next GPU, utilisation, cancellation risk, priority). `install.sh` runs `skills/link.sh`, which links them into `~/.claude/skills` when `~/.claude` exists.
+The Hub refreshes the links after updating its core. Elsewhere run the link script again after an update that adds or removes a skill. The skills hold only what
 is general; the site's notes on its machines and operations go in `~/.taskq/config/notes/<skill name without taskq->.md` (`check.md`,
 `add.md`, ...), valid for every project and for workspaces with no project, and a project adds its own in `.claude/taskq/<same name>`.
 Each skill reads the site note first, then the project's, which wins on project matters.
@@ -240,7 +243,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--wait`: until it has run, also while another pass holds the lock, then print how it ended) |
 | `taskq path` | show account paths, or print one (`[NAME] [--machine MACHINE]`) |
 | `taskq machines` | look up machine settings. `names backup` lists backup hosts and `show [NAME ...]` returns JSON |
-| `taskq self update` | preflight the pinned revision, then fast-forward a clean checkout to origin/main (up to 5 fetch attempts) |
+| `taskq self update` | preflight the pinned revision and fast-forward a clean checkout to origin/main (up to 5 fetch attempts). The running Hub updates its own checkout automatically |
 | `taskq self version` | version |
 | `taskq self test` | run every core test (own temp HOME, several at once, result table) |
 | `taskq self layout` | preview links from the account directory to existing files on this machine (`--apply` creates them) |

@@ -478,7 +478,7 @@ def build(d, now, *, tasks=None):
         if t["where"]:
             by_machine[t["where"]].append(t)
     machines = []
-    attention, by_cause = [], {}
+    attention = []
     try:
         controls = switches.rows(now.timestamp())
     except (sqlite3.Error, OSError, ValueError):
@@ -504,13 +504,10 @@ def build(d, now, *, tasks=None):
         if not at or now.timestamp() - at >= P.SITE_FRESH:
             when = views.when(at, now.timestamp()) if at else "never"
             attention.append(dict(id="stale:store", text=f"Store results last checked: {when}", since=None, more=[]))
-    for p in d["problems"]:
-        # A delivered reboot notice stays in the event log. Ongoing faults still need attention.
-        if p.get("type") == "boot" and p.get("kind") == "event" and p.get("notified"):
-            continue
-        by_cause.setdefault(p.get("cause") or p["id"], []).append(p)
-    for entries in by_cause.values():
-        p, *others = sorted(entries, key=lambda x: P.alert_order(x["id"], x.get("level"), x.get("first")))
+    visible = ((p["id"], p) for p in d["problems"]
+               if not (p.get("type") == "boot" and p.get("kind") == "event" and p.get("notified")))
+    for _, entries in PR.grouped(visible):
+        p, *others = [row for _, row in entries]
         text = p["plain"] or p["msg"]
         if others:
             text += f" (+{len(others)} more with the same cause)"

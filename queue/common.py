@@ -646,11 +646,15 @@ def run_on(name, cmd, timeout=120, input=None, say=None):
 
 
 # ---------------- Skip the log when nothing changed ----------------
-def changed(name, value):
-    """value differs from the recorded one -> record it and return True; same -> False. Stored at last/<name>.json in the state dir."""
+def last_path(name):
     import re
     d = os.path.expanduser(os.environ.get("TASKQ_LAST") or _cfg().state(_proto().LAST, expand=False))  # env var for tests only
-    p = os.path.join(d, re.sub(r"[^\w.-]", "_", name) + ".json")
+    return os.path.join(d, re.sub(r"[^\w.-]", "_", name) + ".json")
+
+
+def changed(name, value):
+    """Record only changes in last/<name>.json in the state dir."""
+    p = last_path(name)
     try:
         if json.load(open(p)) == value:
             return False

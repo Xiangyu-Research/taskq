@@ -98,8 +98,8 @@ ok("everything fine: no problems", ids(snap()) == set())
 
 unknown_jobs = snap(jobs={"hub": None, PH: None})
 ok("unreadable jobs pause scheduling and retain any prior observations",
-   ids(unknown_jobs) == {"health:jobs"} and H.unread_from("backup:failed:site", {}, H.unseen(unknown_jobs))
-   and H.unread_from(f"site:{PH}:jobs", {}, H.unseen(unknown_jobs)) and not H.unread_from(f"disk:{PH}", {}, H.unseen(unknown_jobs)))
+   ids(unknown_jobs) == {"health:jobs"} and H.unknown_source("backup:failed:site", {}, H.coverage(unknown_jobs))
+   and H.unknown_source(f"site:{PH}:jobs", {}, H.coverage(unknown_jobs)) and not H.unknown_source(f"disk:{PH}", {}, H.coverage(unknown_jobs)))
 with patch.object(H.JB, "jobs", side_effect=PermissionError("unreadable")):
     ok("an inaccessible jobs directory is distinct from an empty one", H.hub_jobs() is None)
 ok("a fresh installation has no Hub jobs", H.hub_jobs() == [])
@@ -224,7 +224,7 @@ with patch.dict(H.M.MACHINES["hub"], {"scheduler": "resident", "root": os.path.j
 with patch.object(H.taskq, "local_status", return_value=None), patch.object(H.RM, "store_op") as collect:
     g = H.gather()
     ok("an unreadable queue cannot replace Store observations with an empty success",
-       not collect.called and not g["src"] and ("readerr", H.M.store()) in H.unseen(g))
+       not collect.called and not g["src"] and ("readerr", H.M.store()) in H.coverage(g))
 with patch.object(H.RM, "store_op", return_value={}):
     g = H.gather()
     ok("an incomplete Store response is unknown", not g["src"] and H.M.store() in g["collect"])
@@ -401,12 +401,12 @@ ok("site-res disk under 40 GB -> notice", H.check(s)[f"disk:{PH}"]["level"] == "
 s["probe"][PH]["DISK"] = "-1"
 ok("negative free space still raises the urgent disk warning", H.check(s)[f"disk:{PH}"]["level"] == "urgent")
 s["probe"][PH]["DISK"] = ""
-missing = H.unseen(s)
+missing = H.coverage(s)
 ok("a failed disk reading preserves only the prior disk problem",
-   ("disk", PH) in missing and H.unread_from(f"disk:{PH}", {}, missing)
-   and not H.unread_from(f"site:{PH}:fail:fixture", {}, missing))
+   ("disk", PH) in missing and H.unknown_source(f"disk:{PH}", {}, missing)
+   and not H.unknown_source(f"site:{PH}:fail:fixture", {}, missing))
 s["probe"][PH]["DISK"] = "40000000000"
-ok("a valid reading ends disk uncertainty", ("disk", PH) not in H.unseen(s))
+ok("a valid reading ends disk uncertainty", ("disk", PH) not in H.coverage(s))
 s["probe"][PH].update(GPULOG="local time", GPULOGAGE="601")
 ok("GPU logging age computed on its own host does not depend on the Hub timezone", f"gpulog:{PH}" in H.check(s))
 s["probe"][PH]["GPULOGAGE"] = "90"
@@ -414,7 +414,7 @@ ok("an idle host with a fresh GPU log needs no warning", f"gpulog:{PH}" not in H
 s["probe"][PH]["GPULOGAGE"] = "missing"
 ok("a confirmed missing log is reported", f"gpulog:{PH}" in H.check(s))
 s["probe"][PH]["GPULOGAGE"] = "bogus"
-ok("an unreadable GPU probe preserves the previous log warning", ("gpulog", PH) in H.unseen(s))
+ok("an unreadable GPU probe preserves the previous log warning", ("gpulog", PH) in H.coverage(s))
 
 s = snap()
 boot_id = "adb179fe-a1b4-4084-862c-befd49ca6aef"
@@ -434,7 +434,7 @@ ok("the first boot-ID reading inherits the same host's earlier notification",
 s["probe"][PH]["BOOT"] = f"{boot_id}|7201|2026-10-15 01:00:00"
 ok("time zone changes do not alter the notification identity", new_id in H.check(s))
 s["probe"][PH]["BOOT"] = "unavailable"
-ok("incomplete boot information cannot retire the previous event", ("boot", PH) in H.unseen(s))
+ok("incomplete boot information cannot retire the previous event", ("boot", PH) in H.coverage(s))
 s["probe"][PH]["BOOT"] = s["probe"]["hub"]["BOOT"] = f"{boot_id}|86400|2026-10-16 11:59:59"
 ok("a reboot long ago is not reported", not [k for k in H.check(s) if k.startswith("boot:")])
 
@@ -467,6 +467,30 @@ A = {f"disk:{PH}": dict(msg="res disk", level="normal", kind="state", after=0, d
 U = {"db:hub": dict(msg="cannot write the hub database", level="urgent", kind="state", after=0)}
 day1 = datetime(2026, 10, 16, 12, 0)
 import events as _EVP  # noqa: E402
+import relay  # noqa: E402
+requested = day1.timestamp() - 2 * 3600 + 37
+SW.put("pause", PH, "on", now=requested)
+try:
+    blocked = relay.wind_down(dict(controls=SW.Controls.read()), PH, None, {}, dry=True)[1]
+    pause_problem = {k: H.from_step(v) for k, v in blocked.items()}
+    for seconds in (3599, 3600, 3601):
+        output = run(pause_problem, datetime.fromtimestamp(requested + seconds))
+        ok(f"pause delay at {seconds}s uses the request including seconds", bool(output) == (seconds == 3600))
+finally:
+    SW.drop("pause", PH)
+
+backup_id = H.alert_id("backup", "failed", PH)
+run({backup_id: H.problem("failed backup")}, day1)
+for i in range(2):
+    unknown, stuck = set(), {}
+    with H.pass_step(stuck, unknown, "backup"):
+        raise OSError("fixture")
+    H.update({}, day1, _wdb, unseen=unknown)
+ok("two failed backup checks cannot retire the original evidence", not current()[backup_id].get("absent"))
+run({}, day1)
+run({}, day1)
+ok("two successful checks retire the old backup fault", backup_id not in current())
+
 _pev = lambda: _EVP.query(_wdb, source="notify", kind=H.proto.EV_PUSH)  # noqa: E731
 _before = len(_pev())
 out = run(A, day1)
@@ -530,7 +554,7 @@ dU = d4 + timedelta(hours=4)
 _o = run(SF, dU)
 sent.clear()
 for i in range(1, 4):
-    H.update({}, dU + timedelta(minutes=5 * i), _wdb, unseen={PH})
+    H.update({}, dU + timedelta(minutes=5 * i), _wdb, unseen={("relay", PH), ("disk", PH)})
 _kept = current()
 ok("while a machine cannot be read (probe or status), the problems read from it stand as they were for any number of passes,"
    " not pushed again; the one saying it cannot be read goes as usual",
@@ -540,11 +564,11 @@ run({}, dU + timedelta(minutes=30)), run({}, dU + timedelta(minutes=35))
 ok("read again and not found for PROBLEM_GONE_PASSES passes: gone", not [k for k in current() if k in SF])
 _s = dict(ok={"hub": True, PH: False}, unread=["site-slurm"])
 ok("machines a pass could not read: its probe failed or the relay could not read its status; paused ones left out",
-   (H.unseen(_s) & {PH, "site-slurm"}) == {PH, "site-slurm"}
-   and (pause(PH), H.unseen(_s) & {PH, "site-slurm"})[1] == {"site-slurm"})
+   {("boot", PH), ("relay", "site-slurm")} <= H.coverage(_s)
+   and (pause(PH), ("boot", PH) not in H.coverage(_s))[1])
 pause(PH, False)
 _store = H.M.store()
-_lost = H.unseen(snap(src={}, collect={_store: "collection timed out"}))
+_lost = H.coverage(snap(src={}, collect={_store: "collection timed out"}))
 _read = f"readerr:{_store}"
 _pending = f"site:{PH}:switches"
 _freeze_start = dU + timedelta(minutes=40)
@@ -555,7 +579,7 @@ run({_pending: _pending_body}, _freeze_start + timedelta(minutes=4))
 _freeze_pre = current()[_read]["absent"]
 sent.clear()
 for minutes in (80, 85):
-    H.update({}, _freeze_start + timedelta(minutes=minutes), _wdb, unseen=_lost | {PH})
+    H.update({}, _freeze_start + timedelta(minutes=minutes), _wdb, unseen=_lost | {("relay", PH)})
 ok("unknown collection freezes a previous absence and does not activate a delayed stale warning",
    current()[_read]["absent"] == _freeze_pre == 1 and not current()[_pending]["active"] and not sent)
 run({}, _freeze_start + timedelta(minutes=90))
@@ -565,7 +589,7 @@ run({}, _freeze_start + timedelta(minutes=95))
 ok("two authoritative misses retire a previously frozen alert", _pending not in current())
 with patch.object(H.M, "paused", side_effect=lambda n: "paused" if n == _store else None):
     ok("a deliberately paused Store does not retain an unreadable observation",
-       not H.unread_from(_read, {}, H.unseen(snap(src={}, collect={_store: "maintenance"}))))
+       not H.unknown_source(_read, {}, H.coverage(snap(src={}, collect={_store: "maintenance"}))))
 
 def _group_task(label):
     pid = f"site:{PH}:fail:{label}"
@@ -576,10 +600,10 @@ g1, g2, g3 = (_group_task(label) for label in ("replace-a", "replace-b", "replac
 ok("one newly confirmed task failure establishes a one-item notification baseline", len(run(g1, _group_start)) == 1)
 ok("one failure replacing another does not double concurrently confirmed failures",
    run(g2, _group_start + timedelta(minutes=5)) == [] and current()[next(iter(g1))]["absent"] == 1)
-_dup_report = run(g2 | g3, _group_start + timedelta(minutes=10))
-ok("two confirmed failures actually double the baseline and the stale first task does not appear",
-   len(_dup_report) == 1 and "replace-b" in _dup_report[0][1] and "same cause" in _dup_report[0][1]
-   and "replace-a" not in _dup_report[0][1])
+_dup_report = run(g1 | g2, _group_start + timedelta(minutes=10))
+ok("A then B then A+B doubles even though both were covered individually",
+   len(_dup_report) == 1 and "replace-a" in _dup_report[0][1] and "same cause" in _dup_report[0][1])
+ok("a second observation of the doubled group does not page again", not run(g1 | g2, _group_start + timedelta(minutes=15)))
 ROOM = {f"tqroom:k{i}": dict(msg=f"k{i}: no room", level="normal", kind="state", after=0, data=dict(key=f"k{i}", places=["b", "a"]))
         for i in range(192)}
 d5 = datetime(2026, 10, 21, 14, 0)
@@ -794,28 +818,35 @@ H.main(["-n"])
 ok("taskq plan (dry run) observes lightweight log timestamps without the pass lock", gathered == [True])
 fcntl.flock(_lk, fcntl.LOCK_UN)
 _lk.close()
-H.main([])
+def result():
+    import tempfile
+    with tempfile.TemporaryFile() as f:
+        assert H.main(["--round", "test", "--result-fd", str(os.dup(f.fileno()))]) == 0
+        f.seek(0)
+        return json.load(f)
+
+
+first_result = result()
 _db = PR.open_db(write=False)
 ok("lock free: the pass runs, takes the lock (its pid in the lock file), records how long it took, its parts and how many tasks run",
    len(gathered) == 2 and isinstance(PR.D.get_meta(_db, "pass_took"), int)
    and {"gather", "advance", "feed", "push"} <= set(PR.D.get_meta(_db, "pass_steps") or {})
    and open(H.C.pass_lock_path()).read().split()[0] == str(os.getpid())
-   and PR.D.get_meta(_db, "pass_running") == 0)
+   and first_result["running"] == 0)
 # Both follow-up reads happen after an initially good scan; health and progress
 # must reflect the last available authoritative view rather than the first scan.
 def queue_edit(s, dry=False, say=None):
     return ["edited"], {}
 
 
-_editdb = PR.open_db()
-with PR.D.tx(_editdb):
-    PR.D.set_meta(_editdb, "pass_running", 7)
 _queue_alert = "taskq:" + H.M.hub()
 seen_after_invalidation = []
 
 
 def capture_queue_for_relay(s, dry=False, times=None):
     seen_after_invalidation.append(s["taskq"][H.M.hub()])
+    if seen_after_invalidation[-1]:
+        s["decision"] = dict(reason=None, observed=time.time())
     return [], {}
 
 
@@ -827,17 +858,17 @@ with (patch.dict(sys.modules, {"relay": rl}), patch.object(rl, "run_all", captur
       patch.object(adv, "run", queue_edit), patch.object(H, "gather", stale_queue_fixture)):
     with patch.object(H.taskq, "local_status", side_effect=OSError("temporary read failure")):
         got.clear()
-        H.main([])
-    ok("pass reports the late queue failure and preserves the previous running count",
-       _queue_alert in got and PR.D.get_meta(_db, "pass_running") == 7)
+        failed = result()
+    ok("pass reports the late queue failure without guessing how many tasks run",
+       _queue_alert in got and failed["running"] is None and not failed["complete"])
     ok("relay after store invalidation receives unknown, never the old completed view",
        seen_after_invalidation == [None])
     fresh_queue = dict(enabled=True, tasks=[])
     with patch.object(H.taskq, "local_status", return_value=fresh_queue):
         got.clear()
-        H.main([])
+        refreshed = result()
     ok("a passing late queue refresh clears the alert and records a genuinely empty queue",
-       _queue_alert not in got and PR.D.get_meta(_db, "pass_running") == 0)
+       _queue_alert not in got and refreshed["running"] == 0)
     ok("relay after store invalidation receives only the new authoritative queue",
        seen_after_invalidation == [None, fresh_queue])
 _wdb = PR.open_db()
@@ -1088,8 +1119,8 @@ with (patch.dict(H.M.MACHINES[PH], agent=True), patch.dict(H.M.MACHINES[H.M.hub(
       patch.object(_ab, "start") as never):
     s = _observe_health()
     ok("configured agents require service probes even when their observations disappear",
-       check_server.called and s["agents_err"] == "fixture service unavailable" and ("agent", PH) in H.unseen(s)
-       and H.unread_from(f"agent:{PH}", {}, H.unseen(s)))
+       check_server.called and s["agents_err"] == "fixture service unavailable" and ("agent", PH) in H.coverage(s)
+       and H.unknown_source(f"agent:{PH}", {}, H.coverage(s)))
     ok("an explicit callback outage prevents automatic restarts before spending any budget",
        H.revive_agents(dict(agents={PH: 3600}, agents_err=s["agents_err"])) == ({}, {}) and not never.called)
 

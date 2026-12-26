@@ -1755,6 +1755,8 @@ def run_all(s, dry=False, times=None):
         times[part] = round(t - t0, 1)
         t0 = t
 
+    decision = s["decision"] = {"reason": "Hub queue or probe unavailable"}
+    s["sources"] = {}
     controls = s["controls"] = switches.Controls.read()
     s["unread"] = [n for n in M.executors() if not controls.contact(n)]
     s.setdefault("status_errors", {})
@@ -1762,12 +1764,16 @@ def run_all(s, dry=False, times=None):
         events += switches.window_drains(dry, controls.now, controls)
     except Exception as e:  # noqa: BLE001
         stuck[alert_id("relay", "window")] = f"worker windows not applied: {type(e).__name__}: {e}"[:300]
-    ready = s["ok"].get(M.hub()) and hub_queue and not hub_queue.get("unreadable_rows")
+    ready = s["ok"].get(M.hub()) and isinstance(hub_queue.get("tasks"), list) and not hub_queue.get("unreadable_rows")
+    if controls.error:
+        decision["reason"] = controls.error
+        ready = False
     if ready:
         try:
             s, ctxs = prepare_pass(s, dry, stuck, lap)
         except Exception as e:  # noqa: BLE001
             ready = False
+            decision["reason"] = "Hub snapshot failed"
             stuck[alert_id("relay", "snapshot")] = f"cannot read Hub scheduling state: {type(e).__name__}: {e}"[:300]
     s["unread"][:] = [n for n in s["unread"] if (ctxs.get(n) or {}).get("rs") is None]
     lines, errors = enforce_drains(s["unread"], dry, controls.now)
@@ -1778,7 +1784,9 @@ def run_all(s, dry=False, times=None):
     placed = {"tasks": {}}
     try:
         more, why = assign(s, ctxs, stuck, placed, dry=dry)
+        decision.update(reason=None, observed=time.time(), at=time.monotonic())
     except Exception as e:  # noqa: BLE001
+        decision["reason"] = "assignment failed"
         more, why = {}, {n: "assignment failed" for n in ctxs}
         placed = {"tasks": {}}
         stuck[alert_id("relay", "assign")] = f"queue/relay.py assignment failed: {type(e).__name__}: {e}"[:300]
@@ -1796,6 +1804,8 @@ def run_all(s, dry=False, times=None):
         try:
             ev, st_ = finish(s, name, c, more.get(name, []), why.get(name, ""), dry)
             finished.append(name)
+            if c["rs"] is None and name not in s["unread"]:
+                s["unread"].append(name)
         except Exception as e:  # noqa: BLE001
             ev, st_ = c.get("messages", []), c["stuck"]
             st_[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
@@ -1803,6 +1813,7 @@ def run_all(s, dry=False, times=None):
                 s["unread"].append(name)
         events += ev
         stuck.update(st_)
+        s.setdefault("sources", {}).update({k: ("relay", name) for k in st_ if k != alert_id("site", name, "down")})
         lap(f"finish:{name}")
     for name in M.MACHINES:
         if name in finished:
@@ -2235,7 +2246,7 @@ def wind_down(s, name, rs, st, dry=False, now=None):
     if executor and (rs is None or (rs.get("taskq") or {}).get("tasks") is None or rs["taskq"].get("unreadable_rows")):
         why = s.get("status_errors", {}).get(name, "status unavailable")
         return None, {aid: alert(f"{L} pausing: cannot verify ({why}); its tasks stay assigned there and nothing new starts there",
-                                 after=proto.PAUSE_WAIT, machine=name, state=proto.PAUSE_UNKNOWN, why=why)}
+                                 after=proto.PAUSE_WAIT // 60, pause_requested=pause["t"], machine=name, state=proto.PAUSE_UNKNOWN, why=why)}
     import db as D
     s = index_queue(s)
     rt, keys = (remote_rows(rs), ST.keys_of(st, name)) if executor else ({}, {})
@@ -2252,7 +2263,7 @@ def wind_down(s, name, rs, st, dry=False, now=None):
         drain = not executor or rs.get("overrides_digest") == C.controls_digest(
             switches.site_doc(name, {w["name"]: w["id"] for w in M.workers(name)}))
     except Exception as e:  # noqa: BLE001
-        return None, {aid: alert(f"{L} pausing: cannot verify ({type(e).__name__}: {e})", after=proto.PAUSE_WAIT, machine=name,
+        return None, {aid: alert(f"{L} pausing: cannot verify ({type(e).__name__}: {e})", after=proto.PAUSE_WAIT // 60, pause_requested=pause["t"], machine=name,
                                  state=proto.PAUSE_UNKNOWN)}
     for j in hub_jobs:
         if w := job_wait(name, j, store):
@@ -2295,7 +2306,7 @@ def wind_down(s, name, rs, st, dry=False, now=None):
         copies = rt.keys() & ({k for ks in waits.values() for k in ks} | held)
         return msg, {aid: alert(msg + "; nothing new starts there" + (". To give up a copy's progress instead: taskq move <task> --restart"
                                                                       if copies else ""),
-                                after=proto.PAUSE_WAIT, machine=name, state=proto.PAUSE_STATE[proto.PAUSE_ON], recovered=back,
+                                after=proto.PAUSE_WAIT // 60, pause_requested=pause["t"], machine=name, state=proto.PAUSE_STATE[proto.PAUSE_ON], recovered=back,
                                 left=left, waits={k: sorted(set(v)) for k, v in waits.items()}, **({"blocked_by": blocker} if blocker else {}))}
     done = f"all {back} tasks recovered"
     if dry:

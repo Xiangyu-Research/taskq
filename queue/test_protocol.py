@@ -250,7 +250,7 @@ class NoCopies(unittest.TestCase):
         seen = {}
         for p in core_files():
             for i, ln in code_lines(p):
-                for k in re.findall(r"""(?:alert_id\(|pass_step\(stuck,)\s*['"]([A-Za-z_]+)['"]""", ln):
+                for k in re.findall(r"""(?:alert_id\(|pass_step\(stuck, unknown,)\s*['"]([A-Za-z_]+)['"]""", ln):
                     seen.setdefault(k, f"{os.path.relpath(p, CORE)}:{i}")
         self.assertLessEqual({"revive", "down"}, seen.keys())  # exercise both call forms
         self.assertEqual({k: f for k, f in seen.items() if k not in proto.ALERTS}, {}, "alert types must be in proto.ALERTS")

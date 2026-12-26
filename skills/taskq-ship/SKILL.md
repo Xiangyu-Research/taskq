@@ -26,7 +26,7 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
 4. **Docs with code**: keep the project's rules (its `.claude/taskq/` notes) and the site notes (`$(taskq path site)/notes/`) in step with the change; the core's `CLAUDE.md` says which core docs to update.
 5. **Commit and push**: the commit message says what changed and why; `git pull --rebase`, `git push`, never force-push. Batch changes to files executors use (comments included) into one push, because each one rebuilds the bundle.
 6. **Verify it took effect**:
-   - Core: within a few minutes (the hub's git check) `taskq self version` on the hub is the commit you pushed. If it is urgent, run `taskq self update`.
+   - Core: within a few minutes (the hub's git check) `taskq self version` on the hub is the commit you pushed. Check `taskq hub run --check` and the Git result in `hub-run.json` if the version lags. The Hub owns updates to its active checkout.
    - Executors have only bundles. Check the code line of `taskq site status <machine>`; the bundle is rebuilt by the next pass when files executors use changed, and running workers switch when idle. If it is urgent, `taskq site bundle <machine>`.
    - Queued Slurm jobs read the new bundle when they start. If a worker interface changed, confirm old and new jobs both run.
    - On-disk names, constants, exit codes or fields changed: follow "Changing formats" in the core's `CLAUDE.md`.

@@ -96,16 +96,17 @@ def once(key, msg, now=None, *, urgent=False, identity=True):
     if not urgent and quiet(now or datetime.now()):
         return None
     try:
-        if not C.changed(key, identity):
-            return None
-    except Exception:  # noqa: BLE001  a broken state directory must not hide a failure
+        with open(C.last_path(key)) as f:
+            if json.load(f) == identity:
+                return None
+    except (OSError, ValueError):
         pass
     try:
         push(msg, priority="high", tags="rotating_light" if urgent else "warning")
     except Exception as e:  # noqa: BLE001
-        reset = recovered(key)
-        return f"push failed: {e}" + (f" ({reset})" if reset else "")
+        return f"push failed: {e}"
     try:
+        C.changed(key, identity)
         logged([key], msg, priority="high")
     except Exception as e:  # noqa: BLE001
         return f"push sent but local logging failed: {e}"

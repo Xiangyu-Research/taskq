@@ -155,9 +155,9 @@ def desired_web_policy(live=None):
     return repo, stamp, frozenset(proxies)
 
 
-def publish(d, policy, summary, tasks):
+def publish(d, policy, summary, tasks, *, run_path=None):
     repo, epoch, _ = policy
-    C.atomic_write(os.path.join(d, P.UI_SNAPSHOT), dump(dict(repo=repo, epoch=epoch, summary=summary, tasks=tasks)), mode=0o600)
+    C.atomic_write(os.path.join(d, P.UI_SNAPSHOT), dump(dict(repo=repo, epoch=epoch, summary=summary, tasks=tasks, run_path=run_path)), mode=0o600)
 
 
 class Documents:
@@ -196,6 +196,7 @@ class Documents:
                     if type(at) is not int or at != docs[1]["now"]:
                         return None
                     self.published = {k: answer(200, data[k]) for k in ("summary", "tasks")}
+                    self.run_path, self.summary = data.get("run_path"), docs[0]
                     self.expires = docs[0].get("expires")
                     self.at = at
                     self.cadence = P.PROGRESS_EVERY if data["summary"].get("running") else P.PASS_EVERY
@@ -205,6 +206,14 @@ class Documents:
                 return None
             age = now - self.at
             if 0 <= age < min(P.API_STALE, P.PASS_EVERY + 2 * P.PROGRESS_EVERY):
+                # The pass builds its snapshot before the supervisor accepts its result. Refresh
+                # only the status from the same policy-scoped snapshot, even if passes have stalled.
+                if name == "summary" and self.run_path:
+                    import cfg
+                    status = cfg.schedule_status(cfg.hub_run_state(self.run_path))
+                    if self.summary.get("schedule") != status:
+                        self.summary["schedule"] = status
+                        self.published[name] = answer(200, self.summary)
                 a = self.published[name]
                 return (a if age < self.cadence + P.PROGRESS_EVERY else a._replace(stale=True)), age
         except (OSError, ValueError, KeyError, TypeError):

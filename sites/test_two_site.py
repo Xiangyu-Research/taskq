@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 os.environ["E2E_FREE_GB"] = "1000"
 os.environ["E2E_LAYOUT"] = "twosite"
@@ -241,15 +242,17 @@ def argv_on(name, cmd, timeout=300):
 
 
 C.argv_on = argv_on
-STUCK = set()
-_start = E.J.start
 
 
-def start(d, name, cmd, cwd=None, env=None, **meta):
-    if meta.get("step") == "relay_fetch" and meta.get("key") in STUCK:
-        E.LOG.append(f"stuck fetch {meta['key']}")
-        return None
-    return _start(d, name, cmd, cwd=cwd, env=env, **meta)
+def block_fetch(key):
+    original = E.J.start
+
+    def start(d, name, cmd, cwd=None, env=None, **meta):
+        if meta.get("step") == "relay_fetch" and meta.get("key") == key:
+            E.LOG.append(f"stuck fetch {key}")
+            return None
+        return original(d, name, cmd, cwd=cwd, env=env, **meta)
+    return patch.object(E.J, "start", start)
 
 
 def contacts(**kw):
@@ -288,35 +291,33 @@ def scenario_ten():
     wait_pass(lambda: all(k in rtasks(LAB) for k in ks), 120, "nine more wait on the lab")
     E.central(["stop", "--why", "test", ks[8]])
     run_pass()
-    STUCK.add(R)
-    E.J.start = start
-    t0 = SW.main(["pause", LAB]) == 0 and SW.pause(LAB)["t"]
-    rc, msg = say(["pause", LAB])
-    ok("a second pause request while pausing is the same request", rc == 0 and SW.pause(LAB)["t"] == t0, msg)
-    SW.drop("drain", TWO)
-    wait_pass(lambda: all(hub(k).get("assigned") != LAB for k in ks), 120, "nine leave the lab while R's fetch is stuck")
-    msgs, stuck = run_pass()
-    ok("R's fetch is stuck: R stays the lab's, the pause is not complete, its progress names nine of ten recovered",
-       hub(R).get("assigned") == LAB and SW.pause(LAB)["state"] == "pausing" and "recovered 9/10" in pause_msg(stuck), pause_msg(stuck))
-    wait_pass(lambda: sum(hub(k)["state"] == "done" for k in ks[:8]) >= 1, 120, "a recovered task finishes elsewhere")
-    ok("the recovered tasks run elsewhere at once; the stopped one stays stopped", hub(ks[8])["state"] == "stopped"
-       and not hub(ks[8]).get("assigned") and all(hub(k).get("assigned") in (None, TWO) for k in ks[:8]), [hub(k)["state"] for k in ks])
-    import events
-    for k in ks:
-        events.add("relay", f"released {k}", key=k, site=LAB, kind=proto.EV_RETURNED)
-    msgs, stuck = run_pass()
-    ok("replayed release records count once", "recovered 9/10" in pause_msg(stuck), pause_msg(stuck))
-    DOWN.add(LAB)
-    msgs, stuck = run_pass()
-    DOWN.discard(LAB)
-    ok("the lab unreachable while pausing: still pausing, R still the lab's, nothing sent there",
-       SW.pause(LAB)["state"] == "pausing" and hub(R).get("assigned") == LAB, (SW.pause(LAB), pause_msg(stuck)))
-    DOWN.add("store")
-    run_pass()
-    DOWN.discard("store")
-    ok("the Store unreachable while pausing: R is not released without its progress at the Store",
-       hub(R).get("assigned") == LAB and SW.pause(LAB)["state"] == "pausing", hub(R))
-    STUCK.discard(R)
+    with block_fetch(R):
+        t0 = SW.main(["pause", LAB]) == 0 and SW.pause(LAB)["t"]
+        rc, msg = say(["pause", LAB])
+        ok("a second pause request while pausing is the same request", rc == 0 and SW.pause(LAB)["t"] == t0, msg)
+        SW.drop("drain", TWO)
+        wait_pass(lambda: all(hub(k).get("assigned") != LAB for k in ks), 120, "nine leave the lab while R's fetch is stuck")
+        msgs, stuck = run_pass()
+        ok("R's fetch is stuck: R stays the lab's, the pause is not complete, its progress names nine of ten recovered",
+           hub(R).get("assigned") == LAB and SW.pause(LAB)["state"] == "pausing" and "recovered 9/10" in pause_msg(stuck), pause_msg(stuck))
+        wait_pass(lambda: sum(hub(k)["state"] == "done" for k in ks[:8]) >= 1, 120, "a recovered task finishes elsewhere")
+        ok("the recovered tasks run elsewhere at once; the stopped one stays stopped", hub(ks[8])["state"] == "stopped"
+           and not hub(ks[8]).get("assigned") and all(hub(k).get("assigned") in (None, TWO) for k in ks[:8]), [hub(k)["state"] for k in ks])
+        import events
+        for k in ks:
+            events.add("relay", f"released {k}", key=k, site=LAB, kind=proto.EV_RETURNED)
+        msgs, stuck = run_pass()
+        ok("replayed release records count once", "recovered 9/10" in pause_msg(stuck), pause_msg(stuck))
+        DOWN.add(LAB)
+        msgs, stuck = run_pass()
+        DOWN.discard(LAB)
+        ok("the lab unreachable while pausing: still pausing, R still the lab's, nothing sent there",
+           SW.pause(LAB)["state"] == "pausing" and hub(R).get("assigned") == LAB, (SW.pause(LAB), pause_msg(stuck)))
+        DOWN.add("store")
+        run_pass()
+        DOWN.discard("store")
+        ok("the Store unreachable while pausing: R is not released without its progress at the Store",
+           hub(R).get("assigned") == LAB and SW.pause(LAB)["state"] == "pausing", hub(R))
     n0 = len(log_rows(R))
     r = subprocess.run([sys.executable, os.path.join(E.CORE, "monitor", "health.py"), "--why", "hub restart (test)"],
                        capture_output=True, text=True, timeout=300)
@@ -427,27 +428,29 @@ def scenario_faults():
     rc, o, e = E.fixture.capture(intents.main, ["move", Q[2], "--to", TWO], exit_code=True)
     out = o + e
     ok("move of a task on the pausing lab is accepted", rc == 0, out)
-    msgs, stuck = rp()
-    ok("a failed control write: reported, the lab has no pause drain yet, the pause is still pausing",
-       ("write", "fail") in FIRED and proto.alert_id("site", LAB, "switches") in stuck and "*" not in overrides(LAB)
-       and SW.pause(LAB)["state"] == "pausing", (FIRED, list(stuck), overrides(LAB)))
-    FAULTS["write"] = "lost"
-    msgs, stuck = rp()
-    ok("a control sent whose receipt is lost: the drain is there; the next pass sees it and does not write again",
-       ("write", "lost") in FIRED and "*" in overrides(LAB), (FIRED, overrides(LAB)))
-    msgs, _ = rp()
-    ok("…no second write", not any("pushed switches" in m for m in msgs), msgs)
-    FAULTS["stale"] = 1
-    before = {k: hub(k).get("claim_token") for k in (P, *Q)}
-    msgs, stuck = rp()
-    ok("a lab report older than the freshness limit: the pass takes no action there (no hold, release or drop) and keeps every claim",
-       FIRED[-1][0] == "stale" and hub(P).get("assigned") == LAB and {k: hub(k).get("claim_token") for k in (P, *Q)} == before
-       and not any(m.startswith(("held ", "res released", "dropped ")) for m in msgs), (msgs, stuck.keys()))
-    m2, _ = rp()
-    ok("…and the next pass, with a fresh report, takes P up again", any(P in m for m in m2), m2)
-    with open(os.path.join(E.CONF, "machines.py"), "a") as f:
-        f.write("\n# bundle switch during a pause\n")
-    nbid = E.register_bundle(E.RB.build(None)[0])
+    with block_fetch(P):
+        msgs, stuck = rp()
+        ok("a failed control write: reported, the lab has no pause drain yet, the pause is still pausing",
+           ("write", "fail") in FIRED and proto.alert_id("site", LAB, "switches") in stuck and "*" not in overrides(LAB)
+           and SW.pause(LAB)["state"] == "pausing", (FIRED, list(stuck), overrides(LAB)))
+        FAULTS["write"] = "lost"
+        msgs, stuck = rp()
+        ok("a control sent whose receipt is lost: the drain is there; the next pass sees it and does not write again",
+           ("write", "lost") in FIRED and "*" in overrides(LAB), (FIRED, overrides(LAB)))
+        msgs, _ = rp()
+        ok("…no second write", not any("pushed switches" in m for m in msgs), msgs)
+        FAULTS["stale"] = 1
+        before = {k: hub(k).get("claim_token") for k in (P, *Q)}
+        msgs, stuck = rp()
+        ok("a lab report older than the freshness limit: the pass takes no action there (no hold, release or drop) and keeps every claim",
+           FIRED[-1][0] == "stale" and hub(P).get("assigned") == LAB and {k: hub(k).get("claim_token") for k in (P, *Q)} == before
+           and not any(m.startswith(("held ", "res released", "dropped ")) for m in msgs), (msgs, stuck.keys()))
+        m2, _ = rp()
+        ok("…and the next pass, with a fresh report, takes P up again", any(P in m for m in m2), m2)
+        with open(os.path.join(E.CONF, "machines.py"), "a") as f:
+            f.write("\n# bundle switch during a pause\n")
+        assert SW.pause(LAB)["state"] == "pausing" and hub(P).get("assigned") == LAB
+        nbid = E.register_bundle(E.RB.build(None)[0])
     seen = []
     for _ in range(40):
         rp()
@@ -465,6 +468,11 @@ def scenario_faults():
        store_rounds("P") and not set(E.keys(LAB)) & {P, *Q} and not set(rtasks(LAB)) & {P, *Q}, (E.keys(LAB), store_rounds("P")[-1:]))
     cur = os.path.basename(os.path.realpath(os.path.join(M.MACHINES[LAB]["root"], proto.ROOT["current"])))
     ok("the lab switched to the new bundle during the pause", f"res switched to code {nbid}" in E.LOG and cur == nbid, (cur, nbid))
+    with open(os.path.join(E.CONF, "machines.py"), "a") as f:
+        f.write("\n# bundle switch after a pause\n")
+    E.register_bundle(E.RB.build(None)[0])
+    contacted, _ = contacts()
+    ok("a new bundle never reopens contact with a paused site", LAB not in contacted, contacted)
     for k in (P, Q[0]):
         c = counts(k)
         ok(f"{k}: one submission, one release, no failure", c.get(proto.EV_SUBMITTED) == 1 and c.get(proto.EV_RETURNED) == 1

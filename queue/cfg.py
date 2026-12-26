@@ -21,6 +21,7 @@ import json
 from functools import lru_cache
 import os
 import sys
+import time
 
 QUEUE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(QUEUE)
@@ -300,14 +301,31 @@ def hub_run_path():
     return state(P.HUB_RUN + ".json")
 
 
-def hub_run_state():
+def hub_run_state(path=None):
     """hub-run.json as read; missing or unreadable -> {}."""
     try:
-        with open(hub_run_path()) as f:
+        with open(path or hub_run_path()) as f:
             value = json.load(f)
             return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def schedule_status(beat=None):
+    """Business freshness is independent of process liveness."""
+    b = hub_run_state() if beat is None else beat
+    loop = b.get("loop")
+    if not isinstance(loop, dict):
+        return None
+    t = loop.get("last_success")
+    if type(t) not in (int, float) or not 0 < t <= time.time() + 5:
+        t = None
+    reason = loop.get("blocked")
+    if b.get("stopped"):
+        reason = "Hub stopped"
+    elif not reason and (not t or time.time() - t >= P.PASS_EVERY + P.PASS_SLOW):
+        reason = "scheduling overdue" if t else "awaiting first scheduling decision"
+    return dict(last_success=int(t) if t else None, blocked=reason)
 
 
 def process_identity(pid):

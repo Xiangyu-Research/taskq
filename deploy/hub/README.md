@@ -9,6 +9,23 @@ home volume and installs its local links. A restart uses the existing checkout w
 The Hub checks candidate updates in the background once it is running. The default command is `taskq --no-project hub run`. It uses the site settings, can schedule workspaces without
 a project and reads `~/.taskq/runtime/settings.json` when present. It updates only taskq and restarts in place when it changes.
 
+## Verify an upgrade
+
+Check the image's entry script against `deploy/hub/entry.sh` separately from the Python checkout. The image owns
+the bootstrap script. An existing installation must start offline without running the installer. Confirm the home
+and configuration mounts, selected project or standalone mode, and database path before switching. Record the
+working image and revisions. Avoid scheduling the same queue from a second process during a rehearsal.
+
+Use `taskq hub run --check` for liveness and inspect the last valid schedule and any blocker. Check `taskq hub poke --wait`,
+a job completion, an active progress refresh and the next daily upkeep. A configured external heartbeat monitors
+loss of the whole process. Container health alone only measures supervisor liveness.
+
+If publication is interrupted, preserve the journal. Restore access to the recorded clean checkouts and database
+and let the Hub verify them. Before a container rebuild, hold new work and check that transfers, fetches, backups
+and builds can be resumed. An in-place restart leaves detached processes running. Replacing the container can
+interrupt them. For rollback, restore the verified image and compatible revisions and point automatic updates at
+a known-good main before starting again.
+
 ## Install
 
     cp -r deploy/hub /data/apps/taskq-hub && cd /data/apps/taskq-hub
