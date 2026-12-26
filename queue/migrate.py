@@ -161,6 +161,29 @@ def migrate_hub(apply):
         print(f"hub database {path}: schema {D.VERSION}")
 
 
+def _legacy_attempt(job, version):
+    return job["ref"] if version == 9 else proto.digest([job["id"], job["started"]])[:24]
+
+
+def _zero_traffic_v7(job, sample, position):
+    """Format 7 created counters only with the first stream. Accept only a settled, stream-free snapshot."""
+    # sample_for already checked the model and the exact job start. In v7
+    # even a zero-length stream left additional fields, never just file progress.
+    if not sample or sample.keys() - {"started", "model", "last", "wait", "files", "batches", "outcome", "body"}:
+        return False
+    if (job["state"] != "done" or job.get("step") != proto.TRANSFER_STEPS["stage"]
+            or job["attempt"] != _legacy_attempt(job, 7)
+            or position != [0, True] or type(position[0]) is not int or position[1] is not True):
+        return False
+    # The terminal event and exit record can straddle one sampling tick.
+    start, end, last = job["started"], job["ended"], sample["last"]
+    if (not start <= end <= time.time() + proto.XFER_SAMPLE or not start <= last <= end + proto.XFER_SAMPLE
+            or sample.get("wait") is not None or not start <= (sample.get("files") or {}).get("at", last) <= last):
+        return False
+    return (sample.get("outcome") == "deferred" and "body" not in sample
+            or sample.get("outcome") == "delivered" and sample.get("body") in ("none", "empty"))
+
+
 def offline(root, apply, *, inventories=(), quarantine=()):
     """Local-only, coordinated migration. All old launchers, receivers and schedulers must be stopped externally."""
     import cfg
@@ -188,12 +211,13 @@ def offline(root, apply, *, inventories=(), quarantine=()):
     if hub and (inventories or quarantine):
         raise Stop("cache options require --offline-root")
     blockers = {}
+    zero_samples = {}
     directory = str(home / (proto.JOBS if hub else proto.ROOT["jobs"]))
     attempts = jobs.jobs(directory, strict=True)
     legacy = [j for j in attempts if "attempt" not in j]
     for j in legacy:
         # Freeze the original cursor before rewriting metadata changes its physical reference.
-        j["attempt"] = j["ref"] if version == 9 else proto.digest([j["id"], j["started"]])[:24]
+        j["attempt"] = _legacy_attempt(j, version)
     jobs.by_attempt(attempts)
     blockers["live jobs"] = [j["id"] for j in attempts if j["state"] == "running"]
     with (pass_lock() if hub and apply else contextlib.nullcontext()):
@@ -210,16 +234,21 @@ def offline(root, apply, *, inventories=(), quarantine=()):
                 blockers["unsettled traffic"] = []
                 for j in attempts:
                     old = f'{j["id"]}:{j["started"]}'
+                    path = jobs.path(directory, j["id"], "xfer")
+                    sample = jobs.sample_for(directory, j) if os.path.lexists(path) else None
+                    if version == 7 and _zero_traffic_v7(j, sample, positions.get(old)):
+                        sample = dict(sample, sent=0, traffic_bins=[])
+                        zero_samples[path] = sample
                     if version < 9 and old in positions:
                         if j["attempt"] in positions:
                             raise Stop(f"conflicting traffic cursors for job {j['id']}")
                         positions[j["attempt"]] = positions.pop(old)
-                    if os.path.lexists(jobs.path(directory, j["id"], "xfer")):
-                        sample = jobs.sample_for(directory, j)
-                        if not jobs.covered(sample) or positions.get(j["attempt"]) != [sample["sent"], True]:
-                            blockers["unsettled traffic"].append(j["id"])
+                    if sample is not None and (not jobs.covered(sample) or positions.get(j["attempt"]) != [sample["sent"], True]):
+                        blockers["unsettled traffic"].append(j["id"])
                     if j["state"] in ("failed", "stopped"):
                         print("failure evidence", j["id"], j["name"])
+                if zero_samples:
+                    print("normalize format 7 zero-byte samples", sorted(zero_samples))
                 grants = []
                 for key, params, added in conn.execute("SELECT key,params,added FROM task"):
                     print("queued", key, added)
@@ -294,10 +323,12 @@ def offline(root, apply, *, inventories=(), quarantine=()):
             raise Stop("finish all outstanding work on the old version before switching")
         if hub:
             snapshot(str(home), version, print)
+            for path, sample in zero_samples.items():
+                jobs.write_json(path, sample)
         for j in legacy:
             path = jobs.path(directory, j["id"], "meta")
             jobs.write_json(path, dict(jobs.read_json(path, strict=True), attempt=j["attempt"]))
-        if legacy:
+        if legacy or zero_samples:
             C.fsync_paths([directory])
         if hub:
             with contextlib.closing(db.connect()) as conn, db.tx(conn):

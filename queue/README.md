@@ -1398,7 +1398,7 @@ upgrade existing roots remotely.
 Format 10 requires `workspace-10` arguments on workspace operations, including queue edits, and a
 durable inventory receipt per shared input. Each job carries a permanent attempt ID for accounting and retry.
 Each active pause has a request ID in Hub metadata. Its timestamp measures elapsed time only.
-Upgrade all writers together, including the tunnel server (level 33). The public status, collect and Worker
+Upgrade all writers together, including the tunnel server (level 34). The public status, collect and Worker
 handoff versions remain unchanged.
 
 1. Restrict new assignments under the old release. Keep contact for old jobs to finish, return results and retire

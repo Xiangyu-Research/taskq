@@ -26,6 +26,7 @@ sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 cfg.use_config()
 sys.path.insert(0, os.path.join(CORE, "sites"))
+sys.path.insert(0, os.path.join(CORE, "monitor"))
 import mtab as M  # noqa: E402
 import proto  # noqa: E402
 
@@ -252,6 +253,7 @@ def offline_hub(version):
     import shutil
     from contextlib import closing
     import jobs
+    import telemetry
     home = Path(T, f"hub-{version}")
     with patch.dict(os.environ, TASKQ_STATE=str(home), TASKQ_DB=str(home / proto.DB), TASKQ_FORMAT_ANY="0"):
         with closing(D.connect(create=True)) as conn:
@@ -270,11 +272,33 @@ def offline_hub(version):
         update = dict(phase="copying", moved=500, traffic=500, total=500, round=1, confirmed=0, stream_started=10,
                       receiving=False, channel="site-res")
         jobs.write_json(jobs.path(directory, 1, "xfer"), jobs.merge(dict(model=proto.XFER_MODEL, started=10), update, 12, 12))
+        positions = {old: [500, True]}
+        zeros = {}
+        for jid, end in enumerate((dict(outcome="deferred"), dict(body="none", outcome="delivered"),
+                                   dict(body="empty", outcome="delivered")), 2):
+            write(jobs.path(directory, jid, "meta"), json.dumps(dict(id=jid, started=10, step="relay_stage",
+                  name=f"relay_stage:k{jid}", key=f"k{jid}", to="site-res", claim_token="fixture")))
+            jobs.write_json(jobs.path(directory, jid, "rc"), dict(rc=0, ended=15))
+            key = jobs.get(directory, jid)["ref"] if version == 9 else f"{jid}:10"
+            positions[key] = [0, True]
+            # Format 7 only created the counters when a byte stream was observed.
+            snap = dict(started=10, model=2, last=15.03, wait=None, **end)
+            if version != 7:
+                snap.update(sent=0, traffic_bins=[])
+            path = jobs.path(directory, jid, "xfer")
+            jobs.write_json(path, snap)
+            zeros[path] = snap
+        bucket = telemetry.bucket_key(telemetry.HOUR, 15)
+        usage = dict(traffic={"hub": {"site-res": 500}})
         with closing(D.connect()) as conn:
-            D.set_meta(conn, proto.TRAFFIC_CURSOR, dict(jobs={old: [500, True]}))
+            D.set_meta(conn, proto.TRAFFIC_CURSOR, dict(jobs=positions))
+            D.set_meta(conn, bucket, usage)
         C.write_format(version)
         MG.offline(None, False)
         assert "attempt" not in jobs.read_json(meta)
+        assert all(jobs.read_json(p) == snap for p, snap in zeros.items())
+        with D.reader() as conn:
+            assert D.get_meta(conn, proto.TRAFFIC_CURSOR)["jobs"] == positions
         try:
             MG.offline(None, True)
         except MG.Stop:
@@ -285,6 +309,51 @@ def offline_hub(version):
         with closing(D.connect()) as conn:
             conn.execute("DELETE FROM claim")
         assert C.format_problem()
+        path = next(iter(zeros))
+        key = next(k for k in positions if k != old)
+
+        def refuse(sample, cursor):
+            jobs.write_json(path, sample)
+            with closing(D.connect()) as conn:
+                D.set_meta(conn, proto.TRAFFIC_CURSOR, dict(jobs=cursor))
+            _, report, _ = fixture.capture(MG.offline, None, False)
+            assert "'unsettled traffic': [2]" in report, report
+            try:
+                MG.offline(None, True)
+            except MG.Stop:
+                pass
+            else:
+                raise AssertionError("ambiguous counters accepted")
+            assert C.format_on_disk() == version and jobs.read_json(path) == sample
+            assert not (home / proto.SNAPSHOTS).exists()
+
+        refuse(zeros[path], positions | {key: [123, True]})
+        if version == 7:
+            refuse(zeros[path], {k: v for k, v in positions.items() if k != key})
+            for value in ([0, False], [False, True], [0, 1]):
+                refuse(zeros[path], positions | {key: value})
+            for invalid in (dict(started=9), dict(model=1), dict(last=9), dict(last=120), dict(outcome=None),
+                            dict(sent=0), dict(traffic_bins=[]), dict(bytes={}), dict(streams={"11": [1, 0, True, 1]}),
+                            dict(confirmed=1), dict(body="shared", outcome="delivered")):
+                refuse(zeros[path] | invalid, positions)
+            terminal = jobs.path(directory, 2, "rc")
+            os.unlink(terminal)
+            with patch.object(time, "time", return_value=15):
+                refuse(zeros[path], positions)
+            for rc, end in ((1, 15), (0, 8), (0, 1e12)):
+                jobs.write_json(terminal, dict(rc=rc, ended=end))
+                refuse(zeros[path], positions)
+            jobs.write_json(terminal, dict(rc=0, ended=15))
+            meta2 = Path(jobs.path(directory, 2, "meta"))
+            raw = meta2.read_bytes()
+            jobs.write_json(meta2, dict(json.loads(raw), attempt="a"*24))
+            refuse(zeros[path], positions)
+            meta2.write_bytes(raw)
+        else:
+            refuse({k: v for k, v in zeros[path].items() if k not in ("sent", "traffic_bins")}, positions)
+        jobs.write_json(path, zeros[path])
+        with closing(D.connect()) as conn:
+            D.set_meta(conn, proto.TRAFFIC_CURSOR, dict(jobs=positions))
         with patch.object(C, "write_format", side_effect=OSError("power loss")):
             try:
                 MG.offline(None, True)
@@ -295,6 +364,9 @@ def offline_hub(version):
         original, = (home / proto.SNAPSHOTS).iterdir()
         attempt = jobs.attempt(jobs.get(directory, 1, strict=True))
         before = os.stat(meta)
+        normalized = {p: os.stat(p) for p in zeros}
+        for p, snap in zeros.items():
+            assert jobs.read_json(p) == dict(snap, sent=0, traffic_bins=[])
         with closing(D.connect()) as conn:
             pause = D.get_meta(conn, "pause:site-res")
             assert pause
@@ -307,7 +379,16 @@ def offline_hub(version):
         assert jobs.attempt(row) == attempt and bool(row.get("retried")) == (version == 9)
         with closing(D.connect()) as conn:
             assert D.get_meta(conn, "pause:site-res") == pause
-            assert D.get_meta(conn, proto.TRAFFIC_CURSOR)["jobs"] == {attempt: [500, True]}
+            assert all(os.path.samestat(st, os.stat(p)) for p, st in normalized.items())
+            rows = jobs.jobs(directory, strict=True)
+            expected = {j["attempt"]: [500 if j["id"] == 1 else 0, True] for j in rows}
+            assert D.get_meta(conn, proto.TRAFFIC_CURSOR)["jobs"] == expected
+            telemetry.record(conn, 16, {}, rows, directory)
+            assert D.get_meta(conn, proto.TRAFFIC_CURSOR)["jobs"] == expected
+            assert D.get_meta(conn, bucket) == usage
+        jobs.prune(directory, now=16 + proto.JOB_KEEP)
+        assert jobs.jobs(directory) == [row] and not any(os.path.exists(p) for p in zeros)
+        ok(f"format {version} settled traffic survives upgrade, first accounting and pruning", True)
         with closing(D.connect()) as conn:
             assert conn.execute("SELECT * FROM mark").fetchall() == [(proto.ADVANCE, "chain@1", "unverified")]
         for file in (proto.DB, proto.FORMAT_FILE):

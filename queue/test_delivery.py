@@ -361,6 +361,22 @@ class Delivery(TestCase):
         saved, = (self.root / P.ROOT["quarantine"]).rglob("unexpected.tunnelpart")
         self.assertEqual(saved.read_text(), "preserve")
 
+    def test_result_paths_through_tunnel(self):
+        import tunnel
+        for rel in ("data/normal/result.txt", "data/.receive/result.txt", ".receive/result.txt",
+                    "dataset/.receive/result.txt", "data/.receive"):
+            with self.subTest(rel=rel):
+                self.setUp()
+                self.deliver()
+                fixture.delivered(self.root, self.ex.out, 1)
+                fixture.write(self.private / "out" / rel, b"result")
+                fixture.succeeded(self.root, self.ex.out)
+                listing = O.op_list(dict(key="job", out=self.ex.out, added=1, rw_targets=["out"]))
+                with patch.object(O, "reach", return_value=str(self.root)), patch.object(tunnel, "local", return_value=True):
+                    M.publish(dict(listing, frm="site", token="test", partial=None), str(self.store), self.sp, tunnel, O)
+                self.assertEqual((self.rw / rel).read_bytes(), b"result")
+                self.assertTrue((self.home / self.sp["done"][0]).is_file())
+
     def test_receiver_revoke(self):
         import delivery
         import hashlib
@@ -383,6 +399,17 @@ class Delivery(TestCase):
         src = self.ro / "first"
         self.assertEqual(tunnel.local_copy({name: str(src)}, str(dst), {name: [6, src.stat().st_mtime_ns]})[name], tunnel.FAILED)
         self.assertTrue(tunnel.put_links(str(dst), {"nested/file": "x"}))
+        # Splitting a revoked address anywhere above the inbox cannot turn it into an ordinary copy.
+        peer = {}
+        exec(tunnel.remote_source(tunnel.put_links), peer)
+        for parent in (alias, *dst.parents[:4]):
+            rel = str((dst / name).relative_to(parent))
+            with self.assertRaises(OSError), tunnel.owned_parent(str(parent), rel, create=True):
+                pass
+            self.assertEqual(peer["put_links"](str(parent), {rel: "x"}), [rel])
+        ordinary = "out/data/.receive/result.txt"
+        self.assertFalse(peer["put_links"](str(alias), {ordinary: "x"}))
+        self.assertEqual(os.readlink(alias / ordinary), "x")
         with self.assertRaises(OSError), tunnel.owned_parent(str(dst / "nested"), "1", create=True):
             pass
         with self.assertRaises(OSError):

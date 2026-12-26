@@ -65,7 +65,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 33  # 33: writes to reserved delivery directories never create them, hub API 10
+SERVER_VERSION = 34  # 34: distinguish user paths from reserved delivery roots, hub API 10
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -257,14 +257,18 @@ def reservation(root, rel):
     """Resolve a copy target. The standalone peer must recognize the reserved namespace without queue imports."""
     path = os.path.abspath(root)
     root = os.path.realpath(path)
-    reserved = "/data/.receive/"
-    if reserved not in os.path.join(path, rel) and reserved not in os.path.join(root, rel):
+    # A user path may contain data/.receive. Only a per-copy area is
+    # reserved, including when a caller splits the address across root and rel.
+    area = r"/data/\.receive/[0-9a-f]{64}/"
+    address = re.search(area + r"([0-9]+)-([0-9]+)-[0-9a-f]{64}/inbox\Z", path)
+    if not address:
+        if (re.search(area, os.path.join(root, rel))
+                or root != path and re.search(area, os.path.join(path, rel))):
+            raise OSError("invalid delivery address")
         return root, None
-    base, _, suffix = path.rpartition(reserved)
-    address = re.fullmatch(r"[0-9a-f]{64}/([0-9]+)-([0-9]+)-[0-9a-f]{64}/inbox", suffix)
     # Resolve the configured site alias, never an alias inside its reserved tree.
-    if (not address or not rel.isascii() or not rel.isdecimal()
-            or root != os.path.realpath(base or "/").rstrip("/") + reserved + suffix):
+    base = path[:address.start()] or "/"
+    if not rel.isascii() or not rel.isdecimal() or root != os.path.realpath(base).rstrip("/") + address[0]:
         raise OSError("invalid delivery address")
     return root, tuple(map(int, address.groups()))
 
