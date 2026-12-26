@@ -3,8 +3,6 @@
 Slurm and resident workers share the drain, GPU admission and pad policies in queue/consumers/.
 
     python3 consume.py              (worker_start.sh → here)
-    python3 consume.py --selftest   the check a worker whose launcher predates the probe (no preflight marker it knows) runs in a new
-                                    bundle before switching: exit 0 when imports, script syntax and the handoff format are fine
     python3 consume.py --dry-read PID   worker_start.sh --probe: this bundle's verdict on the handoff on stdin
 """
 from collections import namedtuple
@@ -128,7 +126,7 @@ def worker_base_env(env):
     out = dict(env)
     prefix = "TASKQ_WORKER_ORIGIN_"
     if out.get("TASKQ_WORKER_ORIGIN") != "1" or not out.get(prefix + "PATH"):
-        return out  # do not invent an origin for a legacy worker still supervising users' jobs
+        return None
     for key in proto.WORKER_ORIGIN_KEYS:
         if prefix + key in out:
             out[key] = out[prefix + key]
@@ -141,7 +139,6 @@ class HandoffError(ValueError):
     pass
 
 
-LAUNCHER_MARKS = {"# taskq-worker-preflight-v2": 2, "# taskq-worker-preflight-v1": 1}
 WHYS = ("", "stop", "shutdown", "killed", "signal", "lost", "lease-unconfirmed")
 
 
@@ -166,6 +163,12 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def valid_birth(sid, start):
+    if sid is None:
+        return start is None
+    return start == "" or isinstance(start, str) and start.isascii() and start.isdecimal() and not start.startswith("0")
+
+
 def decode_handoff(text):
     """The one reading of a bundle-switch handoff: the whole document checked, or HandoffError naming the first fault (never a value)."""
     try:
@@ -174,16 +177,16 @@ def decode_handoff(text):
         raise
     except (ValueError, TypeError):
         raise HandoffError("not JSON") from None
-    if not isinstance(d, dict) or d.get("v") != proto.HANDOFF:
+    if not isinstance(d, dict) or type(d.get("v")) is not int or d["v"] != proto.HANDOFF:
         raise HandoffError(f"not version {proto.HANDOFF}")
     top = set(proto.HANDOFF_TOP)
-    if not top - {"n"} <= set(d) <= top:
+    if set(d) != top:
         raise HandoffError("its fields differ from the protocol")
     if d["pending_missing"] != {} or d["pending_stopped"] != {}:
         raise HandoffError("it carries unsettled exits")
     now, mono = time.time() + 5, time.monotonic()
     tasks = d["tasks"]
-    if not isinstance(tasks, list) or ("n" in d and d["n"] != len(tasks)):
+    if not isinstance(tasks, list) or type(d["n"]) is not int or d["n"] != len(tasks):
         raise HandoffError("its task list is incomplete")
     for f, good in (("t0", type(d["t0"]) is int and 0 < d["t0"] <= now), ("changed", type(d["changed"]) is int and d["changed"] >= 0),
                     ("idle_since", type(d["idle_since"]) is int and d["idle_since"] >= 0),
@@ -204,7 +207,7 @@ def decode_handoff(text):
                         ("started", _num(t["started"], 1e-9, now)), ("stalled", t["stalled"] is None or _num(t["stalled"], 1e-9, now)),
                         ("outdir", isinstance(t["outdir"], str)), ("safe", isinstance(t["safe"], str)), ("jtag", isinstance(t["jtag"], str)),
                         ("why", t["why"] in WHYS), ("sid", t["sid"] is None or (_pid(t["sid"]) and t["sid"] not in sids)),
-                        ("session_start", t["session_start"] is None or isinstance(t["session_start"], str)),
+                        ("session_start", valid_birth(t["sid"], t["session_start"])),
                         ("zomb", type(t["zomb"]) is bool), ("ended", type(t["ended"]) is bool and (t["zomb"] or not t["ended"])),
                         ("ooms", t["ooms"] is None or (type(t["ooms"]) is int and t["ooms"] >= 0)),
                         ("quiet", t["quiet"] in (None, False) or _num(t["quiet"]))):
@@ -239,12 +242,12 @@ def dry_read(text, owner):
     return {"n": len(d["tasks"]), "digest": digest(text)}
 
 
-def launcher_level(path):
+def can_probe(path):
     try:
         with open(path) as f:
-            return max((LAUNCHER_MARKS.get(s.strip(), 0) for s in f), default=0)
-    except OSError:
-        return 0
+            return any(s.strip() == "# taskq-worker-preflight-v2" for s in f)
+    except (OSError, UnicodeError):
+        return False
 
 
 Occupancy = namedtuple("Occupancy", "held cleaning settling")
@@ -261,6 +264,7 @@ class Run:
         self.stop_requested_at, self.why, self.sid = stop_requested_at, why or "", sid
         self.session_start = None
         self.ended, self.rc, self.detached = False, None, False
+        self.bad_session = False
         self.sid_fd = None  # pending launch, never handed to new code
         self.activity, self.sampled, self.idle_since = None, 0, None
         self.active_at = self.started
@@ -578,19 +582,22 @@ class Worker:
         the birth recorded at launch, or gone (then only members of that session can hold the number). A failed or short read, or a
         leader whose birth was never recorded, leaves the session unverified: kept, never signalled, never taken as cleared. A number
         seen reused proves the old session empty and is dropped."""
-        first = False
         if r.sid_fd is not None:
             try:
                 raw = os.read(r.sid_fd, 64)
-            except BlockingIOError:
-                return False  # startup pending; the worker must retain this slot and claim
+            except OSError:
+                return False  # startup pending or temporarily unreadable
             os.close(r.sid_fd)
             r.sid_fd = None
-            f = raw.split()
-            if f and f[0].isdigit() and int(f[0]) > 1:
-                r.sid, r.session_start = int(f[0]), f[1].decode() if len(f) > 1 and f[1].isdigit() else None
-                first = r.session_start is None
-        if not r.sid:
+            if raw:  # EOF without publication means the launcher aborted before user code.
+                fields = raw.split()
+                if (len(fields) != 2 or not raw.endswith(b"\n") or not fields[0].isdigit() or int(fields[0]) <= 1
+                        or not fields[1].isdigit() or fields[1].startswith(b"0")):
+                    r.bad_session = True
+                    say(f"!! {r.key}: invalid session identity, keeping lease and slot")
+                    return False
+                r.sid, r.session_start = int(fields[0]), fields[1].decode()
+        if not r.sid or not valid_birth(r.sid, r.session_start):
             return False
         try:
             st = C.proc_stat(r.sid, strict=True)
@@ -598,24 +605,26 @@ class Worker:
             return False
         if st is None:
             r.session_start = ""
-        elif int(st[3]) != r.sid or r.session_start not in (None, st[19]):
+        elif not st[3].isdigit() or not st[19] or not valid_birth(r.sid, st[19]):
+            return False
+        elif int(st[3]) != r.sid or r.session_start != st[19]:
             r.sid = r.session_start = None
             return False
-        elif first:
-            r.session_start = st[19]
-        return r.session_start is not None
+        return True
 
     def state(self, r):
         """The one reading of exit evidence: True while run_task.sh runs or its session lives, False once both are verified gone,
         None while that cannot be verified (the slot stays occupied and supervised)."""
         with self.defer_shutdown():
             ended = self.ended(r)
-            self.sid_of(r)
+            verified = self.sid_of(r)
         if not ended:
             return True
         if r.pid is None:
             return False
-        return None if r.sid_fd is not None else session_state(r.sid)
+        if r.sid_fd is not None or r.bad_session or r.sid and not verified:
+            return None
+        return session_state(r.sid)
 
     def stop_tree(self, r, sig=signal.SIGTERM):
         """Signal the training's process group and session first, then run_task.sh and anything outside the session along the process tree."""
@@ -1078,7 +1087,7 @@ class Worker:
         for t in d["tasks"]:
             fields = {k: t[k] for k in proto.HANDOFF_TASK if k not in ("pid", "key", "zomb", "ended", "stalled", "session_start")}
             r = Run(t["pid"], t["key"], stop_requested_at=t["stalled"], **fields)
-            r.session_start, r.ended, r.detached = t["session_start"] if t["sid"] is not None else None, t["ended"], t["zomb"]
+            r.session_start, r.ended, r.detached = t["session_start"], t["ended"], t["zomb"]
             if r.why in ("lost", "lease-unconfirmed"):
                 r.lost = r.why
             if r.stop_requested_at:
@@ -1089,18 +1098,17 @@ class Worker:
             self.runs[r.pid] = r
             say(f"{'following unstoppable' if r.detached else 'taking over'} {r.key} (pid {r.pid})")
 
-    def prepare_launcher(self, launcher, env, text=None):
+    def prepare_launcher(self, launcher, env, text):
         """Run the candidate launcher's probe: its checked interpreter environment, and its dry read of text -> (env, verdict)."""
         try:
             with tempfile.TemporaryFile() as private, tempfile.TemporaryFile() as hand:
                 fds, penv = [private.fileno()], dict(env, TASKQ_PREFLIGHT_FD=str(private.fileno()))
                 penv.pop("TASKQ_HANDOFF", None)
-                if text is not None:
-                    hand.write(text.encode())
-                    hand.seek(0)
-                    fds.append(hand.fileno())
-                    penv["TASKQ_HANDOFF_FD"] = str(hand.fileno())
-                    penv["TASKQ_HANDOFF_PID"] = str(os.getpid())
+                hand.write(text.encode())
+                hand.seek(0)
+                fds.append(hand.fileno())
+                penv["TASKQ_HANDOFF_FD"] = str(hand.fileno())
+                penv["TASKQ_HANDOFF_PID"] = str(os.getpid())
                 p = subprocess.run(["bash", launcher, "--probe"], env=penv, pass_fds=fds,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18)
                 if p.returncode != 0:
@@ -1130,7 +1138,7 @@ class Worker:
                 return f"{r.key}'s lease renewal is unconfirmed"
             if r.ended and not (r.detached and r.why == "stop"):
                 return f"{r.key}'s exit is not settled yet"
-            if r.sid is not None and r.session_start is None:
+            if r.bad_session or not valid_birth(r.sid, r.session_start):
                 return f"{r.key}'s session is not verified"
         return None
 
@@ -1149,19 +1157,17 @@ class Worker:
             return False
         name, core = os.path.basename(target), self.new_core(target)
         launcher = os.path.join(core or target, "queue", "worker_start.sh")
-        level = launcher_level(launcher) if core else 0
-        if level == 0:
-            self.hold(target, f"new bundle {name} has no worker launcher this worker can check")
-            return False
-        if level < 2 and self.runs:
-            self.hold(target, f"new bundle {name} cannot check a handoff of running tasks")
+        if not core or not can_probe(launcher):
+            self.hold(target, f"new bundle {name} has no v2 worker probe")
             return False
         text = json.dumps(self.handoff(), ensure_ascii=False)
-        env, verdict = self.prepare_launcher(launcher, worker_base_env(os.environ), text if level >= 2 else None)
+        base = worker_base_env(os.environ)
+        env, verdict = self.prepare_launcher(launcher, base, text) if base else (None, None)
         if env is None:
             self.hold(target, f"new bundle {name} could not validate its worker environment")
             return False
-        if level >= 2 and (verdict or {}).get("digest") != digest(text):
+        if (not verdict or verdict.get("digest") != digest(text)
+                or type(verdict.get("n")) is not int or verdict["n"] != len(self.runs)):
             self.hold(target, f"new bundle {name} cannot take over the running tasks ({(verdict or {}).get('error') or 'no verdict'})")
             return False
         with self.defer_shutdown():
@@ -1420,43 +1426,12 @@ class Worker:
         return 0
 
 
-def selftest():
-    for s in ("run_task.sh", "worker_start.sh"):
-        subprocess.run(["bash", "-n", os.path.join(HERE, s)], check=True)
-    for s in ("taskq.py", "spec.py"):
-        with open(os.path.join(HERE, s)) as f:
-            compile(f.read(), s, "exec")
-    w = Worker.__new__(Worker)
-    w.t0 = w.changed = 1
-    w.excl, w.later, w.fail_at, w.idle_since = ["a/c"], {}, [], 0
-    r = Run(2, "a/b", sid=3, token="t", ooms=0, why="stop")
-    r.session_start, r.ended, r.detached = "1234", True, True
-    w.runs = {2: r}
-    h = w.handoff()
-    if set(h) != set(proto.HANDOFF_TOP) or set(h["tasks"][0]) != set(proto.HANDOFF_TASK):
-        raise ValueError("worker handoff fields differ from the protocol")
-    text = json.dumps(h)
-    if dry_read(text, os.getpid()) != {"n": 1, "digest": digest(text)}:
-        raise ValueError("worker handoff did not pass its own dry read")
-    new = Worker.__new__(Worker)
-    new.runs, new.idle_since = {}, 0
-    new.take(decode_handoff(text))
-    if new.handoff() != h:
-        raise ValueError("worker handoff did not round-trip")
-    print("selftest passed")
-    return 0
-
-
 def main(argv):
-    if argv[:1] == ["--selftest"]:
-        try:
-            return selftest()
-        except Exception as e:  # noqa: BLE001
-            print(f"selftest failed: {type(e).__name__}: {e}")
-            return 1
     if argv[:1] == ["--dry-read"] and len(argv) == 2:
         print(json.dumps(dry_read(sys.stdin.read(), int(argv[1]))))
         return 0
+    if argv:
+        return 2
     return Worker().run()
 
 

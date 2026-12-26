@@ -220,8 +220,10 @@ def test_bundle(T):
         assert {n: z.read(n) for n in z.namelist()} == {
             "__main__.py" if k == entry else k[len(BQ)+1:]: src[k][0] for k in packed}
     for f in (app, entry):
-        got = run([*(["python3"] if f == entry else []), os.path.join(path, f), "--selftest"])
-        assert got.returncode == 0 and "selftest passed" in got.stdout, got
+        argv = [*(["python3"] if f == entry else []), os.path.join(path, f)]
+        assert run([*argv, "--selftest"]).returncode == 2
+        got = run([*argv, "--dry-read", str(os.getpid())], input="{}")
+        assert got.returncode == 0 and "error" in json.loads(got.stdout), got
     for f in B.RUNTIME:
         if os.path.isfile(os.path.join(CORE, f)):
             assert f"{B.BC}/{f}" in files | packed, f"{f} is not in the bundle (not tracked by git?)"

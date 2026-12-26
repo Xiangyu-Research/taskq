@@ -692,7 +692,9 @@ handoff (`TASKQ_HANDOFF`, `proto.HANDOFF_TOP`, sent on `TASKQ_HANDOFF_FD`, the s
 `consume.py`: the version, the count and every task's fields, and that each `run_task.sh` still running is the sender's child. Only
 when the new side accepts the very same handoff (its digest) and nothing changed since does the worker exec the new bundle with it;
 the new worker checks it again and adopts the tasks without restarting them, then checks each session's start time before it
-signals or counts it. A target whose launcher cannot read a handoff (an older marker in `worker_start.sh`) is taken only when idle.
+signals or counts it. Idle and busy switches both require the v2 launcher probe, the original launch environment and the exact integer task count.
+A supervised command starts only after publishing its session leader and positive birth time. A missing birth is never reconstructed.
+A pipeline reservation must contain one 32-character lowercase hexadecimal launch nonce and belong to this user with a single link.
 Any failed check of the new bundle (its environment, its probe, a refused or unreadable dry read, the exec) holds the worker: it
 keeps supervising and renewing what runs, claims nothing new, gives the reason as its gate (said once, again only when it changes)
 and reports `held_since`, and tries again after a short wait; the hold ends when `current` names a bundle it can switch to or its

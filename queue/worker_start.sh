@@ -2,6 +2,7 @@
 set -uo pipefail
 # taskq-worker-preflight-v2
 _pref=${1:-}
+[[ -z $_pref || $_pref == --probe || $_pref == --prepared ]] || exit 2
 HERE=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)  # real path: entered through code/current, stay pinned to the bundle it started with
 if [[ $_pref == --prepared ]]; then
     _python=${TASKQ_CHECKED_WORKER_PY:-}
@@ -12,18 +13,11 @@ if [[ $_pref == --prepared ]]; then
 fi
 # Keep the launcher's original environment, not the one layered onto the previous bundle.
 _worker_env_keys=(PATH VIRTUAL_ENV VIRTUAL_ENV_PROMPT PYTHONHOME _OLD_VIRTUAL_PATH _OLD_VIRTUAL_PYTHONHOME CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_SHLVL)
-if [[ ${TASKQ_WORKER_ORIGIN:-} == 1 && -n ${TASKQ_WORKER_ORIGIN_PATH:-} && -n ${TASKQ_HANDOFF:-} ]]; then
-    for _key in "${_worker_env_keys[@]}"; do
-        _original=TASKQ_WORKER_ORIGIN_$_key
-        if [[ -v $_original ]]; then export "$_key=${!_original}"; else unset "$_key"; fi
-    done
-else
-    export TASKQ_WORKER_ORIGIN=1
-    for _key in "${_worker_env_keys[@]}"; do
-        _original=TASKQ_WORKER_ORIGIN_$_key
-        if [[ -v $_key ]]; then export "$_original=${!_key}"; else unset "$_original"; fi
-    done
-fi
+export TASKQ_WORKER_ORIGIN=1
+for _key in "${_worker_env_keys[@]}"; do
+    _original=TASKQ_WORKER_ORIGIN_$_key
+    if [[ -v $_key ]]; then export "$_original=${!_key}"; else unset "$_original"; fi
+done
 unset _worker_env_keys _key _original
 eval "$(python3 "$HERE/proto.py" sh)"; [[ -n ${TQ_SAFE:-} ]] || { echo "cannot read $HERE/proto.py" >&2; exit 1; }
 CORE=$(cd "$HERE/.." && pwd)
@@ -55,17 +49,15 @@ import taskq
 fd, hand = os.environ.pop("TASKQ_PREFLIGHT_FD", None), os.environ.pop("TASKQ_HANDOFF_FD", None)
 sender = os.environ.pop("TASKQ_HANDOFF_PID", "")
 out = {"python": sys.executable, "env": dict(os.environ)}
-try:
-    with (os.fdopen(int(hand)) if hand is not None else open(os.devnull)) as f:
-        r = subprocess.run([sys.executable, os.path.join(sys.argv[1], "consume.py"), "--dry-read", sender or "0"],
-                           stdin=f, capture_output=True, text=True, timeout=10)
-    verdict = json.loads(r.stdout) if r.returncode == 0 else None
-except (OSError, ValueError, subprocess.SubprocessError):
-    verdict = None
-if not isinstance(verdict, dict):
-    sys.exit(1)
 if hand is not None:
-    out["handoff"] = verdict
+    if not sender.isdigit() or int(sender) <= 1 or fd is None:
+        sys.exit(1)
+    with os.fdopen(int(hand)) as f:
+        r = subprocess.run([sys.executable, os.path.join(sys.argv[1], "consume.py"), "--dry-read", sender],
+                           stdin=f, capture_output=True, text=True, timeout=10, check=True)
+    out["handoff"] = json.loads(r.stdout)
+else:
+    sys.exit(1)
 if fd is not None:
     with os.fdopen(int(fd), "w") as private:
         json.dump(out, private)

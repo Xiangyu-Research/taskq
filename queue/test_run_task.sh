@@ -43,6 +43,20 @@ SPI=$(python3 "$HERE/testdata/sample.py" spec key=toy/sid "cmd=. $T/sid.sh" env=
 TASKQ_SESSION_FD=9 $R --spec "$SPI" 9> "$T/sid.got" > /dev/null; rc=$?
 check "the launcher reports the session leader's number with its birth, as the leader reads them itself" \
   "(( rc == 0 )) && [[ -s $T/sid.got ]] && cmp -s $T/sid.got $T/toy/sid.want && grep -Eq '^[0-9]+ [0-9]+\$' $T/sid.got"
+for fail in unreadable short closed; do
+    sed "s@/proc/\\\$\\\$/stat@$T/birth@" "$HERE/run_task.sh" > "$T/runner-$fail"
+    # Keep the same source tree while replacing only the supervisor's stat input.
+    sed -i "s|^HERE=.*|HERE=$HERE|" "$T/runner-$fail"
+    [[ $fail == short ]] && echo "1 (bash) S 1 2" > "$T/birth"
+    spec=$(python3 "$HERE/testdata/sample.py" spec key=toy/$fail "cmd=touch $T/ran-$fail" env=base out=toy/$fail 'done=["DONE"]')
+    if [[ $fail == closed ]]; then
+        TASKQ_SESSION_FD=9 $R --spec "$spec" 9>&- > /dev/null
+    else
+        TASKQ_SESSION_FD=9 bash "$T/runner-$fail" --spec "$spec" 9> "$T/sid-$fail" > /dev/null
+    fi
+    rc=$?
+    check "$fail session publication prevents user code" "(( rc != 0 )) && [[ ! -e $T/ran-$fail && ! -s $T/sid-$fail ]]"
+done
 $R --spec '{"key": "x"}' > /dev/null 2>&1; rc=$?
 check "--spec with missing fields: exit 2" "(( rc == 2 ))"
 check "bad spec: the reason goes into the task's part log (header line as usual)" "head -1 $T/logs/tasks/x__test-1_part1.log | grep -q 'task=x,' && grep -q 'not started: bad task spec: .' $T/logs/tasks/x__test-1_part1.log"

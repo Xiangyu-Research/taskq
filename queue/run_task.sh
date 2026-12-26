@@ -22,6 +22,7 @@ SPEC_JSON=  # this task's frozen spec (a JSON object): spec.py gets it on stdin,
 if [[ ${1:-} == --stdin ]]; then IFS= read -r -d '' SPEC_JSON; exec < /dev/null; fi  # read first; nothing after reads this stdin
 LAUNCH_CLAIM=
 if [[ -n ${TASKQ_LAUNCH_FD:-} ]]; then
+    [[ ${TASKQ_SESSION_FD:-} =~ ^[0-9]+$ ]] || exit 5
     IFS= read -r -d '' LAUNCH_CLAIM <&"$TASKQ_LAUNCH_FD"
     exec {TASKQ_LAUNCH_FD}<&-
     unset TASKQ_LAUNCH_FD
@@ -182,8 +183,9 @@ launch_id=$msg
   # longer hide its already orphaned training between worker polls.
   exec setsid -w bash -c '
     if [[ -n ${TASKQ_SESSION_FD:-} ]]; then
-        tq_st=$(< /proc/$$/stat) && read -ra tq_st <<< "${tq_st##*) }"
-        printf "%s %s\n" "$$" "${tq_st[19]:-}" >&"$TASKQ_SESSION_FD" || exit 1
+        tq_st=$(< /proc/$$/stat) && read -ra tq_st <<< "${tq_st##*) }" || exit 1
+        [[ ${tq_st[3]:-} == "$$" && ${tq_st[19]:-} =~ ^[1-9][0-9]*$ ]] || exit 1
+        printf "%s %s\n" "$$" "${tq_st[19]}" >&"$TASKQ_SESSION_FD" || exit 1
         exec {TASKQ_SESSION_FD}>&-
         unset TASKQ_SESSION_FD tq_st
     fi

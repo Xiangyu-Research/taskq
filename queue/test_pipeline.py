@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch as inject
 import subprocess
 
 from testdata import fixture
@@ -242,11 +243,28 @@ rc, launch = marker("begin")
 pending = Path(str(done) + P.TMP)
 pending.chmod(0o600)
 os.link(pending, str(pending) + ".extra")
+assert marker("complete", launch)[0] == P.EXIT["done_unreadable"] and not done.exists()
 os.unlink(str(pending) + ".extra")
 pending.chmod(0o644)
 assert rc == 0 and marker("complete", launch)[0] == P.EXIT["done_yes"] and done.is_file(), launch
 done.unlink()
 fixture.ok("permission and link changes to the reservation during the run do not block its own completion", True)
+
+pending.write_text("f"*32)
+with inject.object(os, "geteuid", return_value=os.geteuid()+1), raises(OSError, "invalid completion"):
+    ws_files.reservation(pending)
+read = os.read
+def replacing(fd, n):
+    data = read(fd, n)
+    pending.unlink()
+    pending.write_bytes(data)
+    return data
+with inject.object(os, "read", replacing), raises(OSError, "invalid completion"):
+    ws_files.reservation(pending)
+pending.write_text("")
+assert marker("begin")[0] == P.EXIT["done_unreadable"] and pending.read_bytes() == b""
+pending.unlink()
+fixture.ok("wrong owner, replacement and an empty reservation block publication and reuse", True)
 
 # A dependency orders the whole mount, including aliases through ancestor paths.
 source = data / "overlap"

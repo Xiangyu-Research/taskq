@@ -72,6 +72,23 @@ def same(a, b):
              and a[1] // P.MTIME_RES == b[1] // P.MTIME_RES))
 
 
+def reservation(path, *, expected=None):
+    """Read exactly one launch identity, from the same private regular file throughout."""
+    before = os.lstat(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        data = os.read(fd, 2 * P.LAUNCH_NONCE + 1)
+        after = os.fstat(fd)
+        if (not stat.S_ISREG(after.st_mode) or after.st_uid != os.geteuid() or after.st_nlink != 1
+                or len(data) != after.st_size or len(data) != 2 * P.LAUNCH_NONCE or not re.fullmatch(rb"[0-9a-f]+", data)
+                or expected is not None and data.decode() != expected
+                or any(not os.path.samestat(st, after) or st.st_ctime_ns != after.st_ctime_ns
+                       for st in (before, os.lstat(path)))):
+            raise OSError(f"invalid completion reservation: {path}")
+    finally:
+        os.close(fd)
+
+
 def complete(root, marker, *, include_pending=False):
     """Missing means unfinished. A wrong file type or an IO failure must block scheduling."""
     if os.path.islink(root) or via_link(root, marker):

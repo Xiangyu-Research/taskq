@@ -194,9 +194,9 @@ os.set_blocking(rd, False)
 orphan = C.Run(123, "late")
 orphan.ended, orphan.sid_fd = True, rd
 ok("pending handshake keeps the slot after wrapper exit", w.state(orphan) is None)
-os.write(wr, b"12345\n")
+os.write(wr, b"12345 2345\n")
 os.close(wr)
-with patch.object(C, "session_state", return_value=True):
+with patch.object(C, "session_state", return_value=True), patch.object(C.C, "proc_stat", return_value=None):
     ok("a late training session is still tracked", w.state(orphan) is True and orphan.sid == 12345)
 orphan.detached = True
 w.slots, w.runs = 1, {123: orphan}

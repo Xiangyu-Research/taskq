@@ -73,7 +73,7 @@ with (patch.object(C.os, "waitpid", side_effect=ChildProcessError),
     stat.return_value[-1] = "81"
     w.stop_tree(c)
     fixture.ok("a reused session is never signalled", c.sid is None and not group.called and not pkill.called)
-    c.sid, stat.return_value = 104, None
+    c.sid, c.session_start, stat.return_value = 104, "34", None
     with patch.object(C.os, "getsid", return_value=1):
         w.stop_tree(c)
     fixture.ok("an orphaned session is still stopped across process groups",
@@ -118,6 +118,11 @@ try:
     fixture.ok("a valid handoff: the same wrapper, session, token and lease time continue, with no launch",
                r is not None and (r.sid, r.session_start, r.token, r.lease_seen, r.proc) == (session.pid, born, "secret-tok-9", seen, None) and can is False)
     bad = {"corrupt JSON": "{", "a wrong version": C.json.dumps(good(v=C.proto.HANDOFF + 1)),
+           "missing count": C.json.dumps({k: v for k, v in good().items() if k != "n"}),
+           "boolean count": C.json.dumps(good(n=True)),
+           "SID without birth": C.json.dumps(good(tasks=[dict(good()["tasks"][0], session_start=None)])),
+           "invalid birth": C.json.dumps(good(tasks=[dict(good()["tasks"][0], session_start="0")])),
+           "birth without SID": C.json.dumps(good(tasks=[dict(good()["tasks"][0], sid=None)])),
            "a missing item": C.json.dumps(good(n=2)),
            "a duplicate PID": C.json.dumps(good(tasks=[good()["tasks"][0], dict(good()["tasks"][0], key="handoff/other", sid=None, session_start=None)])),
            "one malformed item": C.json.dumps(good(tasks=[dict(good()["tasks"][0], token=" ")])),
@@ -130,30 +135,12 @@ try:
         fixture.ok(f"case F, {name}: nothing adopted, no claim, the worker exits nonzero and says why without the token",
                    not new.runs and rc == 1 and not claimed and any("cannot take over" in m for m in said)
                    and not any("secret-tok-9" in m for m in said), (name, said))
-    new, can, rc, claimed, said = receive(C.json.dumps(good(tasks=[dict(good()["tasks"][0], sid=None)])))
-    lone = new.runs.get(wrapper.pid)
-    fixture.ok("a handoff whose session was dropped but kept its start time (any worker before the fix): adopted, no session, no start",
-               lone is not None and (lone.sid, lone.session_start) == (None, None) and not new.handoff_error, said)
-    wrapper2 = C.subprocess.Popen(["sleep", "60"])
-    stranger = C.subprocess.Popen(["sleep", "60"], start_new_session=True)
-    second = dict(good()["tasks"][0], pid=wrapper2.pid, key="handoff/other", token="tok-2", sid=stranger.pid, session_start=None)
-    new, can, rc, claimed, said = receive(C.json.dumps(good(n=2, tasks=[good()["tasks"][0], second],
-                                                            lease_seen={str(wrapper.pid): seen, str(wrapper2.pid): seen})))
-    r, u = new.runs.get(wrapper.pid), new.runs.get(wrapper2.pid)
-    fixture.ok("a production handoff with a session but no recorded birth: both runs are adopted, the verified one as it was",
-               r is not None and u is not None and (r.sid, r.session_start) == (session.pid, born) and u.token == "tok-2", said)
-    with patch.object(C.os, "killpg") as group, patch.object(C.subprocess, "run") as pkill:
-        if u is not None:
-            new.stop_tree(u)
-    fixture.ok("its session leader of unknown birth may be the training itself: kept unverified, never signalled, the slot stays held",
-               u is not None and (u.sid, u.session_start) == (stranger.pid, None) and not group.called and not pkill.called
-               and stranger.poll() is None and wrapper2.wait(5) is not None and new.state(u) is True)
-    stranger.kill()
-    stranger.wait()
-    fixture.ok("once that leader is gone and its session empty, the run ends",
-               u is not None and new.state(u) is False and u.session_start == "")
+    for sid, start in ((None, None), (session.pid, "")):
+        new, _, _, _, said = receive(C.json.dumps(good(tasks=[dict(good()["tasks"][0], sid=sid, session_start=start)])))
+        adopted = new.runs[wrapper.pid]
+        fixture.ok("absent session and a verified leader exit are distinct", (adopted.sid, adopted.session_start) == (sid, start))
 finally:
-    for p in (wrapper, session, locals().get("wrapper2"), locals().get("stranger")):
+    for p in (wrapper, session):
         if p is not None:
             p.kill()
             p.wait()
@@ -206,17 +193,12 @@ try:
     lead = subprocess.Popen(["sleep", "60"], start_new_session=True)
     kids.append(lead)
     r = reported(lead.pid, f"{lead.pid}\n")
-    with patch("builtins.open", failing):
-        v.sid_of(r)
-    fixture.ok("a failed first read with no reported birth: the session is kept, still alive, and its run is not settled",
-               r.sid == lead.pid and v.state(r) is True and cycle(r) is None and not settled)
-    fixture.ok("its leader, present with an unrecorded birth, is never signalled", cycle(r) is None and r.sid == lead.pid)
+    fixture.ok("a missing birth cannot be recovered from a later process, even while it exists",
+               v.state(r) is None and r.bad_session and cycle(r) is None and not settled)
     lead.kill()
     lead.wait()
-    cycle(r)
-    cycle(r)
-    fixture.ok("once the real session is gone it settles exactly once", settled == [r.key] and r not in v.runs.values())
-
+    fixture.ok("bad publication never becomes proof of exit", v.state(r) is None and not settled)
+    v.runs.pop(r.pid)
     settled.clear()
     lead = subprocess.Popen(["sleep", "60"], start_new_session=True)
     kids.append(lead)
@@ -322,7 +304,7 @@ def sender(mode, runs=True, marker="v2", on_probe=None, exec_fails=False):
             raise OSError("boom")
         execs.append(a)
         raise Exec
-    with (patch.dict(C.os.environ, FAKE_PROBE=mode, FAKE_SEEN=str(seen_file)), patch.object(s, "new_core", return_value=str(hroot / "core")),
+    with (patch.dict(C.os.environ, TASKQ_WORKER_ORIGIN="1", TASKQ_WORKER_ORIGIN_PATH=C.os.environ["PATH"], FAKE_PROBE=mode, FAKE_SEEN=str(seen_file)), patch.object(s, "new_core", return_value=str(hroot / "core")),
           patch.object(s, "bundle_cur", return_value="target"), patch.object(s, "prepare_launcher", probing), patch.object(C, "say", said.append),
           patch.object(s, "shutdown"), patch.object(C.os, "execvpe", execvpe)):
         first = again = False
@@ -351,7 +333,10 @@ fixture.ok("a new-version precheck failure (its environment): no exec, the worke
 s, switched, execs, said = sender("ok", marker="v1")
 fixture.ok("a target that cannot dry-read a handoff never gets running tasks: the worker holds", not execs and s.hold_until, said)
 s, switched, execs, said = sender("ok", runs=False, marker="v1")
-fixture.ok("a target that cannot dry-read takes over an idle worker", len(execs) == 1, said)
+fixture.ok("an idle worker refuses v1 as well", not execs and s.hold_until, said)
+s, switched, execs, said = sender("ok", runs=False)
+fixture.ok("idle rollback requires the same digest and count", len(execs) == 1 and C.json.loads(seen_file.read_text())["n"] == 0, said)
+fixture.ok("no launcher origin cannot authorize a switch", C.worker_base_env({"PATH": "/now"}) is None)
 s, switched, execs, said = sender("ok", on_probe=lambda s: setattr(s, "termination_pending", True))
 fixture.ok("a stop during the switch: no exec", not execs, said)
 s, switched, execs, said = sender("ok", exec_fails=True)

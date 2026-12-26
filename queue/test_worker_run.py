@@ -29,7 +29,9 @@ fd, mode, out = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 child = os.fork()
 if child == 0:
     os.setsid()
-    os.write(fd, f"{os.getpid()}\n".encode())
+    with open("/proc/self/stat") as f:
+        birth = f.read().rsplit(")", 1)[1].split()[19]
+    os.write(fd, f"{os.getpid()} {birth}\n".encode())
     os.close(fd)
     if "stubborn" in mode:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)

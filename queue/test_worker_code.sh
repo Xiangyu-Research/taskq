@@ -96,7 +96,7 @@ fresh_queue 't/recover base cpu'
 rm -rf "$T/code"
 copy_core "$T/code/a/scripts/taskq"
 mkdir -p "$T/code/b/scripts/taskq/queue"
-printf '#!/bin/bash\n# taskq-worker-preflight-v1\nexit 1\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
+printf '#!/bin/bash\n# taskq-worker-preflight-v2\nexit 1\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
 ln -s b "$T/code/current"
 (unset TASKQ_REPO; WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=120 \
   exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6s.out" 2>&1 &
@@ -130,7 +130,7 @@ fi
 
 # 6m. Upgrade a resident worker running a real synthetic child, then roll back while the same child is alive.
 if want 6m; then
-baseline=01d8408b16bda2a05dc646fe269cfa0c2eb12c58
+baseline=12e27a1cba7d46fa2f82ca719df0a5daf5afead1
 if git -C "$CORE" cat-file -e "$baseline^{commit}" 2> /dev/null; then
     rm -rf "$T/code"
     old=$T/code/baseline/scripts/taskq
@@ -167,10 +167,10 @@ if git -C "$CORE" cat-file -e "$baseline^{commit}" 2> /dev/null; then
                   'kill -0 "$wpid" "$train_pid" && [[ $(cat "$T/train.pid") == "$train_pid" && -n $lease && $(record token) == "$lease" && $(record beat) != "$beat" ]] && ! grep -q "start .* t/pending" "$FAKE_LOG"'
             beat=$(record beat)
             set_current baseline || exit 1
-            waitfor 20 'grep -q "new bundle baseline cannot check a handoff of running tasks; staying on candidate" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
+            waitfor 20 'grep -q "switching to new code baseline and continuing (1 running handed to the new code)" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
             waitfor 20 '[[ $(record beat 2> /dev/null) != "$beat" ]]'
-            check "rollback to a bundle that cannot dry-read a handoff: the running training stays here, renewed, and nothing is handed over" \
-                  'kill -0 "$wpid" "$train_pid" && [[ $(record token) == "$lease" && $(record beat) != "$beat" ]] && ! grep -q "switching to new code baseline" "$T/migrate.log"'
+            check "busy rollback hands the original task back, still renewed" \
+                  'kill -0 "$wpid" "$train_pid" && [[ $(record token) == "$lease" && $(record beat) != "$beat" ]]'
         else
             set_current candidate || exit 1
             waitfor 10 '[[ $(record beat 2> /dev/null) != "$beat" ]]'
@@ -185,7 +185,7 @@ if git -C "$CORE" cat-file -e "$baseline^{commit}" 2> /dev/null; then
             waitfor 10 'grep -q "code candidate$" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
             set_current baseline || exit 1
         fi
-        waitfor 20 'grep -q "switching to new code baseline and continuing$" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
+        waitfor 20 'grep -q "switching to new code baseline and continuing" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
         finish_resident
         check "after rollback (slots=$slots): output completes exactly once; no stop, failure, or claim leak" \
               '[[ $rc == 0 && -f $TASKQ_DATA/runs/t/live/DONE && ! -e $TASKQ_DIR/claims/t__live && ! -e $TASKQ_DIR/failtail/t__live ]] && starts_once t/live && ! grep -q "^term t/live$" "$FAKE_LOG"'
@@ -233,16 +233,19 @@ done
 mkdir -p "$T/cfg-none"
 printf 'MACHINES = {"ws": dict(hostname=r".*", ssh="fake-ws", scheduler="resident", root="%s")}\n' "$T/wsroot" > "$T/cfg-none/machines.py"
 cat > "$T/ws/queue/consume.py" <<'PY2'
-import os
+import os, sys
+sys.path.insert(0, os.environ["REAL_QUEUE"])
+import consume
 targets = os.environ.pop("WS_NEXT", "").split(":")
 print(os.environ["PATH"], flush=True)
 if targets[0]:
     target = targets.pop(0)
-    os.environ.update(TASKQ_CONFIG=target, TASKQ_HANDOFF="{}", WS_NEXT=":".join(targets))
-    os.execvpe("bash", ["bash", os.environ["WS_LAUNCHER"]], os.environ)
+    env = consume.worker_base_env(os.environ)
+    env.update(TASKQ_CONFIG=target, WS_NEXT=":".join(targets))
+    os.execvpe("bash", ["bash", env["WS_LAUNCHER"]], env)
 PY2
 first_path=$PATH
-TASKQ_CONFIG="$T/cfg-a" TASKQ_MACHINE=ws WS_NEXT="$T/cfg-b:$T/cfg-none:$T/cfg-a" WS_LAUNCHER="$T/ws/queue/worker_start.sh" \
+TASKQ_CONFIG="$T/cfg-a" TASKQ_MACHINE=ws REAL_QUEUE=$HERE WS_NEXT="$T/cfg-b:$T/cfg-none:$T/cfg-a" WS_LAUNCHER="$T/ws/queue/worker_start.sh" \
     bash "$T/ws/queue/worker_start.sh" > "$T/ws-chain.out" 2>&1
 rc=$?
 expected=$(printf '%s\n' "$T/a/bin:$first_path" "$T/b/bin:$first_path" "$first_path" "$T/a/bin:$first_path")
@@ -314,7 +317,7 @@ rc=$?
 check "candidate preflight rejects an unusable activated Python instead of passing under the previous interpreter" \
       '[[ $rc != 0 ]] && ! grep -q "worker preflight ready" "$T/badprobe.log"'
 
-TASKQ_CONFIG=$T/cfg-a TASKQ_MACHINE=ws TASKQ_HANDOFF='{}' TASKQ_WORKER_ORIGIN=1 TASKQ_WORKER_ORIGIN_PATH=$PATH \
+TASKQ_CONFIG=$T/cfg-a TASKQ_MACHINE=ws REAL_QUEUE=$HERE TASKQ_HANDOFF='{}' TASKQ_WORKER_ORIGIN=1 TASKQ_WORKER_ORIGIN_PATH=$PATH \
     TASKQ_CHECKED_WORKER_PY=$(command -v python3) PATH="$T/a/bin:$PATH" \
     bash "$T/ws/queue/worker_start.sh" --prepared > "$T/prepared.out" 2>&1
 rc=$?

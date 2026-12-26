@@ -989,23 +989,24 @@ def marker_command(cmd, s, data):
     present = ws_files.complete(root, marker, include_pending=cmd != "done")
     if cmd == "begin":
         # Ignore command-created markers while running, including after an abrupt kill.
+        try:
+            os.lstat(marker + P.TMP)
+        except FileNotFoundError:
+            pass
+        else:
+            ws_files.reservation(marker + P.TMP)
         nonce = os.urandom(P.LAUNCH_NONCE).hex()
         _C.atomic_write(marker + P.TMP, nonce)
         print(nonce)
         return 0
     if cmd != "done":
-        fd = os.open(marker + P.TMP, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            regular = stat.S_ISREG(os.fstat(fd).st_mode)
-            held = os.read(fd, 2 * P.LAUNCH_NONCE + 1).decode(errors="replace")
-        finally:
-            os.close(fd)
-        if not regular or not held or held != os.environ.get("TASKQ_LAUNCH_ID"):
-            raise OSError("missing, invalid or another launch's completion reservation")
+        launch = os.environ.get("TASKQ_LAUNCH_ID", "")
+        ws_files.reservation(marker + P.TMP, expected=launch)
         if cmd == "complete":
             _C.atomic_write(marker, "")
         elif present:
             os.unlink(marker)
+        ws_files.reservation(marker + P.TMP, expected=launch)
         os.unlink(marker + P.TMP)
         _C.fsync_paths(ws_files.dirs_up(root, [marker]), missing_ok=True)
         present = ws_files.complete(root, marker)

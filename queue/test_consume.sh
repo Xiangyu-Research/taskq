@@ -216,7 +216,7 @@ def popen(cmd, stdin=None, env=None, pass_fds=()):
     assert pass_fds == (int(env["TASKQ_SESSION_FD"]), int(env["TASKQ_LAUNCH_FD"]))
     assert json.loads(os.read(pass_fds[1], 4096)) == {"worker": "fixture-worker", "token": "tok1"}
     assert stat.S_IMODE(os.fstat(pass_fds[1]).st_mode) == 0o600
-    os.write(pass_fds[0], b"9001\n")
+    os.write(pass_fds[0], b"9001 9123\n")
     st = os.fstat(stdin.fileno())
     calls["popen"] = (cmd, stdin.read(), stat.S_IMODE(st.st_mode), st.st_nlink, env.get("TASK_KEY"))
     return Proc()

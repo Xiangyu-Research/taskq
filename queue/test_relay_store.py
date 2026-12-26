@@ -308,9 +308,10 @@ def test_workspace_place_rejects_retired_files():
     ok("a workspace staging operation refuses unlisted old files and links without deleting them, and succeeds once clean")
     request["marker"] = ".taskq/done/1"
     pending = os.path.join(data, out, request["marker"] + ".tmp")
-    open(pending, "w").close()
-    rc, result, err = fixture.site_op("prepare_copy", root, request, cwd=REPO)
-    assert rc == 0 and not result["missing"] and os.path.isfile(pending), err
+    for invalid in ("", "a"*31, "a"*33, "A"*32, "g"*32):
+        with open(pending, "w") as f:
+            f.write(invalid)
+        assert fixture.site_op("prepare_copy", root, request, cwd=REPO)[0] != 0 and os.path.isfile(pending)
     assert fixture.site_op("prepare_copy", root, dict(request, marker=".taskq/done/2"), cwd=REPO)[0] != 0
     with open(pending, "w") as f:
         f.write(os.urandom(16).hex())
@@ -322,7 +323,7 @@ def test_workspace_place_rejects_retired_files():
     os.unlink(pending)
     os.symlink("missing", pending)
     assert fixture.site_op("prepare_copy", root, request, cwd=REPO)[0] != 0
-    ok("only the exact step's completion reservation (empty or one launch nonce) can survive a restage")
+    ok("only the exact step's completion reservation (one launch nonce) can survive a restage")
 
 if __name__ == "__main__":
     main()
