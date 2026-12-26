@@ -9,7 +9,6 @@ import tempfile
 from contextlib import contextmanager, suppress
 
 import common as C
-import mounted
 import proto as P
 import ws_files as W
 
@@ -30,7 +29,7 @@ def area(root, out):
 
 def check_area(path):
     dev, ino = W.identity(path)
-    if os.lstat(path).st_mode & 0o077 or not re.fullmatch(f"{dev}-{ino}-[0-9a-f]{{32}}", os.path.basename(path)):
+    if os.lstat(path).st_mode & 0o077 or not re.fullmatch(f"{dev}-{ino}-[0-9a-f]{{64}}", os.path.basename(path)):
         raise OSError("unrecognized receiving directory")
 
 
@@ -38,30 +37,37 @@ def request_tag(a, nonce):
     return P.digest([nonce, a["out"], a["proof"], a.get("repair"), a.get("users"), a["roots"]])[:16]
 
 
-def reserve(root, out, a):
-    parent = area(root, out)
+def revoke(parent, tag="", *, address=None):
+    """Data lock held. Detach even a locked receiver. An assembler must re-open its address to commit."""
     if os.path.realpath(parent) != parent:
         raise ValueError("linked receiving area")
+    if not os.path.exists(parent):
+        return
+    for name in os.listdir(parent):
+        if address and name != address or not name.split("-")[-1].startswith(tag):
+            continue
+        path = os.path.join(parent, name)
+        try:
+            check_area(path)
+        except FileNotFoundError:
+            continue
+        try:
+            with exclusive(path):
+                release_area(path)
+        except BlockingIOError:
+            rename(path, os.path.join(parent, name.rsplit("-", 1)[0] + "-" + os.urandom(32).hex()))
+    C.fsync_paths([parent])
+
+
+def reserve(root, out, a):
+    parent = area(root, out)
+    revoke(parent)
     os.makedirs(parent, mode=0o700, exist_ok=True)
     W.identity(parent)
-    # Only the latest directory can commit. A late transport can only recreate a different inode.
-    with os.scandir(parent) as entries:
-        previous = list(entries)
-    for old in previous:
-        try:
-            check_area(old.path)
-        except OSError:
-            continue
-        with exclusive(old.path):
-            try:
-                release_area(old.path)
-            except BlockingIOError:
-                # Invalidate the address immediately. Never remove an open writer's files.
-                rename(old.path, os.path.join(parent, old.name.rsplit("-", 1)[0] + "-" + os.urandom(16).hex()))
     temp = tempfile.mkdtemp(dir=parent)
     dev, ino = W.identity(temp)
     nonce = os.urandom(8).hex()
-    name = f"{dev}-{ino}-{nonce}{request_tag(a, nonce)}"
+    name = f"{dev}-{ino}-{a['proof'][:32]}{nonce}{request_tag(a, nonce)}"
     path = os.path.join(parent, name)
     rename(temp, path)
     os.mkdir(os.path.join(path, "inbox"), 0o700)
@@ -69,7 +75,7 @@ def reserve(root, out, a):
 
 
 def inbox(root, out, name):
-    if not isinstance(name, str) or not re.fullmatch("[0-9]+-[0-9]+-[0-9a-f]{32}", name):
+    if not isinstance(name, str) or not re.fullmatch("[0-9]+-[0-9]+-[0-9a-f]{64}", name):
         raise ValueError("invalid receiving address")
     return os.path.join(area(root, out), name, "inbox")
 
@@ -87,7 +93,7 @@ def exclusive(path):
 def seal(base, a):
     check_area(base)
     name = os.path.basename(base)
-    if name[-16:] != request_tag(a, name[-32:-16]):
+    if name[-64:-32] != a["proof"][:32] or name[-16:] != request_tag(a, name[-32:-16]):
         raise ValueError("receiving request changed")
     incoming = os.path.join(base, "inbox")
     W.identity(incoming)
@@ -159,6 +165,17 @@ def retire(root, inv, old, base):
     C.fsync_paths([os.path.dirname(path)])
 
 
+def quarantine(root, path):
+    dest = os.path.join(root, P.ROOT["quarantine"])
+    if os.path.realpath(dest) != dest:
+        raise ValueError("linked quarantine")
+    os.makedirs(dest, mode=0o700, exist_ok=True)
+    saved = os.path.join(dest, os.path.basename(path) + "-" + os.urandom(16).hex())
+    rename(path, saved)
+    C.fsync_paths([dest, os.path.dirname(path), os.path.dirname(dest)])
+    return saved
+
+
 def install(root, inv, a, old, diff, tree):
     data = os.path.join(root, P.ROOT["data"])
     top = os.path.join(data, P.WS_COPIES)
@@ -168,7 +185,11 @@ def install(root, inv, a, old, diff, tree):
         if b not in diff:
             continue
         dst = os.path.join(data, b)
-        rename(os.path.join(tree, b), dst, exchange=os.path.lexists(dst))
+        src = os.path.join(tree, b)
+        if os.path.lexists(dst):
+            # Never leave displaced, possibly foreign members under a disposable receiver.
+            quarantine(root, dst)
+        rename(src, dst)
         C.fsync_paths([top])
     if "repair" in a:
         # Only missing ordinary members and authorized shared links. Writable roots are never visited.
@@ -185,7 +206,11 @@ def install(root, inv, a, old, diff, tree):
         if old:
             retire(root, inv, old, os.path.dirname(tree))
         src = os.path.join(tree, inv.out)
-        W.save_owner(root, inv.out, dict(proof=a["proof"], root=W.identity(src)))
+        # The queue cannot identify mounts before admission or after row removal.
+        aliases = [r for b, r, v in inv.members() if b == inv.out and isinstance(v, str)
+                   and os.path.normpath(os.path.join(os.path.dirname(r), v)) in inv.shared]
+        W.save_owner(root, inv.out, dict(request=a["proof"], proof=P.digest([a["proof"], a["inbox"]]),
+                                         aliases=aliases, root=W.identity(src)))
         rename(src, os.path.join(data, inv.out))
         C.fsync_paths([top, data])
 
@@ -205,14 +230,33 @@ def references(data):
     """Check live executor rows too. A delayed cold list cannot override a later queue admission."""
     import taskq
     refs = {}
+    known = {}
     for row in taskq.read_tasks():
         sp = row.get("spec") or {}
+        known[sp.get("out")] = row["key"]
         for m in (sp.get("params", {}).get("mounted") or {}).get("mounts", ()):
             if m["mode"] == "ro":
                 p = os.path.join(data, sp["out"], m["target"])
                 if os.path.islink(p):
                     dest = os.path.relpath(os.path.realpath(p), data)
                     refs.setdefault(dest, set()).add(row["key"])
+    root = os.path.dirname(data)
+    top = os.path.join(data, P.WS_COPIES)
+    if os.path.isdir(top):
+        W.identity(top)
+        for name in os.listdir(top):
+            out = os.path.join(P.WS_COPIES, name)
+            if not P.copy_root(out, shared=False) or out in known:
+                continue
+            owner = W.bound(root, out)
+            for r in owner["aliases"]:
+                if not C.under(r, out) or C.rel_under(r) != r:
+                    raise ValueError(f"invalid mount reference: {r}")
+                link = os.path.join(data, r)
+                dest = os.path.normpath(os.path.join(os.path.dirname(r), os.readlink(link)))
+                if not P.copy_root(dest, shared=True):
+                    raise ValueError(f"invalid shared reference: {r}")
+                refs.setdefault(dest, set()).add(out)
     return refs
 
 
@@ -252,7 +296,13 @@ def compare(data, inv, cache, ops, *, inputs=False, check="precheck", skip_priva
             if os.path.islink(p):
                 raise ops.Bad(f"linked writable root: {path}")
             return
+        shared = os.path.join(*path.split("/")[:2])
+        if shared not in inv.roots or inv.roots[shared][0] != "ro":
+            shared = None
         if path not in wanted:
+            if shared:
+                changes.setdefault(shared, []).append(path)
+                return
             if inputs and C.under(path, out):
                 return
             raise ops.Bad(f"workspace copy contains unexpected entries: {path}; keeping the copy for inspection")
@@ -266,6 +316,8 @@ def compare(data, inv, cache, ops, *, inputs=False, check="precheck", skip_priva
                 change(path)
         elif isinstance(value, list) and stat.S_ISREG(st.st_mode):
             files.append([path, *value[:3]])
+        elif shared:
+            change(path)
         else:
             raise ops.Bad(f"unexpected mount type: {path}")
         seen.add(path)
@@ -314,6 +366,7 @@ def authorize(a, inv, diff, data, ops):
 def prepare(a, ops):
     """Reserve an isolated receiver or finish its exact request. Compare never repairs a tree."""
     import ws
+    import mounted
     R = ops.root()
     data = ops.sub(R, "data")
     if a["out"] != ws.mounted_copy(a["key"]):
@@ -322,6 +375,10 @@ def prepare(a, ops):
     inputs = "repair" in a or "stopped" in a
     if not inputs and not re.fullmatch("[a-f0-9]{64}", a.get("proof", "")):
         raise ops.Bad("missing initial delivery proof")
+    if "cancel" in a:
+        with ops.lock(R):
+            revoke(area(R, inv.out), address=a["cancel"])
+        return dict(missing=[])
     cache = mounted.Verified()
     scopes = {b: mounted.Verified(R, b) for b in (inv.out, *inv.shared)}
     with ops.lock(R):
@@ -331,12 +388,15 @@ def prepare(a, ops):
         for index in scopes.values():
             index.load()
             cache.previous.update(index.previous)
-        replace = old and not inputs and old["proof"] != a["proof"]
+        replace = old and not inputs and old.get("request") != a["proof"]
         diff = compare(data, inv, cache, ops, inputs=inputs, skip_private=replace, check=a.get("check", "precheck"))
         if busy := authorize(a, inv, diff, data, ops):
             return dict(busy=busy)
         if "stopped" in a:
             return dict(missing=[])
+        if not inputs and not diff and old and "inbox" not in a:
+            revoke(area(R, inv.out))
+            return installed(R, data, inv.out)
         # Replacement needs every file in the root, even those still matching in the old copy.
         if not inputs and any(b not in inv.shared for b in diff):
             diff = {b: v for b, v in diff.items() if b in inv.shared}
@@ -375,7 +435,7 @@ def commit(R, data, inv, a, old, diff, tree, scopes, cache, ops):
         if changed := set(inv.shared).intersection(diff):
             refs = references(data)
             for b in changed:
-                permitted = set(a.get("repair", {}).get("users", {}).get(b, ())) | {a["key"]}
+                permitted = set(a.get("repair", {}).get("users", {}).get(b, ())) | {a["key"], inv.out}
                 if other := refs.get(b, set()) - permitted:
                     return dict(busy=sorted(other))
                 path = os.path.join(data, b)
@@ -401,4 +461,8 @@ def commit(R, data, inv, a, old, diff, tree, scopes, cache, ops):
             index.current = {**index.previous, **index.current}
         index.current[""] = [st.st_dev, st.st_ino]
         index.save()
-    return dict(missing=[], private_bytes=C.du([os.path.join(data, inv.out)])[0])
+    return installed(R, data, inv.out)
+
+
+def installed(root, data, out):
+    return dict(missing=[], proof=W.bound(root, out)["proof"], private_bytes=C.du([os.path.join(data, out)])[0])

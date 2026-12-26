@@ -3,7 +3,7 @@
 machine's root (local machines too). Root R is TASKQ_ROOT; store operations also get the data dir (data). Operations import
 only what they need, and progress goes to stderr.
 
-    python3 site_ops.py <op> [workspace-8]    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
+    python3 site_ops.py <op> [workspace-9]    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
                                 on failure: non-zero exit, error on stderr. Operations: status, states, progress, queue, prepare_copy,
                                 list, drop, gc, env_mark, env_states, inventory, send, publish, baseline, collect,
                                 facts, backup (orchestrated by tunnel.backup)
@@ -236,11 +236,16 @@ def op_drop(a):
                 raise Bad(f"{key}: execution still owned")
             row = W.owner(R, out, optional=True)
             present = os.path.lexists(os.path.join(data, out))
+            import delivery
+            parent = delivery.area(R, out)
             if not row and not present:
+                if a.get("request"):
+                    delivery.revoke(parent, a["request"][:32])
                 return True
             if not row or not (proto.same_submission(row, a.get("added")) or
                                "added" not in row and row["proof"] == a.get("proof")):
                 raise Bad(f"{key}: stale cleanup")
+            delivery.revoke(parent, row.get("request", "")[:32])
             if W.via_link(data, proto.TASK_LOGS):
                 raise Bad("invalid task log path")
             if present:
@@ -531,6 +536,12 @@ def op_gc(A):
     with lock(R):
         free = initial = shutil.disk_usage(data).free
         import delivery
+        # Hub serializes GC with sends. An open transport can finish only in isolation.
+        receivers = sub(R, "inbox")
+        if os.path.isdir(receivers) and not os.path.islink(receivers):
+            for name in os.listdir(receivers):
+                if proto.copy_root(proto.WS_COPIES + "/" + name, shared=False):
+                    delivery.revoke(os.path.join(receivers, name))
         refs = delivery.references(data) if free < soft else {}
         for rel in A["cold"]:
             if rel in refs:

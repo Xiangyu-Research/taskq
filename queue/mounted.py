@@ -1,5 +1,4 @@
 """Mounted workspace export and publication. Only explicit rw targets can change the Store."""
-import errno
 import fcntl
 import hashlib
 import json
@@ -10,9 +9,10 @@ import stat
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 
 import common as C
+from delivery import rename
 import proto as P
 import ws_files as W
 
@@ -497,11 +497,11 @@ def protected_version(fd):
 def rename_verified(src, dst, row):
     """Carry a digest across rename only while the same inode is protected against writers."""
     if not row:
-        os.replace(src, dst)
+        rename(src, dst)
         return None
     with open(src, "rb", opener=C.open_log) as f:
         protected = protect_version(f.fileno(), row[:-1])
-        os.replace(src, dst)
+        rename(src, dst)
         if protected:
             stamp = protected_version(f.fileno())
             if stamp and stamp[:-1] == row[:-2]:
@@ -593,58 +593,75 @@ def receiving_volume(root, inbox, targets, sizes, proof):
         mount = volume(path)
         if mount != local:
             need[mount] = need.get(mount, 0) + size
-    if not need:
-        return tmp
-    os.makedirs(tmp, exist_ok=True)
-    W.identity(tmp)
-    if need.keys() != {volume(join(tmp, "probe"))} or any(C.under(tmp, p) or C.under(p, tmp) for p in targets):
-        raise ValueError(f"no private staging on destination mounts {sorted(need)}")
-    if shutil.disk_usage(tmp).free < sum(need.values()):
-        raise ValueError(f"not enough space for cross-volume publication at {tmp}")
-    with tempfile.TemporaryDirectory(dir=tmp, prefix=".fetch-" + proof + "-") as probe:
-        with tempfile.NamedTemporaryFile(dir=probe, delete=False) as f:
-            os.replace(f.name, join(probe, "probe"))
+    if need:
+        os.makedirs(tmp, exist_ok=True)
+        W.identity(tmp)
+        if need.keys() != {volume(join(tmp, "probe"))} or any(C.under(tmp, p) or C.under(p, tmp) for p in targets):
+            raise ValueError(f"no private staging on destination mounts {sorted(need)}")
+        if shutil.disk_usage(tmp).free < sum(need.values()):
+            raise ValueError(f"not enough space for cross-volume publication at {tmp}")
+    for parent in ([tmp, inbox] if need else [inbox]):
+        with tempfile.TemporaryDirectory(dir=parent) as probe:
+            with tempfile.NamedTemporaryFile(dir=probe, delete=False) as f:
+                rename(f.name, join(probe, "probe"))
     return tmp
 
 
-def install(src, dst, link, tmp, proof, row):
-    """Cross mounts through a private same-volume inode, never through the user's tree."""
+def stage_member(stack, src, dst, link, tmp, proof, row):
+    """Complete all cross-mount copies before the first destructive change."""
     if link is not None:
         os.makedirs(os.path.dirname(src), exist_ok=True)
         os.symlink(link, src)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    try:
-        return rename_verified(src, dst, row)
-    except OSError as exc:
-        if exc.errno != errno.EXDEV:
-            raise
-    os.makedirs(tmp, exist_ok=True)
-    W.identity(tmp)
-    with receiver(tmp, proof, single=True) as base:
-        part = join(base, "member")
-        if link is None:
-            os.close(os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-        else:
-            os.symlink(link, part)
-        st = os.lstat(part)
-        owned = join(base, f"member-{st.st_dev}-{st.st_ino}")
-        os.rename(part, owned)
-        part = owned
-        try:
-            if link is None:
-                shutil.copy2(src, part)
-                C.fsync_paths([part])
-                if not row or C.sha256(part) != row[-1]:
-                    raise ValueError("cross-volume copy changed")
-            if not os.path.samestat(st, os.lstat(part)):
-                raise ValueError("publication temporary file replaced")
-            os.replace(part, dst)
-        finally:
-            if os.path.lexists(part):
-                if not os.path.samestat(st, os.lstat(part)):
-                    raise ValueError("publication temporary file replaced")
-                os.unlink(part)
+    if volume(src) == volume(dst):
+        return src, row
+    base = stack.enter_context(receiver(tmp, proof, single=True))
+    part = join(base, "member")
+    if link is None:
+        os.close(os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    else:
+        os.symlink(link, part)
+    st = os.lstat(part)
+    owned = join(base, f"member-{st.st_dev}-{st.st_ino}")
+    os.rename(part, owned)
+    if link is None:
+        shutil.copy2(src, owned)
+        if not os.path.samestat(st, os.lstat(owned)):
+            raise ValueError("publication temporary file replaced")
+        C.fsync_paths([owned])
+        if not row or C.sha256(owned) != row[-1]:
+            raise ValueError("cross-volume copy changed")
+    if not os.path.samestat(st, os.lstat(owned)):
+        raise ValueError("publication temporary file replaced")
+    return owned, None
 
+
+def displaced(path, meta, tmp, proof):
+    parent = meta if volume(path) == volume(join(meta, "probe")) else tmp
+    return join(parent, ".displaced-" + proof + "-" + P.digest(path))
+
+
+def verify_old(path, expected):
+    st = os.lstat(path)
+    if stat.S_ISDIR(st.st_mode):
+        return expected == DIRECTORY and not os.listdir(path)
+    if stat.S_ISLNK(st.st_mode):
+        return expected == os.readlink(path)
+    return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+            and expected == [st.st_size, st.st_mtime_ns, C.sha256(path)])
+
+
+def protect_old(path, saved, expected):
+    """Hold the actual displaced object outside disposable areas, including across a process crash."""
+    if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
+        raise ValueError(f"linked publication ancestor: {path}")
+    rename(path, saved)
+    C.fsync_paths([os.path.dirname(path), os.path.dirname(saved)])
+    if not verify_old(saved, expected):
+        try:
+            rename(saved, path)
+        except OSError as exc:
+            raise ValueError(f"publication conflict at {path}, preserved at {saved}") from exc
+        raise ValueError(f"publication conflict at {path}")
 
 
 def destinations(a, sp, rw):
@@ -818,9 +835,8 @@ def publish(a, data, sp, tunnel, ops):
 
     # Reserved under .taskq so backup scans can skip unpublished results.
     reclaim(meta, proof)
-    if retry:
-        reclaim(join(ops.root(), P.ROOT["tmp"]), proof, single=True)
-    with receiver(meta, proof) as inbox:
+    reclaim(join(ops.root(), P.ROOT["tmp"]), proof, single=True)
+    with receiver(meta, proof) as inbox, ExitStack() as stack:
         prefetch = a.get("prefetch")
         if prefetch:
             if not prefetch.startswith(".fetch-") or os.path.basename(prefetch) != prefetch:
@@ -837,7 +853,8 @@ def publish(a, data, sp, tunnel, ops):
             recheck()
             if W.marker_stamp(root, marker):
                 raise ValueError("unexpected Store completion marker")
-            old, old_dirs = set(), set()
+            old, old_dirs, changes, held = set(), set(), {}, {}
+            tmp = join(ops.root(), P.ROOT["tmp"])
             for tgt, src in rw.items():
                 observed = tree(src, retry=retry, cache=cache)
                 if current[tgt] != observed:
@@ -851,38 +868,59 @@ def publish(a, data, sp, tunnel, ops):
                     r = join(prefix, rel)
                     previous, actual = before.get(rel), now.get(rel)
                     desired = wanted.get(r)
-                    if matches(actual, previous, baseline=True) or matches(actual, desired):
+                    path = join(src, rel)
+                    saved = displaced(path, meta, tmp, proof) if previous is not None else None
+                    if retry and saved and os.path.lexists(saved):
+                        if not verify_old(saved, previous):
+                            raise ValueError(f"publication conflict at {path}, preserved at {saved}")
+                        held[saved] = previous
+                        if actual is None:
+                            continue
+                    if matches(actual, desired):
                         continue
-                    if retry and actual is None and (previous == DIRECTORY or desired == DIRECTORY):
-                        continue  # interrupted file/directory replacement
-                    raise ValueError(f"writable source changed outside this task: {join(src, rel)}")
+                    if not matches(actual, previous, baseline=True):
+                        raise ValueError(f"writable source changed outside this task: {path}")
+                    if actual is not None:
+                        changes[path] = (saved, actual)
                 old.update(join(src, rel) for rel in (*fs, *ls))
                 old_dirs.update(join(src, d) for d in ds)
             elapsed("conflict check")
-            sizes = ((targets[r], want[r][0] if r in incoming else 0) for r in (*incoming, *links, *dirs))
-            tmp = receiving_volume(ops.root(), inbox, rw.values(), sizes, proof)
-            sent["publishing"] = proof
-            W.write_sent(root, sent)
             new_dirs = {targets[d] for d in dirs}
             new = {targets[r] for r in (*want, *links)}
             gone = sorted(old - new)
-            for path in gone:
-                cache.current.pop(path, None)
-                os.unlink(path)
-            for path in sorted(old_dirs - new_dirs, key=len, reverse=True):
-                os.rmdir(path)
-            for path in sorted(new_dirs, key=len):
-                os.makedirs(path, exist_ok=True)
-            carried = 0
-            for r in (*incoming, *links):
-                dst = targets[r]
-                cache.current.pop(dst, None)
-                cache.previous.pop(dst, None)
+            additions = set(incoming) | {r for r in links if targets[r] in changes or targets[r] not in old}
+            sizes = [(targets[r], want[r][0] if r in incoming else 0) for r in additions]
+            sizes.extend((p, 0) for p in changes.keys() | (new_dirs - old_dirs))
+            tmp = receiving_volume(ops.root(), inbox, rw.values(), sizes, proof)
+            staged_paths = {}
+            for r in sorted(additions):
                 src = paths[r] if r in incoming else join(inbox, r)
-                row = install(src, dst, links.get(r), tmp, proof, staged.current.get(src))
-                if row:
-                    cache.current[dst] = row
-                    carried += 1
+                staged_paths[r] = stage_member(stack, src, targets[r], links.get(r), tmp, proof, staged.current.get(src))
+            sent["publishing"] = proof
+            W.write_sent(root, sent)
+            recheck()
+            for path in sorted(changes, key=len, reverse=True):
+                saved, expected = changes[path]
+                protect_old(path, saved, expected)
+                held[saved] = expected
+                cache.current.pop(path, None)
+                cache.previous.pop(path, None)
+            try:
+                for path in sorted(new_dirs - old_dirs, key=len):
+                    if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
+                        raise ValueError(f"linked publication ancestor: {path}")
+                    os.mkdir(path)
+                carried = 0
+                for r, (src, evidence) in staged_paths.items():
+                    dst = targets[r]
+                    if os.path.realpath(os.path.dirname(dst)) != os.path.dirname(dst):
+                        raise ValueError(f"linked publication ancestor: {dst}")
+                    row = rename_verified(src, dst, evidence)
+                    if row:
+                        cache.current[dst] = row
+                        carried += 1
+            except FileExistsError as exc:
+                raise ValueError(f"publication conflict at {exc.filename}") from exc
             for r in logs:
                 for path in log_paths(r):
                     C.atomic_copy(paths[r], path)
@@ -891,7 +929,12 @@ def publish(a, data, sp, tunnel, ops):
             C.fsync_paths({targets[r] for r in want} | log_files)
             C.fsync_paths({os.path.dirname(p) for p in old | old_dirs | new | new_dirs | log_files} | new_dirs, missing_ok=True)
             elapsed("fsync")
-            sent["writable"] = confirm()
+            final_tree = confirm()
+            for path, expected in held.items():
+                if not verify_old(path, expected):
+                    raise ValueError(f"displaced object changed: {path}")
+            recheck()
+            sent["writable"] = final_tree
             elapsed("final verification")
             if success:
                 W.commit_step(root, marker)
@@ -899,6 +942,8 @@ def publish(a, data, sp, tunnel, ops):
             if bool(stamp) != success:
                 raise ValueError("completion marker changed during publication")
             commit(stamp)
+            for path, expected in held.items():
+                (os.rmdir if expected == DIRECTORY else os.unlink)(path)
             cache.save()
             elapsed("commit")
     return dict(files=len(incoming), links=len(links), deleted=gone, receipt=proof)

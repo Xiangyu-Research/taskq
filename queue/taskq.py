@@ -1427,7 +1427,7 @@ def _admit(row, request, current):
     import ws_files as W
     out = row["spec"]["out"]
     if not proto.copy_root(out, shared=False):
-        return
+        raise ValueError("unmanaged execution copy")
     root = os.path.realpath(os.environ["TASKQ_ROOT"])
     proof = request.get("proof")
     if current is None and not proof:
@@ -1441,13 +1441,14 @@ def _admit(row, request, current):
         W.save_owner(root, out, dict(owner, added=current["added"]), guard=queue_publish_fence)
 
 
-def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=False, receipts=None):
+def add_tasks(new, *, verify_only=False, partial=False, dry_run=False, receipts=None):
     """Queue frozen steps. A duplicate delivery confirms the exact original definition.
     For advancement, a None error marks a stale selection skipped without raising an alert. A received item with first set (a
     directed move) goes ahead of the queue order.
     """
     import ws
     messages, errors, pending, previous, first = [], {}, {}, {}, set()
+    receive = receipts is not None
     requests = {}
     for item in new:
         raw = item.get("spec")
@@ -1469,7 +1470,7 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
         if partial:
             previous[key] = item["predecessor_added"]
         row = dict(key=key, nice=item["nice"], spec=s, params=s["params"], recipe=proto.WS_RECIPE, exp=None)
-        if receipts is not None:
+        if receive:
             requests[key] = item
         if receive and item.get("first"):
             first.add(key)
@@ -1482,7 +1483,7 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
     if not pending:
         return (X["spec_refused"] if errors else 0), messages, errors
     with nullcontext() if dry_run else Lock():
-        if receipts is not None and not have_queue():
+        if receive and not have_queue():
             raise DiskError("executor queue unavailable")
         tasks = read_tasks() if not dry_run or have_queue() else []
         have = {t["key"]: t for t in tasks}
@@ -1490,20 +1491,17 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
             refused = {}
             for key in list(pending):
                 if key not in have and not verify_only:
-                    if receipts is not None:
-                        _admit(pending[key], requests[key], None)
+                    _admit(pending[key], requests[key], None)
                     continue
                 row = pending.pop(key)
                 if key in have and frozen.identical(have[key].get("spec"), row["spec"]):
                     messages.append(f"exists, skipped: {key}")
-                    if receipts is not None:
-                        _admit(row, requests[key], have[key])
-                        receipts[key] = dict(status="ok", added=have[key]["added"])
+                    _admit(row, requests[key], have[key])
+                    receipts[key] = dict(status="ok", added=have[key]["added"])
                 else:
                     why = "not in queue" if key not in have else "different frozen definition"
                     refused[key] = f"{proto.VERIFY_REFUSED}{key}: {why}"
-                    if receipts is not None:
-                        receipts[key] = dict(status="absent" if key not in have else "refused", message=why)
+                    receipts[key] = dict(status="absent" if key not in have else "refused", message=why)
             if verify_only or refused or not pending:
                 rc = X["spec_refused"] if errors else REFUSED if refused else 0
                 return rc, messages, {**refused, **errors}
@@ -1559,7 +1557,7 @@ def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=F
                                 data={"by": actor}) for row in inserted])
             else:
                 write_tasks(tasks)
-            if receipts is not None:
+            if receive:
                 for t in inserted:
                     _admit(t, requests[t["key"]], t)
                 receipts.update({t["key"]: dict(status="ok", added=t["added"]) for t in inserted})
@@ -1588,7 +1586,7 @@ def executor_edits(action, requests):
         new = [dict(nice=r["nice"] if action == "add" else 0, spec=r["spec"], proof=r.get("proof"), added=r.get("added"), first=action == "add" and r.get("first") is True)
                for r in requests.values()]
         try:
-            _, _, errors = add_tasks(new, receive=True, verify_only=action == "verify", receipts=rows)
+            _, _, errors = add_tasks(new, verify_only=action == "verify", receipts=rows)
         except S.SpecError as e:  # add validates a single step
             return {next(iter(requests)): dict(status="spec_refused", message=str(e))}
         for k, error in errors.items():
@@ -1659,30 +1657,6 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
     return dict(status="ok", added=added)
 
 
-def receive(a):
-    """Private worker transport. A hub queue is written only by submit and advance."""
-    if _DB:
-        return _err("the Hub cannot receive executor tasks", 2)
-    try:
-        rows = json.load(sys.stdin)
-        rows = rows if isinstance(rows, list) else [rows]
-        if not rows or not all(isinstance(x, dict) for x in rows):
-            raise S.SpecError("expected a list of frozen steps")
-        if any(isinstance(x.get("out"), str) and proto.copy_root(x["out"], shared=False) for x in rows):
-            raise S.SpecError("workspace admission requires delivery evidence")
-        new = [dict(nice=a.nice, spec=x) for x in rows]
-        rc, messages, errors = add_tasks(new, receive=True, verify_only=a.verify_only)
-        for msg in messages:
-            print(msg)
-        for msg in errors.values():
-            print(msg, file=sys.stderr)
-        return rc
-    except json.JSONDecodeError as e:
-        return _err(f"cannot receive JSON: {e}", proto.EXIT["spec_refused"])
-    except ValueError as e:
-        return _err(f"cannot receive: {e}", proto.EXIT["spec_refused"])
-
-
 def cmd_set_nice(a):
     """Change nice in this queue (on the hub, the next pass follows it in the queue of the executor each task is assigned to: its
     rnice). -n: only print what would change."""
@@ -1716,23 +1690,7 @@ RECORDS = ("stopped", "inputs", "released", "failtail", "skips")
 
 
 def cmd_remove(a):
-    if a.if_idle is None:
-        return remove_keys(a.keys)
-    added, expected = a.if_idle
-    try:
-        added = float(added)
-    except ValueError:
-        added = 0
-    if (_DB or not cfg.on_executor() or len(a.keys) != 1 or expected not in proto.RESTING
-            or not proto.valid_stamp(added)):
-        return _err("invalid executor idle check", REFUSED)
-    try:
-        rc = remove_keys(a.keys, idle=(added, expected))
-    except (OSError, ValueError) as e:
-        return _err(f"cannot confirm idle task: {e}", REFUSED)
-    if rc == GONE:
-        print(f"idle check: absent {a.keys[0]}")
-    return rc
+    return remove_keys(a.keys)
 
 
 def _idle_lease(key):
@@ -2193,10 +2151,6 @@ def _parser(alias):
     sub.choices["stop"].add_argument("--why", default="")
     p = route("retry", cmd_retry, description="let failed or skipped tasks run again: clear their skips and failure record here (the hub's next pass clears it on the executor holding them)")
     p.add_argument("keys", nargs="*")
-    p = route("add", receive)
-    p.add_argument("--nice", type=int, required=True)
-    p.add_argument("--frozen-stdin", action="store_true", required=True)
-    p.add_argument("--verify-only", action="store_true", help="confirm matching definitions without adding missing tasks")
     p = route("set-nice", cmd_set_nice, short="nice", hub=True,
               description="Change priority. Lower values run first.")
     if alias == "nice":
@@ -2206,7 +2160,6 @@ def _parser(alias):
     p.add_argument("-n", "--dry-run", action="store_true", help="only print what would change")
     p.add_argument("keys", nargs="+")
     p = route("remove", cmd_remove, short="rm", hub=True)
-    p.add_argument("--if-idle", nargs=2, help=argparse.SUPPRESS)
     p.add_argument("keys", nargs="+")
     p = route("show", cmd_show, hub=True)
     p.add_argument("--json", action="store_true")

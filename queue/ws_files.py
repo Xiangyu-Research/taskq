@@ -119,7 +119,10 @@ def marker_stamp(root, marker):
 def commit_step(root, marker):
     if marker_stamp(root, marker):
         raise ValueError("unexpected completion marker")
-    C.atomic_write(os.path.join(root, marker), "")
+    path = os.path.join(root, marker)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "xb") as f:
+        os.fsync(f.fileno())
     C.fsync_paths(dirs_up(root, [marker]))
 
 
@@ -174,7 +177,7 @@ def owner(root, out, *, optional=False):
             or not isinstance(row.get("root"), list) or len(row["root"]) != 2
             or not all(type(n) is int for n in row["root"]) or "added" in row and not P.valid_stamp(row["added"])):
         raise OSError(f"invalid copy record: {out}")
-    attempt = set(row) - {"proof", "root", "added"}
+    attempt = set(row) - {"proof", "root", "added", "request", "aliases"}
     if attempt and (attempt not in ({"launch"}, {"success"}) or "added" not in row
                     or not re.fullmatch("[0-9a-f]{64}", str(row[next(iter(attempt))]))):
         raise OSError("invalid execution evidence")

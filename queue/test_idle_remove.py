@@ -31,7 +31,11 @@ def plan():
 
 
 def remove(idle):
-    return taskq.run(["remove", "--if-idle", *idle, "--", key])[0]
+    try:
+        result = taskq.executor_edits("remove", {key: dict(idle=idle)})[key]
+    except (ValueError, OSError):
+        return taskq.REFUSED
+    return 0 if result["status"] == "ok" else taskq.REFUSED
 
 
 idle = plan()

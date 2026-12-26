@@ -47,11 +47,11 @@ def main():
         (queue / "tasks.jsonl").touch()
 
         def tq(*args, stdin=None):
-            return subprocess.run([sys.executable, str(CORE / "queue" / "taskq.py"), *args],
+            return subprocess.run([sys.executable, str(CORE / "queue" / ("testdata/sample.py" if args[0] == "seed" else "taskq.py")), *args],
                                   env=dict(env, TASKQ_DIR=str(queue)), input=stdin, capture_output=True, text=True, timeout=20)
 
         claim = ("next", "--worker", "fixture", "--envs", "demo", "--device", "gpu")
-        added = tq("add", "--nice", "0", "--frozen-stdin", stdin=json.dumps(spec))
+        added = tq("seed", stdin=json.dumps(spec))
         assert added.returncode == 0, added
         missed = tq(*claim)
         assert missed.returncode == proto.EXIT["nothing"], missed

@@ -102,7 +102,8 @@ for pending in ("queue", "unknown", "claim", "copies"):
 MG.offline(offline, False)
 assert stamp7.read_text() == "7\n"
 MG.offline(offline, True)
-assert stamp7.read_text() == "8\n"
+assert stamp7.read_text() == f"{proto.FORMAT}\n"
+MG.offline(offline, True)
 ok("a drained root is upgraded explicitly, queue and unknown ownership prevent switching", True)
 
 write(HUB_STAMP, f"{F}\n")

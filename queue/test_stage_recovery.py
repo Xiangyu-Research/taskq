@@ -134,3 +134,41 @@ with (patch.object(RT.RM, "op", side_effect=request),
     assert placement()["claim_token"] == "second" and placement()["remote_added"] == added
     assert "send" not in ops and remote.get("stopped", key)
     fixture.passed("only a verified idle predecessor can change its assignment and it stays stopped until resumed")
+
+# No-file stage. The first add is still in flight when the Hub retries and then abandons it.
+assert not pipeline.execute(pipeline.parse(["--cmd", "true"]))
+key, = [t["key"] for t in taskq.read_tasks() if t["key"] != key]
+store.claim_new(key, dict(assigned=site, token="empty", since=3))
+pending = []
+reservations = []
+
+
+def delayed(name, action, k, **args):
+    if action != "add":
+        return edit(name, action, k, **args)
+    pending.append(args)
+    return RT.RM.Edit("unknown", "delayed add")
+
+
+def capture(name, what, data=None, *args, **kw):
+    if what == "prepare_copy" and "inbox" not in data:
+        reservations.append(data)
+    return request(name, what, data, *args, **kw)
+
+
+with (patch.object(RT.RM, "op", side_effect=capture), patch.object(RT.RM, "edit", side_effect=delayed),
+      patch.dict(RT.M.MACHINES[site], budget=(0, 0)), patch.object(proto, "OUT_GB", 0)):
+    for _ in range(2):
+        with errors(RT.RelayError, "delayed add"):
+            RT.stage(site, key, nice=3, token="empty")
+    assert pending[0] == pending[1]
+    RT.abandon(site, key, RT.Placement.of(placement()), note="withdraw")
+    assert not taskq.claim_info(key)
+    assert edit(site, "add", key, **pending[0]).status != "ok"
+    late = reservations[0]
+    check = request(site, "prepare_copy", late, check="precheck")
+    fresh = request(site, "prepare_copy", dict(late, inbox=check["inbox"]), check="recheck")
+    assert fresh["proof"] != pending[0]["proof"]
+    assert edit(site, "add", key, **pending[1]).status != "ok"
+    assert not remote.read_tasks(keys=[key])[0]
+    fixture.passed("late_admission: neither a delayed add nor a replayed empty reservation revives a retired copy")

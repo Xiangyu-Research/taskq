@@ -46,8 +46,11 @@ class Delivery(TestCase):
 
     def deliver(self):
         check = O.op_prepare_copy(self.req)
-        fixture.receive(self.root, dict(check, files=check["missing"]), self.ex.wire, self.sp)
-        self.assertFalse(O.op_prepare_copy(dict(self.req, inbox=check["inbox"]))["missing"])
+        if "inbox" in check:
+            fixture.receive(self.root, dict(check, files=check["missing"]), self.ex.wire, self.sp)
+            check = O.op_prepare_copy(dict(self.req, inbox=check["inbox"]))
+        self.assertFalse(check["missing"])
+        self.proof = check["proof"]
         M.remember(dict(ws=str(self.home), to="site", step=1, token="test", writable=self.ex.writable))
 
     def publish(self, partial, listing=None):
@@ -104,11 +107,16 @@ class Delivery(TestCase):
             old = path.stat()
             path.write_text("!" * old.st_size)
             os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        original = self.proof
         self.sp.update(key="peer", out=ws.mounted_copy("peer"))
         self.prepare()
+        check = O.op_prepare_copy(self.req)
+        fixture.receive(self.root, dict(check, files=check["missing"]), self.ex.wire, self.sp)
+        self.assertIn("busy", O.op_prepare_copy(dict(self.req, inbox=check["inbox"])))
+        self.assertEqual((self.private / self.names[0]).read_text(), "!!!!")
+        O.op_drop(dict(key="job", proof=original))
         self.deliver()
         self.assertEqual((self.data / self.sp["out"] / "ro/first").read_text(), "abcdef")
-        self.assertEqual((self.private / self.names[0]).read_text(), "!!!!")
 
     def test_stale_complete(self):
         self.deliver()
@@ -238,6 +246,88 @@ class Delivery(TestCase):
             O.op_prepare_copy(dict(self.req, inbox=check["inbox"], proof="f"*64))
         self.assertFalse(self.private.exists())
 
+    def test_offline_inventory(self):
+        import migrate
+        import json
+        shared, = self.ex.shared
+        target = self.data / shared
+        shutil.copytree(self.ro, target)
+        stamp = self.root / P.ROOT["format"]
+        fixture.write(stamp, "7\n")
+        fixture.write(self.root / P.ROOT["queue"] / P.QUEUE["tasks"], "")
+        (self.root / P.ROOT["tmp"]).mkdir(exist_ok=True)
+        manifest = self.home / "trusted.json"
+        manifest.write_text(json.dumps(self.ex.wire))
+        with self.assertRaises(migrate.Stop):
+            migrate.offline(self.root, True)
+        migrate.offline(self.root, True, inventories=[manifest])
+        self.assertEqual(stamp.read_text().strip(), str(P.FORMAT))
+        stamp.write_text("8\n")
+        (target / "old.tunnelpart").write_text("old")
+        with self.assertRaises(migrate.Stop):
+            migrate.offline(self.root, True, inventories=[manifest])
+        self.assertEqual(stamp.read_text(), "8\n")
+        migrate.offline(self.root, True, quarantine=[target.name])
+        self.deliver()
+        self.deliver()
+        self.assertTrue(target.exists())
+        self.assertFalse((target / "old.tunnelpart").exists())
+
+    def test_late_install(self):
+        import delivery
+        import ws_files as W
+        check = O.op_prepare_copy(self.req)
+        fixture.receive(self.root, dict(check, files=check["missing"]), self.ex.wire, self.sp)
+        self.assertTrue(O.op_drop(dict(key="job", request=self.req["proof"])))
+        self.assertFalse(Path(delivery.inbox(str(self.root), self.ex.out, check["inbox"])).exists())
+        with self.assertRaises(OSError):
+            O.op_prepare_copy(dict(self.req, inbox=check["inbox"]))
+        self.deliver()
+        original = self.proof
+        self.assertEqual(O.op_prepare_copy(self.req)["proof"], original)
+        self.assertTrue(O.op_drop(dict(key="job", proof=original)))
+        self.deliver()
+        self.assertNotEqual(self.proof, original)
+        with self.assertRaises(OSError):
+            W.bound(self.root, self.ex.out, proof=original)
+
+    def test_late_changes(self):
+        import ws_files as W
+        for action in ("create", "overwrite", "delete"):
+            with self.subTest(action=action):
+                self.setUp()
+                self.deliver()
+                name = "new" if action == "create" else "first"
+                path, result = self.rw / name, self.private / "out" / name
+                if action == "delete":
+                    (result.parent / "alias").unlink()
+                    result.unlink()
+                else:
+                    result.write_text("worker")
+                write = W.write_sent
+                def intervene(root, sent):
+                    write(root, sent)
+                    if "publishing" in sent:
+                        path.write_text("external")
+                with patch.object(W, "write_sent", intervene), self.assertRaisesRegex(ValueError, "conflict"):
+                    self.publish(None)
+                self.assertEqual(path.read_text(), "external")
+                self.assertEqual(result.read_text() if result.exists() else None, None if action == "delete" else "worker")
+                self.assertFalse((self.home / self.sp["done"][0]).exists())
+                self.assertNotIn("published", W.read_sent(self.home))
+
+    def test_shared_surplus(self):
+        self.deliver()
+        O.op_drop(dict(key="job", proof=self.proof))
+        shared, = self.ex.shared
+        (self.data / shared / "unexpected.tunnelpart").write_text("preserve")
+        self.sp.update(key="peer", out=ws.mounted_copy("peer"))
+        self.prepare()
+        self.deliver()
+        self.assertFalse((self.data / shared / "unexpected.tunnelpart").exists())
+        saved, = (self.root / P.ROOT["quarantine"]).rglob("unexpected.tunnelpart")
+        self.assertEqual(saved.read_text(), "preserve")
+
     def test_real_exdev(self):
         import tempfile
         if not os.access("/dev/shm", os.W_OK) or os.stat("/dev/shm").st_dev == self.home.stat().st_dev:
@@ -262,21 +352,19 @@ class Delivery(TestCase):
             self.assertEqual((target / "new").read_text(), "across")
             self.assertFalse((target / self.names[1]).exists())
 
+    def volume(self, path):
+        return int(self.home not in Path(path).parents)
+
     def test_before_member_identity(self):
-        import errno
         self.deliver()
         (self.private / "out/new").write_text("published")
         def run(kill):
-            rename, replace = os.rename, os.replace
-            def cross(src, dst, **kw):
-                if Path(dst) == self.rw / "new":
-                    raise OSError(errno.EXDEV, "other disk")
-                return replace(src, dst, **kw)
+            rename = os.rename
             def interrupted(src, dst, **kw):
                 if Path(src).name == "member":
                     kill()
                 return rename(src, dst, **kw)
-            with patch.object(os, "replace", side_effect=cross), patch.object(os, "rename", side_effect=interrupted):
+            with patch.object(M, "volume", self.volume), patch.object(os, "rename", side_effect=interrupted):
                 self.publish("early")
         fixture.crash_at(run)
         unknown, = (self.root / "tmp").glob(".fetch-*/member")
@@ -297,20 +385,15 @@ class Delivery(TestCase):
                                     links=[[self.ex.out + "/out/alias", text]]), self.sp, {"out": str(self.rw)})
 
     def test_publish_cut(self):
-        import errno
         self.deliver()
         (self.private / "out/new").write_text("published")
         def run(kill):
-            rename, copy = os.replace, shutil.copy2
-            def exdev(src, dst, **kw):
-                if Path(dst) == self.rw / "new" and self.home in Path(src).parents:
-                    raise OSError(errno.EXDEV, "other disk")
-                return rename(src, dst, **kw)
+            copy = shutil.copy2
             def interrupted(src, dst, **kw):
                 if self.home in Path(src).parents and Path(src).name == "new":
                     kill()
                 return copy(src, dst, **kw)
-            with patch.object(os, "replace", side_effect=exdev), patch.object(shutil, "copy2", side_effect=interrupted):
+            with patch.object(M, "volume", self.volume), patch.object(shutil, "copy2", side_effect=interrupted):
                 self.publish("cut")
         fixture.crash_at(run)
         self.assertFalse(list(self.rw.glob(".taskq-*.tmp")))

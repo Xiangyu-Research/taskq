@@ -69,8 +69,34 @@ def submit(count=5, nice=50, steps=1):
     return [t["key"] for t in taskq.read_tasks()]
 
 
+def mounted_step(key):
+    import ws
+    params = dict(ws="/" + key.split("@")[0], step=1, n=1, mounted=dict(virtual=False, mounts=[]))
+    sp = step(dict(key="sample", cmd="true", env="base", out="sample", done="DONE"))
+    return S.sendable(dict(sp, key=key, out=ws.mounted_copy(key), done=[ws.done_rel(1)], params=params, ws=params["ws"]))
+
+
+def seed(text, nice=0, verify=False):
+    """Synthetic, non-mounted worker fixtures use the normal validation and queue transaction."""
+    from unittest.mock import patch
+    import taskq
+    try:
+        rows = json.loads(text)
+        batch = [dict(nice=int(nice), spec=x) for x in (rows if isinstance(rows, list) else [rows])]
+        with patch.object(taskq, "_admit"):
+            rc, msgs, errors = taskq.add_tasks(batch, verify_only=verify, receipts={})
+        return rc, "\n".join(msgs), "\n".join(errors.values())
+    except (ValueError, SystemExit) as exc:
+        return 2, "", f"invalid JSON or spec: {exc}"
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
+    if mode == "seed":
+        rc, out, err = seed(sys.stdin.read())
+        print(out)
+        print(err, file=sys.stderr)
+        sys.exit(rc)
     if mode == "submit":
         submit()
     else:

@@ -67,7 +67,7 @@ def snapshot():
     return (open(queue, "rb").read(), E.keys(), E.taskq.claim_info(key))
 before = snapshot()
 assert before[1][key]["accepted"] and before[2]
-for core, options in [(OLDC, ["drop", "workspace-8"]), (sys.argv[4], ["drop"])]:
+for core, options in [(OLDC, ["drop", "workspace-9"]), (sys.argv[4], ["drop"])]:
     mixed = subprocess.run([sys.executable, os.path.join(core, "queue", "site_ops.py"), *options],
                            env=dict(os.environ, TASKQ_ROOT=E.SITE["root"]), input="{}", capture_output=True, text=True)
     assert mixed.returncode and "usage: site_ops" in mixed.stderr and snapshot() == before, mixed
@@ -272,7 +272,9 @@ try:
         assert C.format_on_disk(stamp) == 7
         migrate.offline(root, False)
         assert C.format_on_disk(stamp) == 7
-        migrate.offline(root, True)
+        mounted_dir = os.path.join(root, proto.ROOT["data"], proto.WS_COPIES)
+        drained = os.listdir(mounted_dir) if os.path.isdir(mounted_dir) else []
+        migrate.offline(root, True, quarantine=drained)
         assert C.format_on_disk(stamp) == proto.FORMAT
     migrate.offline(None, False)
     assert C.format_on_disk() == 7

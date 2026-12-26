@@ -290,10 +290,18 @@ def test_in_bundle(T, bid, path):
         r = run(tq + ["status", "--json"], env)
         assert r.returncode == 0, r
         return json.loads(next(ln for ln in r.stdout.splitlines() if ln.startswith(proto.JSON_MARK))[len(proto.JSON_MARK):])
-    key = "D999_abcdef/V_save/0"
-    receive = tq + ["add", "--nice", "0", "--frozen-stdin"]
-    r = run(receive, env, input=sp)
-    assert r.returncode == 0 and key in r.stdout, r
+    key = "D999_abcdef/V_save/0@1"
+    ops = os.path.join(cur, BQ, "site_ops.py")
+    from testdata.sample import mounted_step
+    sent = mounted_step(key)
+    os.makedirs(os.path.join(R, "data", sent["out"]), exist_ok=True)
+    fixture.delivered(R, sent["out"])
+    def receive(action, spec=sent):
+        args = dict(action=action, requests={key: dict(spec=spec, nice=0, proof="a"*64)})
+        r = run(["python3", ops, *proto.site_args("queue")], env, input=json.dumps(args))
+        assert not r.returncode, r
+        return json.loads(r.stdout.split(proto.JSON_MARK)[-1])["rows"][key]["status"]
+    assert receive("add") == "ok"
     st = status()
     assert st["version"] == proto.VERSION and [t["key"] for t in st["tasks"]] == [key] and st["tasks"][0]["state"] == "free", st
     assert st["tasks"][0]["spec"]["recipe"] == "ws" and st["tasks"][0]["exp"] is None
@@ -303,10 +311,8 @@ def test_in_bundle(T, bid, path):
     assert reply["key"] == key and "D999_abcdef" in json.dumps(reply["spec"]), reply
     assert os.listdir(os.path.join(R, "queue", "claims"))
     original = open(os.path.join(R, "queue", "tasks.jsonl"), "rb").read()
-    verified = run(receive + ["--verify-only"], env, input=sp)
-    changed = run(receive + ["--verify-only"], env, input=json.dumps(dict(json.loads(sp), cmd="false")))
-    assert verified.returncode == 0 and verified.stdout.strip() == f"exists, skipped: {key}", verified
-    assert changed.returncode == proto.EXIT["refused"] and proto.VERIFY_REFUSED in changed.stderr, changed
+    assert receive("verify") == "ok"
+    assert receive("verify", dict(sent, cmd="false")) == "refused"
     assert open(os.path.join(R, "queue", "tasks.jsonl"), "rb").read() == original
     assert run(tq + ["next", "--worker", "124", "--envs", "base", "--device", "gpu"], env).returncode == 10
     assert run(tq + ["beat", "--worker", "123", key], env).returncode == proto.EXIT["refused"]
@@ -317,7 +323,7 @@ def test_in_bundle(T, bid, path):
     assert run(tq + ["release", "--worker", "123", "--token", "-", key], env, input=reply["token"] + "\n").returncode == 0
     assert run(tq + ["resume", key], env).returncode == 0
     assert run(tq + ["remove", key], env).returncode == 0
-    assert run(receive + ["--verify-only"], env, input=sp).returncode == proto.EXIT["refused"]
+    assert receive("verify") == "absent"
     assert not open(os.path.join(R, "queue", "tasks.jsonl")).read().strip()
     assert status()["enabled"] is True
     ok("taskq.py in the bundle: receive frozen step → status --json → next (0; claiming again gives 10) → beat → stop → release → "

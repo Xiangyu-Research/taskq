@@ -57,7 +57,7 @@ def place(tmp):
     request = fixture.copy_request("hp", out, [[*a, digest]])
     fixture.delivered(R, out)
     hit = rpy("x", "prepare_copy", request)
-    assert hit["missing"] == [] and hit["free"] >= 0 and not hit["changed"]
+    assert hit["missing"] == [] and hit["proof"] and "inbox" not in hit
     path = os.path.join(D, a[0])
     with open(path, "wb") as f:
         f.write(b"y"*100)

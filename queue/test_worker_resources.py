@@ -97,7 +97,7 @@ def queue(name, **tasks):
     for k, res in tasks.items():
         s = fixture.run(os.path.join(HERE, "testdata", "sample.py"), "spec", f"key={k}", "cmd=true", "env=base", f"out=out/{k}",
                         "done=ok.txt", "res=" + json.dumps(res))
-        a = fixture.run(os.path.join(HERE, "taskq.py"), "add", "--nice", "0", "--frozen-stdin", input=s.stdout)
+        a = fixture.run(os.path.join(HERE, "testdata", "sample.py"), "seed", input=s.stdout)
         assert s.returncode == 0 and a.returncode == 0, (s.stderr[-400:], a.stderr[-400:])
     return q
 

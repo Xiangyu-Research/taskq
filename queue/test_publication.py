@@ -1,5 +1,4 @@
 """Isolated Store publication tests with real completion markers and mount contents."""
-import errno
 import hashlib
 import io
 import json
@@ -156,13 +155,8 @@ with raises(O.Bad, "changed after transfer"):
     publish(req, wrong_digest)
 assert not (local / "second").exists()
 fixture.passed("the receiver digest must match the final inventory before installation")
-replace = os.replace
-
-
-def cross_device(src, dst):
-    if str(dst) == str(local / "second") and str(src).startswith(str(root)):
-        raise OSError(errno.EXDEV, "another volume")
-    return replace(src, dst)
+def cross_device(path):
+    return int(root not in Path(path).parents)
 
 
 copy = shutil.copy2
@@ -175,7 +169,7 @@ def crash(src, dst):
     return copy(src, dst)
 
 
-with patch.object(M.os, "replace", cross_device), patch.object(M.shutil, "copy2", crash), raises(RuntimeError, "killed"):
+with patch.object(M, "volume", cross_device), patch.object(M.shutil, "copy2", crash), raises(RuntimeError, "killed"):
     publish(req)
 assert not list(local.glob(".taskq-*.tmp"))
 
@@ -188,7 +182,7 @@ def substitute(src, dst):
         return copy(src, dst)
 
 
-with patch.object(M.os, "replace", cross_device), patch.object(M.shutil, "copy2", substitute), raises(ValueError, "temporary file replaced"):
+with patch.object(M, "volume", cross_device), patch.object(M.shutil, "copy2", substitute), raises(ValueError, "temporary file replaced"):
     publish(req)
 part, = (remote / "tmp").glob(".fetch-*/member-*")
 assert part.read_text() == "user"
@@ -203,7 +197,7 @@ with raises(ValueError, "changed outside"):
     publish(req)
 assert extra.read_text() == "user" and part.read_text() == "user"
 extra.unlink()
-with patch.object(M.os, "replace", cross_device), patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
+with patch.object(M, "volume", cross_device), patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
     publish(req)
     paths = [Path(c.args[0]) for c in digest.call_args_list]
     assert local / "first" in paths and local / "second" in paths

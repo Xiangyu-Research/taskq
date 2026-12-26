@@ -9,7 +9,7 @@ from testdata import fixture
 
 fixture.use()
 root = Path(fixture.tmpdir())
-site, key = "site-res", "test/job"
+site, key = "site-res", "test/job@1"
 os.environ.update(TASKQ_MACHINE=site, TASKQ_ROOT=str(root), TASKQ_DIR=str(root / "queue"))
 fixture.store_bundle(root)
 (root / "data").mkdir()
@@ -20,26 +20,30 @@ queue.touch()
 import relay_remote as RM  # noqa: E402
 import site_ops  # noqa: E402
 import taskq  # noqa: E402
-from testdata.sample import step  # noqa: E402
+from testdata.sample import mounted_step as spec  # noqa: E402
 
 RM.M.MACHINES[site]["root"] = str(root)
 
 
-def spec(k):
-    return taskq.S.sendable(step(dict(key=k, cmd="true", env="base", out=k, done="DONE")))
+def admit(site, action, k, **req):
+    out = req["spec"].get("out")
+    if out and not taskq.find_task(k):
+        (root / "data" / out).mkdir(parents=True, exist_ok=True)
+        fixture.delivered(root, out)
+    return RM.edit(site, action, k, proof="a"*64, **req)
 
 
 sp = spec(key)
-other = spec("test/other")
-result = RM.edit(site, "add", key, spec=sp, nice=6)
+other = spec("test/other@1")
+result = admit(site, "add", key, spec=sp, nice=6)
 assert result.status == "ok" and result.bundle and result.added, result
 added = result.added
-assert RM.edit(site, "add", key, spec=sp, nice=9) == result
-assert RM.edit(site, "add", key, spec=dict(sp, cmd="false"), nice=6).status == "refused"
-assert RM.edit(site, "add", key, spec={"key": key}, nice=6).status == "spec_refused"
-rows = RM.verify(site, [sp, other, {"key": "test/invalid"}])
-assert rows[key] == result and rows["test/other"].status == "absent" and rows["test/invalid"].status == "spec_refused", rows
-assert taskq.find_task(key)["nice"] == 6 and not taskq.find_task("test/other")
+assert admit(site, "add", key, spec=sp, nice=9) == result
+assert admit(site, "add", key, spec=dict(sp, cmd="false"), nice=6).status == "refused"
+assert admit(site, "add", key, spec={"key": key}, nice=6).status == "spec_refused"
+rows = RM.verify(site, [sp, other, {"key": "test/invalid"}], {key: dict(added=added)})
+assert rows[key] == result and rows["test/other@1"].status == "absent" and rows["test/invalid"].status == "spec_refused", rows
+assert taskq.find_task(key)["nice"] == 6 and not taskq.find_task("test/other@1")
 fixture.passed("a mixed verify batch identifies existing, missing and invalid steps without editing the queue")
 
 assert RM.edit(site, "set-nice", key, added=added + 1, nice=2).status == "refused"
@@ -83,32 +87,32 @@ assert RM.edit(site, "remove", key, idle=(added, "free")).status == "ok"
 assert RM.edit(site, "remove", key, idle=(added, "free")).status == "absent"
 fixture.passed("input repairs match the marker and require no claim, conditional removal confirms absence")
 
-added = RM.edit(site, "add", key, spec=sp, nice=6).added
+added = admit(site, "add", key, spec=sp, nice=6).added
 assert RM.edit(site, "hold", key, idle=(added, "free")).status == "ok"
 stop = taskq.stopped_info(key)
 assert RM.edit(site, "remove-held", key, added=added, stopped=stop).status == "ok"
 fixture.passed("return cleanup requires the same submission and exact capacity stop")
 
-added = RM.edit(site, "add", key, spec=sp, nice=6).added
+added = admit(site, "add", key, spec=sp, nice=6).added
 assert RM.edit(site, "stop", key, added=added).status == "ok"
 assert RM.edit(site, "hold", key, idle=(added, "free")).status == "refused"
 assert RM.edit(site, "hold", key, idle=(added, "stopped")).status == "ok"
 held = taskq.stopped_info(key)
 assert held.endswith(" " + taskq.proto.READY_HOLD) and RM.edit(site, "remove-held", key, added=added, stopped=held).status == "ok"
-added = RM.edit(site, "add", key, spec=sp, nice=6).added
+added = admit(site, "add", key, spec=sp, nice=6).added
 store.put("inputs", key, "1234.5\tworker\tinput missing\n")
 assert site_ops.local_status()["tasks"][0]["state"] == "input"
 assert RM.edit(site, "remove", key, idle=(added, "input")).status == "ok" and not taskq.find_task(key)
 fixture.passed("a pause's return: a stopped copy is held (its stop becomes the capacity stop) and an input copy removed while idle")
 
-later = spec("test/later")
-assert RM.edit(site, "add", "test/other", spec=other, nice=6).status == "ok"
-assert RM.edit(site, "add", "test/later", spec=later, nice=6).status == "ok"
-added = RM.edit(site, "add", key, spec=sp, nice=6, first=True).added
-order = {k: taskq.find_task(k)["order"] for k in (key, "test/other", "test/later")}
-assert order[key] < order["test/other"] < order["test/later"], order
-assert RM.edit(site, "add", key, spec=sp, nice=6, first=True).added == added and taskq.find_task(key)["order"] == order[key]
-for k in ("test/other", "test/later"):
+later = spec("test/later@1")
+assert admit(site, "add", "test/other@1", spec=other, nice=6).status == "ok"
+assert admit(site, "add", "test/later@1", spec=later, nice=6).status == "ok"
+added = admit(site, "add", key, spec=sp, nice=6, first=True).added
+order = {k: taskq.find_task(k)["order"] for k in (key, "test/other@1", "test/later@1")}
+assert order[key] < order["test/other@1"] < order["test/later@1"], order
+assert admit(site, "add", key, spec=sp, nice=6, first=True).added == added and taskq.find_task(key)["order"] == order[key]
+for k in ("test/other@1", "test/later@1"):
     assert RM.edit(site, "remove", k, idle=(taskq.find_task(k)["added"], "free")).status == "ok"
 fixture.passed("a directed move's add (first) goes ahead of the executor's queue order; a repeated delivery keeps it")
 
@@ -123,8 +127,8 @@ with patch.object(RM.C, "run", return_value=(0, frame, "traceback\n" + frame)):
 fixture.passed("only matching stdout results count, with malformed frames and abnormal exits treated as unknown")
 
 with patch.object(RM.C, "run", return_value=(1, "", "usage: site_ops.py <place|sent|status>")) as run:
-    assert RM.edit(site, "add", key, spec=sp, nice=0).status == "unknown"
-    assert run.call_count == 1 and run.call_args.args[0][-1].endswith("site_ops.py queue workspace-8")
+    assert admit(site, "add", key, spec=sp, nice=0).status == "unknown"
+    assert run.call_count == 1 and run.call_args.args[0][-1].endswith("site_ops.py queue workspace-9")
 assert RM.edit(site, "remove", key).status == "unknown"
 assert RM.edit(site, "remove", key, idle=(added, "claimed")).status == "unknown"
 fixture.passed("older executors receive no fallback edits, missing or invalid guards never confirm removal")
@@ -132,5 +136,5 @@ fixture.passed("older executors receive no fallback edits, missing or invalid gu
 queue.unlink()
 assert RM.edit(site, "remove", key, idle=(added, "free")).status == "unknown"
 assert RM.verify(site, [sp])[key].status == "unknown"
-assert RM.edit(site, "add", key, spec=sp, nice=0).status == "unknown" and not queue.exists()
+assert admit(site, "add", key, spec=sp, nice=0).status == "unknown" and not queue.exists()
 fixture.passed("an unavailable executor queue is never an empty queue")

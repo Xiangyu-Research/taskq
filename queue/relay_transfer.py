@@ -90,6 +90,7 @@ def accept(name, sent):
                 raise RelayError(f"{key}: placement changed before acceptance")
             check_claim(name, key, submission.placement.claim_token)
             row.update(accepted=True, remote_added=submission.remote_added)
+            row.pop("proof", None)
 
     with taskq.Lock():
         store = taskq.ST()
@@ -233,7 +234,15 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             return outcome("deferred")
         kept = False
         try:
-            reply = place_inputs(name, key, real, request, ex, prepared, cancelled, say)
+            reply = None
+            try:
+                reply = prepared if "proof" in prepared else place_inputs(name, key, real, request, ex, prepared, cancelled, say)
+            finally:
+                if not reply and "inbox" in prepared:
+                    try:
+                        meta_op(name, "prepare_copy", dict(request, cancel=prepared["inbox"]), 0)
+                    except RuntimeError as exc:
+                        say(f"{key}: receiver cleanup pending: {exc}")
             if not reply:
                 return
             staged_at = time.time()
@@ -241,7 +250,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                 rows = st.setdefault("keys", {}).setdefault(name, {})
                 if idle is None:
                     rows[key] = dict(private=private, private_bytes=reply["private_bytes"], claim_token=token,
-                                     frozen=frozen_placement(real, submitted), accepted=False)
+                                     frozen=frozen_placement(real, submitted), accepted=False, proof=reply["proof"])
                 rows[key].update(shared=shared, staged=staged_at, inventory=inventory)
                 unhold(st, name, key)
                 ST.warm(st, name, roots)
@@ -256,7 +265,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
         if cancelled():
             return outcome("cancelled")
         if idle is None:
-            reply = RM.edit(name, "add", key, spec=submitted, nice=int(nice), proof=request["proof"], **({"first": True} if first else {}))
+            reply = RM.edit(name, "add", key, spec=submitted, nice=int(nice), proof=reply["proof"], **({"first": True} if first else {}))
             if reply.status == "spec_refused":
                 task = taskq.find_task(key)
                 check_claim(name, key, token, transfer=True)
@@ -475,7 +484,9 @@ def admission(name, key, row):
         return dict(added=copy.remote_added)
     if not row.get("inventory"):
         raise RelayError(f"{key}: missing delivery inventory")
-    return dict(proof=proto.delivery_proof(name, key, copy.placement.claim_token, row["inventory"]))
+    if not row.get("proof"):
+        raise RelayError(f"{key}: missing installed copy proof")
+    return dict(proof=row["proof"])
 
 
 def verify_baseline(name, row, real, ex):
@@ -766,7 +777,7 @@ def abandon(name, key, placement, *, note=None, validate=None):
                 raise RelayError(why)
         # Revoke the unaccepted tree under the executor's admission lock before forgetting its proof.
         _edit_copy(name, key, copy, note, check)
-        if RM.op(name, "drop", dict(key=key, **admission(name, key, rec))) is not True:
+        if RM.op(name, "drop", dict(key=key, request=proto.delivery_proof(name, key, placement.claim_token, rec["inventory"]), **admission(name, key, rec))) is not True:
             raise RelayError(f"{key}: unaccepted copy cleanup unconfirmed")
 
         def retire(row, lease):

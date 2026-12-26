@@ -106,7 +106,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 ## Changing formats (on-disk layout, queue, marker files, JSON fields, bundles)
 
 - When a format changes, bump `proto.FORMAT` and include the actual migration and its tests in the same commit.
-  For the coordinated format 7 to 8 cutover follow queue/README.md, Format cutovers. Finish old transfers, placements and
+  For the coordinated format 7 or 8 to 9 cutover follow queue/README.md, Format cutovers. Finish old transfers, placements and
   workers with their original writers. Stop all writers before changing stamps. The Hub schema stays at 17.
   Exercise both pinned revisions in CI. Keep same-format worker handoff coverage independent of offline migrations.
 - New code writes hub state before `migrate --apply` (bundle switches, the first passes' refusals): a write never deletes rows by what

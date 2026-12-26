@@ -133,8 +133,9 @@ def add(core, q, data, *keys, extra=()):
         r = run([os.path.join(core, "queue", "testdata", "sample.py"), "spec", f"key={k}", "cmd=true", "env=base",
                  f"out=out/{k}", "done=ok.txt", "device=cpu", *extra], env)
         assert r.returncode == 0, (core, r.stderr[-500:])
-        source = "--frozen-stdin"
-        a = run([os.path.join(core, "queue", "taskq.py"), "add", "--nice", "0", source], env, stdin=r.stdout)
+        cmd = ([os.path.join(HERE, "testdata", "sample.py"), "seed"] if core == CORE else
+               [os.path.join(core, "queue", "taskq.py"), "add", "--nice", "0", "--frozen-stdin"])
+        a = run(cmd, env, stdin=r.stdout)
         assert a.returncode == 0, (core, a.stdout[-300:], a.stderr[-500:])
 
 
@@ -169,7 +170,7 @@ def missing(old, new, path=""):
 
 # ================= pinned =================
 ok("pinned exit codes and versions are proto's (status/collect version, @@JSON, worker next/beat, handoff)",
-   (proto.VERSION, proto.JSON_MARK, proto.HANDOFF, proto.FORMAT, proto.XFER_MODEL) == (VERSION, MARK, HANDOFF_V, 8, 2)
+   (proto.VERSION, proto.JSON_MARK, proto.HANDOFF, proto.FORMAT, proto.XFER_MODEL) == (VERSION, MARK, HANDOFF_V, 9, 2)
    and {k: proto.EXIT[k] for k in WORKER_RC} == WORKER_RC)
 ok(f"the launcher path inside a bundle is {LAUNCHER}", f"{proto.BUNDLE_CORE}/queue/worker_start.sh" == LAUNCHER
    and os.path.isfile(os.path.join(CORE, "queue", "worker_start.sh")))

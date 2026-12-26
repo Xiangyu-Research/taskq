@@ -895,6 +895,7 @@ def test_plan():
     pending = dict(keys={NAME: {K: record(K, claim_token="cancelled", staged=1002)}})
     rec = pending["keys"][NAME][K]
     rec["inventory"] = "c"*64
+    rec["proof"] = "b"*64
     retired, _ = fixture.relay_plan(S0([]), NAME, RS(), pending)
     assert ops(retired) == [("abandon", K)]
     active, _ = fixture.relay_plan(S0([], [dict(sj("running"), claim_token="cancelled")]), NAME, RS(), pending)
@@ -912,7 +913,7 @@ def test_plan():
             RT.abandon(NAME, K, relay.Placement("cancelled", 1001))
         assert K in ST.keys_of(pending, NAME)
         RT.abandon(NAME, K, relay.Placement("cancelled", 1002))
-        rpc.assert_called_with(NAME, "drop", dict(key=K, proof=proto.delivery_proof(NAME, K, "cancelled", rec["inventory"])))
+        rpc.assert_called_with(NAME, "drop", dict(key=K, proof=rec["proof"], request=proto.delivery_proof(NAME, K, "cancelled", rec["inventory"])))
         assert not ST.keys_of(pending, NAME) and rec["shared"][0] in ST.cold_of(pending, NAME)
     ok("only the cancelled unqueued generation is retired; tracked outputs stay protected until then")
 
@@ -3027,7 +3028,9 @@ def test_e2e():
     with patched(RT, lookup=lambda _: dict(sp, cmd="false")), raises_regex(RT.RelayError, "different frozen definition"):
         RT.stage(NAME, sp["key"], nice=5, token=token)
     assert ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]] == row
-    ST.update_state(lambda st: (ST.keys_of(st, NAME)[sp["key"]].update(accepted=False), ST.keys_of(st, NAME)[sp["key"]].pop("remote_added")), "keys")
+    import ws_files
+    installed = ws_files.bound(RROOT, sp["out"])["proof"]
+    ST.update_state(lambda st: (ST.keys_of(st, NAME)[sp["key"]].update(accepted=False, proof=installed), ST.keys_of(st, NAME)[sp["key"]].pop("remote_added")), "keys")
     with patch.object(RM, "verify", side_effect=AssertionError("must not verify a changed inventory or claim")):
         def different(*a, **kw):
             doc = real_store(*a, **kw)

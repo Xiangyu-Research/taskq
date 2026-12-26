@@ -105,6 +105,7 @@ ROOT = dict(
     jobs="state/jobs",           # a resident executor's workers, run as jobs (queue/jobs.py, sites/resident.py)
     envs_ok="state/envs",        # marker that an env is built <env>.ok (sites/envs.py)
     copies="state/copies",
+    quarantine="data/.quarantine",
     inbox="data/.receive",
     data_lock="state/data.lock",  # lock for placing and removing inputs (site_ops.lock)
     deploy_lock="state/deploy.lock",  # lock for pushing bundles (relay.py deploy)
@@ -128,7 +129,7 @@ MKDIRS = ("code", "queue", "tmp", "state", "data/logs/tasks", "data/logs/workers
 # The on-disk format this code reads and writes. Each place records the format its state is in, one line with the number:
 # the hub state dir (<state dir>/FORMAT_FILE) and every executor and store root (ROOT format). Hub passes and workers of
 # this code run only where the stamp says exactly FORMAT (common.format_problem).
-FORMAT = 8
+FORMAT = 9
 FORMAT_FILE = "format"
 assert ROOT["format"] == ROOT["state"] + "/" + FORMAT_FILE
 SNAPSHOTS = "snapshots"  # under the hub state dir: <time>-format<N>/ copies of the hub database and stamp self migrate takes before applying
@@ -598,7 +599,7 @@ EXIT = dict(
     next_ok=0, nothing=10, wait=11, paused=12, lost=13,  # next / beat --strict; 12 also: data dir unreadable, or on-disk format not this code's
     refused=3, gone=4,                                   # removal refused or task key not found
     no_queue=2,                                          # not on the hub and no local queue
-    spec_refused=2,                                      # add: a spec it cannot read (add --verify-only: lines VERIFY_REFUSED); submit: a workspace it cannot queue
+    spec_refused=2,                                      # add: a spec it cannot read (executor verify: lines VERIFY_REFUSED); submit: a workspace it cannot queue
     ws_done=6,                                           # submit: every step of the workspace is done (refused: one of its steps is in the hub queue)
     # run_task.sh
     run_done=0, run_failed=1, run_bad=2, run_not_done=3, run_missing=4, run_unreadable=5, run_term=143,
@@ -616,7 +617,7 @@ EXIT = dict(
     job_failed=1, job_busy=3, job_none=4,
 )
 
-VERIFY_REFUSED = "cannot verify: "  # add --verify-only: followed by "<key>: <why>" for each unconfirmed step
+VERIFY_REFUSED = "cannot verify: "  # executor verify: followed by "<key>: <why>" for each unconfirmed step
 
 # ---------------- field tables ----------------
 # third item of released/<key>: why it was released (taskq.py records it from release's arguments; worker calls do not change)
@@ -1186,7 +1187,7 @@ FAIL_TAIL_WIDTH = 300    # each cut to this many characters
 FAIL_TAIL_BYTES = 8000   # all lines together at most this many characters (oldest dropped first)
 FAIL_TAIL_READ = 64 * 1024  # bytes read from the end of the part log
 # queue edits that belong to the hub queue: refused inside a task's command (TASKQ_TASK) when the queue is the executor's own (TASKQ_ROOT)
-HUB_EDITS = ("add", "set-nice", "take", "remove", "stop", "resume", "retry")
+HUB_EDITS = ("set-nice", "take", "remove", "stop", "resume", "retry")
 
 # ---------------- hub database and event log (queue/db.py, queue/events.py) ----------------
 DB = "taskq.db"  # under the state dir

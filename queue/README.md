@@ -1392,7 +1392,7 @@ of older bundles do not read the stamp. A new root made by relay and a new hub (
 The default `--apply` initializes an empty Hub database under the pass lock after a snapshot. It does not
 upgrade existing roots remotely.
 
-Format 8 introduces mandatory `workspace-8` arguments on workspace operations, including queue edits, and a
+Format 9 requires `workspace-9` arguments on workspace operations, including queue edits, and a
 different execution record. Upgrade all writers together. The public status, collect, tunnel and Worker handoff
 versions remain unchanged.
 
@@ -1405,7 +1405,9 @@ versions remain unchanged.
 3. With the candidate available offline run `taskq self migrate --offline-root PATH` locally on each root, then
    `taskq self migrate --offline-hub` at the Hub. These local inventories cannot prove external processes have
    exited. Review those checks separately. After approval repeat each command with `--apply` to stamp drained
-   format 7 state. No queue row, old result or shared input needs bulk conversion. The Hub takes a snapshot.
+   format 7 or 8 state. Supply trusted Store inventory JSON via repeated `--inventory FILE`. For an unknown or
+   dirty shared version explicitly select `--quarantine NAME` after confirming no references. The entire root
+   moves to a recoverable private location on its volume. Keep the archive. The Hub takes a snapshot.
 4. Switch bundles and verify the format check across the installation before reopening assignments. Observe
    admission, hot reuse, partial progress, successful publication, next-step eligibility and last-user cache cleanup.
    Stop on identity errors, unaccounted writers, content conflicts or early release.
