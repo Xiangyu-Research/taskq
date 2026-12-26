@@ -646,8 +646,17 @@ def verify_old(path, expected):
         return expected == DIRECTORY and not os.listdir(path)
     if stat.S_ISLNK(st.st_mode):
         return expected == os.readlink(path)
-    return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
-            and expected == [st.st_size, st.st_mtime_ns, C.sha256(path)])
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or expected[:2] != [st.st_size, st.st_mtime_ns]:
+        return False
+    with open(path, "rb", opener=C.open_log) as f:
+        if hasattr(fcntl, "F_SETLEASE") and signal.getsignal(signal.SIGIO) == signal.SIG_IGN:
+            try:
+                fcntl.fcntl(f, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            except BlockingIOError:
+                return False  # a writer still holds the displaced file
+            except OSError:
+                pass  # filesystems without leases still require a stable, complete digest
+        return C.sha256(path) == expected[-1] and version(os.fstat(f.fileno())) == version(st) == version(os.lstat(path))
 
 
 def protect_old(path, saved, expected):
@@ -869,6 +878,9 @@ def publish(a, data, sp, tunnel, ops):
                     previous, actual = before.get(rel), now.get(rel)
                     desired = wanted.get(r)
                     path = join(src, rel)
+                    identical = matches(actual, desired)
+                    if identical and not retry:
+                        continue
                     saved = displaced(path, meta, tmp, proof) if previous is not None else None
                     if retry and saved and os.path.lexists(saved):
                         if not verify_old(saved, previous):
@@ -876,7 +888,7 @@ def publish(a, data, sp, tunnel, ops):
                         held[saved] = previous
                         if actual is None:
                             continue
-                    if matches(actual, desired):
+                    if identical:
                         continue
                     if not matches(actual, previous, baseline=True):
                         raise ValueError(f"writable source changed outside this task: {path}")
@@ -906,6 +918,10 @@ def publish(a, data, sp, tunnel, ops):
                 cache.current.pop(path, None)
                 cache.previous.pop(path, None)
             try:
+                # Writable roots can be absent together with their parent directories.
+                for src in rw.values():
+                    if src in new_dirs or src in new:
+                        os.makedirs(os.path.dirname(src), exist_ok=True)
                 for path in sorted(new_dirs - old_dirs, key=len):
                     if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
                         raise ValueError(f"linked publication ancestor: {path}")
@@ -934,6 +950,8 @@ def publish(a, data, sp, tunnel, ops):
                 if not verify_old(path, expected):
                     raise ValueError(f"displaced object changed: {path}")
             recheck()
+            for path, expected in held.items():
+                (os.rmdir if expected == DIRECTORY else os.unlink)(path)
             sent["writable"] = final_tree
             elapsed("final verification")
             if success:
@@ -942,8 +960,6 @@ def publish(a, data, sp, tunnel, ops):
             if bool(stamp) != success:
                 raise ValueError("completion marker changed during publication")
             commit(stamp)
-            for path, expected in held.items():
-                (os.rmdir if expected == DIRECTORY else os.unlink)(path)
             cache.save()
             elapsed("commit")
     return dict(files=len(incoming), links=len(links), deleted=gone, receipt=proof)

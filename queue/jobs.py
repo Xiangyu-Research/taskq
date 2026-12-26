@@ -471,6 +471,15 @@ def jobs(d, now=None, *, strict=False):
     return [j for i in listed if (j := get(d, i, now, strict=strict))]
 
 
+def hub_jobs():
+    """An unreadable job is not evidence its operation finished."""
+    import cfg
+    try:
+        return jobs(cfg.state(P.JOBS), strict=True)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 def running(d, name):
     return [j for j in jobs(d) if j["name"] == name and j["state"] == "running"]
 
@@ -498,19 +507,26 @@ def require_idle(d, name):
         raise RuntimeError(f"cannot confirm existing jobs for {name}: {e}") from e
 
 
-def transfer_command(cmd):
-    """Accept only the canonical single command emitted by the relay. No shell fragments or inline credentials."""
+def transfer_argv(cmd):
+    """Decode one canonical invocation. Never let a second shell reinterpret transfer arguments."""
+    if not isinstance(cmd, str):
+        return
     try:
         args = shlex.split(cmd)
     except ValueError:
-        return False
-    return bool(args) and shlex.join(args) == cmd and not P.inline_credential(args) and "--token" not in args
+        return
+    if shlex.join(args) != cmd or P.inline_credential(args) or "--token" in args:
+        return
+    if args[:1] == ["exec"]:
+        args = args[1:]
+    if args and os.path.basename(args[0]) not in ("sh", "bash", "dash", "zsh", "ksh", "env"):
+        return args
 
 
 def start(d, name, cmd, cwd=None, env=None, **meta):
     """Start cmd (a bash command line) as job name → its id; meta goes into N.json (wake: see above). Raises Busy when a job of
     that name is running, RuntimeError when the wrapper could not start the command."""
-    if meta.get("step") in P.TASK_TRANSFER_STEPS and not transfer_command(cmd):
+    if meta.get("step") in P.TASK_TRANSFER_STEPS and not transfer_argv(cmd):
         raise RuntimeError("invalid transfer command")
     os.makedirs(d, exist_ok=True)
     with Lock(d):
@@ -572,20 +588,20 @@ def run(d, jid, source):
                     os._exit(1)
                 meta = read_json(path(d, jid, "meta"), strict=True)
                 stop = read_json(path(d, jid, "stop"), strict=True)
-                legacy = meta.get("step") in P.TASK_TRANSFER_STEPS and not transfer_command(meta.get("cmd", ""))
-                if stop or legacy or time.time() - meta["started"] >= STARTING:
+                argv = transfer_argv(meta.get("cmd")) if meta.get("step") in P.TASK_TRANSFER_STEPS else ["bash", "-c", meta["cmd"]]
+                if stop or not argv or time.time() - meta["started"] >= STARTING:
                     rc = 128 + SIGS[stop["signal"]] if stop else 127
                     write_json(path(d, jid, "rc"), dict(rc=rc, ended=time.time()))
                     ended(meta or {}, jid)
                     os._exit(0)
                 # Gate the command itself on publication. If the wrapper dies or cannot
                 # write the pid, EOF closes the gate without starting an untracked job.
-                gate = 'read -r ok && exec bash -c "$1" </dev/null'
+                gate = 'read -r ok && exec "$@" </dev/null'
                 env = os.environ.copy()
                 env.pop("TASKQ_XFER", None)
                 if meta.get("step") in P.TASK_TRANSFER_STEPS or meta.get("step") == P.BACKUP:
                     env["TASKQ_XFER"] = json.dumps([os.path.abspath(path(d, jid, "xfer")), meta["started"]])
-                p = subprocess.Popen(["/bin/sh", "-c", gate, "taskq-launch", meta["cmd"]], cwd=meta.get("cwd") or None, env=env,
+                p = subprocess.Popen(["/bin/sh", "-c", gate, "taskq-launch", *argv], cwd=meta.get("cwd") or None, env=env,
                                      stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 try:
                     with p.stdin:
@@ -737,6 +753,7 @@ def prune(d, now=None):
             continue
         # Never destroy an unaccounted tail. Missing, old or truncated samples
         # with a file on disk need inspection, even when retry protection expires.
+        sample = None
         if os.path.lexists(path(d, j["id"], "xfer")):
             if cursors is None:
                 import cfg
@@ -757,7 +774,7 @@ def prune(d, now=None):
         with Lock(d):
             if get(d, j["id"], now, strict=True) != j:
                 return
-            if os.path.lexists(path(d, j["id"], "xfer")) and (cursors is None or sample_for(d, j) != sample):
+            if os.path.lexists(path(d, j["id"], "xfer")) and (sample is None or sample_for(d, j) != sample):
                 return
             for what in F:
                 try:

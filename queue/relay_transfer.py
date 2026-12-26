@@ -442,7 +442,7 @@ def waiting(key, say=print):
             done = False  # Keep its workspace busy without blocking unrelated work.
         t.update(assigned=c["assigned"], claim_token=c.get("token"), since=c.get("since"),
                  state=proto.S_DONE if done else proto.S_CLAIMED)
-    why = WS.Facts(tasks, WS.blocking_keys(tasks, None, placed)).waits(key)
+    why = WS.Facts(tasks, WS.blocking_keys(tasks, ..., placed)).waits(key)
     if why:
         say(f"{key}: {reason_text(why)}; not sending it")
     return bool(why)

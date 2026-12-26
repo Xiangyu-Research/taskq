@@ -43,7 +43,7 @@ try:  # everything that reads the config dir or plugins: when any of it is broke
     import taskq  # noqa: E402  queue/taskq.py: hub queue (on the hub)
     import plain as PL  # noqa: E402  monitor/plain.py: push text in plain words
     import common as C  # noqa: E402  queue/common.py
-    import jobs as JB  # noqa: E402  queue/jobs.py
+    from jobs import hub_jobs  # noqa: E402
     import executors as EX  # noqa: E402  sites/executors.py
 except Exception as _e:
     if __name__ != "__main__":
@@ -173,14 +173,6 @@ def refresh_queue(s, remote=True):
         why["taskq"] = str(e) if isinstance(e, taskq.DiskError) else f"local queue read failed ({type(e).__name__})"
     else:
         why.pop("taskq", None)
-
-
-def hub_jobs():
-    """An unreadable job is not evidence its operation finished."""
-    try:
-        return JB.jobs(cfg.state(proto.JOBS), strict=True)
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
 
 
 def gather(remote=True, *, observe=False):

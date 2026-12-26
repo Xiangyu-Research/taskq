@@ -1581,7 +1581,7 @@ def test_claim_round():
     key = "test/claim"
     rs = RS(rtask(key, "done"))
     st = keymap(key)
-    row = mtask(key, claim_token="new")
+    row = mtask(key, claim_token="new", added=987)
     st["keys"][NAME][key]["claim_token"] = "new"
     for to, token in [(NAME, "old"), ("other", "new"), (NAME, None)]:
         old = dict(hjob("relay_fetch", key, "done"), to=to, claim_token=token)
@@ -1605,7 +1605,7 @@ def test_claim_round():
         assert not sent and all("no longer holds" in m for m in msgs), msgs
         ci["token"] = "new"
         relay.execute(NAME, [dict(op="fetch", key=key)], S0([row]), run_add=lambda *a, **kw: sent.append((a[2], kw)))
-        assert "--token" not in sent[0][0] and sent[0][1] == dict(claim_token="new"), sent
+        assert "--token" not in sent[0][0] and sent[0][1] == dict(claim_token="new", added=987), sent
         sent.clear()
         st["keys"][NAME][key]["claim_token"] = "new"
 

@@ -349,7 +349,7 @@ for n in range(1, 21):
         name = f"{STAGE.step}:{key}"
         started = time.time()
         def failure(token):
-            jid = J.start(self.d, name, "exit 1", step=STAGE.step, to=site, key=key, claim_token=token)
+            jid = J.start(self.d, name, "false", step=STAGE.step, to=site, key=key, claim_token=token)
             wait_state(self.d, jid, "failed")
             return jid
 
@@ -451,7 +451,10 @@ for n in range(1, 21):
             self.assertIs(History([dict(row, step=FETCH.step, claim_token=None)], {}, "site").status(FETCH, "key", 500)[0], Phase.START)
 
     def test_transfer_arguments(self):
-        for key in ("a--tokenizer", "dir name/--tokenizer"):
+        for cmd in ("bash -c 'stage --token secret'", "exec sh -c 'stage --token=secret'"):
+            with self.assertRaises(RuntimeError):
+                J.start(self.d, "x", cmd, step="relay_stage")
+        for key in ("project-tokenizer@1", "project--tokenizer@1", "dir name/--tokenizer"):
             cmd = shlex.join(["exec", "/usr/bin/true", "stage", "site", "--", key])
             jid = J.start(self.d, key, cmd, step="relay_stage", key=key)
             wait_state(self.d, jid, "done")

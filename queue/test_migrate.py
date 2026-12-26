@@ -247,4 +247,52 @@ finally:
 ok(f"relay deploy making a new root stamps it with this code's format; an existing root is left to self migrate ({first} {again})",
    first == proto.FORMAT and not again)
 
+def offline_hub(version):
+    """Exercise Hub conversion and rollback at the last durable boundary before new work."""
+    import shutil
+    from contextlib import closing
+    home = Path(T, f"hub-{version}")
+    with patch.dict(os.environ, TASKQ_STATE=str(home), TASKQ_DB=str(home / proto.DB), TASKQ_FORMAT_ANY="0"):
+        with closing(D.connect(create=True)) as conn:
+            fixture.submitted(conn, ("chain@1", 12))
+            conn.execute("UPDATE task SET params=?", (json.dumps(dict(ws="/chain", step=1, n=2)),))
+            conn.execute("INSERT INTO claim VALUES('chain@1','{}',12)")
+        C.write_format(version)
+        MG.offline(None, False)
+        try:
+            MG.offline(None, True)
+        except MG.Stop:
+            pass
+        else:
+            raise AssertionError("live claim allowed")
+        assert C.format_on_disk() == version and not (home / proto.SNAPSHOTS).exists()
+        with closing(D.connect()) as conn:
+            conn.execute("DELETE FROM claim")
+        assert C.format_problem()
+        with patch.object(C, "write_format", side_effect=OSError("power loss")):
+            try:
+                MG.offline(None, True)
+            except OSError as e:
+                assert str(e) == "power loss"
+            else:
+                raise AssertionError("missed interruption")
+        original, = (home / proto.SNAPSHOTS).iterdir()
+        assert C.format_on_disk() == version
+        MG.offline(None, True)
+        MG.offline(None, True)
+        assert C.format_on_disk() == F and not C.format_problem()
+        with closing(D.connect()) as conn:
+            assert conn.execute("SELECT * FROM mark").fetchall() == [(proto.ADVANCE, "chain@1", "unverified")]
+        for file in (proto.DB, proto.FORMAT_FILE):
+            shutil.copy2(original / file, home / file)
+        assert C.format_on_disk() == version and C.format_problem()
+        with closing(D.connect(ro=True)) as conn:
+            assert conn.execute("SELECT key,added FROM task").fetchall() == [("chain@1", 12)]
+            assert not conn.execute("SELECT * FROM mark").fetchall()
+        ok(f"offline Hub {version}: blocked, interrupted, repeated, restored before first new write", True)
+
+
+for source_format in (7, 8):
+    offline_hub(source_format)
+
 fixture.finish()

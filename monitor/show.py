@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
-from taskstate import view  # noqa: E402
+from taskstate import snapshot, view  # noqa: E402
 
 
 def hm(t):
@@ -344,12 +344,13 @@ def main(argv):
     if taskq.off_hub("show"):
         return P.EXIT["no_queue"]
     try:
-        o = gather(a.key, detail=a.details or a.json)
+        with snapshot():
+            o = gather(a.key, detail=a.details or a.json)
+            last = last_submission(a.key) if o is None else None
     except taskq.DiskError:
         print(f"{a.key}: cannot read the local Hub queue; check storage availability and try again", file=sys.stderr)
         return P.EXIT["api_read"]
     if o is None:
-        last = last_submission(a.key)
         if last:
             o = gone(a.key, last)
             end = f"ended {o['text']} at {hm(o['ended'])}" if o["ended"] is not None else o["text"]

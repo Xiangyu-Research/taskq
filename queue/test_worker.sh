@@ -112,6 +112,7 @@ python3 - "$TASKQ_DIR/tasks.jsonl" << 'PY'
 import json, sys
 p = sys.argv[1]
 ts = [json.loads(l) for l in open(p)]
+ts[0]["added"] = 1
 ts[0]["spec"]["params"]["mounted"]["mounts"] = [dict(source="/fixture", target="in/nothere", mode="ro")]
 open(p, "w").write("".join(json.dumps(t) + "\n" for t in ts))
 PY
@@ -123,7 +124,10 @@ check "missing inputs: claim released" '[[ ! -e $TASKQ_DIR/claims/t__a ]]'
 out=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readline())["spec"]["out"])' "$TASKQ_DIR/tasks.jsonl")
 mkdir -p "$TASKQ_DATA/$out/in"
 : > "$TASKQ_DATA/$out/in/nothere"
-python3 "$HERE/taskq.py" input-ok t/a
+PYTHONPATH="$HERE" python3 - <<'PYTHON'
+import taskq
+assert taskq._executor_edit("input-ok", "t/a", added=1, input_since=taskq.input_info("t/a")[0])["status"] == "ok"
+PYTHON
 waitfor 15 'grep -q "end .* t/a" $T/train.log'
 check "after input-ok, the same worker picks up the task that was missing inputs" '[[ $(grep -c "^start .* t/a" $T/train.log) == 1 ]] && grep -q "end .* t/a" $T/train.log && grep -q "started t/a" $T/w2m.out'
 wait "$wpid"
@@ -171,7 +175,10 @@ fi
 # 4. an assigned claim (take, does not expire; heartbeat 30 minutes ago) is not claimed by a Slurm job
 if want 4; then
 fresh_queue 't/a base'
-python3 "$HERE/taskq.py" take --worker site-res-gpu1 --token - t/a <<< fixture > /dev/null
+PYTHONPATH="$HERE" python3 - <<'PYTHON'
+from testdata import fixture
+assert fixture.take("site-res-gpu1", "t/a", "fixture")[0] == 0
+PYTHON
 python3 - "$TASKQ_DIR" << 'EOF'
 import json, os, sys, time
 p = os.path.join(sys.argv[1], "claims", os.listdir(os.path.join(sys.argv[1], "claims"))[0], "info")

@@ -351,7 +351,7 @@ def task(now, key, d=None, *, detail=None):
             d = dict(d, hub_jobs=[j for j, _ in records])
             moving = SU.TS.transfer_jobs([current], d["hub_jobs"]).get(key)
             for j, ref in records:
-                if not task_transfer_job(j, key) or current.get("added") is None or j["started"] < current["added"]:
+                if not task_transfer_job(j, key) or not (j is moving or P.same_submission(current, j.get("added"))):
                     continue
                 if detail:
                     related.append(job_row(j, ref))
@@ -504,7 +504,7 @@ def _projected(sample, view):
     return fields
 
 
-def name_records(records):
+def name_records(records, *, submissions=False):
     """Attach titles only to records from the current submission. Use unrounded timestamps."""
     import taskq
     keys = {r["key"] for r, _ in records if r.get("key")}
@@ -516,13 +516,13 @@ def name_records(records):
         titles = task_titles()
         for j, at in records:
             t = tasks.get(j.get("key"))
-            if t and t.get("added") is not None and t["added"] <= at:
+            if t and (P.same_submission(t, at) if submissions else t.get("added") is not None and t["added"] <= at):
                 j["stage_title"] = stage_name(titles, t)
 
 
 def named_jobs(records):
     records = list(records)
-    name_records([(j, j["started"]) for j, _ in records if j.get("step") in P.TASK_TRANSFER_STEPS])
+    name_records([(j, j.get("added")) for j, _ in records if j.get("step") in P.TASK_TRANSFER_STEPS], submissions=True)
     return records
 
 

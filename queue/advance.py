@@ -54,7 +54,7 @@ def plan(s):
                 grant = ws.advancement(db, parent) if db else None
                 if grant == "open":
                     allowed.append((root, key, parent))
-                elif grant != "used":
+                elif grant not in ("used", "retired"):
                     stuck[alert_id("ws", "pipeline", parent["key"])] = f"{key}: cannot verify advancement of {parent['key']}"
         candidates = allowed
     if not candidates:

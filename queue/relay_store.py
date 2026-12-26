@@ -162,14 +162,11 @@ def pending_publications(queue, hub_jobs=..., *, placements=None, sites=None, no
     tasks = {t["key"]: t for t in queue if t.get("state") == proto.S_DONE and t.get("assigned")}
     if not tasks:
         return set()
-    if hub_jobs is None:
-        return set(tasks)
     if hub_jobs is ...:
         import jobs
-        try:
-            hub_jobs = jobs.jobs(cfg.state(proto.JOBS), strict=True)
-        except (OSError, ValueError, TypeError, KeyError):
-            return set(tasks)  # Unknown publication state keeps assigned workspaces blocked.
+        hub_jobs = jobs.hub_jobs()
+    if hub_jobs is None:
+        return set(tasks)
     history = History(hub_jobs, tasks)
     if placements is None:
         placements = load_state("keys")

@@ -316,6 +316,37 @@ class Delivery(TestCase):
                 self.assertFalse((self.home / self.sp["done"][0]).exists())
                 self.assertNotIn("published", W.read_sent(self.home))
 
+    def test_displaced_restart(self):
+        self.deliver()
+        (self.private / "out/first").write_text("replacement")
+        def run(kill):
+            displace = M.protect_old
+            def interrupted(*args):
+                displace(*args)
+                kill()
+            with patch.object(M, "protect_old", interrupted):
+                self.publish("restart")
+        fixture.crash_at(run)
+        saved, = (self.home / P.WS_DIR).glob(".displaced-*")
+        self.assertEqual(saved.read_text(), "abcdef")
+        self.publish("restart")
+        self.assertFalse(saved.exists())
+        self.assertEqual((self.rw / "first").read_text(), "replacement")
+
+    def test_open_writer(self):
+        import signal
+        self.deliver()
+        (self.private / "out/first").write_text("replacement")
+        old = signal.signal(signal.SIGIO, signal.SIG_IGN)
+        try:
+            with (self.rw / "first").open("a") as f:
+                with self.assertRaisesRegex(ValueError, "conflict"):
+                    self.publish("open")
+                f.write("late")
+            self.assertEqual((self.rw / "first").read_text(), "abcdeflate")
+        finally:
+            signal.signal(signal.SIGIO, old)
+
     def test_shared_surplus(self):
         self.deliver()
         O.op_drop(dict(key="job", proof=self.proof))

@@ -316,9 +316,10 @@ def staged_dirs(keys):
 
 def advancement(db, parent):
     """A right belongs to the current predecessor row and expires with it."""
-    row = db.execute("SELECT body FROM mark JOIN task USING(key) WHERE kind=? AND key=? AND added=?",
+    row = db.execute("SELECT mark.body FROM task LEFT JOIN mark ON mark.key=task.key AND mark.kind=? "
+                     "WHERE task.key=? AND task.added=?",
                      (P.ADVANCE, parent["key"], parent.get("added"))).fetchone()
-    return row[0] if row else None
+    return row[0] if row else "retired"
 
 
 def next_spec(t):

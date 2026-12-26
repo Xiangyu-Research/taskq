@@ -1300,7 +1300,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         step = op.step
         meta = {}
         if token := tokens.get(k):
-            meta["claim_token"] = token
+            meta.update(claim_token=token, added=rows[k].get("added"))
         if partial:
             args += " --partial " + shlex.quote(partial)
         if placement:

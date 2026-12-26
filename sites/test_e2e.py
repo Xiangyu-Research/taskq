@@ -80,7 +80,7 @@ with open(os.path.join(BIN, "nvidia-smi"), "w") as f:  # every selected GPU is f
     f.write('#!/bin/bash\n[[ $1 == -i && $* == *query-gpu=index,uuid,memory.used,memory.total* ]] && echo "$2, GPU-$2, 0, 81920"\nexit 0\n')
 for p in (FAKE, os.path.join(BIN, "nvidia-smi")):
     os.chmod(p, 0o755)
-with open(os.path.join(HOOK, "sitecustomize.py"), "w") as f:  # which machine ran which site_ops op; os.replace targets during pull; E2E_FREE_GB fixes the free space executors see
+with open(os.path.join(HOOK, "sitecustomize.py"), "w") as f:  # which machine ran which site_ops op; installations during pull; E2E_FREE_GB fixes the free space executors see
     f.write('''import os, sys
 if os.environ.get("E2E_FREE_GB"):
     import shutil
@@ -91,12 +91,19 @@ if _d and sys.argv and sys.argv[0].endswith("site_ops.py") and len(sys.argv) > 1
     with open(os.path.join(_d, "ops.log"), "a") as f:
         f.write("%s\\t%s\\t%d\\n" % (os.environ.get("TASKQ_MACHINE", ""), sys.argv[1], os.getpid()))
     if sys.argv[1] == "publish":
-        _rep = os.replace
-        def _r(a, b, *k, **kw):
-            _rep(a, b, *k, **kw)
+        def _installed(frame, event, result):
+            if event != "return":
+                return
+            fn = frame.f_code
+            if fn.co_name == "rename" and fn.co_filename.endswith("/delivery.py"):
+                path = frame.f_locals["dst"]
+            elif fn.co_name == "commit_step" and fn.co_filename.endswith("/ws_files.py"):
+                path = frame.f_locals["path"]
+            else:
+                return
             with open(os.path.join(_d, "pull_%d.txt" % os.getpid()), "a") as f:
-                f.write(os.path.abspath(b) + "\\n")
-        os.replace = _r
+                f.write(os.path.abspath(path) + "\\n")
+        sys.setprofile(_installed)
 ''')
 PORT = fixture.free_port(20000, 26000)  # not from bind(0): see fixture.free_port
 TRANSFER = (f"http://127.0.0.1:{PORT}", f"127.0.0.1:{PORT}")
@@ -417,7 +424,7 @@ def ops():
 
 
 def pulled(out):
-    """The order os.replace placed files into the data dir during the latest fetch of out (including its success marker)
+    """The order publication placed files into the data dir during the latest fetch of out (including its success marker)
     → paths relative to the data dir."""
     seq = []
     for f in sorted(glob.glob(os.path.join(ORDER, "pull_*.txt")), key=os.path.getmtime):
@@ -686,7 +693,7 @@ def step_finish():
              res["text"] == text_of(i) and res["total"] == 3 * want and res["start"] == (2 if k == SLOW else 0)
              and json.load(open(os.path.join(out, "PROGRESS.json")))["done"] == 3 and os.path.exists(os.path.join(out, "DONE")), res)
         seq = pulled(f"guest/e2e/r/t{i}")
-        step(f"{k} publishes completion last", seq and seq[-1] == f"work/t{i}/" + ws.done_rel(1), seq)
+        step(f"{k} publishes completion last", f"guest/e2e/r/t{i}/result.json" in seq and seq[-1] == f"work/t{i}/" + ws.done_rel(1), seq)
         logs = [f for f in os.listdir(os.path.join(HD, proto.TASK_LOGS)) if f.startswith(proto.safe(k) + proto.SAFE)]
         step(f"{k}'s part log was fetched back", bool(logs), os.listdir(os.path.join(HD, proto.TASK_LOGS)))
 
@@ -766,7 +773,7 @@ def step_stop_in_transfer():
         RM.store_op = push
     t = hub_tasks()[K8]
     step("the next pass sends a fresh inbox; stopped in the hub queue while it was moving: it arrived, nothing was placed or added over there",
-         stages(n0) == [(K8, 2, 2)] and not there() and absent() and ops()[nops:].count((NAME, "prepare_copy")) == 1
+         stages(n0) == [(K8, 2, 2)] and not there() and absent() and ops()[nops:].count((NAME, "prepare_copy")) == 2  # reserve and revoke
          and t["state"] == "stopped" and t["assigned"] == NAME and any(f"{K8} is stopped" in x and "not sending it" in x for x in LOG[n0:]),
          lambda: (t, stages(n0), there(), keys().get(K8), LOG[n0:][-10:]))
     check()

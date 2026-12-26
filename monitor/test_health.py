@@ -100,7 +100,7 @@ unknown_jobs = snap(jobs={"hub": None, PH: None})
 ok("unreadable jobs pause scheduling and retain any prior observations",
    ids(unknown_jobs) == {"health:jobs"} and H.unknown_source("backup:failed:site", {}, H.coverage(unknown_jobs))
    and H.unknown_source(f"site:{PH}:jobs", {}, H.coverage(unknown_jobs)) and not H.unknown_source(f"disk:{PH}", {}, H.coverage(unknown_jobs)))
-with patch.object(H.JB, "jobs", side_effect=PermissionError("unreadable")):
+with patch.object(JB, "jobs", side_effect=PermissionError("unreadable")):
     ok("an inaccessible jobs directory is distinct from an empty one", H.hub_jobs() is None)
 ok("a fresh installation has no Hub jobs", H.hub_jobs() == [])
 
@@ -1112,7 +1112,7 @@ with (patch.dict(os.environ, TASKQ_SSH=_fake_ssh), patch.object(_ab, "start", re
 
 # Probe decisions are based on configuration, not on having a usable directory listing.
 with (patch.dict(H.M.MACHINES[PH], agent=True), patch.dict(H.M.MACHINES[H.M.hub()], ui_proxy=None),
-      patch.object(H.M, "probed", return_value=[]), patch.object(H.JB, "jobs", return_value=[]),
+      patch.object(H.M, "probed", return_value=[]), patch.object(JB, "jobs", return_value=[]),
       patch.object(H, "runs_here", return_value=True), patch.object(H.taskq, "local_status", return_value=dict(tasks=[])),
       patch.object(_ab, "observations", return_value={}),
       patch.object(H.RM, "store_op", return_value={}), patch.object(H, "server_down", return_value="fixture service unavailable") as check_server,

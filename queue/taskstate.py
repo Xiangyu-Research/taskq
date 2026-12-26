@@ -25,13 +25,17 @@ HUB_WORDS = {P.S_FAILED: FAILED, P.S_INPUT: MISSING, P.S_STOPPED: STOPPED, P.S_B
 SITE_WORDS = {**HUB_WORDS, P.S_FREE: READY, P.S_STALE: READY, P.S_DONE: BACK}
 
 
+def snapshot():
+    import taskq
+    store = taskq.ST()
+    return store.read_snapshot() if store.db and store.exists() else nullcontext()
+
+
 def view(fn):
     """A local Hub query owns one queue and control snapshot, including nested projections."""
     @wraps(fn)
     def read(*args, **kwargs):
-        import taskq
-        store = taskq.ST()
-        with store.read_snapshot() if store.db and store.exists() else nullcontext():
+        with snapshot():
             return fn(*args, **kwargs)
     return read
 
@@ -121,10 +125,9 @@ def transfer_jobs(queue, hub_jobs):
             by.setdefault(j["key"], []).append(j)
     out = {}
     for x in queue:
-        added = x.get("added")
         for j in by.get(x["key"], ()):
             if (x.get("assigned") and j.get("to") == x["assigned"] and P.same_claim(j, x.get("claim_token"))
-                    and P.valid_stamp(added) and P.valid_stamp(j.get("started")) and j["started"] >= added):
+                    and ("added" not in j or P.same_submission(x, j["added"]))):
                 out[x["key"]] = j
     return out
 
@@ -139,15 +142,6 @@ def controls(queue):
             if it["key"] in hub and taskq.qstore.intent_current(taskq.ST(), it, hub)}
 
 
-def read_jobs():
-    """Hub jobs once per projection; None when they cannot be read (no transfer evidence, publications stay pending)."""
-    import jobs
-    try:
-        return jobs.jobs(cfg.state(P.JOBS), strict=True)
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
-
-
 def observe(queue, now, sites=None, hub_jobs=...,  *, pending=None, control=None):
     """Read any missing Hub observations once, then project the supplied queue or selected tasks."""
     import hubstate as HS
@@ -158,7 +152,8 @@ def observe(queue, now, sites=None, hub_jobs=...,  *, pending=None, control=None
     if sites is None:
         sites, _ = HS.view_sites()
     if hub_jobs is ...:
-        hub_jobs = read_jobs()
+        import jobs
+        hub_jobs = jobs.hub_jobs()
     if pending is None:
         import relay_store as ST
         pending = ST.pending_publications(queue, hub_jobs, sites=sites, now=now.timestamp())

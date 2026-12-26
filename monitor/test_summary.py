@@ -103,10 +103,10 @@ ok("assigned but not yet received: waiting, never transferring without a running
    and _main(_sent, [_job(SEND, claim_token="older")])[1] == "waiting"
    and _main(_sent, [_job(SEND, to="site-slurm")])[1] == "waiting"
    and _main(_sent, [_job(SEND, state="done")])[1] == "waiting"
-   and _main(_sent, [_job(SEND, started=NOW.timestamp() - 7200)])[1] == "waiting"
+   and _main(_sent, [_job(SEND, added=_sent["added"] - 1)])[1] == "waiting"
    and _main(_sent, [dict(_job(SEND), key=RUN)])[1] == "waiting")
-ok("a running send job of the same claim, started after this submission: transferring, direction send",
-   _main(_sent, [_job(SEND)]) == (TS.SENDING, "transferring", None, "send"))
+ok("a running send job of the same claim, even with clock rollback: transferring, direction send",
+   _main(_sent, [_job(SEND, added=_sent["added"], started=NOW.timestamp() - 7200)]) == (TS.SENDING, "transferring", None, "send"))
 _back = dict(q(BACK, "claimed", "site-res"), added=NOW.timestamp() - 3600)
 _done_there = {"site-res": {"time": NOW.timestamp(), "tasks": {BACK: dict(state="done", claim_token=BACK, runs=[])}}}
 ok("done on the executor: waiting to come back, transferring only while the fetch job runs",

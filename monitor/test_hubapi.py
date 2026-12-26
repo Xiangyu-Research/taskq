@@ -394,7 +394,7 @@ _backup_fixture.start()
 
 def fake_job(jid, step, key, log=None, pid=me, rc=None):
     J.write_json(J.path(JD, jid, "meta"), dict(id=jid, name=f"{step}:{key}", step=step, key=key, to=key, label=f"{step} of {key}",
-                                               cmd="true", cwd="/", started=1_800_000_000.0))
+                                               cmd="true", cwd="/", added=10, started=1_800_000_000.0))
     J.write_json(J.path(JD, jid, "pid"), dict(main=pid, wrapper=pid))
     if rc is not None:
         J.write_json(J.path(JD, jid, "rc"), dict(rc=rc, ended=1_800_000_100.0))
