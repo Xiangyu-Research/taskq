@@ -90,7 +90,7 @@ class BudgetTests(unittest.TestCase):
                       files=[[out + "/new", 8 * GB, 0, "src", None, None]])
         have = dict(free=8 * GB, missing=[out + "/new"])
         with patch.multiple(RT, lookup=lambda _: spec, pipeline_mounts=lambda _: dict(mounts=[]),
-                            waiting=lambda *_: False, check_claim=lambda *_: None, unwanted=lambda *_: False,
+                            waiting=lambda *_: False, check_claim=lambda *_, transfer: None, unwanted=lambda *_: False,
                             remote_spec=lambda *_: {}, target_lock=lambda *a, **kw: nullcontext(True)), \
                 patch.object(RT, "meta_op", side_effect=[export, have, export, dict(free=0, missing=[])]), \
                 patch.object(RT.ST, "update_state"), patch.object(RT.ST, "load_state", return_value={}), \

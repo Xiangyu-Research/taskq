@@ -471,25 +471,33 @@ def compare_snapshot(previous, q, d, kw):
     script = """
 import json, sys
 sys.path[:0] = sys.argv[1:]
-import datetime, db, events, relay_flow, telemetry, workload
+import datetime, db, events, proto, relay_flow, telemetry, workload
 jobs = [dict(id=i, state='failed', step=relay_flow.STAGE.step, key='mixed/active', to='site-slurm') for i in range(1, 4)]
 sample = dict(model=2, sent=12, traffic_bins=[[110,'site-slurm',False,5],[120,'site-slurm',True,7]])
 with db.reader() as c:
+    retry = events.retry_log({"historic": "site-slurm"}, now=150, added={"historic": 99})
+    assert retry["historic"]["asked"] == [dict(machine="site-slurm", job="job1", occurred=105.25)], retry
+    totals, missing = workload.cumulative(c, datetime.datetime.fromtimestamp(100000))
+    assert not missing and any(p[1:] == [1, 40] for series in totals.values() for p in series), (missing, list(totals.values())[0][-1])
     rows = {t: c.execute('SELECT * FROM '+t).fetchall() for t in ('task','claim','placed','mark','switch','log')}
-    print(json.dumps([rows, workload.cumulative(c, datetime.datetime.fromtimestamp(100000)), events.outcomes(c, 0),
+    print(json.dumps([rows, totals, retry, events.outcomes(c, 0),
                       list(telemetry.traffic(jobs[0], sample, 3)), [j['id'] for j in jobs if j['id'] in relay_flow.retry_records(jobs)]]))
 """
     with sqlite3.connect(kw["TASKQ_DB"]) as c:
-        for at, word in [(100, "running"), (140, "done")]:
+        for at, word in [(99, "sending"), (100, "running"), (140, "done")]:
             c.execute("INSERT INTO progress(key,added,t,state,site,data) VALUES('historic',99,?,?,?,?)",
                       (at, word, MACHINE, json.dumps(dict(word=word, gpu_share=1))))
+        for at, kind in [(106, proto.EV_FAILED), (107, proto.EV_RETRY_CLEAR)]:
+            data = dict(added=99, failure=dict(machine=MACHINE, job="job1", occurred=105.25))
+            c.execute("INSERT INTO log(t,source,kind,key,site,msg,data) VALUES(?,?,?,?,?,?,?)",
+                      (at, "taskq" if kind == proto.EV_RETRY_CLEAR else "relay", kind, "historic", MACHINE, kind, json.dumps(data)))
         c.execute("INSERT INTO switch VALUES('drain','site-res','soft',1,NULL,'test','')")
         c.execute("INSERT INTO placed VALUES(?,?,?)", (MACHINE, "historic", json.dumps(dict(
             frozen=dict(version=1, store=dict(key="historic")), accepted=True, staged=100, remote_added=100,
             claim_token="history", fetch_status="confirmed", synced_failure="failed-101"))))
     result = []
     for core in (previous, CORE):
-        r = run(["-c", script, *(os.path.join(core, folder) for folder in ("queue", "monitor", "sites"))], env_for(core, q, d, **kw))
+        r = run(["-c", script, *(os.path.join(core, subdir) for subdir in ("queue", "monitor", "sites"))], env_for(core, q, d, **kw))
         assert not r.returncode, r.stderr
         result.append(json.loads(r.stdout))
     ok("same snapshot: queue, placements, receipts, controls, history, GPU seconds, bytes and retry order",

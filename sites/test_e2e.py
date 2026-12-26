@@ -658,7 +658,7 @@ def step_stop():
     # its reservation. The next attempt must resume and publish its own result.
     pending = os.path.join(D, ws.mounted_copy(SLOW), ws.done_rel(1) + proto.TMP)
     if not os.path.lexists(pending):
-        wb(pending, b"")
+        wb(pending, os.urandom(proto.LAUNCH_NONCE).hex().encode())
     central(f"resume {SLOW}")
 
 

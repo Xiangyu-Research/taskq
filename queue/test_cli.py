@@ -332,7 +332,7 @@ class Errors(unittest.TestCase):
         self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         self.check(("site", "setup", "--bogus"), 2, "taskq site setup")
         env = dict(ENV, TASKQ_DIR=TQ, TASKQ_DATA=DATA)
-        self.check(("internal", "fetch", "site-res", "no/such/key"), GONE, "no/such/key", env=env)
+        self.check(("internal", "fetch", "site-res", "no/such/key"), 1, "cannot verify original Hub transfer job", env=env)
 
     def test_jobs(self):
         """taskq jobs / taskq jobs log on the hub read its jobs dir; taskq jobs stop stops a running one with what it started; a
