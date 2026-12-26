@@ -114,7 +114,7 @@ with patch.object(L.subprocess, "Popen", side_effect=lambda *a, **kw: SimpleName
     finish(lp, T+22, running=6)
     lp.start("progress", T+30)
     finish(lp, T+34, complete=False, running=None)
-    with patch.object(L.cfg, "hub_run", return_value=42), patch.object(L.HS, "poke", return_value=name), \
+    with patch.object(L.C, "hub_run", return_value=42), patch.object(L.HS, "poke", return_value=name), \
             patch.object(L.cfg, "hub_run_state", return_value=lp.beat):
         ok("late waiter sees its own terminal result after progress and consumes it",
            L.main(["--wait"]) == 0 and not os.path.exists(L.receipt(name)))
@@ -169,7 +169,7 @@ with patch.object(L.subprocess, "Popen", side_effect=lambda *a, **kw: SimpleName
 
     with patch.object(L.C, "write_json", fail_one):
         finish(lp, T+1)
-    with (patch.object(L.cfg, "hub_run", return_value=42), patch.object(L.cfg, "hub_run_state", return_value=lp.beat),
+    with (patch.object(L.C, "hub_run", return_value=42), patch.object(L.cfg, "hub_run_state", return_value=lp.beat),
           patch.object(L.HS, "poke", side_effect=[a, b, a, a])):
         ok("coalesced waiters get independent receipt outcomes on a partial write failure",
            L.main(["--wait"]) == 1 and L.main(["--wait"]) == 0)
@@ -189,7 +189,7 @@ with patch.object(L.subprocess, "Popen", side_effect=lambda *a, **kw: SimpleName
             lp.check_pass(T+1)
         else:
             finish(lp, T+1, complete=False, reason=reason, wrong=reason == "wrong round")
-        with patch.object(L.cfg, "hub_run", return_value=42), patch.object(L.HS, "poke", return_value=name), \
+        with patch.object(L.C, "hub_run", return_value=42), patch.object(L.HS, "poke", return_value=name), \
                 patch.object(L.cfg, "hub_run_state", return_value=lp.beat):
             rc, out, _ = fixture.capture(L.main, ["--wait"])
             ok(f"wait and supervisor agree on {reason}", rc == 1 and lp.failure in out and not lp.last_success)

@@ -223,6 +223,17 @@ class ProtoAlone(unittest.TestCase):
 
 
 class NoCopies(unittest.TestCase):
+    def test_dependency_direction(self):
+        for path, blocked in (("queue/taskq.py", "intents"), ("queue/qstore.py", "taskq"),
+                              ("queue/cfg.py", "common"), ("monitor/overview.py", "health"),
+                              ("monitor/health.py", "advance")):
+            tree = ast.parse(read(os.path.join(CORE, path)))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    self.assertNotEqual(node.module, blocked, path)
+                if isinstance(node, ast.Import):
+                    self.assertNotIn(blocked, [name.name for name in node.names], path)
+
     def test_env_registered(self):
         seen = {}
         for p in core_files():

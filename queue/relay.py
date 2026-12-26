@@ -1002,7 +1002,6 @@ def route(s, ctxs, t, held, only, routes, base_of):
 def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
     """One decision per participant (a new task, or a copy competing to run again), then group executable actions by site."""
     import budget
-    import intents
     import mounted
     stuck = {} if stuck is None else stuck
     s = index_queue(s)
@@ -1015,7 +1014,7 @@ def assign(s, ctxs, stuck=None, placed=None, *, dry=False):
             off = None
         return {}, {n: f"hub queue is off ({switches.why(off)})" if off else "hub queue is off or refusing claims (on-disk format)" for n in ctxs}
     now = time.time()
-    moves = s["moves"] = s["moves"] if "moves" in s else intents.only(hub=s["by_key"], bad=s.setdefault("intent_bad", []))
+    moves = s["moves"] = s["moves"] if "moves" in s else taskq.qstore.moves(taskq.ST(), s["by_key"], bad=s.setdefault("intent_bad", []))
     held = {k: v for k, v in held_all(s, ctxs).items() if not moves.get(k, {}).get("restart")}
     routes, base_of = pass_routes(s)
     decisions, sites, why, competing = {}, {}, {}, {}
@@ -1398,7 +1397,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             store = taskq.ST()
             with store.read_snapshot() if store.db else taskq.Lock():
                 return not recheck(action)
-        if jobs.stop_all(d, jid, expected=ref, withdraw=authorized) is None:
+        if not authorized() or jobs.stop_all(d, jid, expected=ref, withdraw=authorized) is None:
             msgs.append(f"kept {key} on {L}: could not stop its input transfer")
             return False
         deadline = time.monotonic() + jobs.STOP_WAIT

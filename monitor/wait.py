@@ -41,7 +41,6 @@ def snapshot(keys=None, tracked=None):
     followed so far; one no longer queued takes only its own recorded end (done or cancelled). A key neither queued nor followed
     is [None, None, how its last submission ended before the wait] (gone)."""
     import events
-    import intents as I
     import taskq
     import taskstate as TS
     if taskq.off_hub("wait"):
@@ -54,7 +53,7 @@ def snapshot(keys=None, tracked=None):
             raise OSError("cannot read hub queue")
         q = [row for row in status["tasks"] if keys is None or row["key"] in keys]
         rows = TS.observe(q, datetime.now())
-        moves = I.only(store.conn(), resuming=True, hub={row["key"]: row for row in q}) if has_db else {}
+        moves = taskq.qstore.moves(store, {row["key"]: row for row in q}, resuming=True) if has_db else {}
         out = {k: [t["word"], t["added"]] for k, t in rows.items()}
         lost = [(k, a) for k, a in (tracked or {}).items() if not P.same_stamp((out.get(k) or [None, None])[1], a)]
         ended = events.ended(store.conn(), lost) if has_db and lost else {}

@@ -728,4 +728,22 @@ ok("timed opening: a worker drained until a known time takes the waiting task th
    SU.forecast(alone, rows, {}, [], {"a": 600, "b": 600}, capacity=timed, now=now)[:2] == (1500, 2)
    and SU.forecast(alone, rows, {}, [], {"a": 1200, "b": 600}, capacity=timed, now=now)[:2] == (1800, 2))
 
+def forecast_fit():
+    from unittest.mock import patch
+    site = "site-slurm2"
+    spec = dict(device="gpu", res=dict(mem="32G"), env="base")
+    queue = [dict(key="a", spec=spec)]
+    templates = [dict(name=name, id=name, mem=mem, slots=1, kind="gpu") for name, mem in (("small","8G"), ("large","64G"))]
+    with patch.object(SU.M, "workers", lambda n, kind=None: templates), patch.object(SU.M, "executors", return_value=[site]):
+        for word in (TS.PENDING, TS.READY):
+            rows = {"a":dict(word=word, where=None if word == TS.PENDING else site, placement=dict(time=NOW.timestamp(), targets=[site]), step="train")}
+            def result(**capacity):
+                return SU.forecast(rows, queue, {}, [], {"a":600}, now=NOW.timestamp(), capacity={site:capacity})
+            assert result(small=[0], large=[3600]) == result(large=[3600]) == (4200, 1, 600)
+            assert result(small=[0]) == (0, 0, 0)
+            assert result(large=[0]) == (600, 1, 600)
+    ok("only eligible free workers advance pending and ready forecasts", True)
+
+
+forecast_fit()
 fixture.finish()

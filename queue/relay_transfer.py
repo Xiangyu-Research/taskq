@@ -62,13 +62,6 @@ def frozen_placement(store, worker):
     return dict(version=1, store=store, **({"worker": worker} if not identical(worker, plain) else {}))
 
 
-def saved_definition(key, k, *, worker):
-    c = ST.record(key, k)
-    if c is None:
-        raise RelayError(f"{key}: the placement record is not in the current format")
-    return c.spec(worker=worker)
-
-
 def check_claim(name, key, token, *, transfer=False):
     """A queued transfer belongs to one hub assignment, even when its successor uses the same machine."""
     lease = taskq.claim_info(key) if token else None

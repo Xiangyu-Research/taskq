@@ -15,7 +15,6 @@ A labels.py plugin may provide PLAN_TITLES() -> {analysis id: title}. Only one p
 readers/*.py supply PROGRESS and INFO to spec.py and are carried to executors.
 Plugins import only taskq_api from the core.
 """
-import fcntl
 import importlib.util
 import json
 from functools import lru_cache
@@ -331,42 +330,6 @@ def schedule_status(beat=None):
     elif not reason and (not t or time.time() - t >= P.PASS_EVERY + P.PASS_SLOW):
         reason = "scheduling overdue" if t else "awaiting first scheduling decision"
     return dict(last_success=int(t) if t else None, blocked=reason)
-
-
-def process_identity(pid):
-    """A process lifetime on this boot, independent of the command line or PID reuse."""
-    from common import proc_stat
-    row = proc_stat(pid)
-    if not row or row[0] in ("Z", "X"):
-        return None
-    with open(P.BOOT_ID) as f:
-        boot = f.read().strip()
-    return f"{boot}/{row[19]}" if boot else None
-
-
-def _owned(path, pid):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return os.read(fd, 64).strip() == str(pid).encode()
-        return False
-    finally:
-        os.close(fd)
-
-
-def hub_run(beat=None):
-    """Return the live supervisor holding both locks. Heartbeat freshness is a separate health check."""
-    try:
-        b = hub_run_state() if beat is None else beat
-        pid = b.get("pid")
-        if type(pid) is int and pid > 0 and not b.get("stopped") and b.get("identity") and b["identity"] == process_identity(pid):
-            if _owned(account_lock_path(), pid) and _owned(hub_lock_path(), pid):
-                return pid
-    except (OSError, ValueError, OverflowError):
-        pass
-    return None
 
 
 def bundle_root():

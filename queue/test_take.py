@@ -15,7 +15,7 @@ ok = fixture.ok
 
 
 def select(key):
-    return taskq.take_plan(taskq.find_task(key), intents.only().get(key))
+    return taskq._selected(taskq.find_task(key))
 
 
 def rejected(key, expected, target=site):
@@ -215,7 +215,10 @@ try:
         return relay.jobs.get(d, job).get("stop")
 
     switch.drop("pause", site)
-    assert not attempt()
+    with patch.object(relay.jobs, "stop_all", side_effect=AssertionError("stale stop")), patch.object(taskq, "release_assignment") as release:
+        assert not attempt()
+        relay.jobs.stop_all.assert_not_called()
+        release.assert_not_called()
     switch.put("drain", site, "on")
     assert not attempt()
     switch.drop("drain", site)

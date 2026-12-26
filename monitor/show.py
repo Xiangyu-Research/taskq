@@ -6,7 +6,6 @@
     taskq show KEY --log [--data DIR] [--json]    training parts, events and related jobs
 """
 import argparse
-from contextlib import nullcontext
 import json
 import os
 import shlex
@@ -18,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
+from taskstate import view  # noqa: E402
 
 
 def hm(t):
@@ -64,11 +64,11 @@ def last_submission(key):
         return events.last_submission(db, key) if db is not None else None
 
 
+@view
 def gather(key, q=None, rows=None, *, detail=True):
     """The selected queue task or None. The Hub API supplies an already projected snapshot."""
     import events
     import hubstate as HS
-    import intents as I
     import db as D
     import refill
     import relay_store as ST
@@ -76,14 +76,13 @@ def gather(key, q=None, rows=None, *, detail=True):
     import taskq
     store = taskq.ST()
     has_db = store.db and store.exists()
-    with store.read_snapshot() if has_db else nullcontext():
-        if q is None:
-            q = queue_view(key)
-        x = next((t for t in q if t["key"] == key), None)
-        if x is None:
-            return None
-        intents = [dict(id=r["id"], kind=r["kind"], key=key, note=r["note"], owns_stop=bool(r["args"].get("stop")))
-                   for r in I.rows(store.conn() if has_db else None, key=key) if I.current(r, {key: x})]
+    if q is None:
+        q = queue_view(key)
+    x = next((t for t in q if t["key"] == key), None)
+    if x is None:
+        return None
+    intents = [dict(id=r["id"], kind=r["kind"], key=key, note=r["note"], owns_stop=bool(r["args"].get("stop")))
+               for r in taskq.qstore.intent_rows(store.conn() if has_db else None, key=key) if taskq.qstore.intent_current(store, r, {key: x})]
     if rows is None:
         import summary
         now = datetime.now()

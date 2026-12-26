@@ -1346,9 +1346,8 @@ def take_plan(t, move=None):
 def _selected(t):
     move = None
     if _DB:
-        import intents
         key = t["key"]
-        move = intents.only(_DB.conn(), hub={key: t}).get(key)
+        move = qstore.moves(_DB, {key: t}).get(key)
     return take_plan(t, move)
 
 

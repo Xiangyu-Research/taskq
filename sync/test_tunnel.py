@@ -1247,12 +1247,12 @@ with patch.dict(os.environ, TASKQ_STATE=HS_DIR, HOME=HOME), subprocess.Popen(cmd
     ok("a dry run (TASKQ_DRY) never starts the file server", not tunnel.may_start())
     del os.environ["TASKQ_DRY"]
     HR.write_text(json.dumps({"pid": os.getpid()}))
-    ok("the hub run file names a live process that is not a hub run (left behind): no hub run up", cfg.hub_run() is None and tunnel.may_start())
+    ok("the hub run file names a live process that is not a hub run (left behind): no hub run up", tunnel.core().hub_run() is None and tunnel.may_start())
     hub.stdin.write(b"lock\n")
     hub.stdin.flush()
     assert hub.stdout.readline() == b"locked\n"
-    HR.write_text(json.dumps({"pid": hub.pid, "identity": cfg.process_identity(hub.pid)}))
-    ok("a hub run up in another process: this one may not start the file server", cfg.hub_run() == hub.pid and not tunnel.may_start())
+    HR.write_text(json.dumps({"pid": hub.pid, "identity": tunnel.core().process_identity(hub.pid)}))
+    ok("a hub run up in another process: this one may not start the file server", tunnel.core().hub_run() == hub.pid and not tunnel.may_start())
     gone = os.path.join(T, "srv_gone")
     os.makedirs(gone)
     free = fixture.free_port(26000, 29000)

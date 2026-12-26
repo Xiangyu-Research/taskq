@@ -43,20 +43,15 @@ def _dump(v):
 
 @contextmanager
 def _db(write=False):
-    """One connection per operation."""
-    db = D.connect_write() if write else D.connect(ro=True)
-    if db is None:
-        if write:
-            raise RuntimeError(f"cannot write the hub database {D.path()} (on a network file system, or created by a newer taskq)")
-        yield None
+    if not write:
+        with D.reader() as db, D.snapshot(db):
+            yield db
         return
-    with closing(db):
-        if not write:
-            db.execute("BEGIN")  # placement and relay rows must describe the same snapshot
-            yield db
-            return
-        with D.tx(db):
-            yield db
+    db = D.connect_write()
+    if db is None:
+        raise RuntimeError(f"cannot write the hub database {D.path()} (on a network file system, or created by a newer taskq)")
+    with closing(db), D.tx(db):
+        yield db
 
 
 # ---------------- sites ----------------

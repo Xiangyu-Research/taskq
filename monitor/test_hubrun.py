@@ -117,7 +117,7 @@ def fake_setup():
 
 def new_beat():
     b = dict.fromkeys(HR.HEARTBEAT)
-    b.update(pid=os.getpid(), identity=HR.cfg.process_identity(os.getpid()), started=0)
+    b.update(pid=os.getpid(), identity=HR.C.process_identity(os.getpid()), started=0)
     return b
 
 
@@ -171,7 +171,7 @@ os.write(fd, f"{os.getpid()}\n".encode())
 account = HR._run_lock(HR.cfg.account_lock_path())
 try:
     A.write_json(HR.cfg.hub_run_path(), b)
-    ok("a per-state owner alone cannot claim the account", HR.cfg.hub_run() is None and quiet(HR.main, ["--check"])[0] == 1)
+    ok("a per-state owner alone cannot claim the account", HR.C.hub_run() is None and quiet(HR.main, ["--check"])[0] == 1)
     fcntl.flock(account, fcntl.LOCK_EX)
     os.ftruncate(account, 0)
     os.write(account, f"{os.getpid()}\n".encode())

@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Result inventory and progress history. Only --inventory probes machines for diagnostics."""
-import argparse
-import json
 import os
 import re
 import sys
@@ -146,17 +144,3 @@ def build(s, relay=None):
                 data=dict(machine=M.store(), path=M.data()),
                 queue=dict(enabled=bool(q and q.get("enabled")), readable=TS.queue_readable(q)), sources=src_info, machines=machines,
                 tasks=tasks, code=s.get("code") or {})
-
-
-def main(argv):
-    ap = argparse.ArgumentParser(prog="taskq status", description="Probe result copies, part logs and machine diagnostics as JSON")
-    ap.add_argument("--inventory", action="store_true", required=True)
-    ap.add_argument("--no-remote", action="store_true", help="only this machine, do not connect to others")
-    a = ap.parse_args(argv)
-    import health
-    print(json.dumps(build(health.gather(remote=not a.no_remote)), ensure_ascii=False, separators=(",", ":"), default=str))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

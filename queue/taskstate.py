@@ -4,6 +4,8 @@ The caller supplies keys whose Store publication is still pending. Scheduling al
 import os
 import sys
 from collections import Counter
+from contextlib import nullcontext
+from functools import wraps
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -21,6 +23,17 @@ STOPPING, UNOBSERVED = P.S_STOPPING, P.S_UNOBSERVED
 HUB_WORDS = {P.S_FAILED: FAILED, P.S_INPUT: MISSING, P.S_STOPPED: STOPPED, P.S_BAD: BAD, P.S_DONE: DONE,
              P.S_FREE: PENDING, P.S_STALE: PENDING, P.S_BUSY: RUNNING, P.S_CLAIMED: RUNNING, P.S_STOPPING: STOPPING}
 SITE_WORDS = {**HUB_WORDS, P.S_FREE: READY, P.S_STALE: READY, P.S_DONE: BACK}
+
+
+def view(fn):
+    """A local Hub query owns one queue and control snapshot, including nested projections."""
+    @wraps(fn)
+    def read(*args, **kwargs):
+        import taskq
+        store = taskq.ST()
+        with store.read_snapshot() if store.db and store.exists() else nullcontext():
+            return fn(*args, **kwargs)
+    return read
 
 
 def dir_rows(dirs):
@@ -118,13 +131,12 @@ def transfer_jobs(queue, hub_jobs):
 
 def controls(queue):
     """Active taskq rm and move operations that still apply to these submissions -> {key: control code}."""
-    import intents as I
     import taskq
     if not queue or not taskq.ST().db:
         return {}
     hub = {x["key"]: x for x in queue}
-    return {it["key"]: "cancelling" if it["kind"] == "rm" else "moving" for it in I.rows()
-            if it["key"] in hub and I.current(it, hub)}
+    return {it["key"]: "cancelling" if it["kind"] == "rm" else "moving" for it in taskq.qstore.intent_rows(keys=list(hub))
+            if it["key"] in hub and taskq.qstore.intent_current(taskq.ST(), it, hub)}
 
 
 def read_jobs():
@@ -136,7 +148,7 @@ def read_jobs():
         return None
 
 
-def observe(queue, now, sites=None, hub_jobs=None, *, pending=None, control=None):
+def observe(queue, now, sites=None, hub_jobs=...,  *, pending=None, control=None):
     """Read any missing Hub observations once, then project the supplied queue or selected tasks."""
     import hubstate as HS
     placement = HS.placement() if any(t.get("state") in P.UNCLAIMED or t.get("assigned") for t in queue) else {}
@@ -145,11 +157,11 @@ def observe(queue, now, sites=None, hub_jobs=None, *, pending=None, control=None
         return compute(queue, {}, now, placement=placement, control=control)
     if sites is None:
         sites, _ = HS.view_sites()
-    if hub_jobs is None:
+    if hub_jobs is ...:
         hub_jobs = read_jobs()
     if pending is None:
         import relay_store as ST
-        pending = ST.pending_publications(queue, hub_jobs, sites=sites)
+        pending = ST.pending_publications(queue, hub_jobs, sites=sites, now=now.timestamp())
     return compute(queue, sites, now, pending=pending, placement=placement, hub_jobs=hub_jobs, control=control)
 
 

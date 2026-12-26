@@ -27,6 +27,7 @@ CORE = os.path.dirname(HERE)
 for _d in ("queue", "sites", "sync"):
     sys.path.insert(0, os.path.join(CORE, _d))
 import agent as A  # noqa: E402  sync/agent.py: the clock
+import common as C  # noqa: E402
 import cfg  # noqa: E402
 import proto as P  # noqa: E402
 import hubloop as HL  # noqa: E402
@@ -249,7 +250,7 @@ def stopping(bind):
 def check():
     try:
         b = cfg.hub_run_state()
-        pid, step = cfg.hub_run(b), b.get("step")
+        pid, step = C.hub_run(b), b.get("step")
         if not pid:
             raise ValueError("the recorded process does not hold both Hub locks")
         if type(step) not in (int, float) or not math.isfinite(step):
@@ -340,7 +341,7 @@ def locked(me, fd):
             raise Stop
     bind, fp, config = transfer(me), code(), configuration()
     beat = dict.fromkeys(HEARTBEAT)
-    beat.update(pid=os.getpid(), identity=cfg.process_identity(os.getpid()), started=int(time.time()), code=fp)
+    beat.update(pid=os.getpid(), identity=C.process_identity(os.getpid()), started=int(time.time()), code=fp)
     save = lambda: A.write_json(cfg.hub_run_path(), beat, mode=0o644)  # noqa: E731
     def maintain():
         try:

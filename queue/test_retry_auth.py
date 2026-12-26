@@ -160,4 +160,21 @@ def replace(*args, **kwargs):
 with patch.object(jobs, "jobs", replace):
     rc, _, _ = Q.run(["retry", key])
 ok("retry refuses a new assignment during job enumeration", rc != 0 and not jobs.get(directory, 9).get("retried"))
+
+
+def requeue(*args, **kwargs):
+    import intents
+    assert not conn.in_transaction
+    assert Q.release_assignment(site, key, "new-assignment") is None
+    assert intents.main(["rm", key]) == 0
+    sample.enqueue(key)
+    assert fixture.take(site, key, "again")[0] == 0
+    jobs.write_json(jobs.path(directory, 10, "meta"), dict(meta, id=10, claim_token="again"))
+    jobs.write_json(jobs.path(directory, 10, "rc"), dict(rc=1, ended=now))
+    return scan(*args, **kwargs)
+
+
+with patch.object(jobs, "jobs", requeue):
+    rc, _, _ = Q.run(["retry", key])
+ok("retry cannot consume a replacement submission's failure", rc != 0 and [j["id"] for j in jobs.current(scan(directory), claim=Q.claim_info)] == [10])
 fixture.finish()

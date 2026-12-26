@@ -959,7 +959,7 @@ def serve_main(bind, d):
         if n is None:
             break
         resident = box.prune()
-        if n or (gate and gate.wanted()) or resident or hub_run():  # the web side, like an agent, may be called at any time
+        if n or (gate and gate.wanted()) or resident or core().hub_run():  # the web side, like an agent, may be called at any time
             last = time.time()
         elif time.time() - last >= IDLE:
             break
@@ -986,19 +986,13 @@ def srv_dir(*, create=True):
     return d
 
 
-def hub_run():
-    """The pid of the hub run up on this machine (taskq hub run, which owns the hub's services), or None."""
-    import cfg
-    return cfg.hub_run()
-
-
 def may_start():
     """Whether this process may start or replace the file server: never in a dry run (TASKQ_DRY); where a hub run is up
     only that process (which then keeps the server up: it does not exit when idle)."""
     import cfg
     if os.environ.get("TASKQ_DRY"):
         return False
-    pid = hub_run()
+    pid = core().hub_run()
     if pid is not None:
         return pid == os.getpid()
     # A store with its own TASKQ_STATE still shares the account's server.

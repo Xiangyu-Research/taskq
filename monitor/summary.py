@@ -39,12 +39,13 @@ import telemetry  # noqa: E402
 
 
 # ---------------- reading ----------------
-def observations(queue, hub_jobs=None, *, sites=None):
+def observations(queue, hub_jobs=..., *, sites=None):
     """One queue and the corresponding validated executor readings for all views of a pass."""
     relay, site_errors = HS.view_sites() if sites is None else sites
     return dict(queue=queue if TS.queue_readable(queue) else None, relay=relay, site_errors=site_errors, hub_jobs=hub_jobs)
 
 
+@TS.view
 def read_local(now, full=(), *, history=True):
     """Read the local queue and executor observations. Only selected tasks need full diagnostics."""
     import taskq
@@ -74,7 +75,7 @@ def task_rows(d, now):
         # Missing evidence is no proof that an assigned result reached the store.
         pending = {t["key"] for t in queue if t.get("assigned") and t.get("state") == P.S_DONE}
         return TS.observe(queue, now, d["relay"], [], pending=pending)
-    return TS.observe(queue, now, d["relay"], d.get("hub_jobs"))
+    return TS.observe(queue, now, d["relay"], d.get("hub_jobs", ...))
 
 
 # ---------------- building ----------------
@@ -184,7 +185,7 @@ def upstream(t, keys, words, now):
     return out
 
 
-def forecast(tasks, queue, speeds, moves, durations, *, capacity, groups=None, now=0, occupied=None, paused=()):
+def forecast(tasks, queue, speeds, moves, durations, *, capacity, groups=None, now=0, occupied=None, paused=(), hardware=None):
     """Schedule queued work on the targets the last pass allowed and on credible worker slots only. capacity: {executor:
     {worker: [offsets from now at which a worker job of that template can take work]}}; an executor missing from it has no
     credible capacity (unknown), an empty list is known zero. A running task is estimated to its own end; its slot serves the
@@ -199,6 +200,7 @@ def forecast(tasks, queue, speeds, moves, durations, *, capacity, groups=None, n
         if k in tasks and tasks[k].get("added") == added:
             timing[groups[k], site, action].append(seconds)
     typical = {key: statistics.median(v) for key, v in timing.items()}
+    import refill
     workers = {n: M.workers(n) for n in M.executors()}
     slots = {(n, w): sorted(max(0, o) for o in offsets for _ in range(next(x["slots"] for x in workers[n] if x["name"] == w)))
              for n, by in capacity.items() if n in workers for w, offsets in by.items() if any(x["name"] == w for x in workers[n])}
@@ -235,11 +237,16 @@ def forecast(tasks, queue, speeds, moves, durations, *, capacity, groups=None, n
                     pool = min(later, key=min)
                     pool[pool.index(min(pool))] = max(min(pool), durations[k])
                 return links[where].reserve(links[where].gap(durations[k], typical.get((step, where, TS.BACK), 0)))
-        elif where:
-            candidates = {where: [worker["name"] for worker in workers.get(where, ()) if worker["kind"] == S.kind_of(sp)]}
         else:
-            candidates = {n: [worker["name"] for worker in workers.get(n, ()) if worker["kind"] == S.kind_of(sp)]
-                          for n in (t.get("placement") or {}).get("targets") or ()}
+            targets = [where] if where else (t.get("placement") or {}).get("targets") or ()
+            candidates = {}
+            for n in targets:
+                if n not in workers or n in paused:
+                    continue
+                fits, reason = refill.eligible(n, sp, capacity=(hardware or {}).get(n))
+                if not reason:
+                    candidates[n] = [x["name"] for x in workers[n] if x["name"] in fits
+                                     and (not t.get("worker") or x.get("id") == t["worker"])]
         for n, fits in candidates.items():
             seconds = durations[k]
             if not live:
@@ -343,7 +350,7 @@ def display_rows(d, now):
     return estimates(rows, d["queue"]["tasks"], now, runs)[0]
 
 
-def finish(tasks, runs, now, queue, moves, *, capacity, timing=None, paused=(), queue_ok=True):
+def finish(tasks, runs, now, queue, moves, *, capacity, timing=None, paused=(), queue_ok=True, hardware=None):
     """Use the same remaining work as the task rows, plus slot and transfer scheduling; an unreadable hub queue (queue_ok false)
     leaves the state unknown."""
     t0 = now.timestamp()
@@ -363,7 +370,7 @@ def finish(tasks, runs, now, queue, moves, *, capacity, timing=None, paused=(), 
                 if by and M.MACHINES[n].get("scheduler") == "slurm"}
     occupied = allocated_slots(runs, tasks, t0, replicas)
     delay, n, work = forecast(tasks, queue, speeds, moves, durations, groups=groups, now=t0, capacity=capacity, occupied=occupied,
-                              paused=paused)
+                              paused=paused, hardware=hardware)
     return dict(eta=t0 + delay if delay else None, work=round(work),
                 pace=round(busy * 86400 / P.SUMMARY_PACE), over=P.SUMMARY_PACE, tasks=n, unknown=left - n, stuck=stuck,
                 state="unknown" if left or not queue_ok else "stuck" if stuck else "done", partial=bool(n and (left - n or stuck)))
@@ -571,14 +578,16 @@ def build(d, now, *, tasks=None):
                 and now.timestamp() - P.SUMMARY_WINDOW < c["t"] <= now.timestamp()):
             completed[c["key"]] = c["t"]
     failed = {c["key"] for c in d.get("failed") or []}
+    import refill
     pools = credible_capacity(machines, relay, controls, now.timestamp())
     return dict(now=now, checked=d["checked"], queue_ok=queue_ok, attention=attention, machines=machines,
                 controls_until=min((r["until"] for r in controls or () if r["until"]), default=None),
                 tasks=tasks, steps=steps, soon=soon, completed=completed, done=len(completed), failed=len(failed),
                 finish=finish(tasks, d.get("runs") or [], now, (q or {}).get("tasks") or [], d.get("moves") or [], capacity=pools, timing=timing,
-                              paused=set(states), queue_ok=queue_ok))
+                              paused=set(states), queue_ok=queue_ok, hardware={n: refill.capacity(n, relay.get(n)) for n in pools}))
 
 
+@TS.view
 def main(argv):
     import argparse
     import hubapi

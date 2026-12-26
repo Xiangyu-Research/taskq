@@ -47,6 +47,66 @@ def parse_claim(raw):
     return value if isinstance(value, dict) else None
 
 
+ACTIVE_INTENT = "active"
+
+
+def intent_rows(db=None, everything=False, key=None, kind=None, state=None, keys=None, bad=None):
+    """Intent rows in id order; a row whose args cannot be read is skipped and appended to bad."""
+    import db as D
+    w, a = [], []
+    for col, v in (("state", state or (None if everything else ACTIVE_INTENT)), ("key", key), ("kind", kind)):
+        if v is not None:
+            w.append(f"{col} = ?")
+            a.append(v)
+    if keys is not None:
+        if not keys:
+            return []
+        w.append(f"key IN ({', '.join('?' * len(keys))})")
+        a.extend(keys)
+    out = []
+    sql = f"SELECT {', '.join(proto.INTENT_FIELDS)} FROM intent{' WHERE ' + ' AND '.join(w) if w else ''} ORDER BY id"
+    with D.reader(db) as conn:
+        if conn is None:
+            return []
+        for r in conn.execute(sql, a):
+            d = dict(zip(proto.INTENT_FIELDS, r))
+            try:
+                d["args"] = json.loads(d["args"] or "{}")
+                if not isinstance(d["args"], dict):
+                    raise ValueError("args is not an object")
+            except ValueError as e:
+                if bad is not None:
+                    bad.append(dict(id=d["id"], kind=d["kind"], key=d["key"], error=str(e)))
+                continue
+            out.append(d)
+    return out
+
+
+def intent_current(store, it, hub, *, resuming=False):
+    """One active operation still applies to this submission and owns any stop it made."""
+    if not proto.same_submission(hub.get(it["key"]), it["args"].get("added")):
+        return False
+    if resuming or it["kind"] == "rm" or it["args"].get("stop"):
+        return owns_stop(store, it)
+    return True
+
+
+def owns_stop(store, it):
+    stamp = it["args"].get("stop")
+    return bool(stamp) and store.get("stopped", it["key"], strict=True) == stamp
+
+
+def moves(store, hub, *, resuming=False, bad=None):
+    """Active move and directed move intents -> {key: dict(to=executor, restart=bool, direct=bool)} (refill.choose sends those keys
+    only there; restart: ignore progress elsewhere; direct: the scheduler's own move)."""
+    if not store.db:
+        return {}
+    key = next(iter(hub)) if hub and len(hub) == 1 else None
+    moves = [it for it in intent_rows(store.conn(), key=key, bad=bad) if it["kind"] in ("move", "direct")]
+    return {it["key"]: dict(to=it["args"]["to"], restart=bool(it["args"].get("restart")), direct=it["kind"] == "direct")
+            for it in moves if intent_current(store, it, hub, resuming=resuming)}
+
+
 class Records:
     def check_keys(self, keys):
         """Under the queue lock, refuse ambiguous markers before any changes."""
@@ -300,17 +360,9 @@ class DbStore(Records):
     def remove_tasks(self, keys):
         self.conn().executemany("DELETE FROM task WHERE key=?", ((k,) for k in keys))
 
-    @contextmanager
     def read_snapshot(self):
-        c = self.conn()
-        outer = not c.in_transaction
-        if outer:
-            c.execute("BEGIN")
-        try:
-            yield
-        finally:
-            if outer:
-                c.rollback()
+        import db
+        return db.snapshot(self.conn())
 
     def read_tasks(self, *, keys=None, snapshot=False):
         """Only status readers share nested definitions. Reuse exactly matching SQLite rows from the last scan."""

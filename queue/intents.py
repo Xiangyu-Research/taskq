@@ -1,5 +1,5 @@
 """Operations that take more than one pass, kept in the hub database's intent table and advanced by every pass
-(health.py calls run before sending, and again after it for rm): taskq rm of a task in use, move, and the scheduler's own
+(hubloop calls run before sending, and again after it for rm): taskq rm of a task in use, move, and the scheduler's own
 directed moves (relay.assign: a ready copy withdrawn from one executor and sent only to another that can start it sooner). Each
 change of state writes an event (source intent, kind proto.EV_INTENT).
 
@@ -19,53 +19,13 @@ import events
 import proto
 import taskq
 
-ACTIVE = "active"
-
-
-def rows(db=None, everything=False, key=None, kind=None, state=None, keys=None, bad=None):
-    """Intent rows in id order; a row whose args cannot be read is skipped and appended to bad."""
-    w, a = [], []
-    for col, v in (("state", state or (None if everything else ACTIVE)), ("key", key), ("kind", kind)):
-        if v is not None:
-            w.append(f"{col} = ?")
-            a.append(v)
-    if keys is not None:
-        if not keys:
-            return []
-        w.append(f"key IN ({', '.join('?' * len(keys))})")
-        a.extend(keys)
-    out = []
-    sql = f"SELECT {', '.join(proto.INTENT_FIELDS)} FROM intent{' WHERE ' + ' AND '.join(w) if w else ''} ORDER BY id"
-    with D.reader(db) as conn:
-        if conn is None:
-            return []
-        for r in conn.execute(sql, a):
-            d = dict(zip(proto.INTENT_FIELDS, r))
-            try:
-                d["args"] = json.loads(d["args"] or "{}")
-                if not isinstance(d["args"], dict):
-                    raise ValueError("args is not an object")
-            except ValueError as e:
-                if bad is not None:
-                    bad.append(dict(id=d["id"], kind=d["kind"], key=d["key"], error=str(e)))
-                continue
-            out.append(d)
-    return out
+from qstore import ACTIVE_INTENT as ACTIVE, intent_rows as rows, intent_current, owns_stop
 
 
 def malformed(bad):
     """{problem id: text} for intent rows whose args cannot be read."""
     return {proto.alert_id("intent", b["id"]): f"taskq {b['kind']} {b['key']}: intent {b['id']} unreadable ({b['error']}); skipped"
             " (taskq intents --drop)"[:400] for b in bad}
-
-
-def current(it, hub, *, resuming=False):
-    """One active operation still applies to this submission and owns any stop it made."""
-    if not proto.same_submission(hub.get(it["key"]), it["args"].get("added")):
-        return False
-    if resuming or it["kind"] == "rm" or it["args"].get("stop"):
-        return _owns_stop(it)
-    return True
 
 
 def _active(db, selected):
@@ -76,24 +36,11 @@ def _active(db, selected):
             continue
         if it["kind"] == "direct":
             save(db, it, "dropped", "replaced by a command for this task")
-        elif current(it, selected):
+        elif intent_current(taskq.ST(), it, selected):
             active[it["key"]] = it
         else:
             save(db, it, "dropped", "task or stop changed meanwhile")
     return active
-
-
-def only(db=None, *, resuming=False, hub=None, bad=None):
-    """Active move and directed move intents -> {key: dict(to=executor, restart=bool, direct=bool)} (refill.choose sends those keys
-    only there; restart: ignore progress elsewhere; direct: the scheduler's own move)."""
-    if not taskq.ST().db:
-        return {}
-    key = next(iter(hub)) if hub and len(hub) == 1 else None
-    moves = [it for it in rows(db, key=key, bad=bad) if it["kind"] in ("move", "direct")]
-    if hub is None:
-        hub = _hub({it["key"] for it in moves}) if moves else {}
-    return {it["key"]: dict(to=it["args"]["to"], restart=bool(it["args"].get("restart")), direct=it["kind"] == "direct")
-            for it in moves if current(it, hub, resuming=resuming)}
 
 
 def direct(task, frm, to, note):
@@ -197,15 +144,10 @@ def _stop(it):
     it["args"]["stop"] = taskq.write_stop(it["key"], reason, owner=it["id"])
 
 
-def _owns_stop(it):
-    stamp = it["args"].get("stop")
-    return bool(stamp) and taskq.ST().get("stopped", it["key"], strict=True) == stamp
-
-
 def undo(it):
     """Restore only the exact stop this operation displaced on this task instance."""
     k = it["key"]
-    if current(it, _hub([k]), resuming=True):
+    if intent_current(taskq.ST(), it, _hub([k]), resuming=True):
         if (previous := it["args"].get("previous")) is not None:
             taskq.ST().put("stopped", k, previous)
         else:
@@ -349,7 +291,7 @@ def _finish_rm(db, it):
     k = it["key"]
 
     def ready(hub):
-        return (current(it, hub) and taskq.ST().no_claim(k)
+        return (intent_current(taskq.ST(), it, hub) and taskq.ST().no_claim(k)
                 and db.execute("SELECT 1 FROM intent WHERE id=? AND state=?", (it["id"], ACTIVE)).fetchone())
 
     rc = taskq.remove_keys([k], guard=ready, on_removed=lambda: save(db, it, "done", "released, removed"), cancel=True)
@@ -373,7 +315,7 @@ def _step(db, it, now, dry):
                 return None, False, None
         if it["kind"] not in ("rm", "move", "direct"):
             raise ValueError(f"unknown intent {it['kind']}")
-        if not current(it, _hub([k])):
+        if not intent_current(taskq.ST(), it, _hub([k])):
             return finish("dropped", "task or stop changed meanwhile")
         removing = it["kind"] == "rm"
         ci = _claim(k)
@@ -391,7 +333,7 @@ def _step(db, it, now, dry):
             h = f"{(now - it['t']) / 3600:.0f} h"
             if not removing and not ci and taskq.ST().no_claim(k) and taskq.stopped_info(k) is None:
                 return finish("expired", f"no room on {a['to']} within {h}; no longer sent only there")
-            changed = _owns_stop(it) if dry else undo(it)
+            changed = owns_stop(taskq.ST(), it) if dry else undo(it)
             return finish("expired", f"gave up after {h}: {it['note']}", edit=f"resume {k}" if changed else "", alert=True)
 
         if not removing:

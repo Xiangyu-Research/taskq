@@ -5,7 +5,8 @@ Only schema 17 is served. Missing or genuinely empty databases may be initialize
 Dry runs initialize a private database only when the Hub has none.
 """
 import atexit
-from contextlib import closing, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from pathlib import Path
 import json
 import os
@@ -149,8 +150,28 @@ def connect(create=False, ro=False, p=None, timeout=30):
     return db
 
 
+_reading = ContextVar("hub_snapshot", default=None)
+
+
+@contextmanager
+def snapshot(conn):
+    """Bind nested readers to this request. Writers always open or explicitly supply their own connection."""
+    outer = conn is not None and not conn.in_transaction
+    if outer:
+        conn.execute("BEGIN")
+    token = _reading.set(conn)
+    try:
+        yield conn
+    finally:
+        _reading.reset(token)
+        if outer:
+            conn.rollback()
+
+
 def reader(db=None):
     """Borrow the caller's connection or close our own read-only connection on exit."""
+    if db is None:
+        db = _reading.get()
     if db is not None:
         return nullcontext(db)
     conn = connect(ro=True)

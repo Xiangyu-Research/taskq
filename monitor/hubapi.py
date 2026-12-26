@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
 sys.path.insert(0, HERE)
 import db as D  # noqa: E402
+from taskstate import view  # noqa: E402
 import proto as P  # noqa: E402
 from relay_flow import FETCH  # noqa: E402
 
@@ -247,6 +248,7 @@ def machine_info(name, snapshot, stale, *, detail=False, now=None):
                 worker_stats=worker_stats(name, snapshot, now or datetime.now()))
 
 
+@view
 def summary(now, d=None, *, machine=None):
     """d: what summary.read_local read (tests pass their own)."""
     import summary as SU
@@ -301,6 +303,7 @@ def summary_doc(now, d, o, *, row=None, machine=None):
         recent=recent, completions=bins, expires=expires, finish=cut(P.API_FINISH, dict(o["finish"], eta=epoch(o["finish"]["eta"])))))
 
 
+@view
 def tasks(now, d=None, rows=None):
     import summary as SU
     d = SU.read_local(now, history=False) if d is None else d
@@ -320,6 +323,7 @@ def snapshot(data, now, rows):
     return summary_doc(now, data, overview, row=lambda t: index[t["key"]]), listing
 
 
+@view
 def task(now, key, d=None, *, detail=None):
     import cfg
     import events
@@ -355,7 +359,7 @@ def task(now, key, d=None, *, detail=None):
                     transfer = transfer_row(directory, j, ref)
     rows = SU.display_rows(d, now)
     with D.reader() as db:
-        if db is not None:
+        if db is not None and not db.in_transaction:
             db.execute("BEGIN")
         found = task_detail.plans(db)
         plan = task_detail.pipeline(found, key, bool(detail))

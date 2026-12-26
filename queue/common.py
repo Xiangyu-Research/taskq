@@ -372,6 +372,43 @@ def proc_stat(pid, *, strict=False):
     return None
 
 
+def process_identity(pid):
+    """A process lifetime on this boot, independent of the command line or PID reuse."""
+    row = proc_stat(pid)
+    if not row or row[0] in ("Z", "X"):
+        return None
+    with open(_proto().BOOT_ID) as f:
+        boot = f.read().strip()
+    return f"{boot}/{row[19]}" if boot else None
+
+
+def _owned(path, pid):
+    import fcntl
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return os.read(fd, 64).strip() == str(pid).encode()
+        return False
+    finally:
+        os.close(fd)
+
+
+def hub_run(beat=None):
+    """Return the live supervisor holding both locks. Heartbeat freshness is a separate health check."""
+    try:
+        cfg = _cfg()
+        b = cfg.hub_run_state() if beat is None else beat
+        pid = b.get("pid")
+        if type(pid) is int and pid > 0 and not b.get("stopped") and b.get("identity") and b["identity"] == process_identity(pid):
+            if _owned(cfg.account_lock_path(), pid) and _owned(cfg.hub_lock_path(), pid):
+                return pid
+    except (OSError, ValueError, OverflowError):
+        pass
+    return None
+
+
 def proc_scan(*, strict=False):
     """Every readable process in /proc; strict reports incomplete scans of this account."""
     try:

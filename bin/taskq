@@ -145,7 +145,7 @@ def cmd_status(argv, prog):
     hub = tq.here() == tq.queue_host()
     opts = argv[:argv.index("--")] if "--" in argv else argv
     if "--inventory" in opts:
-        return call("overview", argv, prog)
+        return call("health", argv, prog, "inventory")
     if "--all" in opts:
         if "--json" in opts:
             if sorted(argv) != ["--all", "--json"]:

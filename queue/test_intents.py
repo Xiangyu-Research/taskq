@@ -43,6 +43,10 @@ sys.modules["relay_remote"] = NoRemote("relay_remote")
 ok = fixture.ok
 
 
+def moves():
+    return taskq.qstore.moves(taskq.ST(), {t["key"]: t for t in taskq.read_tasks()})
+
+
 def tq(*a):
     rc, out, err = fixture.lease(a, "fixture") if a[0] in ("take", "release") else taskq.run(a)
     return rc, out + err
@@ -124,7 +128,7 @@ with contextlib.redirect_stdout(b):
     rc = cli("move", k, "--to", "Slurm")
 ok("move: labels resolve to keys before stopping in the hub queue, its executor not contacted", rc == 0 and taskq.stopped_info(k) and not contacted
    and f"{k}: stopped; the hub stops it on site-res at its next pass; sent only to site-slurm once released" in b.getvalue(), b.getvalue())
-ok("move: only() sends it only to the target", I.only() == {k: dict(to="site-slurm", restart=False, direct=False)})
+ok("move: only() sends it only to the target", moves() == {k: dict(to="site-slurm", restart=False, direct=False)})
 ok("the active move is the task's control overlay (moving)", TS.controls(taskq.read_tasks()).get(k) == "moving")
 ok("move while one is under way: refused", cli("move", k, "--to", "site-slurm2") == taskq.REFUSED)
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
@@ -139,13 +143,13 @@ I.run()
 ok("pass after the release: our stop resumed, still active", not taskq.stopped_info(k) and it_of(k, "move")["state"] == I.ACTIVE)
 tq("take", "--worker", "site-slurm", k)
 I.run()
-ok("assigned to the target: done, only() empty", it_of(k, "move")["state"] == "done" and I.only() == {})
+ok("assigned to the target: done, only() empty", it_of(k, "move")["state"] == "done" and moves() == {})
 tq("release", "--worker", "site-slurm", k)
 k3 = K[3]
 ok("move of an unclaimed task: nothing stopped, sent only there", cli("move", k3, "--to", "site-slurm2") == 0
-   and not taskq.stopped_info(k3) and I.only() == {k3: dict(to="site-slurm2", restart=False, direct=False)})
+   and not taskq.stopped_info(k3) and moves() == {k3: dict(to="site-slurm2", restart=False, direct=False)})
 cli("intents", "--drop", str(it_of(k3, "move")["id"]))
-ok("drop: the intent ends, only() empty", it_of(k3, "move")["state"] == "dropped" and I.only() == {})
+ok("drop: the intent ends, only() empty", it_of(k3, "move")["state"] == "dropped" and moves() == {})
 tq("take", "--worker", "site-res", k3)
 cli("move", k3, "--to", "site-slurm")
 cli("intents", "--drop", str(it_of(k3, "move")["id"]))
@@ -157,10 +161,10 @@ kpin = "later/pin"
 sample.enqueue(kpin)
 assert not cli("move", kpin, "--to", "site-slurm")
 tq("stop", "--why", "manual", kpin)
-ok("wait: a manual stop with an active move pin still settles", kpin in I.only() and kpin not in W.snapshot({kpin})[1])
+ok("wait: a manual stop with an active move pin still settles", kpin in moves() and kpin not in W.snapshot({kpin})[1])
 tq("rm", kpin)
 sample.enqueue(kpin)
-ok("a re-created key never inherits its predecessor's pin", kpin not in I.only())
+ok("a re-created key never inherits its predecessor's pin", kpin not in moves())
 tq("take", "--worker", "site-res", kpin)
 I.run()
 ok("a stale move cannot stop the new task", it_of(kpin, "move")["state"] == "dropped" and not taskq.stopped_info(kpin))
@@ -181,14 +185,14 @@ def hub_row(key):
 left = hub_row(kdir)
 ok("direct: recorded after the copy was withdrawn or held, no stop written; only() pins it to the target",
    I.direct(left, "site-slurm2", "site-slurm", "moves") and not taskq.stopped_info(kdir)
-   and I.only() == {kdir: dict(to="site-slurm", restart=False, direct=True)})
+   and moves() == {kdir: dict(to="site-slurm", restart=False, direct=True)})
 I.run()
 ok("direct: waits while the old claim is still held (progress coming back), its deadline counted from when it was recorded",
    it_of(kdir, "direct")["state"] == I.ACTIVE and it_of(kdir, "direct")["deadline"] <= time.time() + proto.INTENT_KEEP)
 backdate(it_of(kdir, "direct"), proto.INTENT_KEEP + 60)
 I.run()
 ok("... and past it while the old claim is still held: expired; the copy's own return goes on", it_of(kdir, "direct")["state"] == "expired"
-   and taskq.claim_info(kdir).get("assigned") == "site-slurm2" and I.only() == {})
+   and taskq.claim_info(kdir).get("assigned") == "site-slurm2" and moves() == {})
 I.direct(left, "site-slurm2", "site-slurm", "moves")
 tq("release", "--worker", "site-slurm2", kdir)
 I.run()
@@ -197,7 +201,7 @@ ok("no arrival before the target takes it", I.arrivals({kdir: hub_row(kdir)}) ==
 tq("take", "--worker", "site-slurm", kdir)
 I.run()
 ok("direct: done once its target holds it; that claim counts as an arrival (not moved again while it holds it)",
-   it_of(kdir, "direct")["state"] == "done" and I.only() == {} and I.arrivals({kdir: hub_row(kdir)}) == {kdir})
+   it_of(kdir, "direct")["state"] == "done" and moves() == {} and I.arrivals({kdir: hub_row(kdir)}) == {kdir})
 tq("release", "--worker", "site-slurm", kdir)
 tq("take", "--worker", "site-slurm", kdir)
 ok("a later claim is no arrival", I.arrivals({kdir: dict(hub_row(kdir), claim_token="other")}) == set())
@@ -206,7 +210,7 @@ tq("release", "--worker", "site-slurm", kdir)
 ok("a pinned task is refused to other executors", tq("take", "--worker", "site-res", kdir)[0] != 0 and not taskq.claim_info(kdir))
 I.revoke(kdir, "target drained")
 ok("revoke: the scheduler drops its own directed move with the reason; the task is no longer pinned",
-   it_of(kdir, "direct")["state"] == "dropped" and it_of(kdir, "direct")["note"] == "target drained" and kdir not in I.only())
+   it_of(kdir, "direct")["state"] == "dropped" and it_of(kdir, "direct")["note"] == "target drained" and kdir not in moves())
 I.direct(hub_row(kdir), "site-slurm", "site-slurm2", "moves")
 cli("intents", "--drop", str(it_of(kdir, "direct")["id"]))
 tq("take", "--worker", "site-res", kdir)
@@ -219,9 +223,9 @@ I.direct(hub_row(kdir), "site-res", "site-slurm", "moves")
 first = it_of(kdir, "direct")["id"]
 I.direct(hub_row(kdir), "site-res", "site-slurm2", "moves")
 ok("a newer directed move replaces the older one", I.rows(everything=True, key=kdir)[-2]["id"] == first
-   and I.rows(everything=True, key=kdir)[-2]["state"] == "dropped" and I.only()[kdir]["to"] == "site-slurm2")
+   and I.rows(everything=True, key=kdir)[-2]["state"] == "dropped" and moves()[kdir]["to"] == "site-slurm2")
 cli("move", kdir, "--to", "site-slurm")
-ok("a user's move replaces a directed move", I.only() == {kdir: dict(to="site-slurm", restart=False, direct=False)}
+ok("a user's move replaces a directed move", moves() == {kdir: dict(to="site-slurm", restart=False, direct=False)}
    and it_of(kdir, "direct")["state"] == "dropped")
 cli("intents", "--drop", str(it_of(kdir, "move")["id"]))
 I.direct(hub_row(kdir), "site-res", "site-slurm", "moves")
@@ -229,7 +233,7 @@ I.run()
 backdate(it_of(kdir, "direct"), proto.INTENT_KEEP + 60)
 _, _, stuck = I.run()
 ok("a directed move past its deadline: expired without an alert", it_of(kdir, "direct")["state"] == "expired" and not stuck
-   and I.only() == {}, stuck)
+   and moves() == {}, stuck)
 I.direct(hub_row(kdir), "site-res", "site-slurm", "moves")
 tq("take", "--worker", "site-slurm", kdir)
 I.run()
@@ -249,7 +253,7 @@ ok("arrivals skips an unreadable intent row and reports it", I.arrivals({kdir: h
    and [b["id"] for b in bad] == bad_ids[:1], bad)
 _, _, stuck = I.run()
 ok("a pass skips an unreadable active intent with an alert", proto.alert_id("intent", bad_ids[1]) in stuck
-   and I.only() == {}, stuck)
+   and moves() == {}, stuck)
 with D.tx(db):
     db.execute(f"DELETE FROM intent WHERE id IN ({bad_ids[0]}, {bad_ids[1]})")
 ok("arrivals reads nothing for a hub without claims", I.arrivals({kdir: dict(hub_row(kdir), claim_token=None)}) == set())
@@ -273,7 +277,7 @@ backdate(it_of(kd, "move"), proto.INTENT_KEEP + 60)
 _, _, stuck = I.run()
 mv = it_of(kd, "move")
 ok("a released move past its deadline, only waiting for room on its target: expired, the pin lifted, no alert",
-   mv["state"] == "expired" and "no room on site-slurm" in mv["note"] and I.only() == {} and not stuck and not taskq.stopped_info(kd), (mv, stuck))
+   mv["state"] == "expired" and "no room on site-slurm" in mv["note"] and moves() == {} and not stuck and not taskq.stopped_info(kd), (mv, stuck))
 k3 = K[3]
 cli("move", k3, "--to", "site-slurm2")
 tq("stop", "--why", "someone else", "--", k3)
@@ -327,13 +331,13 @@ for first, second in (("rm", "rm"), ("rm", "move"), ("move", "rm"), ("move", "mo
     assert not cli(second, k, *(["--to", "site-slurm2"] if second == "move" else []))
     past, now = I.rows(key=k, everything=True)
     ok(f"{first}, resume, {second}: only the last command owns the stop",
-       past["id"] == old["id"] and past["state"] == "dropped" and now["kind"] == second and I._owns_stop(now))
+       past["id"] == old["id"] and past["state"] == "dropped" and now["kind"] == second and taskq.qstore.owns_stop(taskq.ST(), now))
     assert not tq("release", "--worker", "site-res", k)[0]
     I.run()
     if second == "rm":
         assert k not in keys() and it_of(k, "rm")["state"] == "done"
     else:
-        assert not taskq.stopped_info(k) and I.only()[k]["to"] == "site-slurm2"
+        assert not taskq.stopped_info(k) and moves()[k]["to"] == "site-slurm2"
         assert not cli("intents", "--drop", str(now["id"]))
 
 k = "safe/restop-remove"
@@ -428,7 +432,7 @@ it = pending_rm(k)
 tq("release", "--worker", "site-res", k)
 with patch.object(I.events, "record", side_effect=RuntimeError("event failure")):
     _, _, stuck = I.run()
-ok("a failed completion rolls back both deletion and intent", k in keys() and I._owns_stop(it)
+ok("a failed completion rolls back both deletion and intent", k in keys() and taskq.qstore.owns_stop(taskq.ST(), it)
    and I.rows(key=k) and proto.alert_id("intent", it["id"]) in stuck)
 I.run()
 ok("the next pass can finish the rolled-back removal", k not in keys() and it_of(k, "rm")["state"] == "done")
@@ -474,7 +478,7 @@ with patch.object(taskq, "_DB", None), patch.object(taskq, "TQ", fixture.tmpdir(
     sample.enqueue(key)
     ok("file queues cannot change Hub intents", cli("move", key, "--to", "site-slurm") == proto.EXIT["no_queue"]
        and cli("intents", "--drop", str(pending[0]["id"])) == proto.EXIT["no_queue"]
-       and I.run() == ([], False, {}) and not I.only() and I.rows() == pending)
+       and I.run() == ([], False, {}) and not moves() and I.rows() == pending)
     ok("local file queues still support stop, resume and removal",
        not tq("stop", key)[0] and taskq.stopped_info(key) and not tq("resume", key)[0] and not taskq.stopped_info(key)
        and not cli("rm", key) and key not in keys())

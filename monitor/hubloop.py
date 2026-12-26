@@ -36,6 +36,62 @@ HOUR = 3600
 WHY = {"cmd": "taskq {}", "poke": "taskq hub poke", "job": "hub job {} ended"}
 
 
+@contextmanager
+def pass_step(stuck, unknown, name, kind="error"):
+    """One failed action, including a broken import, must not prevent the other actions or alerts."""
+    try:
+        yield
+    except Exception as e:  # noqa: BLE001
+        unknown.add((name if kind == "error" else kind, None))
+        stuck[P.alert_id(name, kind)] = f"{name} {kind}: {type(e).__name__}: {e}"[:300]
+
+
+def dispatch(a, s, stuck, lap, refresh_queue):
+    """Schedule once. Only confirmed edits invalidate the queue. Finish removals released by this same pass."""
+    messages, after, intent_lines, relay_t = [], [], [], {}
+    unknown = s["unknown"]
+    if (s.get("jobs") or {}).get(cfg.mtab().hub()) is None:
+        a.reason = "Hub jobs unavailable"
+        with pass_step(stuck, unknown, "relay"):
+            import relay
+            lines, errors = relay.enforce_drains(dry=a.dry_run)
+            messages.extend(lines)
+            stuck.update(errors)
+    else:
+        done = []
+        with pass_step(stuck, unknown, "advance"):  # queue downstream steps first so this pass can send them
+            import advance
+            done, st = advance.run(s, dry=a.dry_run, say=after)
+            stuck.update(st)
+        if done and not a.dry_run:
+            with pass_step(stuck, unknown, "advance-refresh"):
+                refresh_queue(s)
+        lap("advance")
+        with pass_step(stuck, unknown, "intent"):
+            import intents
+            intent_lines, edited, st = intents.run(dry=a.dry_run)
+            stuck.update(st)
+            if edited:
+                refresh_queue(s)
+        lap("intents")
+        with pass_step(stuck, unknown, "relay"):
+            import relay
+            ev, st = relay.run_all(s, dry=a.dry_run, times=relay_t)
+            messages.extend(ev)
+            stuck.update(st)
+        lap("feed")
+        with pass_step(stuck, unknown, "backup"):
+            import backup
+            ev, st = backup.run_due(s, dry=a.dry_run)
+            messages.extend(ev)
+            stuck.update(st)
+        lap("backup")
+        with pass_step(stuck, unknown, "intent"):
+            import intents
+            stuck.update(intents.run(dry=a.dry_run, kinds=("rm",))[2])
+    return messages, after, intent_lines, relay_t
+
+
 def mark_live():
     """Publish the active project and desired Web grants together; mode transitions get a new grant epoch."""
     root = None if cfg.standalone() else os.path.realpath(cfg.project_dir())
@@ -267,7 +323,7 @@ def reach(at, root):
 
     if has():
         return
-    if cfg.hub_run() is None:
+    if C.hub_run() is None:
         raise RuntimeError(f"the hub's clone does not have {commit[:12]}, and taskq hub run, which syncs it, is not up")
     asked = time.time()
     HS.poke("git")
@@ -831,7 +887,7 @@ def main(argv):
     ap.add_argument("--wait", action="store_true", help="wait until that pass has run (also while another pass holds the lock), then "
                                                         "print how it ended (exit 1 when it failed)")
     a = ap.parse_args(argv)
-    up = cfg.hub_run()
+    up = C.hub_run()
     if up is None and a.wait:
         print("taskq hub poke: taskq hub run is not up here", file=sys.stderr)
         return 1
@@ -867,7 +923,7 @@ def main(argv):
             error = decision_error(lp["rc"], lp.get("result"))
             print(f"pass (schedule) for {lp.get('why')}: {error or 'done'} in {lp.get('took')} s")
             return 1 if error else 0
-        if cfg.hub_run() is None:
+        if C.hub_run() is None:
             print("taskq hub poke: taskq hub run stopped before the pass ran", file=sys.stderr)
             return 1
         time.sleep(1)

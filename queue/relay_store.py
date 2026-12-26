@@ -156,13 +156,15 @@ def publication(task, placement, seen, fetch, now):
     return PUBLISHED
 
 
-def pending_publications(queue, hub_jobs=None, *, placements=None, sites=None, now=None):
+def pending_publications(queue, hub_jobs=..., *, placements=None, sites=None, now=None):
     """Hub-done assignments whose results are not yet published(), sharing one snapshot of Hub jobs, placement receipts and
     executor reports. An assignment to a machine that is not an executor has nothing to observe."""
     tasks = {t["key"]: t for t in queue if t.get("state") == proto.S_DONE and t.get("assigned")}
     if not tasks:
         return set()
     if hub_jobs is None:
+        return set(tasks)
+    if hub_jobs is ...:
         import jobs
         try:
             hub_jobs = jobs.jobs(cfg.state(proto.JOBS), strict=True)

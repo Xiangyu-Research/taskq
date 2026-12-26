@@ -99,4 +99,29 @@ with patch.object(taskq, "display_status", return_value={"tasks": [row]}), patch
                    W.verdict("done", W.snapshot()[0][key][0]) is None)
 
 fixture.ok("an active stop cannot settle wait", W.verdict("settled", "stopping") is None)
+def read_scope():
+    import hubstate as HS
+    import db
+    store = taskq.ST()
+    store.conn()
+    key = "fixture/coherent"
+    q = [dict(key=key, added=100., state="free", spec=dict(device="gpu"), nice=3)]
+    def decide(code):
+        HS.put_placement(dict(t=time.time(), tasks={key:dict(added=100., op="wait", why=dict(code=code))}))
+
+    def reason():
+        return SU.TS.observe(q, datetime.now())[key]["placement"]["why"]["code"]
+
+    decide("dependencies")
+    with store.read_snapshot():
+        assert reason() == "dependencies"
+        decide("space")
+        with patch.object(db, "connect", side_effect=AssertionError("reopened reader")):
+            assert reason() == "dependencies"
+            with store.read_snapshot():
+                assert reason() == "dependencies"
+    fixture.ok("an interleaved decision becomes visible only after the outer read", reason() == "space")
+
+
+read_scope()
 fixture.finish()

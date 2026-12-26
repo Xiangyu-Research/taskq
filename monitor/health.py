@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta
 from functools import cache
 
@@ -28,7 +28,7 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 from proto import alert_id  # noqa: E402
 import switches  # noqa: E402
-from hubloop import mark_live, pending_publication  # noqa: E402
+from hubloop import dispatch, mark_live, pass_step, pending_publication  # noqa: E402
 from push import logged, once, push, quiet, recovered  # noqa: E402  (falls back to the defaults when the project file cannot be read)
 
 PR = None
@@ -619,11 +619,13 @@ def record_view(s, db, *, active_only=False):
         active = [t for t in tasks if t.get("assigned") and t.get("state") == proto.S_CLAIMED]
         if not publish:
             tasks = active
-    data = summary.observations(queue, (s.get("jobs") or {}).get(hub), sites=s.get("site_views"))
-    rows = taskstate.observe(tasks, s["now"], data["relay"], data["hub_jobs"])
-    # Progress passes never collect Store copies. Do not rewrite unrelated history.
-    records = ((overview.progress_record(rows[t["key"]], task=t) for t in active) if active_only
-               else overview.progress_rows(s, rows, data["relay"]))
+    with PR.D.snapshot(db):
+        data = summary.observations(queue, (s.get("jobs") or {}).get(hub), sites=s.get("site_views"))
+        rows = taskstate.observe(tasks, s["now"], data["relay"], data["hub_jobs"])
+        # Progress passes never collect Store copies. Do not rewrite unrelated history.
+        records = ((overview.progress_record(rows[t["key"]], task=t) for t in active) if active_only
+                   else overview.progress_rows(s, rows, data["relay"]))
+        records = list(records)
     events.snapshot(db, records)
     try:
         import telemetry
@@ -717,6 +719,16 @@ def pass_lock():
     f.write(f"{os.getpid()} {int(time.time())}\n")
     f.flush()
     return f
+
+
+def inventory(argv):
+    ap = argparse.ArgumentParser(prog="taskq status", description="Probe result copies, part logs and machine diagnostics as JSON")
+    ap.add_argument("--inventory", action="store_true", required=True)
+    ap.add_argument("--no-remote", action="store_true", help="only this machine, do not connect to others")
+    a = ap.parse_args(argv)
+    import overview
+    print(json.dumps(overview.build(gather(remote=not a.no_remote)), ensure_ascii=False, separators=(",", ":"), default=str))
+    return 0
 
 
 def main(argv=None):
@@ -901,16 +913,6 @@ def progress(a, db):
     return 0
 
 
-@contextmanager
-def pass_step(stuck, unknown, name, kind="error"):
-    """One failed action, including a broken import, must not prevent the other actions or alerts."""
-    try:
-        yield
-    except Exception as e:  # noqa: BLE001
-        unknown.add((name if kind == "error" else kind, None))
-        stuck[alert_id(name, kind)] = f"{name} {kind}: {type(e).__name__}: {e}"[:300]
-
-
 def one_pass(a):
     if format_refused(a.dry_run, observe=a.progress):
         return 1
@@ -984,7 +986,7 @@ def schedule(a, db):
         s["front_err"] = front_err
     lap("gather")
     P = check(s)
-    messages, after, intent_lines = [], [], []
+    messages = []
     a.phase = "actions"
     with pass_step(stuck, unknown, "revive"):
         revived, still = revive_agents(s, dry=a.dry_run)
@@ -997,48 +999,10 @@ def schedule(a, db):
             if pid in P:
                 P[pid]["msg"] += f"; {why}"
     lap("revive")
-    if (s.get("jobs") or {}).get(M.hub()) is None:
-        a.reason = "Hub jobs unavailable"
-        with pass_step(stuck, unknown, "relay"):
-            import relay
-            lines, errors = relay.enforce_drains(dry=a.dry_run)
-            messages.extend(lines)
-            stuck.update(errors)
-    else:
-        done = []
-        with pass_step(stuck, unknown, "advance"):  # queue downstream steps first so this pass can send them
-            import advance
-            done, st = advance.run(s, dry=a.dry_run, say=after)
-            stuck.update(st)
-        if done and not a.dry_run:
-            with pass_step(stuck, unknown, "advance-refresh"):
-                refresh_queue(s)
-        lap("advance")
-        with pass_step(stuck, unknown, "intent"):
-            import intents
-            intent_lines, edited, st = intents.run(dry=a.dry_run)
-            stuck.update(st)
-            if edited:
-                refresh_queue(s)
-        lap("intents")
-        queue_problems(s, P)
-        relay_t = {}
-        with pass_step(stuck, unknown, "relay"):
-            import relay
-            ev, st = relay.run_all(s, dry=a.dry_run, times=relay_t)
-            messages.extend(ev)
-            stuck.update(st)
-        lap("feed")
-        with pass_step(stuck, unknown, "backup"):
-            import backup
-            ev, st = backup.run_due(s, dry=a.dry_run)
-            messages.extend(ev)
-            stuck.update(st)
-        lap("backup")
-        with pass_step(stuck, unknown, "intent"):
-            import intents
-            stuck.update(intents.run(dry=a.dry_run, kinds=("rm",))[2])
-        steps.update({f"relay {k}": v for k, v in relay_t.items()})
+    lines, after, intent_lines, relay_t = dispatch(a, s, stuck, lap, refresh_queue)
+    messages.extend(lines)
+    steps.update({f"relay {k}": v for k, v in relay_t.items()})
+    queue_problems(s, P)
     for pid, v in stuck.items():
         P[pid] = from_step(v)
         if where := s.get("sources", {}).get(pid):

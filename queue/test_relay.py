@@ -3669,7 +3669,7 @@ def test_direct_deadline_on_way():
         with patch("intents._hub", return_value={k1: rows[0]}), patch("intents._claim", return_value=dict(assigned=NAME, token="tok")):
             intents.run()
         it = db.execute("SELECT state FROM intent WHERE kind = 'direct'").fetchone()
-        assert it[0] == "expired" and intents.only(hub={k1: rows[0]}) == {}, it
+        assert it[0] == "expired" and relay.taskq.qstore.moves(relay.taskq.ST(), {k1: rows[0]}) == {}, it
         out = run(ready)
         assert out.get(Y) == freed, (ready, out)
     ok("a directed move still on its way past its deadline expires; the target's copy and free slot go to other work")

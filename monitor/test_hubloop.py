@@ -553,10 +553,10 @@ mapped_project = os.path.join(mapped_clone, "project-a")
 os.mkdir(mapped_project)
 HL.reach(identity, mapped_project)
 ok("the same subproject identity works across different absolute paths of local Git clones", True)
-real_up = HL.cfg.hub_run
-HL.cfg.hub_run = lambda: None
+real_up = HL.C.hub_run
+HL.C.hub_run = lambda: None
 ok("reach: a commit the clone lacks, taskq hub run not up: refused", "not up" in (reach(B) or ""))
-HL.cfg.hub_run = lambda: 1
+HL.C.hub_run = lambda: 1
 P.GIT_WAIT = 30
 threading.Timer(1, git, ("reset", "-q", "--hard", B)).start()
 t0 = time.time()
@@ -793,7 +793,7 @@ run(lp3, 3)
 th.join(10)
 ok("taskq hub poke --wait while another pass holds the lock: waits for it, then reports the pass that ran",
    res == [0] and any("holds the lock" in x for x in logs3), (res, logs3))
-HL.cfg.hub_run = real_up
+HL.C.hub_run = real_up
 
 t = time.time()
 predictor, _, plogs = new_loop(timers=("eta",))
