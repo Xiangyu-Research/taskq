@@ -310,7 +310,7 @@ def apply_files(plan):
         if current != new:
             if current != old:
                 raise OSError(f"{path}: changed since migration was planned")
-            C.atomic_link(new, path)
+            C.atomic_link(new, path, expected=old)
         touched.add(os.path.dirname(path))
     C.fsync_paths(touched)
 

@@ -1000,7 +1000,7 @@ operations is at the top of site_ops.py.
 
 - Each placement owns a private executor copy. Ordinary files are scratch. Only rw mounts and task logs return.
   A ro mount points to a shared version of the source. Its cache key includes directories, file names, sizes,
-  modification times and change times. Staging checks private file contents and verifies links after creating the whole tree.
+  modification times and change times. Staging verifies all members after creating the last link. Temporary writes reserve exclusive names.
   To repair missing shared inputs under the staging lock, the executor must confirm every affected task is
   waiting for inputs with no worker or claim. A running task or an uncertain state postpones repair.
   Unknown entries, including old completion markers, stop staging without deleting anything.

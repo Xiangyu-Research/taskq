@@ -138,36 +138,57 @@ def tail_lines(path):
         return []
 
 
-def tmp_of(path):
-    """Name of a half-written path (same dir, with pid, ending in proto.TMP): rename over it when done."""
-    return f"{path}.{os.getpid()}{_proto().TMP}"
-
-
-def atomic_put(path, make, *, guard=nullcontext):
-    """make(tmp) builds a file or link at a temp name in the same dir, then moves it to path: path is either the old or the new one. If make raises, the exception propagates and path is untouched."""
-    d = os.path.dirname(path)
-    if d:
-        os.makedirs(d, exist_ok=True)
-    tmp = tmp_of(path)
+def atomic_put(path, write=None, *, mode=0o666, link=None, hard=False, guard=nullcontext, expected=None):
+    """Own a short exclusive name until publication. Only an identical entry may be reclaimed."""
+    import secrets
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    for _ in range(64):
+        tmp = os.path.join(d, "." + secrets.token_hex(16) + _proto().TMP)
+        try:
+            if link is None:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+            else:
+                (os.link if hard else os.symlink)(link, tmp)
+                fd = os.open(tmp, os.O_PATH | os.O_NOFOLLOW)
+            break
+        except FileExistsError:
+            continue
+        except OSError:
+            if not hard:
+                raise
+            hard, link = False, None
+    else:
+        raise FileExistsError("cannot reserve atomic write")
     try:
-        if os.path.lexists(tmp):
-            os.remove(tmp)
-        make(tmp)
+        identity = os.fstat(fd)
+        if link is None:
+            with os.fdopen(fd, "wb", closefd=False) as f:
+                write(f)
+                f.flush()
+                os.fsync(fd)
         with guard():
+            if not os.path.samestat(os.lstat(tmp), identity):
+                raise OSError("staged file replaced")
+            if expected is not None and os.readlink(path) != expected:
+                raise OSError("link changed before replacement")
             os.replace(tmp, path)
+        return hard
     finally:
-        if os.path.lexists(tmp):
-            os.remove(tmp)
+        try:
+            try:
+                if os.path.samestat(os.lstat(tmp), os.fstat(fd)):
+                    os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(fd)
 
 
 def atomic_write(path, data, mode=0o666, *, guard=nullcontext):
-    """Write the whole payload to a temp name, fsync, then move it over: after a power cut or kill the file is either old or new, never half-written. data: str or bytes; mode: as os.open's (umask applies; 0o600 for keys and records only this account may read)."""
-    def make(tmp):
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode), "wb") as f:
-            f.write(data.encode() if isinstance(data, str) else data)
-            f.flush()
-            os.fsync(f.fileno())
-    atomic_put(path, make, guard=guard)
+    """Publish a flushed regular file. Creation honors the caller's mode and umask."""
+    payload = data.encode() if isinstance(data, str) else data
+    atomic_put(path, lambda f: f.write(payload), mode=mode, guard=guard)
 
 
 def fsync_paths(paths, *, missing_ok=False):
@@ -190,28 +211,21 @@ def fsync_paths(paths, *, missing_ok=False):
             os.close(fd)
 
 
-def atomic_link(target, path):
-    """Replace path with a symlink to target."""
-    atomic_put(path, lambda tmp: os.symlink(target, tmp))
+def atomic_link(target, path, *, expected=None):
+    atomic_put(path, link=target, expected=expected)
 
 
 def atomic_copy(src, dst, link=False):
-    """Put src at dst: with link=True try a hardlink first (same disk only), else copy (with mtime); write to a temp name, then
-    move it over. Returns whether it is a hardlink."""
+    """Return True only if a hardlink was installed. Copy through the exclusive descriptor otherwise."""
     import shutil
-    linked = []
-
-    def make(tmp):
-        if link:
-            try:
-                os.link(src, tmp)
-                linked.append(1)
-            except OSError:
-                pass
-        if not linked:
-            shutil.copy2(src, tmp)
-    atomic_put(dst, make)
-    return bool(linked)
+    def copy(f):
+        with open(src, "rb") as source:
+            st = os.fstat(source.fileno())
+            shutil.copyfileobj(source, f)
+            f.flush()
+            os.fchmod(f.fileno(), st.st_mode & 0o7777)
+            os.utime(f.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
+    return atomic_put(dst, copy, link=src if link else None, hard=link)
 
 
 def flock(path, wait=True, waiting=None):

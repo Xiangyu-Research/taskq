@@ -97,6 +97,8 @@ def check_files(items, cache, count=None):
         # never put its freshly computed digest into the next snapshot.
         local = mounted.Verified()
         local.previous = cache.previous
+        if path in cache.current:
+            local.previous = {path: cache.current[path]}
         if matches_file(path, *expected, cache=local):
             return local
 
@@ -269,10 +271,21 @@ def op_prepare_copy(a):
                 continue
             if verify or (repair and os.path.lexists(path) and links[r] not in a["shared"]):
                 raise Bad(f"workspace link changed: {r}")
-            C.atomic_link(text, path)
-        for r in targets:
-            if not os.path.exists(os.path.join(data, r)):
+            if os.path.lexists(path):
+                if not repair or not os.path.islink(path):
+                    raise Bad(f"workspace link changed: {r}")
+                C.atomic_link(text, path, expected=os.readlink(path))
+            else:
+                os.symlink(text, path)
+        for r, text in targets.items():
+            path = os.path.join(data, r)
+            if not os.path.islink(path) or os.readlink(path) != text or not os.path.exists(path):
                 raise Bad(f"dangling or cyclic workspace link: {r}")
+        if not existing:
+            for r in roots & dirs:
+                inspect(r)
+            if any(not os.path.isdir(os.path.join(data, d)) for d in dirs) or absent(data, payload, cache=cache, check="recheck"):
+                raise Bad("workspace changed before acceptance")
         cache.save()
         return dict(missing=[], free=free, private_bytes=C.du([os.path.join(data, out)])[0])
 

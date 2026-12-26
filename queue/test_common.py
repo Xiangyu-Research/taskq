@@ -61,7 +61,7 @@ ok("control matching does not depend on how JSON was written", C.observed_contro
 from contextlib import contextmanager  # noqa: E402
 @contextmanager
 def refuse_write():
-    with open(C.tmp_of(kp)) as f:
+    with next(Path(kp).parent.glob("*.tmp")).open() as f:
         assert f.read() == "new candidate"
     if os.path.lexists(kp):
         raise RuntimeError("fixture guard refused publication")
@@ -70,11 +70,52 @@ try:
     C.atomic_write(kp, "new candidate", guard=refuse_write)
 except RuntimeError as e:
     ok("the publication guard is checked after staging, and refusal keeps the previous file",
-       str(e) == "fixture guard refused publication" and open(kp).read() == "secret" and not os.path.lexists(C.tmp_of(kp)))
+       str(e) == "fixture guard refused publication" and open(kp).read() == "secret" and not list(Path(kp).parent.glob("*.tmp")))
 else:
     ok("the publication guard must refuse", False)
 ok("atomic_write: mode given -> the file has it, no temp file left", stat.S_IMODE(os.stat(kp).st_mode) == 0o600
    and open(kp).read() == "secret" and os.listdir(os.path.dirname(kp)) == ["k"])
+d = Path(T, "collision")
+d.mkdir()
+(d / ".a.tmp").write_text("save")
+(d / ".b.tmp").symlink_to(".a.tmp")
+(d / ".c.tmp").mkdir()
+with patch("secrets.token_hex", side_effect=list("abcdabcdabcd")):
+    C.atomic_write(d / ("x" * 255), "full")
+    C.atomic_copy(kp, d / "hard", link=True)
+    C.atomic_link("hard", d / "link")
+ok("file, link and directory collisions retry without overwriting a candidate",
+   (d / ".a.tmp").read_text() == "save" and (d / ".b.tmp").is_symlink() and (d / ".c.tmp").is_dir()
+   and (d / ("x" * 255)).read_text() == "full" and (d / "link").read_text() == "secret")
+@contextmanager
+def replace_candidate():
+    (d / ".z.tmp").unlink()
+    (d / ".z.tmp").write_text("unrelated")
+    yield
+with patch("secrets.token_hex", return_value="z"):
+    try:
+        C.atomic_write(d / "missing", "data", guard=replace_candidate)
+    except OSError:
+        pass
+    assert (d / ".z.tmp").read_text() == "unrelated" and not (d / "missing").exists()
+with patch.object(os, "fsync", side_effect=OSError("disk full")):
+    try:
+        C.atomic_write(kp, "data")
+    except OSError:
+        pass
+    assert Path(kp).read_text() == "secret" and sorted(os.listdir(os.path.dirname(kp))) == ["k"]
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+from threading import Barrier  # noqa: E402
+barrier = Barrier(2)
+@contextmanager
+def writers():
+    barrier.wait(5)
+    yield
+with patch("secrets.token_hex", side_effect=["same", "same", "other"]), ThreadPoolExecutor(2) as pool:
+    jobs = [pool.submit(C.atomic_write, d / "shared", x, guard=writers) for x in ("first", "second")]
+    for job in jobs:
+        job.result()
+assert (d / "shared").read_text() in ("first", "second")
 lp = os.path.join(T, "locks", "x.lock")
 held = C.flock(lp)
 said = []

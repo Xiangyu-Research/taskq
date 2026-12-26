@@ -133,7 +133,7 @@ SNAPSHOTS = "snapshots"  # under the hub state dir: <time>-format<N>/ copies of 
 SNAPSHOT_KEEP = 3        # self migrate keeps this many snapshots (the newest)
 
 
-TMP = ".tmp"            # suffix of half-written files (common.tmp_of: <name>.<pid>.tmp), renamed when done
+TMP = ".tmp"            # suffix of half-written files (exclusive name), renamed when done
 LAUNCH_NONCE = 16        # random bytes (written as hex) in a completion reservation: the launch that made it
 OUT_GB = 10             # default output allowance in GB for placement and staging (budget.out_gb)
 
