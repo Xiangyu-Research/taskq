@@ -114,7 +114,7 @@ ok("a chosen executor the task was not claimed on never reads as planned or done
 taskq.run(["stop", "--why", "testing", "--", k1])
 rc, out = why(k1)
 ok("stopped: the stop and taskq resume", "stopped" in out and "testing" in out and f"next: taskq resume {k1}" in out, out)
-taskq.run(["take", "--worker", "site-res", k2])
+taskq.take("site-res", k2, "fixture")
 I.main(["move", k2, "--to", "site-slurm"])
 switches.put("drain", "site-slurm", "on", why_="maintenance")
 rc, out = why(k2, "--details")
@@ -125,7 +125,7 @@ ok("stopping while a move is in progress does not suggest resuming the task",
 ok("its events are listed", "recent events:" in out and "move" in out, out)
 
 # ---- 4 ----
-taskq.run(["release", "--worker", "site-res", "--token", taskq.claim_info(k2)["token"], k2])
+fixture.lease(["release", "--worker", "site-res", k2], taskq.claim_info(k2)["token"])
 with patch.object(I, "_hub", side_effect=AssertionError("second queue read")):
     current = W.gather(k2)
     ok("after release only the move may resume its stop", current["word"] == "stopped" and not current["next"] and k2 in wait.snapshot({k2})[1])
@@ -137,9 +137,9 @@ ok("a new manual stop supersedes the move's ownership", current["next"] == f"tas
    and k2 not in wait.snapshot({k2})[1], current)
 I.main(["intents", "--drop", str(I.rows(key=k2)[0]["id"])])
 taskq.run(["resume", k2])
-taskq.run(["take", "--worker", "site-res", k2])
+taskq.take("site-res", k2, "fixture")
 I.main(["rm", k2])
-taskq.run(["release", "--worker", "site-res", "--token", taskq.claim_info(k2)["token"], k2])
+fixture.lease(["release", "--worker", "site-res", k2], taskq.claim_info(k2)["token"])
 current = W.gather(k2)
 ok("pending removal never invites a manual resume or promises automatic resumption",
    current["word"] == "stopped" and not current["next"] and k2 not in wait.snapshot({k2})[1])

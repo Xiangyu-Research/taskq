@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -222,6 +223,12 @@ def test_db_race():
     env = dict(os.environ, TASKQ_QSTORE="db", TASKQ_DB=dbp, TASKQ_DATA=data, TASKQ_MACHINE="hub")
 
     def tq(*a):
+        if a[0] == "take":
+            with tempfile.TemporaryFile("w+") as pipe:
+                pipe.write(os.urandom(12).hex() + "\n")
+                pipe.seek(0)
+                return subprocess.Popen([sys.executable, os.path.join(HERE, "taskq.py"), *a, "--token", "-"], env=env,
+                                        stdin=pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         return subprocess.Popen([sys.executable, os.path.join(HERE, "taskq.py"), *a], env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True)
 

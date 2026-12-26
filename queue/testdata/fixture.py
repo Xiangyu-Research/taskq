@@ -189,6 +189,14 @@ def run(script, *args, **kw):
     return subprocess.run([sys.executable, script, *args], capture_output=True, text=True, **kw)
 
 
+def lease(args, token, *, invoke=None):
+    import io
+    from unittest.mock import patch
+    import taskq
+    with patch.object(sys, "stdin", io.StringIO(token + "\n")):
+        return (invoke or taskq.run)([args[0], "--token", "-", *args[1:]])
+
+
 def capture(fn, *args, encoding="utf-8", combined=False, exit_code=False):
     """fn(*args) with stdout (a byte buffer, text written as encoding) and stderr captured -> (its result, stdout, stderr)."""
     import contextlib

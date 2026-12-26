@@ -444,7 +444,7 @@ def worker_usage(data=None):
                 r = json.load(f)
         except (OSError, ValueError):
             continue
-        if isinstance(r, dict) and type(r.get("sampled")) in (int, float) and now - r["sampled"] <= proto.WORKER_USAGE_FRESH:
+        if isinstance(r, dict) and type(r.get("sampled")) in (int, float) and 0 <= now - r["sampled"] <= proto.WORKER_USAGE_FRESH:
             out.append({k: r.get(k) for k in proto.WORKER_USAGE})
     have = {r["worker"] for r in out if isinstance(r["worker"], str)}
     for worker, gpu in sorted(gpu_log_usage(data, now).items() if data else ()):

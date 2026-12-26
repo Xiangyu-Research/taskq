@@ -30,6 +30,7 @@ import json
 import os
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -70,7 +71,7 @@ def read_json(p, *, strict=False):
 
 
 def write_json(p, o):
-    C.atomic_write(p, json.dumps(o, ensure_ascii=False))
+    C.atomic_write(p, json.dumps(o, ensure_ascii=False), mode=0o600)
 
 
 def _count(v):
@@ -326,16 +327,46 @@ def get(d, jid, now=None, *, strict=False, name=None):
         return dict(j, state="running", unconfirmed=True)
 
 
+def _source(d, jid):
+    st = os.stat(path(d, jid, "meta"), follow_symlinks=False)
+    return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size]
+
+
+def transfer_record(d, step, site, key, cmd, placement):
+    """Only the process released by this wrapper can use its original private assignment."""
+    try:
+        filename, started = json.loads(os.environ["TASKQ_XFER"])
+        jid = int(os.path.basename(filename).split(".")[0])
+        if filename != os.path.abspath(path(d, jid, "xfer")):
+            raise ValueError
+        with Lock(d):
+            pid = os.getpid()
+            pids = read_json(path(d, jid, "pid"), strict=True)
+            born = ticks(pid, strict=True)
+            if not born or not pids or pids.get("main") != [pid, born] or pids.get("source") != _source(d, jid):
+                raise ValueError
+            with os.fdopen(os.open(path(d, jid, "meta"), os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK)) as f:
+                st = os.fstat(f.fileno())
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1
+                        or pids["source"] != [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size]):
+                    raise ValueError
+                meta = json.load(f)
+            if (not isinstance(meta, dict) or meta.get("id") != jid or meta.get("started") != started
+                    or meta.get("name") != f"{step}:{key}" or meta.get("step") != step or meta.get("to") != site
+                    or meta.get("key") != key or meta.get("placement") != placement or meta.get("cmd") != cmd
+                    or any(os.path.lexists(path(d, jid, what)) for what in ("rc", "stop"))):
+                raise ValueError
+            return meta
+    except (KeyError, OSError, TypeError, ValueError, AttributeError):
+        raise RuntimeError("cannot verify original Hub transfer job") from None
+
+
 def record(d, jid):
     """Bind a displayed job or stop request to one published metadata file, even across ID reuse."""
-    def fingerprint():
-        st = os.stat(path(d, jid, "meta"))
-        return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size
-
     try:
-        before = fingerprint()
+        before = _source(d, jid)
         j = get(d, jid, strict=True)
-        after = fingerprint()
+        after = _source(d, jid)
     except FileNotFoundError:
         return None, None  # pruned
     if before != after or j is None:
@@ -414,8 +445,9 @@ def start(d, name, cmd, cwd=None, env=None, **meta):
         jid = max([jid] + [i + 1 for i in existing])
         C.atomic_write(nxt, f"{jid + 1}\n")
         write_json(path(d, jid, "meta"), dict(meta, id=jid, name=name, cmd=cmd, cwd=os.path.abspath(cwd or os.getcwd()), started=time.time()))
+        source = _source(d, jid)
     try:
-        r = subprocess.run([sys.executable or "python3", os.path.abspath(__file__), "_run", d, str(jid)], env=env, stdin=subprocess.DEVNULL,
+        r = subprocess.run([sys.executable or "python3", os.path.abspath(__file__), "_run", d, str(jid), json.dumps(source)], env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         r.check_returncode()
     except (OSError, subprocess.CalledProcessError) as e:
@@ -444,19 +476,23 @@ def start(d, name, cmd, cwd=None, env=None, **meta):
     return jid
 
 
-def run(d, jid):
+def run(d, jid, source):
     """The wrapper: leave the caller (it returns at once, nobody has to reap this), run job jid's command, record both pids,
     wait, write N.rc."""
     if os.fork():
         return 0
-    meta = read_json(path(d, jid, "meta"))
+    meta = {}
     with open(path(d, jid, "log"), "ab") as log:
         try:
             # Serialize the stop check, creation and pid publication. A concurrent
             # stop either prevents launch or sees the process it needs to signal.
             with Lock(d):
-                stop = read_json(path(d, jid, "stop"))
-                if stop or not meta or time.time() - meta["started"] >= STARTING:
+                if source != _source(d, jid) or any(os.path.isfile(path(d, jid, what)) for what in ("pid", "rc")):
+                    os._exit(1)
+                meta = read_json(path(d, jid, "meta"), strict=True)
+                stop = read_json(path(d, jid, "stop"), strict=True)
+                legacy = meta.get("step") in P.TASK_TRANSFER_STEPS and "--token" in meta.get("cmd", "")
+                if stop or legacy or time.time() - meta["started"] >= STARTING:
                     rc = 128 + SIGS[stop["signal"]] if stop else 127
                     write_json(path(d, jid, "rc"), dict(rc=rc, ended=time.time()))
                     ended(meta or {}, jid)
@@ -472,7 +508,7 @@ def run(d, jid):
                                      stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 try:
                     with p.stdin:
-                        write_json(path(d, jid, "pid"), dict(wrapper=[os.getpid(), ticks(os.getpid())], main=[p.pid, ticks(p.pid)]))
+                        write_json(path(d, jid, "pid"), dict(source=source, wrapper=[os.getpid(), ticks(os.getpid())], main=[p.pid, ticks(p.pid)]))
                         p.stdin.write(b"go\n")
                 except OSError:
                     p.wait()
@@ -616,7 +652,7 @@ def prune(d, now=None):
     newest = {j["name"]: j["id"] for j in js}
     keep = retry_records(js)
     for j in js:
-        if j["state"] == "running" or now - (j["ended"] or j["started"]) <= P.JOB_KEEP:
+        if j["rc"] is None or now - (j["ended"] or j["started"]) <= P.JOB_KEEP:
             continue
         if j["id"] in keep or (j.get("step") not in P.TASK_TRANSFER_STEPS and j["state"] == "failed" and newest[j["name"]] == j["id"]):
             continue
@@ -627,21 +663,28 @@ def tail(d, jid, n=50):
     """An empty log is valid. A missing job, unreadable log or replaced record is not."""
     if n < 1:
         raise ValueError("-n must be positive")
-    _, ref = record(d, jid)
+    job, ref = record(d, jid)
     if ref is None:
         return None
     with open(path(d, jid, "log"), "rb") as f:
         f.seek(0, 2)
-        f.seek(max(0, f.tell() - 200 * n))
+        if f.seek(max(0, f.tell() - 200 * n)):
+            f.readline()
         content = b"\n".join(f.read().split(b"\n")[-n - 1:]).decode("utf-8", "replace")
     if record(d, jid)[1] != ref:
         raise ValueError(f"job {jid} changed while reading the log")
-    return content
+    return "".join(redact(job, line) for line in content.splitlines(keepends=True))
+
+
+def redact(job, line):
+    if "--token" in line or job.get("claim_token") and job["claim_token"] in line:
+        return "[redacted]" + ("\n" if line.endswith("\n") else "")
+    return line
 
 
 def main(argv):
-    if argv[:1] == ["_run"] and len(argv) == 3:
-        return run(argv[1], int(argv[2]))
+    if argv[:1] == ["_run"] and len(argv) == 4:
+        return run(argv[1], int(argv[2]), json.loads(argv[3]))
     ap = argparse.ArgumentParser(prog="jobs.py", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
@@ -683,7 +726,7 @@ def main(argv):
         except (OSError, ValueError, TypeError) as e:
             ap.error(f"cannot read jobs: {e}")
         if a.json:
-            print(json.dumps(js, ensure_ascii=False))
+            print(json.dumps([{k: v for k, v in j.items() if k not in ("cmd", "claim_token")} for j in js], ensure_ascii=False))
         for j in js if not a.json else ():
             when = time.strftime("%m-%d %H:%M", time.localtime(j["started"]))
             print(f"{j['id']:>5}  {j['state']:<8} {'' if j['rc'] is None else j['rc']:>4}  {when}  {j['name']}")

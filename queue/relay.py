@@ -5,7 +5,7 @@ Every scheduling pass calls run_all, the only entry point for sending tasks. Dat
 the root layout are in relay_remote.py, hub-side bookkeeping and remote cleanup in relay_store.py.
 
     taskq plan                                     what a pass would do now (its dry run), sending included
-    taskq internal stage <name> <key> --token T (--nice N | --verify-only | --repair ADDED INPUT_SINCE)
+    taskq internal stage <name> <key> (--nice N | --verify-only | --repair ADDED INPUT_SINCE)
     taskq internal fetch <name> <key>              fetch a finished task, verify it and put it in the store data dir
     taskq site bundle <name>                       build a bundle, push it and switch current
     taskq site status <name>                       executor queue, capacity, environment and exceptions
@@ -1290,14 +1290,13 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
         meta = {}
         if token := tokens.get(k):
             meta["claim_token"] = token
-            args += " --token " + shlex.quote(token)
         if partial:
             args += " --partial " + shlex.quote(partial)
         if placement:
             args += " --placement " + shlex.quote(placement)
         if partial or placement:
             meta["placement"] = recovery_job(placement, partial) if partial and placement else partial or placement
-        cmd = f"python3 -u {shlex.quote(cfg.local('queue', 'relay.py'))} {args}"
+        cmd = transfer_command(shlex.split(args))
         try:
             return f"{M.hub()} job {raw_add(step, k, cmd, name, lab, **meta)}"
         except jobs.Busy:
@@ -2432,7 +2431,26 @@ def finish(s, name, c, more, why, dry):
     return msgs, stuck
 
 
+def transfer_command(argv):
+    return shlex.join(["exec", "python3", "-u", cfg.local("queue", "relay.py"), *argv])
+
+
+def job_identity(op, a, argv):
+    placement = partial = None
+    if op is FETCH:
+        placement, partial = a.placement, a.partial
+    proof = recovery_job(placement, partial) if placement and partial else placement or partial
+    meta = jobs.transfer_record(cfg.state(proto.JOBS), op.step, a.name, a.key, transfer_command(argv), proof)
+    token = meta.get("claim_token")
+    if ("claim_token" in meta and (not isinstance(token, str) or not token)) or bool(token) == bool(placement):
+        raise RuntimeError("invalid transfer job identity")
+    return token
+
+
 def main(argv):
+    if any(arg == "--token" or arg.startswith("--token=") for arg in argv):
+        print("relay credentials must come from the Hub job", file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(description="Relay for executors (taskq plan shows what each executor would do now)")
     if argv[:1] == ["jobs"]:
         return jobs_main(f"{ap.prog} jobs", argv[1:])
@@ -2466,16 +2484,18 @@ def main(argv):
         rs = remote_status(a.name)
         return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, (rs or {}).get("bundle"), claim_times(rs)))
     if op is STAGE:
-        if not a.token or a.env_pins is not None and a.nice is None:
-            ap.error("stage requires --token and only initial admission takes --env-pins")
+        if a.env_pins is not None and a.nice is None:
+            ap.error("only initial admission takes --env-pins")
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     try:
+        if op:
+            token = job_identity(op, a, argv)
         if a.cmd == "resend":
             RT.resend(a.name)
         elif op is FETCH:
-            RT.fetch(a.name, a.key, token=a.token, placement=a.placement, partial=a.partial)
+            RT.fetch(a.name, a.key, token=token, placement=a.placement, partial=a.partial)
         else:
-            RT.stage(a.name, a.key, a.nice, token=a.token, env_pins=a.env_pins, verify=a.verify_only, idle=a.repair, first=a.first)
+            RT.stage(a.name, a.key, a.nice, token=token, env_pins=a.env_pins, verify=a.verify_only, idle=a.repair, first=a.first)
     except (RuntimeError, RelayError, S.SpecError, OSError, subprocess.SubprocessError) as e:
         if op is STAGE:
             print(f"relay.py {a.cmd} {a.name} {a.key}: {type(e).__name__}: {e}", file=sys.stderr)

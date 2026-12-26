@@ -74,12 +74,59 @@ class Jobs(unittest.TestCase):
         self.assertEqual(J.tail(self.d, a), "out\nerr\n")
         self.assertEqual(sorted(os.listdir(self.d)), sorted([P.JOB_LOCK, P.JOB_NEXT] + [f"{i}{F}" for i in (1, 2) for F in (".json", ".pid", ".log", ".rc")]))
 
+    def test_transfer_identity(self):
+        secret = "canary-private-654"
+        script = os.path.join(self.d, "probe.py")
+        with open(script, "w") as f:
+            f.write(f"""import os, sys, json
+sys.path.insert(0, {HERE!r})
+import jobs
+d = os.path.dirname(__file__)
+cmd = 'exec python3 ' + __file__
+a = [d, 'relay_stage', 'site', 'key', cmd, None]
+meta = jobs.transfer_record(*a)
+assert meta['claim_token'] not in str(sys.argv) + str(os.environ)
+for i, bad in [(1, 'relay_fetch'), (2, 'wrong'), (3, 'other'), (4, cmd+' extra'), (5, 'partial')]:
+    attempt = a.copy()
+    attempt[i] = bad
+    try: jobs.transfer_record(*attempt)
+    except RuntimeError: continue
+    raise AssertionError
+orig = os.environ['TASKQ_XFER']
+path, started = json.loads(orig)
+for target in [(path, started-1), (path+'other', started)]:
+    os.environ['TASKQ_XFER'] = json.dumps(target)
+    try: jobs.transfer_record(*a)
+    except RuntimeError: continue
+    raise AssertionError
+os.environ['TASKQ_XFER'] = orig
+jobs.write_json(jobs.path(d, meta['id'], 'meta'), dict(meta, claim_token='replacement'))
+try: jobs.transfer_record(*a)
+except RuntimeError: print('change refused')
+else: raise AssertionError
+""")
+        cmd = "exec python3 " + script
+        jid = J.start(self.d, "relay_stage:key", cmd, step="relay_stage", to="site", key="key", claim_token=secret)
+        j = wait_state(self.d, jid, "done")
+        self.assertEqual(os.stat(J.path(self.d, jid, "meta")).st_mode & 0o777, 0o600)
+        self.assertEqual(J.tail(self.d, jid), "change refused\n")
+        self.assertNotIn(secret, j["cmd"])
+        with self.assertRaises(RuntimeError):
+            J.transfer_record(self.d, "relay_stage", "site", "key", cmd, None)
+        J.write_json(J.path(self.d, jid, "meta"), dict(j, cmd="stage --token "+secret, claim_token=secret))
+        with open(J.path(self.d, jid, "log"), "a") as f:
+            f.write(f"stage --token {secret}\n{secret}\n")
+        self.assertNotIn(secret, J.tail(self.d, jid))
+        self.assertNotIn(secret, subprocess.check_output([*CLI, "list", self.d, "--json"], text=True))
+        subprocess.run([*CLI, "_run", self.d, str(jid), json.dumps(J._source(self.d, jid))], check=True)
+        self.assertEqual(J.get(self.d, jid)["rc"], 0)
+
     def test_stop_before_pid_publication(self):
         for jid, stop in enumerate((J.stop, J.stop_all), start=1):
             flag = os.path.join(self.d, "unexpected")
             J.write_json(J.path(self.d, jid, "meta"), dict(id=jid, name="pending", started=time.time(), cmd=f"touch {flag}"))
             self.assertIsNotNone(stop(self.d, jid))
-            subprocess.run([*CLI, "_run", self.d, str(jid)], check=True)
+            subprocess.run([*CLI, "_run", self.d, str(jid), json.dumps(J._source(self.d, jid))], check=True)
             self.assertIsNone(wait_state(self.d, jid, "stopped")["pid"])
             self.assertFalse(os.path.exists(flag))
 
@@ -87,7 +134,7 @@ class Jobs(unittest.TestCase):
         flag = os.path.join(self.d, "unexpected")
         J.write_json(J.path(self.d, 1, "meta"), dict(id=1, name="pending", started=time.time(), cmd=f"touch {flag}"))
         os.mkdir(J.path(self.d, 1, "pid"))  # publication fails after process creation
-        subprocess.run([*CLI, "_run", self.d, "1"], check=True)
+        subprocess.run([*CLI, "_run", self.d, "1", json.dumps(J._source(self.d, 1))], check=True)
         self.assertEqual(wait_state(self.d, 1, "failed")["rc"], 127)
         self.assertFalse(os.path.exists(flag))
 
@@ -199,6 +246,8 @@ class Jobs(unittest.TestCase):
         os.killpg(pids["main"][0], signal.SIGKILL)
         j = wait_state(self.d, a, "lost")
         self.assertIsNone(j["rc"])
+        J.prune(self.d, time.time()+P.JOB_KEEP+1)
+        self.assertIsNotNone(J.get(self.d, a))
         self.assertEqual(J.start(self.d, "w", "true"), a + 1)
 
     def test_main_alive_after_wrapper_died_still_running(self):

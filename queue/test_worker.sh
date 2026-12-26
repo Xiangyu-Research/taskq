@@ -171,7 +171,7 @@ fi
 # 4. an assigned claim (take, does not expire; heartbeat 30 minutes ago) is not claimed by a Slurm job
 if want 4; then
 fresh_queue 't/a base'
-python3 "$HERE/taskq.py" take --worker site-res-gpu1 t/a > /dev/null
+python3 "$HERE/taskq.py" take --worker site-res-gpu1 --token - t/a <<< fixture > /dev/null
 python3 - "$TASKQ_DIR" << 'EOF'
 import json, os, sys, time
 p = os.path.join(sys.argv[1], "claims", os.listdir(os.path.join(sys.argv[1], "claims"))[0], "info")

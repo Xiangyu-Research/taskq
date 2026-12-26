@@ -363,25 +363,25 @@ key = "fixture/settle"
 lease = dict(worker="77", token="original", beat=50)
 store.claim_new(key, lease)
 with (patch.dict(os.environ, TASKQ_DIR=q, TASKQ_DATA=T), patch.object(taskq, "TQ", q), patch.object(taskq, "_DB", None)):
-    worker = ["--worker", "77", "--token", "original"]
+    worker = ["--worker", "77"]
     failure = ["release", *worker, "--failed", "exit code 2", key]
     for unreadable in (None, {}):
         with patch.object(taskq, "claim_info", return_value=unreadable):
-            blocked = [taskq.run(cmd)[0] for cmd in (failure, ["missing", *worker, key])]
+            blocked = [fixture.lease(cmd, "original")[0] for cmd in (failure, ["missing", *worker, key])]
         ok(f"unreadable lease ({unreadable}) refuses both settlements without recording or renewing",
            blocked == [taskq.REFUSED] * 2 and store.claim(key) == lease
            and store.get("inputs", key) is None and taskq.fail_tail(key) is None)
     header = proto.LOG_HEAD_FMT % ("77_1", "site", key, "1", "base", "build", "2026-01-01 01:02:03")
     write(os.path.join(T, proto.task_log(key, "77")), f"{header}\nout of memory\n{header}\n2026-01-01 01:02:04 not started: token=fixture-secret\n")
-    rc = taskq.run(failure)[0]
+    rc = fixture.lease(failure, "original")[0]
     tail = taskq.fail_tail(key)
     ok("recovered failure ignores the previous attempt's OOM and does not copy raw secrets to the reason or tail",
        rc == 0 and store.no_claim(key) and tail["why"] == "exit code 2" and tail["lines"] == [header, "[redacted]"]
        and proto.fail_class(tail) != "oom" and "fixture-secret" not in json.dumps(tail))
     fresh = dict(lease, token="replacement")
     store.claim_new(key, fresh)
-    taskq.run(failure)
-    lost = taskq.run(["missing", *worker, key])[0]
+    fixture.lease(failure, "original")
+    lost = fixture.lease(["missing", *worker, key], "original")[0]
     ok("retrying with an old token never affects the replacement claim",
        lost == 1 and store.claim(key) == fresh and taskq.fail_tail(key) == tail and store.get("inputs", key) is None)
 fixture.finish()

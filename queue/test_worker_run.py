@@ -221,12 +221,12 @@ def settle_once(w):
         w.settle(r, time.time())
         w.settle(r, time.time())
     ok("a Run settles exactly once", rec.call_count == 1, rec.call_args_list)
-    taskq.run(["release", "--worker", W, "--token", s_tok, "t/settle"])
+    fixture.lease(["release", "--worker", W, "t/settle"], s_tok)
 
 
 def replay_generation(w):
     g_tok = lease("t/generation")
-    taskq.run(["release", "--worker", W, "--token", g_tok, "t/generation"])
+    fixture.lease(["release", "--worker", W, "t/generation"], g_tok)
     rc, out, _ = taskq.run(["next", "--worker", "other", "--envs", "base", "--device", "cpu", "--free-slots", "1"])
     other = json.loads(out)["token"]
     w.pending_exits["t/generation"] = (g_tok, time.monotonic() + 30, "release", ("--failed", "exit code 1"))
@@ -240,7 +240,7 @@ def replay_generation(w):
 def lost_lease(w):
     o_tok = lease("t/lost")
     o, _ = launch(w, "t/lost", o_tok, "run")
-    taskq.run(["release", "--worker", W, "--token", o_tok, "t/lost"])
+    fixture.lease(["release", "--worker", W, "t/lost"], o_tok)
     other = json.loads(taskq.run(["next", "--worker", "other", "--envs", "base", "--device", "cpu", "--free-slots", "1"])[1])["token"]
     w.beat(time.time())
     drive(w, lambda: o not in w.runs.values(), 5)

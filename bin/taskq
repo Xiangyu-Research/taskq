@@ -569,6 +569,9 @@ def main(argv):
         print(top_help(), file=sys.stderr)
         return USAGE
     name, rest, prog = argv[0], argv[1:], f"taskq {argv[0]}"
+    if name in ("worker", "internal") and proto and proto.inline_credential(rest):
+        say("inline credentials are not accepted")
+        return 3
     node = TREE.get(name)
     if node is None:
         return unknown(name, list(TREE), "taskq")

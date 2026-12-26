@@ -184,7 +184,6 @@ class Transfer(NamedTuple):
             mode.add_argument("--repair", nargs=2, type=float, metavar=("ADDED", "INPUT_SINCE"))
             parser.add_argument("--env-pins", type=json.loads)
             parser.add_argument("--first", action="store_true")
-        parser.add_argument("--token")
         if self.verb == "fetch":
             parser.add_argument("--placement")
             parser.add_argument("--partial")

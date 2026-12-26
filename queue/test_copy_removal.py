@@ -24,7 +24,7 @@ ok = fixture.ok
 site = "site-res"
 fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
 k = sample.enqueue("removal/copy")
-assert not Q.run(["take", "--worker", site, "--token", "tok", k])[0]
+assert not Q.take(site, k, "tok")[0]
 Q.ST().claim_put(k, dict(Q.claim_info(k), kept_failure=None))
 t = next(x for x in Q.local_status()["tasks"] if x["key"] == k)
 snap = dict(taskq={Q.queue_host(): dict(tasks=[t], enabled=True)}, jobs={R.M.hub(): []})
@@ -114,7 +114,7 @@ with patch.object(R.RM, "edit") as edit:
     ok("an accepted copy is never abandoned, and a removal that must first return its progress waits for that receipt",
        refused and not abandoned and not edit.called and G.load_state("keys")["keys"][site][k] == good, (refused, edit.call_args_list))
 
-assert not Q.run(["release", "--worker", site, "--token", "tok", k])[0]
+assert not fixture.lease(["release", "--worker", site, k], "tok")[0]
 assert not intents.main(["rm", k]) and Q.find_task(k) is None
 empty = dict(snap, taskq={Q.queue_host(): dict(tasks=[], enabled=True)})
 for name, rec, want in (("drop_pending", dict(good, drop_pending="tok"), [("drop", True)]),

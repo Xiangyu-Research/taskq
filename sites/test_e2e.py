@@ -326,21 +326,21 @@ def hub_start(d, name, cmd, cwd=None, env=None, **meta):
     if os.path.realpath(d) != os.path.realpath(cfg.state(proto.JOBS)):
         return START(d, name, cmd, cwd=cwd, env=env, **meta)
     token = meta.get("claim_token")
-    assert not token or f"--token {token}" in cmd, cmd
+    assert "--token" not in cmd
     if meta["step"] == "relay_stage":
         parser = argparse.ArgumentParser()
         relay.STAGE.arguments(parser)
         args = shlex.split(cmd)
         a = parser.parse_args(args[args.index("stage") + 1:])
-        assert (a.name, a.key, a.token) == (meta["to"], meta["key"], token)
+        assert (a.name, a.key) == (meta["to"], meta["key"])
         RT.stage(a.name, a.key, nice=a.nice, say=LOG.append, token=token, env_pins=a.env_pins, verify=a.verify_only, idle=a.repair)
     elif meta["step"] == "relay_fetch":
         parser = argparse.ArgumentParser()
         relay.FETCH.arguments(parser)
         args = shlex.split(cmd)
         a = parser.parse_args(args[args.index("fetch") + 1:])
-        assert (a.name, a.key, a.token) == (meta["to"], meta["key"], token)
-        RT.fetch(a.name, a.key, say=LOG.append, token=a.token, partial=a.partial, placement=a.placement)
+        assert (a.name, a.key) == (meta["to"], meta["key"])
+        RT.fetch(a.name, a.key, say=LOG.append, token=token, partial=a.partial, placement=a.placement)
     else:
         raise AssertionError(f"unexpected hub job {name}")
     LOG.append(f"hub job {name}")
@@ -722,7 +722,7 @@ def step_stop_in_transfer():
         "python3 {data}/guest/e2e/code/toy.py --data {data}/guest/e2e/d3 --out {data}/guest/e2e/r/t8", "guest/e2e/r/t8", NAME)],
         ensure_ascii=False))
     add_sheets(f"{T}/sheets/job8.json")
-    central(f"take --worker {NAME} -- {K8}")
+    assert not taskq.take(NAME, K8, "transfer-test")[0]
     D = os.path.join(RROOT, "data")
     ins = {r: p for r, _, _, p, *_ in mounted.export(RT.lookup(K8), SD)["files"]}
 

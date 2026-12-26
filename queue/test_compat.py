@@ -218,6 +218,13 @@ rcs = [worker(op, "--worker", "pw", *token, *extra, "--", "pin/b").returncode
                                                             ("missing", ["--why", "x"]))]
 ok(f"worker beat / release / missing without a token or with an empty one: refused (exit {WORKER_RC['refused']}) with no side effect",
    set(rcs) == {WORKER_RC["refused"]} and status(CORE, QP, DP)[1]["pin/b"] == before, rcs)
+for extra, line in [(["--token", tb], ""), (["--token="+tb], ""), (["--token"], ""), (["--token", "-"], ""),
+                    (["--token", "-"], "\n"), (["--token", "-"], tb), (["--token", "-", "--bad", tb], tb+"\n"),
+                    (["--token", "-", "--token", tb], ""), (["--token", "-", "--lock-wait", tb], tb+"\n")]:
+    bad = run([BIN, "worker", "release", "--worker", "pw", "pin/b", *extra], ENVP, stdin=line, cwd=PROJ)
+    assert bad.returncode and tb not in bad.stderr + bad.stdout
+assert worker("next", "--worker", "pw", "--envs", "base", "--cpus", "8").returncode
+ok("bad lease arguments, malformed stdin and retired CPU flag have no effect", status(CORE, QP, DP)[1]["pin/b"] == before)
 r = worker("release", "--worker", "pw", "--token", "-", "--lock-wait", "5", "--", "pin/a", credential=ta)
 _, st = status(CORE, QP, DP)
 ok("worker release --lock-wait: exit 0, the claim is gone", r.returncode == 0 and st["pin/a"]["worker"] is None)

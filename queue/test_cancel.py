@@ -45,9 +45,7 @@ db = D.connect(create=True)
 
 
 def tq(*a):
-    if a[0] in ("take", "release"):
-        a += ("--token", "fixture")
-    rc, out, err = taskq.run(list(a))
+    rc, out, err = fixture.lease(a, "fixture") if a[0] in ("take", "release") else taskq.run(a)
     return rc, out + err
 
 
@@ -184,8 +182,9 @@ ok("rm of a done task: removed, no cancellation", rm(k) == 0 and not queued(k) a
 # rm after failure
 k = "c/failed"
 enqueue(k)
-tq("take", "--worker", "site-res", k)
-tq("release", "--worker", "site-res", k, "--failed", "exit code 1")
+rc, reply = tq("next", "--worker", "site-res", "--envs", "base")
+assert not rc and json.loads(reply)["key"] == k
+assert not fixture.lease(["release", "--worker", "site-res", k, "--failed", "exit code 1"], json.loads(reply)["token"])[0]
 ok("rm of a failed task cancels the submission", rm(k) == 0 and not queued(k) and len(rows(k)) == 1)
 
 # a batch with one free and one in use

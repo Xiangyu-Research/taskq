@@ -242,18 +242,18 @@ import taskq as TQ  # noqa: E402
 from testdata import sample  # noqa: E402
 
 key = sample.enqueue("control/take")
-take = ["take", "--worker", "site-res", "--token", "fixture", key]
+
 SW.put("drain", "site-res/gpu1", "soft")
 ok("final assignment refuses when the last matching worker was drained after planning",
-   TQ.run(take)[0] == TQ.PAUSED and TQ.claim_info(key) is None)
+   TQ.take("site-res", key, "fixture")[0] == TQ.PAUSED and TQ.claim_info(key) is None)
 SW.drop("drain", "site-res/gpu1")
-ok("one matching undrained worker still allows assignment", TQ.run(take)[0] == 0)
+ok("one matching undrained worker still allows assignment", TQ.take("site-res", key, "fixture")[0] == 0)
 SW.put("drain", "site-res", "soft")
 with patch.object(relay.RT, "meta_op", side_effect=AssertionError("unexpected transfer")):
     ok("a drain committed after assignment blocks staging while preserving the claim",
        relay.RT.stage("site-res", key, token="fixture") is None and TQ.claim_info(key)["token"] == "fixture")
 SW.drop("drain", "site-res")
-TQ.run(["release", "--worker", "site-res", "--token", "fixture", key])
+fixture.lease(["release", "--worker", "site-res", key], "fixture")
 
 with (patch.object(RM.M, "store", return_value="site-res"), patch.object(RM.M, "data", return_value="/fixture/data"),
       patch.object(RM, "op", return_value={"pending": {}}) as store_calls, patch.object(TQ.cfg, "data_dir", return_value=None)):

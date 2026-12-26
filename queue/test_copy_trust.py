@@ -35,7 +35,7 @@ fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
 assert pipeline.execute(pipeline.parse([str(root)])) == 0
 first, = Q.read_tasks()
 key = first["key"]
-assert Q.run(["take", "--worker", site, "--token", "abc", key])[0] == 0
+assert Q.take(site, key, "abc")[0] == 0
 (root / ws.done_rel(1)).parent.mkdir(parents=True, exist_ok=True)
 (root / ws.done_rel(1)).touch()
 now = time.time()
@@ -111,7 +111,7 @@ ok("once the protection lifts advance queues the successor exactly once",
 
 legacy = sample.enqueue("audit/legacy")
 token = "claim-legacy"
-assert not Q.run(["take", "--worker", site, "--token", token, legacy])[0]
+assert not Q.take(site, legacy, token)[0]
 lt = next(x for x in Q.local_status()["tasks"] if x["key"] == legacy)
 snap = dict(taskq={Q.queue_host(): dict(tasks=[lt], enabled=True)}, jobs={R.M.hub(): []}, controls=R.switches.Controls([]))
 worker = R.S.sendable(lt["spec"])

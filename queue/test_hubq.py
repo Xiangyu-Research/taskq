@@ -36,14 +36,16 @@ import taskq  # noqa: E402
 ok = fixture.ok
 
 
-def tq(where, *a):
+def tq(where, *a, token=None):
     kind, path = where
     db = taskq.qstore.DbStore(path) if kind == "db" else None
     with patch.object(taskq, "TQ", path), patch.object(taskq, "_DB", db):
         if isinstance(a[0], dict):
             rc, messages, errors = taskq.add_tasks(list(a))
             return rc, str(messages) + str(errors)
-        rc, out, err = taskq.run(a)
+        if a[0] == "take" and token is None:
+            token = os.urandom(12).hex()
+        rc, out, err = fixture.lease(a, token) if token is not None else taskq.run(a)
     return rc, out + err
 
 
@@ -85,11 +87,11 @@ def script(where):
         assert not rc, reply
         return json.loads(reply)["token"]
     steps = [("stop", "--why", "paused by hand", k0),
-             ("beat", "--worker", "siteA", "--token", "first", k1),
-             ("release", "--worker", "siteA", "--token", "first", "--failed", "boom: exit 1", k1),
-             ("release", "--worker", "siteB", "--token", "second", "--skip", "no such env here", k2),
-             ("take", "--worker", "siteA", "--token", "third", k3),
-             ("missing", "--worker", "siteA", "--token", "third", "--why", "input x not found", k3),
+             ("beat", "--worker", "siteA", k1),
+             ("release", "--worker", "siteA", "--failed", "boom: exit 1", k1),
+             ("release", "--worker", "siteB", "--skip", "no such env here", k2),
+             ("take", "--worker", "siteA", k3),
+             ("missing", "--worker", "siteA", "--why", "input x not found", k3),
              ("nice", "7", k0),
              ("resume", k0),
              ("stop", "--why", "again", k0),
@@ -100,11 +102,12 @@ def script(where):
              ("rm", k3)]
     tokens = {}
     for a in steps:
+        token = "third" if a[0] in ("take", "missing") else None
         if a[0] in ("beat", "release"):
             if a[2] not in tokens:
                 tokens[a[2]] = local(a[2])
-            a = (*a[:4], tokens[a[2]], *a[5:])
-        rcs.append(tq(where, *a)[0])
+            token = tokens[a[2]]
+        rcs.append(tq(where, *a, token=token)[0])
     return keys, rcs
 
 
@@ -247,7 +250,7 @@ with patch.object(taskq, "_DB", None), patch.object(taskq, "TQ", H[1]):
         stale = dict(worker, token="old")
         with patch.object(taskq, "claim_info", return_value=stale):
             try:
-                taskq.main([op, "--worker", "w", "--token", "old", key])
+                fixture.lease([op, "--worker", "w", key], "old", invoke=taskq.main)
             except SystemExit as e:
                 assert "claim changed" in str(e), e
             else:
@@ -286,8 +289,7 @@ with patch.object(taskq, "_DB", retry_store), patch.object(taskq, "here", return
         fixture.submitted(retry_store.conn(), (k, stamp - 5))
         retry_store.claim_put(k, dict(worker="site-res", assigned="site-res", token="fixture", since=stamp, beat=stamp))
     def blocked(message):
-        rc, _, err = fixture.capture(taskq.main, ["release", "--worker", "site-res", "--token", "fixture",
-                                                  "release/first", "release/busy"])
+        rc, _, err = fixture.lease(["release", "--worker", "site-res", "release/first", "release/busy"], "fixture")
         return (rc != 0 and message in err and retry_store.claim("release/first")
                 and retry_store.claim("release/busy") and not retry_store.get("released", "release/first"))
 
@@ -348,9 +350,9 @@ ok("invalid claim data does not lose the creation time", claims.claim(key) is No
 claims.q("UPDATE claim SET info=?", (json.dumps(raw),))
 ok("an existing assignment is read untouched", claims.claim(key) == raw and saved_claim() == (raw, made))
 ok("a heartbeat cannot replace the hub assignment or change its start time",
-   tq(HD, "beat", "--worker", "siteZ", "--token", raw["token"], key)[0] == 0 and saved_claim() == (raw, made))
-for token in ([], ["--token", "superseded"]):
-    tq(HD, "release", "--worker", "siteZ", *token, "--skip", "old attempt", key)
+   tq(HD, "beat", "--worker", "siteZ", key, token=raw["token"])[0] == 0 and saved_claim() == (raw, made))
+for token in (None, "superseded"):
+    tq(HD, "release", "--worker", "siteZ", "--skip", "old attempt", key, token=token)
     ok("a missing or superseded token cannot release the assignment or publish a skip",
        saved_claim() == (raw, made) and not claims.lines("skips", key) and not claims.get("released", key))
 job = dict(worker="job1", host="node", token="local", since=made, beat=time.time())
@@ -379,9 +381,9 @@ with patch.dict(os.environ, {"TASKQ_DB": blocked[1]}):
         rc, why = tq(blocked, "take", "--worker", "site-res", key)
         ok("unreadable current switches hold new assignments rather than assuming they are allowed",
            rc == proto.EXIT["paused"] and "controls could not be read" in why)
-    assert tq(blocked, "take", "--worker", "site-res", "--token", "current", key)[0] == 0
+    assert tq(blocked, "take", "--worker", "site-res", key, token="current")[0] == 0
     switches.put("queue", "", "off")
-    ok("queue off does not change an already active assignment", tq(blocked, "beat", "--worker", "site-res", "--token", "current", key)[0] == 0)
+    ok("queue off does not change an already active assignment", tq(blocked, "beat", "--worker", "site-res", key, token="current")[0] == 0)
     switches.drop("queue")
 
 # ---- 3. hub_db() ----
@@ -470,7 +472,7 @@ with patch.object(taskq, "_DB", fate_store):
     assert taskq.add_tasks(toy(0))[0] == 0
     task = taskq.read_tasks()[0]
     key, added = task["key"], task["added"]
-    assert taskq.run(["take", "--worker", "site-A", key])[0] == 0
+    assert taskq.take("site-A", key, "fixture")[0] == 0
     original = taskq.claim_info(key)["token"]
     ok("ordinary reassignment condition rejects a stop for a different site, generation, or token",
        not taskq.stop_if_assignment(key, "site-B", original, added, "other site") and
@@ -491,7 +493,7 @@ try:
     key = status(private)["tasks"][0]["key"]
     assert tq(private, "take", "--worker", "site-A", key)[0] == 0
     token = taskq.qstore.FileStore(private_root).claim(key)["token"]
-    assert tq(private, "beat", "--worker", "site-A", "--token", token, key)[0] == 0
+    assert tq(private, "beat", "--worker", "site-A", key, token=token)[0] == 0
     assert tq(private, "stop", "--why", "normal pause", key)[0] == 0
     files = taskq.qstore.FileStore(private_root)
     files.add_line("skips", key, "synthetic")
@@ -581,22 +583,21 @@ for where in (("files", os.path.join(T, "lease-files")), ("db", os.path.join(T, 
     ok(f"{kind}: same worker name, same task: two leases T1 then T2", t1 and t2 and t1 != t2 and store_of(where).claim(ka)["token"] == t2)
     age(where, ka, 600)
     before = snapshot(where)
-    attempts = [("T1", ["--token", t1]), ("no token", []), ("empty token", ["--token", ""]), ("wrong token", ["--token", "not-" + t2]),
-                ("other worker", ["--token", t2])]
+    attempts = [("T1", t1), ("no token", None), ("empty token", ""), ("wrong token", "not-" + t2), ("other worker", t2)]
     ops = [("beat", ["--strict"]), ("beat", []), ("release", []), ("release", ["--failed", "late"]), ("release", ["--skip", "no fit"]),
            ("missing", ["--why", "gone"])]
     for name, who in attempts:
         worker = "V" if name == "other worker" else "W"
         for op, extra in ops:
-            rc, out = tq(where, op, "--worker", worker, *who, *extra, ka)
+            rc, out = tq(where, op, "--worker", worker, *extra, ka, token=who)
             refused = rc == taskq.REFUSED if name in ("no token", "empty token") else True
             ok(f"{kind}: {name} {op} {' '.join(extra)}: no side effect on T2" + (", refused" if refused and name in ("no token", "empty token") else ""),
                refused and snapshot(where) == before, (rc, out))
-    ok(f"{kind}: T2 renews", tq(where, "beat", "--worker", "W", "--token", t2, "--strict", ka)[0] == 0
+    ok(f"{kind}: T2 renews", tq(where, "beat", "--worker", "W", "--strict", ka, token=t2)[0] == 0
        and time.time() - store_of(where).claim(ka)["beat"] < 10)
-    rc, _ = tq(where, "release", "--worker", "W", "--token", t2, "--failed", "this round failed", ka)
+    rc, _ = tq(where, "release", "--worker", "W", "--failed", "this round failed", ka, token=t2)
     after = snapshot(where)
-    rc2, _ = tq(where, "release", "--worker", "W", "--token", t2, "--failed", "this round failed", ka)
+    rc2, _ = tq(where, "release", "--worker", "W", "--failed", "this round failed", ka, token=t2)
     ok(f"{kind}: T2 releases once; a replay after a lost reply records nothing more",
        rc == rc2 == 0 and store_of(where).claim(ka) is None and store_of(where).get("failtail", ka) and snapshot(where) == after)
 
@@ -604,11 +605,11 @@ for where in (("files", os.path.join(T, "lease-files")), ("db", os.path.join(T, 
     ta, tb = claim_next(where, kb), claim_next(where, ka)
     old_b = store_of(where).claim(kb)
     age(where, ka, 600)
-    rc, out = tq(where, "beat", "--worker", "W", "--token", ta, "--strict", ka, kb)
+    rc, out = tq(where, "beat", "--worker", "W", "--strict", ka, kb, token=ta)
     ok(f"{kind}: beat --strict with one key's token over two keys renews that key, reports the other lost and leaves its lease",
        rc == proto.EXIT["lost"] and out.split() == [kb] and time.time() - store_of(where).claim(ka)["beat"] < 10
        and store_of(where).claim(kb) == old_b, (rc, out))
-    rc, out = tq(where, "release", "--worker", "W", "--token", ta, "--skip", "no fit", ka, kb)
+    rc, out = tq(where, "release", "--worker", "W", "--skip", "no fit", ka, kb, token=ta)
     ok(f"{kind}: release --skip with one key's token over two keys skips and releases only that key",
        rc == 0 and store_of(where).claim(ka) is None and len(skip_lines(where, ka)) == 1
        and store_of(where).claim(kb) == old_b and not skip_lines(where, kb), (rc, out))
@@ -617,15 +618,15 @@ for where in (("files", os.path.join(T, "lease-files")), ("db", os.path.join(T, 
     tc = claim_next(where, kb)
     held = store_of(where).claim(ka)
     with patch.object(taskq, "write_fail_tail", return_value=False):
-        rc, _ = tq(where, "release", "--worker", "W", "--token", tc, "--failed", "boom", "--skip", "no fit", ka)
+        rc, _ = tq(where, "release", "--worker", "W", "--failed", "boom", "--skip", "no fit", ka, token=tc)
     ok(f"{kind}: a failure record that cannot be saved writes no skip and keeps the lease",
        rc == taskq.REFUSED and store_of(where).claim(ka) == held and not skip_lines(where, ka))
     with patch.object(taskq, "_finish_lease", side_effect=OSError("fixture: release write failed")):
-        rc, _ = tq(where, "release", "--worker", "W", "--token", tc, "--skip", "no fit", ka)
+        rc, _ = tq(where, "release", "--worker", "W", "--skip", "no fit", ka, token=tc)
     left = len(skip_lines(where, ka))
     ok(f"{kind}: a release that fails after the skip keeps the lease", rc == taskq.REFUSED and store_of(where).claim(ka) == held
        and left == (0 if kind == "db" else 1), left)
-    rc, _ = tq(where, "release", "--worker", "W", "--token", tc, "--skip", "no fit", ka)
+    rc, _ = tq(where, "release", "--worker", "W", "--skip", "no fit", ka, token=tc)
     ok(f"{kind}: the retry releases and leaves one skip line", rc == 0 and store_of(where).claim(ka) is None
        and len(skip_lines(where, ka)) == 1, skip_lines(where, ka))
 

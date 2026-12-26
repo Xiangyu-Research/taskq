@@ -157,7 +157,7 @@ ok("unproven feedback: once the worker exits (its report removed) nothing is unp
 
 
 def measured(worker, mem=32768, **kw):
-    return dict(dict(worker=worker, sampled=T, idle_since=T - 600, refused=dict(code="limits", n=1), mem_limit=mem), **kw)
+    return dict(dict(worker=worker, sampled=T, scanned=T, idle_since=T - 600, refused=dict(code="limits", n=1), mem_limit=mem), **kw)
 
 
 short = dict(needs, worker_usage=[measured("site-res-gpu1"), measured("site-res-gpu0")])
@@ -174,6 +174,9 @@ ok("measured memory: no worker demand for it; a small task still matches",
    d.waiting == dict(gpu1=["p/0"], gpu0=["p/0"]) and d.refused == dict(gpu1=dict(limits=1), gpu0=dict(limits=1)), d)
 for label, reports in (("a stale report", [measured("site-res-gpu1", sampled=T - proto.WORKER_USAGE_FRESH - 1)]),
                        ("a report whose scan result is unknown", [measured("site-res-gpu1", refused=None)]),
+                       ("a future report", [measured("site-res-gpu1", sampled=T+1)]),
+                       ("an unscanned sample", [measured("site-res-gpu1", scanned=None)]),
+                       ("GPU log alone", [dict(worker="site-res-gpu1", sampled=T, gpu_total=16000)]),
                        ("a report without RAM", [measured("site-res-gpu1", mem=None)])):
     ok(f"measured memory: {label} proves nothing", "mem" not in refill.capacity(RES, dict(needs, worker_usage=reports)).get("gpu1", {}), label)
 ok("measured memory: without the executor's clock nothing is inferred",

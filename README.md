@@ -314,7 +314,7 @@ Exit codes (`proto.EXIT`):
 | `taskq worker next` | 0 claimed; 10 nothing to claim; 11 wait first (leave room for queued, recently stopped tasks); 12 paused (the worker or machine is drained or its controls are unreadable, the data dir is unreadable, or the on-disk format is not this code's: `taskq self migrate`); 0 prints the claim as one JSON line |
 | `taskq worker beat --strict` | 13 some claims are no longer ours |
 | `taskq worker missing` | 1 not claimed by us |
-| `taskq worker beat`, `release`, `missing` | 3 refused without the lease's `--token`, nothing changed |
+| `taskq worker beat`, `release`, `missing` | 3 refused unless `--token -` reads a nonempty line from stdin |
 | `queue/run_task.sh` | 0 done; 1 training failed; 2 bad spec or env; 3 command exited normally but training did not finish; 4 missing inputs (did not start); 5 disk unreadable, cannot tell whether training finished (its worker releases it and leaves it for `UNREADABLE_WAIT`); 143 got SIGTERM |
 | `queue/spec.py done` | 0 done; 1 not done; 2 bad spec; 5 data dir unreadable |
 | `taskq internal pass` | 76 another pass holds the pass lock (`taskq hub run` tries again shortly) |

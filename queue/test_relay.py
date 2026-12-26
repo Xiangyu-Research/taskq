@@ -1447,7 +1447,7 @@ def test_hub_jobs():
     live = []
 
     def start_fixture(step, key, cmd, site, label, **meta):
-        prefix = shlex.split(cmd)[:2]
+        prefix = shlex.split(cmd)[:3]
         live.append(relay.jobs.add(step, key, shlex.join([*prefix, "-c", script]), site, label, **meta))
         return live[-1]
 
@@ -1601,7 +1601,7 @@ def test_claim_round():
         assert not sent and all("no longer holds" in m for m in msgs), msgs
         ci["token"] = "new"
         relay.execute(NAME, [dict(op="fetch", key=key)], S0([row]), run_add=lambda *a, **kw: sent.append((a[2], kw)))
-        assert "--token new" in sent[0][0] and sent[0][1] == dict(claim_token="new"), sent
+        assert "--token" not in sent[0][0] and sent[0][1] == dict(claim_token="new"), sent
         sent.clear()
         st["keys"][NAME][key]["claim_token"] = "new"
 
@@ -1903,7 +1903,7 @@ def test_pause_one_writer():
     write_bytes(str(work / proto.WS_FILE), b'[[step]]\ncommand = "true"\n[step.resources]\ngpu = true\n')
     assert pipeline.execute(pipeline.parse(["--nice", "1", str(work)])) == 0
     key = next(t["key"] for t in relay.taskq.read_tasks() if t["params"]["ws"] == str(work))
-    rc = relay.taskq.run(["take", "--worker", NAME, "--token", tok, key])
+    rc = relay.taskq.take(NAME, key, tok)
     assert not rc[0], rc
     added = relay.taskq.find_task(key)["added"]
     now = time.time()
@@ -1938,7 +1938,7 @@ def test_pause_one_writer():
         assert SW.pause(NAME)["state"] == "pausing"
         msg, st = relay.wind_down(s, NAME, None, {})
         assert "cannot verify" in st[aid]["msg"] and st[aid]["data"]["state"] == proto.PAUSE_UNKNOWN, st
-        relay.taskq.run(["release", "--worker", NAME, "--token", tok, key])
+        fixture.lease(["release", "--worker", NAME, key], tok)
         s = dict(S0([]), taskq={Q: relay.taskq.local_status()})
         empty = dict(RS(), overrides_digest=relay.C.controls_digest(doc))
         assert relay.wind_down(s, NAME, dict(empty, overrides_digest="old"), {})[0].endswith("its drain not confirmed yet"), "drain"
@@ -2195,7 +2195,7 @@ def test_pause_failure_survives_release():
     def claimed():
         SW.drop("pause", NAME)
         relay.taskq.ST().drop("failtail", key)
-        rc = relay.taskq.run(["take", "--worker", NAME, "--token", tok, key])
+        rc = relay.taskq.take(NAME, key, tok)
         assert not rc[0], rc
         assert relay.taskq.write_fail_tail(key, tail)
         SW.put("pause", NAME, "on", why_="maint", now=now - 30)
@@ -2339,7 +2339,7 @@ def test_pause_failure_decision():
 
     key, tok = SA.enqueue("D7_pd/tr/refused"), "pdr"
     try:
-        assert not tq.run(["take", "--worker", NAME, "--token", tok, key])[0]
+        assert not tq.take(NAME, key, tok)[0]
         assert tq.write_fail_tail(key, tail)
         SW.put("pause", NAME, "on", why_="maint", now=time.time() - 30)
         st = keymap(key, claim_token=tok)
@@ -2374,7 +2374,7 @@ def test_pause_failure_decision():
     for i, between in enumerate(("keep", "clear", "expire", "repause", "retry")):
         key, tok = SA.enqueue(f"D7_pd/tr/{i}"), f"pd{i}"
         try:
-            assert not tq.run(["take", "--worker", NAME, "--token", tok, key])[0]
+            assert not tq.take(NAME, key, tok)[0]
             assert tq.write_fail_tail(key, tail)
             now = time.time()
             SW.put("pause", NAME, "on", why_="maint", now=now - 30, until=now + 2 if between == "expire" else None)
@@ -2429,7 +2429,7 @@ def test_release_clears_failure():
     other = next(n for n in M.executors() if n not in (NAME, "site-res"))
 
     def failed():
-        assert not tq.run(["take", "--worker", NAME, "--token", tok, key])[0]
+        assert not tq.take(NAME, key, tok)[0]
         assert tq.write_fail_tail(key, tail)
     try:
         for pause in (None, other):
@@ -2439,12 +2439,12 @@ def test_release_clears_failure():
             assert not tq.run(["stop", key])[0]
             assert tq.release_assignment(NAME, key, tok) is None and tq.fail_tail(key) is None, (pause, tq.fail_tail(key))
             assert not tq.run(["resume", key])[0]
-            assert not tq.run(["take", "--worker", "site-res", "--token", "t2", key])[0]
+            assert not tq.take("site-res", key, "t2")[0]
             assert (tq.claim_info(key) or {}).get("assigned") == "site-res", tq.claim_info(key)
             assert tq.release_assignment("site-res", key, "t2") is None
             failed()
             assert tq.release_assignment(NAME, key, tok) is None and tq.fail_tail(key) is None
-            assert not tq.run(["take", "--worker", "site-res", "--token", "t3", key])[0]
+            assert not tq.take("site-res", key, "t3")[0]
             assert tq.release_assignment("site-res", key, "t3") is None
         failed()
         SW.put("pause", NAME, "on", why_="maint", now=time.time() - 30)
@@ -2453,7 +2453,7 @@ def test_release_clears_failure():
         SW.drop("pause", NAME)
         failed()
         SW.put("pause", NAME, "on", why_="maint", now=time.time() - 30)
-        assert not tq.run(["release", "--worker", NAME, "--token", tok, key])[0]
+        assert not fixture.lease(["release", "--worker", NAME, key], tok)[0]
         assert not tq.claim_info(key) and tq.fail_tail(key) == dict(tail, why=None), tq.fail_tail(key)
         ok("the CLI release of a Hub assignment keeps a failure copied from that machine while its pause is in force, as the pass does")
     finally:

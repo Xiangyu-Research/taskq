@@ -44,9 +44,7 @@ ok = fixture.ok
 
 
 def tq(*a):
-    if a[0] in ("take", "release"):
-        a += ("--token", "fixture")
-    rc, out, err = taskq.run(list(a))
+    rc, out, err = fixture.lease(a, "fixture") if a[0] in ("take", "release") else taskq.run(a)
     return rc, out + err
 
 

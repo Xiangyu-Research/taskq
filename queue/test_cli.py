@@ -47,8 +47,8 @@ def taskq(*args, cwd=PROJ, env=None, exe=BIN):
     return fixture.run(exe, *args, cwd=cwd, env=env or ENV, timeout=120)
 
 
-def old(script, *args):
-    return fixture.run(os.path.join(CORE, script), *args, cwd=CORE, env=OLD_ENV, timeout=120)
+def old(script, *args, **kw):
+    return fixture.run(os.path.join(CORE, script), *args, cwd=CORE, env=OLD_ENV, timeout=120, **kw)
 
 
 def tree(root):
@@ -234,7 +234,7 @@ class Routing(unittest.TestCase):
         os.makedirs(claim)
         r = taskq("wait", key, "--until", "running", "--timeout", "0")
         self.assertEqual(r.returncode, proto.WAIT_EXIT["timeout"], r.stdout + r.stderr)
-        self.assertEqual(old("queue/taskq.py", "take", "--worker", "site-res", key).returncode, 10)
+        self.assertEqual(old("queue/taskq.py", "take", "--worker", "site-res", "--token", "-", key, input="fixture\n").returncode, 10)
         with open(os.path.join(claim, proto.CLAIM_INFO), "w") as f:
             json.dump(dict(worker="test", host="hub", beat=time.time(), since=time.time()), f)
         r = taskq("wait", key, "--until", "running", "--timeout", "0")

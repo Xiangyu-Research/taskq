@@ -440,6 +440,11 @@ def hours(sec):
     return f"{h:g} hour{'' if h == 1 else 's'}"
 
 
+def inline_credential(argv):
+    return any(arg.startswith("--token=") or arg == "--token" and
+               (i+1 == len(argv) or argv[i+1] != "-" or argv.count(arg) != 1) for i, arg in enumerate(argv))
+
+
 def valid_stamp(value):
     """Queue admissions and staging times are positive, finite seconds. JSON booleans are not times."""
     return type(value) in (int, float) and 0 < value < float("inf")

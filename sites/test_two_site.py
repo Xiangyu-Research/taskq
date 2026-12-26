@@ -202,7 +202,7 @@ def scenario_pause(H, L, F):
     msgs, stuck = run_pass()
     rc2, out2, err2 = site_tq(LAB, "launch-check", L, input=json.dumps(dict(worker="late-1", token=got[1])))
     ok("after the control arrived, that late claim may not start (launch-check refuses it)", rc2 == taskq.REFUSED, (rc2, out2, err2))
-    assert site_tq(LAB, "release", "--worker", "late-1", "--token", got[1], L)[0] == 0
+    assert site_tq(LAB, "release", "--worker", "late-1", "--token", "-", L, input=got[1] + "\n")[0] == 0
     rc3, out3, err3 = site_tq(LAB, "next", "--worker", "late-2", "--envs", "sys,toy")
     ok("a claim after the control arrived gets nothing", rc3 == taskq.PAUSED and not out3 and "drained" in err3, (rc3, out3, err3))
     ok("nothing new is sent to the pausing executor", not any(LAB in m and ("sent" in m or "assigned" in m) for m in msgs), msgs)

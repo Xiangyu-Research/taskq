@@ -928,6 +928,14 @@ with patch.object(SU.TS, "claim_site", return_value="site-res"):
     del tails[part]
     ok("a GPU pad alone provides no task output", not WF.execution(current, {}, sample, NOW)["logs"])
 
+secret = "transfer-canary-987"
+fake_job(79, P.TRANSFER_STEPS["stage"], "secret/test", f"stage --token {secret}\n{secret}\nready", rc=1)
+meta_path = J.path(JD, 79, "meta")
+J.write_json(meta_path, dict(J.read_json(meta_path), cmd="stage --token "+secret, claim_token=secret))
+page = HA.jobs_page(NOW, JD)
+private = HA.job_page(NOW, "79", HA.displayed_job(JD, 79)[1], JD)
+ok("historical assignment credentials are absent from both the Web list and job log",
+   secret not in json.dumps([page, private]) and private["log"].endswith("ready"))
 fake_job(80, P.ENV_BUILD, "site-res", "password=hidden\nready\n", rc=0)
 with patch("hubstate.view_sites", side_effect=AssertionError("jobs should not read executor state")):
     ok("the jobs index no longer duplicates machine details", "executors" not in HA.jobs_page(NOW, JD))

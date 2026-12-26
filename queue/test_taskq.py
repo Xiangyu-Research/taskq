@@ -44,12 +44,16 @@ with patch.object(taskq, "queue_host", return_value=None), patch.object(taskq, "
 
 def runner(base, out="joined"):
     """Exercise normal commands in process. Keep real CLI startup for installation and environment boundaries."""
-    def run(*args, stdin=None, env=None, own=False):
+    def run(*args, stdin=None, env=None, own=False, token=None):
         e = dict(base, **(env or {}))
         if own:
             store = taskq.qstore.FileStore(e["TASKQ_DIR"])
             token = next((c["token"] for k in args if not k.startswith("-") and (c := store.claim(k)) and c.get("token")), None)
-            args = (args[0], "--token", token, *args[1:])
+        if args[0] == "take" and token is None:
+            token = os.urandom(12).hex()
+        if token is not None:
+            args = (args[0], "--token", "-", *args[1:])
+            stdin = token + "\n"
         if "TASKQ_DIR" in e:
             with patch.dict(os.environ, e, clear=True), patch.object(taskq, "TQ", e["TASKQ_DIR"]), patch.object(sys, "stdin", io.StringIO(stdin or "")):
                 rc, stdout, stderr = taskq.run(args)
@@ -178,9 +182,9 @@ for op, explanation, unchanged in [
     ("release", "cannot release", lambda _: late.exists()),
     ("missing", "cannot record missing inputs", lambda rc: rc == 1 and late.exists() and taskq.input_info(K103) is None),
 ]:
-    rc, _ = tq(op, "--worker", "104", "--token", "0ld0ld", K103)
+    rc, _ = tq(op, "--worker", "104", K103, token="0ld0ld")
     check("old round's token: " + explanation, unchanged(rc))
-tq("beat", "--worker", "104", "--token", nx(out, "token"), K103)
+tq("beat", "--worker", "104", K103, token=nx(out, "token"))
 check("this round's token: beat updates", time.time() - late.read()["beat"] < 10)
 log_busy.age(1800)
 open(os.path.join(part("D121_x", "V_save", "2"), "train_log_y.txt"), "w").write("y")
@@ -268,7 +272,7 @@ def skip_as(worker, key, why):
     prev = store.claim(key)
     if not store.claim_new(key, dict(worker=worker, host="h", since=time.time(), beat=time.time(), token="skip")):
         store.claim_put(key, dict(worker=worker, host="h", since=time.time(), beat=time.time(), token="skip"))
-    rc = tq2("release", "--worker", worker, "--token", "skip", key, "--skip", why)[0]
+    rc = tq2("release", "--worker", worker, key, "--skip", why, token="skip")[0]
     if prev:
         store.claim_new(key, prev)
     return rc
@@ -281,8 +285,8 @@ check("take: a non-expiring assignment has only its site, token and start time",
       and set(assignment) == {"assigned", "token", "since"} and assignment["assigned"] == "res-host")
 check("assigned tasks cannot be claimed by a worker", tq2("next", "--worker", "500", "--envs", ALL, "--exclude", SWK, "D116_gamma/V_save/4")[0] == 10)
 check("take cannot renew by site name alone", tq2("take", "--worker", "res-host", UM)[0] == 10)
-rc, _ = tq2("take", "--worker", "res-host", "--token", assignment["token"], UM)
-rc2, _ = tq2("beat", "--worker", "res-host", "--token", assignment["token"], "--strict", UM)
+rc, _ = tq2("take", "--worker", "res-host", UM, token=assignment["token"])
+rc2, _ = tq2("beat", "--worker", "res-host", "--strict", UM, token=assignment["token"])
 check("take and beat with the original token leave the assignment unchanged", rc == rc2 == 0 and assigned_lease.read() == assignment)
 rc, out = tq2("take", "--worker", "other", UM)
 check("take on one assigned to someone else: cannot assign (exit code 10)", rc == 10)
@@ -298,7 +302,7 @@ with patch.object(taskq, "TQ", TQ2):
           taskq.unwanted(UM, "res-host") is None and taskq.unwanted(SWK, "res-host") == "no longer claimed")
 tq2("release", "--worker", "res-host", UM)
 check("a tokenless release cannot clear an assignment", assigned_lease.read() == assignment)
-tq2("release", "--worker", "res-host", "--token", assignment["token"], UM)
+tq2("release", "--worker", "res-host", UM, token=assignment["token"])
 rc, out = tq2("next", "--worker", "501", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
 check("after release a Slurm job can claim it again", rc == 0 and nx(out) == UM)
 rc, out = tq2("take", "--worker", "res-host", "D116_gamma/V_save/9")
@@ -556,7 +560,7 @@ assignment_file = os.path.join(TQ7, "claims", taskq.safe(kt7), "info")
 write_json(assignment_file, dict(ci7, token=None))
 check("an assignment with no token blocks relay actions", status(ENV7, rows=True)[kt7]["control_error"])
 write_json(assignment_file, ci7)
-rc, out = tq7("take", "--worker", "slurm-login", "--token", ci7["token"], kt7)
+rc, out = tq7("take", "--worker", "slurm-login", kt7, token=ci7["token"])
 check("take: assigning one already its own succeeds again", rc == 0)
 rc, out = tq7("take", "--worker", "res-host", kt7)
 check("take: cannot assign one assigned to someone else", rc == 10)
@@ -566,7 +570,7 @@ rc, out = tq7("remove", kt7, "infer/x/frag_3")
 check("remove: an assigned task is not removed, says stop first", rc == taskq.REFUSED and "stop it first" in out)
 rc, out = tq7("stop", kt7)
 check("stop: an assigned task says the hub stops it at its next pass", rc == 0 and "assigned to slurm-login" in out)
-rc, out = tq7("take", "--worker", "slurm-login", "--token", ci7["token"], kt7)  # stopped: even its current holder cannot claim it
+rc, out = tq7("take", "--worker", "slurm-login", kt7, token=ci7["token"])  # stopped: even its current holder cannot claim it
 check("take: a stopped task (even one it holds) is not assigned", rc == 10 and "stopped" in out)
 tq7("resume", kt7)
 
@@ -747,7 +751,7 @@ rc, _ = tqr("take", "--worker", "A", kc)
 rc2, out2 = tqr("take", "--worker", "B", kc)
 ci = json.load(open(os.path.join(TQR, "claims", taskq.safe(kc), "info")))
 check("take: already assigned to A, B cannot take it (exit code 10), still A", rc == 0 and rc2 == 10 and ci["assigned"] == "A")
-rc, _ = tqr("take", "--worker", "A", "--token", ci["token"], kc)
+rc, _ = tqr("take", "--worker", "A", kc, token=ci["token"])
 check("take: A assigning its own again succeeds", rc == 0 and json.load(open(os.path.join(TQR, "claims", taskq.safe(kc), "info")))["assigned"] == "A")
 
 rc, out = tqr("next", "--worker", "W", "--envs", ALL, "--exclude", kp)
@@ -760,12 +764,12 @@ rc2, out2 = tqr("next", "--worker", "W", "--envs", ALL, "--exclude", kp)
 tok2 = nx(out2, "token") if rc2 == 0 else None
 check("old token: a same-name worker re-claims an expired task and the token changes", rc == 0 and rc2 == 0 and nx(out) == kr and tok1 != tok2)
 for _ in range(3):
-    tqr("release", "--worker", "W", "--token", tok1, kr, "--failed", "old round failed")
-    tqr("release", "--worker", "W", "--token", tok1, kr, "--skip", "old round did not fit")
+    tqr("release", "--worker", "W", kr, "--failed", "old round failed", token=tok1)
+    tqr("release", "--worker", "W", kr, "--skip", "old round did not fit", token=tok1)
 check("old token: release --failed / --skip record no failure or skip, the claim stays", os.path.exists(pr) and json.load(open(pr))["token"] == tok2
       and not os.path.exists(os.path.join(TQR, "failtail", taskq.safe(kr))) and not os.path.exists(os.path.join(TQR, "skips", taskq.safe(kr)))
       and not os.path.exists(os.path.join(TQR, "released", taskq.safe(kr))) and status(ENVR)[kr][0] == "claimed")
-rc, _ = tqr("release", "--worker", "W", "--token", tok2, kr, "--failed", "this round failed")
+rc, _ = tqr("release", "--worker", "W", kr, "--failed", "this round failed", token=tok2)
 check("this round's token: release --failed records once and releases", rc == 0 and not os.path.exists(pr)
       and os.path.exists(os.path.join(TQR, "failtail", taskq.safe(kr))))
 
@@ -795,13 +799,12 @@ t2 = nx(out2, "token") if rc2 == 0 else None
 check("same worker name, same task: two leases T1 then T2", rc == rc2 == 0 and t1 and t2 and t1 != t2 and lease_l.read()["token"] == t2)
 lease_l.age(600)
 before = tree(TQL)
-attempts = [("T1", ["--worker", "W", "--token", t1]), ("no token", ["--worker", "W"]), ("empty token", ["--worker", "W", "--token", ""]),
-            ("wrong token", ["--worker", "W", "--token", "not-" + t2]), ("other worker", ["--worker", "V", "--token", t2])]
+attempts = [("T1", t1), ("no token", None), ("empty token", ""), ("wrong token", "not-" + t2), ("other worker", t2)]
 ops = [("beat", ["--strict"]), ("beat", []), ("release", []), ("release", ["--failed", "late"]), ("release", ["--skip", "no fit"]),
        ("missing", ["--why", "gone"])]
 for name, who in attempts:
     for op, extra in ops:
-        rc, out = tql(op, *who, *extra, kl)
+        rc, out = tql(op, "--worker", "V" if name == "other worker" else "W", *extra, kl, token=who)
         refused = rc == taskq.REFUSED if name in ("no token", "empty token") else True
         check(f"{name} {op} {' '.join(extra)}: no side effect on T2" + (", refused" if name in ("no token", "empty token") else ""),
               refused and tree(TQL) == before, (rc, out))
@@ -809,9 +812,9 @@ rc0, _ = tql("beat", "--worker", "W", "--token", "-", "--strict", kl, stdin=t1 +
 rc, _ = tql("beat", "--worker", "W", "--token", "-", "--strict", kl, stdin=t2 + "\n")
 check("--token - reads the token from stdin, off the process list: T1 there is lost, T2 renews",
       rc0 == taskq.LOST and rc == 0 and time.time() - lease_l.read()["beat"] < 10, (rc0, rc))
-rc, _ = tql("release", "--worker", "W", "--token", t2, "--failed", "this round failed", kl)
+rc, _ = tql("release", "--worker", "W", "--failed", "this round failed", kl, token=t2)
 after = tree(TQL)
-rc2, _ = tql("release", "--worker", "W", "--token", t2, "--failed", "this round failed", kl)
+rc2, _ = tql("release", "--worker", "W", "--failed", "this round failed", kl, token=t2)
 check("T2 releases once; a replay after a lost reply records nothing more",
       rc == rc2 == 0 and not lease_l.exists() and os.path.exists(os.path.join(TQL, "failtail", taskq.safe(kl))) and tree(TQL) == after)
 
@@ -901,7 +904,7 @@ try:
         return observed
 
     with patch.object(taskq, "facts", requeue_during_check):
-        args = argparse.Namespace(key=many[3]["key"], exclude=[], worker="W9", free_slots=1, patience_until=0)
+        args = argparse.Namespace(key=many[3]["key"], exclude=[], worker="W9", token="stale", free_slots=1, patience_until=0)
         taskq.write_tasks([many[3]])
         rc_c, _ = taskq._claim(args, lambda t: t["key"])
         rc_take = taskq.cmd_take(args)
@@ -995,7 +998,7 @@ held_row = status(ENVX, rows=True)["x/a"]
 check("a fresh incomplete lease protects a completed copy without a known worker",
       held_row["worker"] is None and taskq.proto.worker_holds(held_row, time.time()))
 shutil.rmtree(xp("claims", "x/a"))  # claim expired, claimed elsewhere and released
-rc, out = tqx("release", "--worker", "w1", "--token", tok, "x/a", "--failed", "late failure")
+rc, out = tqx("release", "--worker", "w1", "x/a", "--failed", "late failure", token=tok)
 check("late release --failed (the claim is gone): records no failure, says so", rc == 0 and not os.path.exists(xp("failtail", "x/a")) and "not recording failure" in out)
 
 now_s = time.strftime("%F %T")
@@ -1094,8 +1097,7 @@ for call in ("listdir", "path.getmtime"):
         check(f"cannot take over on a failed {call} of the current log", held[0] == "claimed")
 conf = qstore.FileStore(TQL)
 with patch.object(taskq, "TQ", TQL), patch.object(taskq, "_DB", None), patch.object(taskq, "write_fail_tail", return_value=False):
-    rc, out, err = fixture.capture(taskq.main, ["release", "--worker", "site-res", "--token", ia["token"],
-                                             "--failed", "fixture failure", "l/a"])
+    rc, out, err = fixture.lease(["release", "--worker", "site-res", "--failed", "fixture failure", "l/a"], ia["token"])
 check("a failed settlement write does not silently release a task",
       rc != 0 and "could not save failed run" in err and conf.claim("l/a")["token"] == ia["token"])
 tql("add", "--nice", "0", "--frozen-stdin", stdin=json.dumps([cspec("l/blocked")]))
@@ -1289,8 +1291,8 @@ with open(tlog, "w") as f:
     f.write("API_KEY=abc123\nAuthorization: Bearer private\npassword=pass word\n")
     f.write("Traceback (most recent call last):\nRuntimeError: CUDA out of memory\n")
     f.write(time.strftime("%F %T") + " " + proto.LOG_ENDED_FMT % (1, "after 3 s") + "\n")
-rc, _ = tqx("release", "--worker", "w9", "--token", held["x/t1"], "--failed", "exit 1 after 3 s", "x/t1")
-rc2, _ = tqx("release", "--worker", "w9", "--token", held["x/t2"], "--failed", "exit 2 before the log", "x/t2")
+rc, _ = tqx("release", "--worker", "w9", "--failed", "exit 1 after 3 s", "x/t1", token=held["x/t1"])
+rc2, _ = tqx("release", "--worker", "w9", "--failed", "exit 2 before the log", "x/t2", token=held["x/t2"])
 ft = json.load(open(xp("failtail", "x/t1")))
 check("release --failed: failtail holds the end of the claim's part log (log tag), at most 50 lines of 300 characters, a progress bar's last state",
       rc == 0 and ft["log"] == os.path.basename(tlog) and ft["job"] == "w9" and len(ft["lines"]) <= proto.FAIL_TAIL_LINES
@@ -1522,13 +1524,13 @@ with patch.dict(os.environ, LENV), patch.object(taskq, "TQ", LQ), patch.object(t
 rc, out, err = lq_next("--gpu-mem", 80, "--mem-mb", 131072)
 t1 = nx(out, "token")
 assert rc == 0 and nx(out) == LKEY, (rc, out, err)
-assert lq("release", "--worker", "123", "--token", t1, LKEY)[0] == 0
+assert lq("release", "--worker", "123", "--token", "-", LKEY, stdin=t1 + "\n")[0] == 0
 rc, out, err = lq_next("--gpu-mem", 80, "--mem-mb", 131072)
 t2 = nx(out, "token")
 assert rc == 0 and t2 != t1, (rc, out, err)
 with patch.dict(os.environ, LENV), patch.object(taskq, "TQ", LQ), patch.object(taskq, "_DB", None):
     before = lease_files()
-    lq("release", "--worker", "123", "--token", t1, LKEY)
+    lq("release", "--worker", "123", "--token", "-", LKEY, stdin=t1 + "\n")
     check("case C: a release with the previous token leaves the current lease and its files unchanged",
           (taskq.claim_info(LKEY) or {}).get("token") == t2 and lease_files() == before)
 

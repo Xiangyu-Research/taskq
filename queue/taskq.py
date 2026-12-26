@@ -1305,13 +1305,15 @@ def _selected(t):
 
 
 def cmd_take(a):
-    rc, msg = take(a.worker, a.key, getattr(a, "token", None))
+    rc, msg = take(a.worker, a.key, a.token)
     print(msg, file=sys.stderr if rc == PAUSED else sys.stdout)
     return rc
 
 
 def take(site, key, token, *, expected=None):
     """Recheck the planned selection, controls and eligible workers under the Hub lock, then assign."""
+    if not isinstance(token, str) or not token:
+        return REFUSED, "missing assignment identity"
     scheduled = expected is not None
     if scheduled and (expected.get("added") is None or expected.get("key") != key):
         return NOTHING, "missing planned submission"
@@ -1357,7 +1359,7 @@ def take(site, key, token, *, expected=None):
             with _commit(key, ci):
                 if ci or st == "stale":
                     ST().claim_clear(key)
-                info = dict(assigned=site, since=time.time(), token=token or os.urandom(12).hex())
+                info = dict(assigned=site, since=time.time(), token=token)
                 if not ST().claim_new(key, info):
                     return NOTHING, f"{key}: just claimed by someone else"
             return 0, key
@@ -2064,9 +2066,16 @@ def queue_text(s):
     return "\n".join(out)
 
 
+class QueueParser(argparse.ArgumentParser):
+    def error(self, message):
+        if getattr(self, "private", False):
+            message = "invalid worker arguments"
+        super().error(message)
+
+
 @lru_cache(maxsize=4)
 def _parser(alias):
-    ap = argparse.ArgumentParser()
+    ap = QueueParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def route(name, handler, *, short=None, hub=False, **opts):
@@ -2082,7 +2091,6 @@ def _parser(alias):
     p.add_argument("--exclude", nargs="*", default=[])
     p.add_argument("--envs", required=True, help="envs available on this machine, comma separated (machines.py in the config dir)")
     p.add_argument("--device", default="gpu", choices=["gpu", "cpu"], help="claim only tasks whose spec has this device")
-    p.add_argument("--cpus", type=int, help="accepted from older workers, not checked")
     p.add_argument("--mem-mb", type=int, help="proven memory per task (MB); tasks with a larger res.mem, or with one when this is not given, are not claimed")
     p.add_argument("--gpu-mem", type=float, help="proven GPU memory (GB); tasks with a larger res.gpu_mem, or with one when this is not given, are not claimed")
     p.add_argument("--log-tag", help="job name in the part log (run_task.sh TASK_JOBTAG), given when it differs from --worker; recorded as log in the claim")
@@ -2090,7 +2098,8 @@ def _parser(alias):
     for name, handler in (("beat", cmd_beat), ("release", cmd_release), ("missing", cmd_missing), ("take", cmd_take)):
         p = route(name, handler, hub=name == "take")
         p.add_argument("--worker", required=True)
-        p.add_argument("--token", help=tok)
+        p.private = True
+        p.add_argument("--token", metavar="-", help=tok)
         if name in ("beat", "release"):
             p.add_argument("keys", nargs="+")
         else:
@@ -2132,12 +2141,20 @@ def _parser(alias):
 
 
 def main(argv):
+    if proto.inline_credential(argv):
+        return _err("use --token - and send one line on stdin", REFUSED)
     ap, sub = _parser(argv[0] if argv and argv[0] in ("nice", "rm") else None)
     a, extra = ap.parse_known_args(argv)  # parse first: --help and usage errors never touch the queue
     if extra:  # usage lists only this subcommand's arguments
         sub.choices[a.cmd].error(f"unrecognized arguments: {' '.join(extra)}")
-    if getattr(a, "token", None) == "-":
-        a.token = sys.stdin.readline().strip()
+    if hasattr(a, "token"):
+        try:
+            line = sys.stdin.readline(4097) if a.token == "-" else ""
+        except (OSError, ValueError):
+            line = ""
+        if not line.endswith("\n") or not line[:-1] or any(c.isspace() for c in line[:-1]):
+            return _err("expected --token - and one credential line on stdin", REFUSED)
+        a.token = line[:-1]
     if a.canonical in proto.HUB_EDITS and not os.environ.get("TASKQ_DIR") and cfg.refuse_in_task(a.cmd, TQ):
         return X["no_queue"]
     if a.forwards and not have_queue() and off_hub(a.cmd):

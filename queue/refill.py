@@ -628,15 +628,17 @@ def reports(name, rs):
     listing, or the listing failed) can only go to every template of its device."""
     import executors as EX
     at, ws, out = (rs or {}).get("now"), M.workers(name), {}
-    if not at:
+    if type(at) not in (float, int):
         return out
     jobs = EX.of(name).worker_jobs(name, rs) or {}
     runs = {str(job): w for w, js in jobs.items() for job, _ in js}
     for r in rs.get("worker_usage") or ():
         if not isinstance(r, dict) or not isinstance(r.get("refused"), dict) or type(r.get("sampled")) not in (int, float) \
-                or r["sampled"] < at - proto.WORKER_USAGE_FRESH:
+                or type(r.get("scanned")) not in (int, float) or not at - proto.WORKER_USAGE_FRESH <= r["scanned"] <= r["sampled"] <= at:
             continue
-        job = str(r.get("worker"))
+        job = r.get("worker")
+        if not isinstance(job, str) or not job.strip() or job not in runs and "gpus" not in r and not any(w["id"] == job for w in ws):
+            continue
         for w in [runs[job]] if job in runs else [w["name"] for w in ws if w["id"] == job] \
                 or [w["name"] for w in ws if w["kind"] == ("gpu" if r.get("gpus") else "cpu")]:
             out.setdefault(w, []).append(r)

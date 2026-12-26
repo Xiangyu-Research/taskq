@@ -41,7 +41,7 @@ ok("the planned selection assigns while it is current", accepted(site, key, orig
 assert not intents.main(["move", key, "--to", other, "--restart"])
 ok("a new move invalidates the planned selection", rejected(key, original))
 old = sample.enqueue("guard/ready", nice=20)
-assert not taskq.run(["take", "--worker", site, "--token", "ready", old])[0]
+assert not taskq.take(site, old, "ready")[0]
 snapshot = dict(taskq={"hub": dict(tasks=[dict(taskq.find_task(old), assigned=site, claim_token="ready"), taskq.find_task(key)])})
 planned = dict(op="take", key=key, nice=2, expected=original)
 with patch.object(relay.RT, "drop_remote") as withdraw:
@@ -49,7 +49,7 @@ with patch.object(relay.RT, "drop_remote") as withdraw:
     ok("a stale move plan cannot evict the Ready task", not withdraw.called and taskq.claim_info(old)["token"] == "ready")
 moved = select(key)
 ok("an active move cannot be ignored by either take entry point",
-   rejected(key, moved) and taskq.run(["take", "--worker", site, key])[0] and taskq.ST().no_claim(key))
+   rejected(key, moved) and taskq.take(site, key, "fixture")[0] and taskq.ST().no_claim(key))
 drop(key)
 ok("cancelling a restart invalidates the old destination even when that site is eligible", rejected(key, moved, other))
 assert not intents.main(["move", key, "--to", other])
@@ -68,7 +68,7 @@ ok("a newly skipped site cannot take the task", rejected(key, current))
 ok("an unrelated skip does not invalidate a healthy destination", accepted(other, key, current))
 other_key = sample.enqueue("guard/location", env="x1")
 ok("static restrictions apply to scheduled and direct assignment",
-   rejected(other_key, select(other_key)) and taskq.run(["take", "--worker", site, other_key])[0] and taskq.ST().no_claim(other_key))
+   rejected(other_key, select(other_key)) and taskq.take(site, other_key, "fixture")[0] and taskq.ST().no_claim(other_key))
 
 key = sample.enqueue("guard/edit")
 expected = select(key)
@@ -193,9 +193,9 @@ with patch.object(relay.RM, "edit", side_effect=replace_claim):
 with taskq.Lock():
     taskq.ST().claim_put(key, dict(taskq.claim_info(key), token="fixture"))
     taskq.clear_mark("failtail", key)
-assert not taskq.run(["release", "--worker", site, "--token", "fixture", key])[0]
+assert not fixture.lease(["release", "--worker", site, key], "fixture")[0]
 ok("a spare copy is still protected until it can be removed", relay.remote_edit_current(
     site, dict(op="rstop", key=key), dict(planned, assigned=None, claim_token=None)))
-assert not taskq.run(["take", "--worker", site, "--token", "replacement", key])[0]
+assert not taskq.take(site, key, "replacement")[0]
 ok("a stale token cannot edit the successor", not sent("rresume"))
 fixture.finish()

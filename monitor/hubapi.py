@@ -641,7 +641,8 @@ def job_page(now, job, record, d=None):
         raise Refused("not_found", "This job is no longer retained. Refresh the jobs list.")
     try:
         data = read_log(d, jid, LOG_PREVIEW + 1, starting=j["state"] == "running")
-        log = recent_log(data)
+        import jobs
+        log = "\n".join(jobs.redact(j, line) for line in recent_log(data).split("\n"))
     except Refused as exc:
         if exc.kind != "not_found":
             raise

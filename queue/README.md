@@ -463,6 +463,13 @@ when admission lost its reply, even if the worker has started or finished. Verif
 The executor returns a structured receipt per key. A later edit checks the original executor submission time under
 the queue lock. An unknown outcome keeps the assignment until a fresh observation resolves it.
 
+The internal queue command `take` and the three lease edits require `--token -` and one line on stdin.
+`worker next` accepts memory and device limits. CPU allocations remain the scheduler's responsibility.
+Hub transfers run only as jobs. The job's private metadata holds its original assignment. The child verifies
+the file identity recorded at launch, job ID, start time, PID and process birth, route, step and command
+before using that identity. Recovery fetches use the original placement proof. Old transfer commands
+with inline credentials must finish before switching. Keep records with no confirmed exit for inspection.
+
 A Hub assignment names its executor in `assigned` and keeps its claim token until release.
 Local workers keep their distinct `worker`, `host` and heartbeat fields. Every `beat`, `release` and `missing` must carry the token of the lease it edits (the `token`
 of the JSON line `next` printed, or the assignment's token): a call without one is refused, and an earlier round's or another worker's token
