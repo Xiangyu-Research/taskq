@@ -345,7 +345,7 @@ def receive(root, request, inventory, spec):
 def delivered(root, out, added=None, proof="a"*64):
     import proto
     import ws_files
-    row = dict(request=proof, proof=proof, aliases=[], root=ws_files.identity(os.path.join(root, proto.ROOT["data"], out)))
+    row = dict(request=proof, proof=proof, aliases=[], root=ws_files.identity(os.path.join(root, proto.ROOT["data"], out), root=root))
     if added:
         row["added"] = added
     ws_files.save_owner(root, out, row)

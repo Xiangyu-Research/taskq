@@ -1021,8 +1021,9 @@ operations is at the top of site_ops.py.
   Store publication requires Linux renameat2. Executors also support volumes such as BeeGFS where ordinary
   directory rename refuses an existing empty destination. The executor probes this behavior, uses exclusive
   hard links for files and preserves a displaced mount link outside the receiver during repair.
-- Before exposing a private root, the executor records its device and inode with a digest of site, key, assignment
-  and inventory in `state/copies`. A retry can discard an unaccepted tree only with its original directory identity
+- Before exposing a private root, the executor records its volume and inode with a digest of site, key, assignment
+  and inventory in `state/copies`. On cluster mounts reporting a zero filesystem ID, receipts use the data root
+  inode after verifying the local device because device numbers differ between nodes. A retry can discard an unaccepted tree only with its original directory identity
   and no matching queue entry. The Hub saves placement and Store baseline before admission. The executor writes
   the queue row first, then binds its exact `added` time to the copy record under the lock. A crash between those writes
   blocks launch. Verification with the original proof and frozen row can complete the binding. A lost reply after

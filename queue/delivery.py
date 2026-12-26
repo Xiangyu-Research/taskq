@@ -218,7 +218,7 @@ def old_copy(root, inv, a):
     if row and "added" in row:
         raise ValueError("copy was already admitted")
     if os.path.lexists(path):
-        if not row or W.identity(path) != row["root"]:
+        if not row or W.identity(path, root=root) != row["root"]:
             raise ValueError(f"unexpected entries in unowned workspace: {inv.out}")
         return row
     return None
@@ -227,7 +227,7 @@ def old_copy(root, inv, a):
 def retire(root, inv, old, base):
     """An unaccepted private tree can only move aside under the original inode witness."""
     path = os.path.join(W.data_dir(root), inv.out)
-    if W.identity(path) != old["root"]:
+    if W.identity(path, root=root) != old["root"]:
         raise OSError("copy replaced")
     rename(path, os.path.join(base, "previous"))
     C.fsync_paths([os.path.dirname(path)])
@@ -258,18 +258,10 @@ def shared_path(root, rel):
     return path
 
 
-def shared_identity(path):
-    st = os.lstat(path)
-    if (not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode))
-            or st.st_uid != os.geteuid() or os.path.realpath(path) != path):
-        raise OSError(f"unsafe shared root: {path}")
-    return [st.st_dev, st.st_ino]
-
-
 def remember_shared(root, rel, path, members):
     """Persist the verified inventory before publication. Only the local hash cache is disposable."""
     receipt = shared_path(root, rel)
-    body = [shared_identity(path), {k: v and v[:3] for k, v in members.items()}]
+    body = [W.identity(path, root=root, shared=True), {k: v and v[:3] for k, v in members.items()}]
     C.atomic_write(receipt, json.dumps([P.digest([rel, body]), body], separators=(",", ":")), mode=0o600)
     C.fsync_paths([os.path.dirname(receipt), os.path.join(root, P.ROOT["state"])])
 
@@ -280,7 +272,7 @@ def shared_owner(root, rel, path):
     if not isinstance(record, list) or len(record) != 2 or record[0] != P.digest([rel, record[1]]):
         raise ValueError(f"damaged shared receipt: {rel}")
     identity, members = record[1]
-    if identity != shared_identity(path):
+    if identity != W.identity(path, root=root, shared=True):
         raise ValueError(f"unknown cache owner: {rel}")
     return identity, members
 
@@ -297,7 +289,7 @@ def collect(root, rel, ops):
         saved = quarantine(root, path)
         parent, name = os.path.split(saved)
         roots = {name: ("ro", members)}
-        if shared_identity(saved) != identity or compare(parent, roots, mounted.Verified(), ops):
+        if W.identity(saved, root=root, shared=True) != identity or compare(parent, roots, mounted.Verified(), ops):
             print(f"gc: preserved changed input {rel} at {saved}", file=sys.stderr)
         else:
             if os.path.isdir(saved):
@@ -345,7 +337,7 @@ def install(root, inv, a, old, diff, tree):
         aliases = [r for b, r, v in inv.members() if b == inv.out and isinstance(v, str)
                    and os.path.normpath(os.path.join(os.path.dirname(r), v)) in inv.shared]
         W.save_owner(root, inv.out, dict(request=a["proof"], proof=P.digest([a["proof"], a["inbox"]]),
-                                         aliases=aliases, root=W.identity(src)))
+                                         aliases=aliases, root=W.identity(src, root=root)))
         rename(src, os.path.join(data, inv.out))
         C.fsync_paths([top, data])
 

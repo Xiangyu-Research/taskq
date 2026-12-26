@@ -145,11 +145,24 @@ def data_dir(root):
     return os.path.realpath(os.path.join(root, P.ROOT["data"]))
 
 
-def identity(path):
+def identity(path, *, root=None, shared=False):
+    """Keep device numbers local to a transfer. Durable receipts also bind to the configured volume."""
     st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or os.path.realpath(path) != os.path.abspath(path):
-        raise OSError(f"unsafe copy directory: {path}")
-    return [st.st_dev, st.st_ino]
+    if (not (stat.S_ISDIR(st.st_mode) or shared and stat.S_ISREG(st.st_mode))
+            or st.st_uid != os.geteuid() or os.path.realpath(path) != os.path.abspath(path)):
+        raise OSError(f"unsafe copy root: {path}")
+    dev = st.st_dev
+    if root is not None:
+        data = data_dir(root)
+        anchor = os.stat(data)
+        if dev != anchor.st_dev or not C.under(os.path.abspath(path), data):
+            raise OSError(f"copy outside executor volume: {path}")
+        # On anonymous cluster mounts (BeeGFS), the same volume gets a
+        # different device number per node. Bind to the data directory's
+        # inode in a separate numeric namespace, after the local device check.
+        if not os.statvfs(data).f_fsid:
+            dev = -1 - anchor.st_ino
+    return [dev, st.st_ino]
 
 
 def owner_path(root, out):
@@ -191,7 +204,7 @@ def owner(root, out, *, optional=False):
 
 def bound(root, out, *, added=None, proof=None):
     row = owner(root, out)
-    if (identity(os.path.join(data_dir(root), out)) != row["root"]
+    if (identity(os.path.join(data_dir(root), out), root=root) != row["root"]
             or proof is not None and row["proof"] != proof or added is not None and not P.same_submission(row, added)):
         raise OSError(f"execution copy changed: {out}")
     return row

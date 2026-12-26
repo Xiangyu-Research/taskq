@@ -383,6 +383,39 @@ class Delivery(TestCase):
         self.data.rename(physical)
         self.data.symlink_to(physical)
 
+    def test_receipts_across_cluster_nodes(self):
+        import delivery
+        import ws_files as W
+        self.link_data_volume()
+        data = W.data_dir(self.root)
+        shared, = self.ex.shared
+        src = os.path.join(data, shared)
+        with patch.object(os, "statvfs", return_value=SimpleNamespace(f_fsid=0, f_bavail=1000, f_frsize=4096,
+                                                                       f_blocks=1024, f_bfree=1000)):
+            self.deliver()
+            row = W.bound(self.root, self.ex.out)
+            receipt = delivery.shared_owner(self.root, shared, src)
+            actual_stat, actual_lstat = os.stat, os.lstat
+            def renumber(fn, path, *a, **kw):
+                st = fn(path, *a, **kw)
+                if not str(path).startswith(data):
+                    return st
+                return os.stat_result((*st[:2], st.st_dev + 3, *st[3:]))
+            with patch.object(os, "lstat", side_effect=lambda *a, **kw: renumber(actual_lstat, *a, **kw)):
+                with self.assertRaises(OSError):
+                    W.bound(self.root, self.ex.out)
+                with patch.object(os, "stat", side_effect=lambda *a, **kw: renumber(actual_stat, *a, **kw)):
+                    self.assertEqual(W.bound(self.root, self.ex.out), row)
+                    self.assertEqual(delivery.shared_owner(self.root, shared, src), receipt)
+            # Even the same child inodes on a replacement data root must not match.
+            os.rename(data, data + ".old")
+            os.mkdir(data)
+            os.rename(os.path.join(data + ".old", P.WS_COPIES), os.path.join(data, P.WS_COPIES))
+            with self.assertRaises(OSError):
+                W.bound(self.root, self.ex.out)
+            with self.assertRaises(ValueError):
+                delivery.shared_owner(self.root, shared, src)
+
     def test_exclusive_executor_rename(self):
         import delivery
         import errno
