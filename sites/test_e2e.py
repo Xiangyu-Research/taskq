@@ -95,7 +95,7 @@ if _d and sys.argv and sys.argv[0].endswith("site_ops.py") and len(sys.argv) > 1
             if event != "return":
                 return
             fn = frame.f_code
-            if fn.co_name == "rename" and fn.co_filename.endswith("/delivery.py"):
+            if fn.co_name == "atomic_rename" and fn.co_filename.endswith("/delivery.py"):
                 path = frame.f_locals["dst"]
             elif fn.co_name == "commit_step" and fn.co_filename.endswith("/ws_files.py"):
                 path = frame.f_locals["path"]

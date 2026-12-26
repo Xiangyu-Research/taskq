@@ -62,8 +62,8 @@ def rename(src, dst, *, replace_link_at=None):
             raise FileExistsError(dst)
         # Only a previously authorized mount link can be repaired. Preserve
         # anything displaced outside the disposable receiver on interruption.
-        folder = tempfile.mkdtemp(dir=quarantine_dir(replace_link_at))
-        saved = os.path.join(folder, "previous")
+        holding = tempfile.mkdtemp(dir=quarantine_dir(replace_link_at))
+        saved = os.path.join(holding, "previous")
         os.rename(dst, saved)
         if not os.path.samestat(old, os.lstat(saved)):
             raise OSError(f"changed mount preserved at {saved}")
@@ -71,7 +71,7 @@ def rename(src, dst, *, replace_link_at=None):
     os.unlink(src)
     if replace_link_at is not None:
         os.unlink(saved)
-        os.rmdir(folder)
+        os.rmdir(holding)
 
 
 def receivers(root):
