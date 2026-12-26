@@ -49,7 +49,13 @@ def enqueue(key, nice=2, **kw):
     import taskq
     params = dict(key=key, cmd="true", env="base", out=key, done="DONE")
     sp = step(dict(params, **kw))
-    rc, messages, errors = taskq.add_tasks([dict(nice=nice, spec=sp)])
+    if taskq.cfg.on_executor():
+        queue = Path(taskq.ST().where())
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.touch(exist_ok=True)
+        rc, messages, errors = seed(json.dumps(S.sendable(sp)), nice)
+    else:
+        rc, messages, errors = taskq.add_tasks([dict(nice=nice, spec=sp)])
     assert not rc and not errors, (messages, errors)
     return key
 
