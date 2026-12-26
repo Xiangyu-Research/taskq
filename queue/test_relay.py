@@ -2268,10 +2268,20 @@ def test_pause_after_cleanup():
         write.assert_called_once()
         edit.assert_not_called()
         assert "drop_pending" not in ST.keys_of(placements(), NAME)[key]
-    with (patch.object(RM, "edit", return_value=RM.Edit("ok")) as edit, patch.object(RM, "op", return_value=True) as clean,
+    def while_pending(*args, **kwargs):
+        # A second writer can enter during the remote call, but neither CLI can bypass the removal.
+        for op in ("release", "missing"):
+            p = subprocess.run([sys.executable, tq.__file__, op, "--worker", NAME, "--token", "-", key],
+                               env=dict(os.environ, TASKQ_MACHINE=Q, TASKQ_QSTORE="db"),
+                               input=tok + "\n", text=True, capture_output=True, timeout=10)
+            assert p.returncode == tq.REFUSED and "removal still in progress" in p.stderr, (op, p.returncode, p.stderr)
+            assert tq.claim_info(key) and not tq.ST().get("inputs", key)
+        return RM.Edit("ok")
+
+    with (patch.object(RM, "edit", side_effect=while_pending) as edit, patch.object(RM, "op", return_value=True) as clean,
           patch.object(relay.events, "record", side_effect=RuntimeError("interrupted")) as stopped):
-        relay.execute(NAME, [dict(drop, placement=relay.Placement.of(rec), added=now)], hub())
-        assert stopped.called and edit.call_count == clean.call_count == 1
+        messages = relay.execute(NAME, [dict(drop, placement=relay.Placement.of(rec), added=now)], hub())
+        assert stopped.called and edit.call_count == clean.call_count == 1, messages
     assert tq.claim_info(key)[proto.KEPT_FAILURE] == list(proto.failure_id(tail))
     sw.drop("pause", NAME)
     c = tq.ST().conn()

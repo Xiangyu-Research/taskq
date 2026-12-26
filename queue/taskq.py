@@ -978,7 +978,10 @@ def cmd_release(a):
     return _edit_leases(a.keys, a.token, lambda key, lease: _release(a, key, lease), tries=tries, timeout=a.lock_wait)
 
 
-def _finish_lease(key, worker, why):
+def _finish_lease(key, worker, why="back", *, missing=None):
+    if missing is not None:
+        ST().put("inputs", key, f"{time.time()}\t{worker}\t{missing}\n")
+        why = "missing"
     _mark_released(key, worker, why)
     ST().claim_drop(key)
 
@@ -1031,7 +1034,7 @@ def failure_decision(site, key, lease, row):
     return kept, dict(added=added, failure=list(current) if current else None, synced=row.get("synced_failure"))
 
 
-def return_assignment(site, key, lease, note=None, *, removed=None):
+def return_assignment(site, key, lease, note=None, *, removed=None, missing=None):
     """Only Hub assignment exit, called under Lock. removed is the confirmed copy being settled."""
     import events
     import relay_store as store
@@ -1056,7 +1059,7 @@ def return_assignment(site, key, lease, note=None, *, removed=None):
     with _commit(key, lease):
         if not keep:
             ST().drop("failtail", key)
-        _finish_lease(key, site, "back")
+        _finish_lease(key, site, missing=missing)
         if note:
             event = events._row("relay", note, kind=proto.EV_RETURNED, key=key, site=site)
             if _DB:
@@ -1147,9 +1150,12 @@ def cmd_missing(a):
         if not proto.owns_lease(lease, a.worker, a.token):
             return _err(f"{key} is not claimed by {a.worker}", 1)
         why = (a.why or "").replace("\t", " ").replace("\n", " ")
+        if lease.get("assigned"):
+            if error := return_assignment(a.worker, key, lease, missing=why):
+                return _err(error, REFUSED)
+            return
         with _commit(key, lease):
-            ST().put("inputs", key, f"{time.time()}\t{a.worker}\t{why}\n")
-            _finish_lease(key, a.worker, "missing")
+            _finish_lease(key, a.worker, missing=why)
 
     return _edit_leases([a.key], a.token, missing)
 

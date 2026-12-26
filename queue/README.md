@@ -471,6 +471,7 @@ before using that identity. Recovery fetches use the original placement proof. O
 with inline credentials must finish before switching. Keep records with no confirmed exit for inspection.
 
 A Hub assignment names its executor in `assigned` and keeps its claim token until release.
+For assignments, both `release` and `missing` use the same return transaction. An in-flight fetch or removal blocks either command before any input mark is written.
 Local workers keep their distinct `worker`, `host` and heartbeat fields. Every `beat`, `release` and `missing` must carry the token of the lease it edits (the `token`
 of the JSON line `next` printed, or the assignment's token): a call without one is refused, and an earlier round's or another worker's token
 changes nothing. The worker gives it as `--token -` and writes it on the command's stdin, so it never shows in the process list. A worker that still holds
