@@ -885,7 +885,7 @@ pattern its log lines or reason match; none: `error`):
 
 | class | what the hub does |
 | --- | --- |
-| `killed`, `oom` (`proto.RETRY_CLASSES`) | keeps the claim and, after each wait in `RETRY_WAITS` (measured from the failure or the last retry), runs `taskq.py forget` there (clears the failure record, so a worker there claims it again and resumes from its progress); once they are used up, a problem that needs you |
+| `killed`, `oom` (`proto.RETRY_CLASSES`) | keeps the claim and, after each wait in `RETRY_WAITS` (measured from the failure or the last retry), requests a conditional executor failure clear there (clears the failure record, so a worker there claims it again and resumes from its progress); once they are used up, a problem that needs you |
 | `stall`, `missing`, `error` | keeps the claim and pushes a problem at once (`taskq show`, then `taskq retry` or `taskq move <key> --to <executor>`). The `stall` class identifies historical failure records |
 
 `proto.EV_RETRY` events count the retries since the last `taskq retry` (`EV_RETRY_CLEAR`); retries further apart than `RETRY_KEEP`

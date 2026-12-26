@@ -94,7 +94,8 @@ with patch.object(A.ST, "load_state", return_value={}) as load:
 preview, errors = A.run(s, dry=True)
 ok("preview does not edit the queue", preview == ["would queue "+key] and not errors and len(TQ.read_tasks()) == 1, (preview, errors))
 touch("work/chain/" + proto.WS_FILE, 'invalid')
-did, errors = A.run(s)
+with patch.object(time, "time", return_value=task["added"] - 1):
+    did, errors = A.run(s)
 ok("advance uses frozen definition", did == [key] and not errors, (did, errors))
 last = TQ.read_tasks()[-1]
 ok("priority inherited", last["key"] == key and last["nice"] == 42)
@@ -117,13 +118,16 @@ def chain(*steps):
 
 stale = dict(nice=42, spec=ws.next_spec(task), predecessor_added=task["added"])
 ok("the user removes the advanced step", rm(key) == 0 and TQ.find_task(key) is None)
+with A.D.tx(db):
+    db.execute("DELETE FROM log WHERE key=? AND kind=?", (key, proto.EV_ADVANCED))
+ok("history_dependency: rollback of the clock and compaction leave the right consumed", not A.run(s)[0])
 ok("a removed successor is not advanced again by the same predecessor", A.plan(chain()) == ([], {}))
 ok("nor by the next pass after a hub restart", A.run(chain()) == ([], {}) and TQ.find_task(key) is None)
 errors = TQ.add_tasks([stale], partial=True)[2]
 ok("a candidate planned before the removal is dropped under the queue lock", errors == {key: None} and TQ.find_task(key) is None, errors)
 regenerated = dict(task, state=proto.S_DONE, added=time.time() + 5)
 todo, stuck = A.plan(snap([regenerated]))
-ok("a new submission of the predecessor advances again", [t["spec"]["key"] for t in todo] == [key] and not stuck, (todo, stuck))
+ok("a fabricated predecessor has no grant", not todo and stuck, (todo, stuck))
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
     rc = pipeline.execute(pipeline.parse(["--nice", "42", root]))
 ok("an explicit resubmission queues the removed step", rc == 0 and TQ.find_task(key) is not None, rc)

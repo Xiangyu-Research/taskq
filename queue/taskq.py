@@ -507,10 +507,11 @@ def stopped_info(key, *, strict=False):
     return r.strip().replace("\t", " ")
 
 
-def write_stop(key, why, *, owner=None):
+def write_stop(key, why, *, owner=None, source="manual"):
     """Under the queue lock. A manual stop cannot reproduce an intent's stamp."""
     stamp = "" if owner is None else f"@{owner}\t"
-    record = f"{stamp}{time.strftime('%F %T')}\t{why or ''}\n"
+    ref = proto.stop_record("intent" if owner is not None else source, time.strftime("%F %T"), why or "")
+    record = stamp + ref + "\n"
     ST().put("stopped", key, record)
     return record
 
@@ -615,7 +616,7 @@ def state(t, f, ci=_OBSERVE_CLAIM, m=None):
         return proto.S_BAD, CONTROL_ERROR
     if m.stop is not None:
         owner = (ci or {}).get("assigned") or (ci or {}).get("worker")
-        return "stopped", f"stopped ({m.stop})" + (f", job {owner} still holds it and is stopping" if owner else "")
+        return "stopped", f"stopped ({proto.stop_text(m.stop)})" + (f", job {owner} still holds it and is stopping" if owner else "")
     if m.broken("inputs", "failtail"):
         return proto.S_BAD, CONTROL_ERROR
     inp, ft = m.input, m.fail
@@ -1198,11 +1199,7 @@ def cmd_missing(a):
     return _edit_leases([a.key], a.token, missing)
 
 
-_MARK_EDITS = {
-    "input-ok": ("inputs", "inputs complete: {key}", ""),
-    "forget": ("failtail", "{key}: removed the failure record", "{key}: no failure recorded"),
-    "resume": ("stopped", "stop undone: {key}", "not stopped: {key}"),
-}
+_MARK_EDITS = {"input-ok": "inputs", "forget": "failtail", "resume": "stopped"}
 
 
 def clear_mark(kind, key):
@@ -1211,15 +1208,12 @@ def clear_mark(kind, key):
         return ST().drop(kind, key)
 
 
-def cmd_clear_mark(a):
-    kind, cleared, absent = _MARK_EDITS[a.cmd]
+def cmd_resume(a):
     with Lock():
         if why := ST().check_keys(a.keys):
             return _err(why, REFUSED)
         for key in a.keys:
-            text = cleared if clear_mark(kind, key) else absent
-            if text:
-                print(text.format(key=key))
+            print(f"stop undone: {key}" if clear_mark("stopped", key) else f"not stopped: {key}")
     return 0
 
 
@@ -1521,7 +1515,7 @@ def add_tasks(new, *, verify_only=False, partial=False, dry_run=False, receipts=
                 prev = have.get(ws.step_key(path, step - 1))
                 if (key in have or not prev or previous[key] is None or prev.get("added") != previous[key]
                         or (prev.get("spec") or {}).get("plan_id") != s.get("plan_id")
-                        or _DB and _queued_after({key: previous[key]})):
+                        or not _DB or ws.advancement(_DB.conn(), prev) != "open"):
                     errors[key] = None
                     continue
                 plan = ws.saved(path)
@@ -1549,6 +1543,17 @@ def add_tasks(new, *, verify_only=False, partial=False, dry_run=False, receipts=
             if _DB:
                 import events
                 import switches
+                conn = _DB.conn()
+                for row in inserted:
+                    row["added"] = events.admission_time(conn, row["key"])
+                    step = ws.of_task(row)
+                    if step and (identity := ws.parse_key(row["key"])):
+                        path, index = identity
+                        if step["n"] > index:
+                            _DB.put(proto.ADVANCE, row["key"], "open")
+                        parent = ws.step_key(path, index - 1)
+                        if index > 1 and parent in have:
+                            _DB.put(proto.ADVANCE, parent, "used")
                 _DB.put_tasks(inserted)
                 actor = "advance" if partial else proto.log_line(switches.by())[:160]
                 events.record(_DB.conn(), [
@@ -1562,11 +1567,6 @@ def add_tasks(new, *, verify_only=False, partial=False, dry_run=False, receipts=
                     _admit(t, requests[t["key"]], t)
                 receipts.update({t["key"]: dict(status="ok", added=t["added"]) for t in inserted})
     return (X["spec_refused"] if errors else 0), messages, errors
-
-
-def _queued_after(wanted):
-    import events
-    return events.queued_after(_DB.conn(), wanted)
 
 
 def _err(msg, rc):
@@ -1637,13 +1637,13 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
             if task != previous or _idle_lease(key) != lease or state(task, observed)[0] != idle[1]:
                 return dict(status="refused", message="task no longer idle")
             with queue_publish_fence():
-                write_stop(key, proto.READY_HOLD)
+                write_stop(key, proto.READY_HOLD, source=proto.STOP_HOLD)
         elif action == "stop":
             if stopped_info(key, strict=True) is None:
                 with queue_publish_fence():
-                    write_stop(key, "stopped-from-hub-queue")
+                    write_stop(key, "stopped-from-hub-queue", source="hub")
         else:
-            kind, m = _MARK_EDITS[action][0], Marks(key)
+            kind, m = _MARK_EDITS[action], Marks(key)
             if action != "resume" and (m.broken("stopped") or m.stop is not None):
                 matches = False
             elif action == "input-ok":
@@ -1783,6 +1783,8 @@ def _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, 
                 raise _NotRecorded(e) from None
         if _DB:
             _DB.remove_tasks(by)
+            for k in by:
+                _DB.drop(proto.ADVANCE, k)
         else:
             write_tasks([t for t in tasks if t["key"] not in by])
         for k in by:
@@ -1806,8 +1808,7 @@ def stop_if_assignment(key, site, token, added, why):
             return False
         if stopped_info(key) is not None:
             return False
-        write_stop(key, why)
-        return True
+        return write_stop(key, why, source=proto.STOP_CUT).strip()
 
 
 def cmd_stop(a):
@@ -2146,8 +2147,8 @@ def _parser(alias):
     p.add_argument("--failed")
     p.add_argument("--skip", help="this machine cannot run it and will not claim it again (recorded in skips/, not a failure)")
     sub.choices["missing"].add_argument("--why", default="")
-    for name in ("input-ok", "forget", "resume", "stop"):
-        route(name, cmd_stop if name == "stop" else cmd_clear_mark, hub=name in ("resume", "stop")).add_argument("keys", nargs="+")
+    route("stop", cmd_stop, hub=True).add_argument("keys", nargs="+")
+    route("resume", cmd_resume, hub=True).add_argument("keys", nargs="+")
     sub.choices["stop"].add_argument("--why", default="")
     p = route("retry", cmd_retry, description="let failed or skipped tasks run again: clear their skips and failure record here (the hub's next pass clears it on the executor holding them)")
     p.add_argument("keys", nargs="*")

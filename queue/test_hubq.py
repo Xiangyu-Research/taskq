@@ -65,6 +65,8 @@ def norm(s):
     for t in s.pop("tasks"):
         t = {k: v for k, v in t.items() if k not in VARIABLE}
         t["note"] = t.get("note") or ""
+        if t.get("stopped"):
+            t["stopped"] = proto.stop_text(t["stopped"])
         t = {k: re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", "<time>", v) if isinstance(v, str) else v for k, v in t.items()}
         if t.get("fail_tail"):
             t["fail_tail"] = {k: v for k, v in t["fail_tail"].items() if k not in ("time", "occurred")}
@@ -97,7 +99,6 @@ def script(where):
              ("stop", "--why", "again", k0),
              ("take", "--worker", "siteC", k2),
              ("retry", k2),
-             ("input-ok", k3),
              ("take", "--worker", "siteA", k1),
              ("rm", k3)]
     tokens = {}

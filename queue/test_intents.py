@@ -419,7 +419,7 @@ with patch.object(taskq.time, "strftime", return_value="2026-01-01 00:00:00"):
     cli("rm", k)
     tq("stop", "--why", "taskq rm", k)
     cli("intents", "--drop", str(it_of(k, "rm")["id"]))
-ok("a manual stop with the same time and reason has distinct ownership", taskq.stopped_info(k) == "2026-01-01 00:00:00 taskq rm")
+ok("a manual stop with the same time and reason has distinct ownership", taskq.proto.stop_text(taskq.stopped_info(k)) == "2026-01-01 00:00:00 taskq rm")
 
 k = "safe/atomic"
 sample.enqueue(k)

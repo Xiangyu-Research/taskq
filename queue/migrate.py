@@ -195,7 +195,25 @@ def offline(root, apply, *, inventories=(), quarantine=()):
             if conn is None:
                 raise Stop("Hub database unavailable")
             with contextlib.closing(conn):
-                print("queue", conn.execute("SELECT key FROM task").fetchall())
+                import ws
+                import json
+                grants = []
+                for key, params, added in conn.execute("SELECT key,params,added FROM task"):
+                    print("queued", key, added)
+                    step = ws.of_task(dict(params=json.loads(params), recipe=proto.WS_RECIPE))
+                    if not step or step["step"] >= step["n"]:
+                        continue
+                    path, i = ws.parse_key(key)
+                    child = ws.step_key(path, i+1)
+                    parent = conn.execute("SELECT id FROM log WHERE source='taskq' AND key=? AND t=? AND kind IN (?,?)",
+                                          (key, added, proto.EV_SUBMITTED, proto.EV_ADVANCED)).fetchall()
+                    used = len(parent) == 1 and conn.execute(
+                        "SELECT 1 FROM log WHERE source='taskq' AND key=? AND id>? AND kind IN (?,?)",
+                        (child, parent[0][0], proto.EV_SUBMITTED, proto.EV_ADVANCED)).fetchone()
+                    # Missing old logs cannot prove that a removed child was never submitted.
+                    grant = "used" if used else "unverified"
+                    print("advancement", key, child, grant)
+                    grants.append((proto.ADVANCE, key, grant))
                 blockers["controls"] = conn.execute("SELECT id,kind,key FROM intent WHERE state='active'").fetchall()
                 print("switches", conn.execute("SELECT name,target FROM switch").fetchall())
                 print("site reports (freshness unverified)", conn.execute("SELECT name FROM site").fetchall())
@@ -253,6 +271,8 @@ def offline(root, apply, *, inventories=(), quarantine=()):
             raise Stop("finish all outstanding work on the old version before switching")
         if hub:
             snapshot(str(home), version, print)
+            with contextlib.closing(db.connect()) as conn, db.tx(conn):
+                conn.executemany("INSERT OR IGNORE INTO mark(kind,key,body) VALUES(?,?,?)", grants)
         else:
             for name in sorted(pending):
                 print("isolated", delivery.quarantine(str(home), str(data / proto.WS_COPIES / name)))

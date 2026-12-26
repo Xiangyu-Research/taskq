@@ -589,9 +589,30 @@ TERMINAL = (S_DONE, S_STOPPED, S_BAD)  # no worker may start it
 READY_HOLD = "waiting-for-ready-capacity"  # executor-only stop preserving a released task's progress
 
 
+ADVANCE = "successor"
+STOP_HOLD = "capacity"
+STOP_CUT = "interruption"
+
+
+def stop_record(source, stamp, why):
+    """Public operation reference. Never expose the intent owner or a claim credential."""
+    import secrets
+    return f"{source}/{secrets.token_hex(12)} {stamp} {why}".rstrip()
+
+
+def stop_source(record):
+    head = (record or "").partition(" ")[0]
+    kind, _, ref = head.partition("/")
+    return kind if re.fullmatch("[0-9a-f]{24}", ref) else None
+
+
 def ready_held(stopped):
-    """A public stop record (time, then reason) is the executor's capacity hold."""
-    return (stopped or "").endswith(" " + READY_HOLD)
+    return stop_source(stopped) == STOP_HOLD
+
+
+def stop_text(record):
+    return record.partition(" ")[2] if stop_source(record) else record
+
 
 # ---------------- exit codes ----------------
 EXIT = dict(

@@ -314,6 +314,13 @@ def staged_dirs(keys):
     return {directory(x[0]): key for key in keys if (x := parse_key(key))}
 
 
+def advancement(db, parent):
+    """A right belongs to the current predecessor row and expires with it."""
+    row = db.execute("SELECT body FROM mark JOIN task USING(key) WHERE kind=? AND key=? AND added=?",
+                     (P.ADVANCE, parent["key"], parent.get("added"))).fetchone()
+    return row[0] if row else None
+
+
 def next_spec(t):
     """Get the successor of a completed workspace task without consulting the submitted files."""
     path, i = parse_key(t["key"])

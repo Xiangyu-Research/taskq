@@ -33,6 +33,16 @@ def admit(site, action, k, **req):
     return RM.edit(site, action, k, proof="a"*64, **req)
 
 
+for reason in (taskq.proto.READY_HOLD, taskq.proto.JOB_CUT_WHY):
+    with taskq.Lock():
+        taskq.write_stop(key, "user " + reason)
+        ref = taskq.stopped_info(key)
+        assert not taskq.proto.ready_held(ref) and taskq.proto.stop_source(ref) == "manual"
+        taskq.write_stop(key, "user " + reason)
+        assert taskq.stopped_info(key) != ref
+        taskq.clear_mark("stopped", key)
+fixture.passed("stop_reason: manual notes grant no automatic authority, including identical notes")
+
 sp = spec(key)
 other = spec("test/other@1")
 result = admit(site, "add", key, spec=sp, nice=6)
@@ -66,7 +76,7 @@ assert RM.edit(site, "hold", key, idle=(added, "stale")).status == "refused"
 assert RM.edit(site, "hold", key, idle=(added, "free")).status == "ok"
 row = site_ops.local_status()["tasks"][0]
 assert row["state"] == "stopped" and row["stopped"].endswith(" " + taskq.proto.READY_HOLD)
-assert RM.edit(site, "remove-held", key, added=added, stopped="old " + taskq.proto.READY_HOLD).status == "refused"
+assert RM.edit(site, "remove-held", key, added=added, stopped=taskq.proto.stop_record(taskq.proto.STOP_HOLD, "old", taskq.proto.READY_HOLD)).status == "refused"
 assert RM.edit(site, "resume", key, added=added, stopped=row["stopped"]).status == "ok"
 assert RM.edit(site, "remove-held", key, added=added, stopped=row["stopped"]).status == "refused"
 assert store.claim_new(key, {"worker": "123", "beat": 1})

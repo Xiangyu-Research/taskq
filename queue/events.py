@@ -532,19 +532,24 @@ def close(db, removed, t=None):
         key, added = x["key"], x["added"]
         if word not in proto.ENDED or ended(db, [(key, added)]):
             continue
-        last, = db.execute("SELECT MAX(t) FROM progress WHERE key=?", (key,)).fetchone()
+        last, = db.execute("SELECT MAX(t) FROM progress WHERE key=? AND added=?", (key, added)).fetchone()
         at = t if last is None or last < t else math.nextafter(last, math.inf)
+        while db.execute("SELECT 1 FROM progress WHERE key=? AND t=?", (key, at)).fetchone():
+            at = math.nextafter(at, math.inf)
         rows.append((at, key, added, json.dumps(dict(word=word, why=proto.CLOSE_WHY[word], closed=True))))
     db.executemany("INSERT INTO progress(t,key,added,state,progress,site,data) VALUES(?,?,?,NULL,NULL,NULL,?)", rows)
     return len(rows)
 
 
-def queued_after(db, wanted):
-    """{key: time} -> the keys queued again (submitted or advanced) after that time: a pipeline step advances once per
-    predecessor submission, so a removed or finished successor is not queued back by the same predecessor."""
-    return {k for k, t in wanted.items() if db.execute(
-        "SELECT 1 FROM log WHERE key=? AND t>? AND source='taskq' AND kind IN (?,?) LIMIT 1",
-        (k, t, proto.EV_SUBMITTED, proto.EV_ADVANCED)).fetchone()}
+def admission_time(db, key):
+    """Terminal samples reserve the identity even if ordinary queue events are compacted.
+    In a collision use the adjacent representable instant, never a future high-water timestamp."""
+    at = time.time()
+    while db.execute("SELECT 1 FROM progress WHERE key=? AND added=? UNION ALL "
+                     "SELECT 1 FROM log WHERE key=? AND t=? AND source='taskq' AND kind IN (?,?) LIMIT 1",
+                     (key, at, key, at, proto.EV_SUBMITTED, proto.EV_ADVANCED)).fetchone():
+        at = math.nextafter(at, 0)
+    return at
 
 
 def _last_end(db, key, added):
@@ -567,11 +572,16 @@ def ended(db, identities):
 def last_submission(db, key):
     """A key no longer queued -> its latest submission (by its queueing record or its samples) as dict(added, t, word): word and
     t are that submission's own end (done or cancelled), or None when none was recorded; None when no submission is known."""
-    added, = db.execute(f"""SELECT MAX(a) FROM (SELECT MAX(t) a FROM log WHERE key=? AND source='taskq' AND kind IN (?,?)
-                            UNION ALL SELECT MAX(added) FROM progress WHERE key=? AND {SAMPLE})""",
-                        (key, proto.EV_SUBMITTED, proto.EV_ADVANCED, key)).fetchone()
-    if added is None:
+    current = db.execute("SELECT added FROM task WHERE key=?", (key,)).fetchone()
+    # Transaction order, independent of wall clock. Removal always closes a public submission.
+    last = current or db.execute(f"SELECT added FROM progress WHERE key=? AND {SAMPLE} ORDER BY rowid DESC LIMIT 1",
+                                 (key,)).fetchone()
+    if not last:
+        last = db.execute("SELECT t FROM log WHERE key=? AND source='taskq' AND kind IN (?,?) ORDER BY id DESC LIMIT 1",
+                          (key, proto.EV_SUBMITTED, proto.EV_ADVANCED)).fetchone()
+    if not last:
         return None
+    added, = last
     word, t = _last_end(db, key, added)
     return dict(added=added, t=t, word=word)
 

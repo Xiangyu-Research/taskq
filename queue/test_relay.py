@@ -641,8 +641,8 @@ def test_plan():
         acts, _ = fixture.relay_plan(S0([hub], [dict(job, state="done")]), NAME, RS(rtask(K, "done")), mounted)
         assert nf(acts) == [("fetch", K)] and not acts[-1].get("partial"), acts
         acts, _ = fixture.relay_plan(S0([dict(hub, state="stopped")]), NAME, RS(rtask(K, "stopped")), mounted)
-        assert nf(acts) == [("fetch", K)] and acts[-1]["partial"], acts
-        stopped = "2026-12-21 16:00:00 " + proto.READY_HOLD
+        assert not nf(acts), acts  # no stop reference, no partial receipt
+        stopped = proto.stop_record(proto.STOP_HOLD, "1", proto.READY_HOLD)
         held = dict(rtask(K, "stopped"), stopped=stopped)
         acts, _ = fixture.relay_plan(S0([hub]), NAME, RS(held), mounted)
         assert nf(acts) == [("fetch", K)] and acts[-1]["partial"] == "return-" + stopped, acts
@@ -654,8 +654,8 @@ def test_plan():
     with patched(relay.events, **quiet):
         for broken in (dict(job=None), dict(job=" "), dict(occurred=None)):
             acts, stuck = fixture.relay_plan(S0([hub]), NAME, RS(failed_at(first + 60, **broken)), mounted)
-            assert nf(acts) == [("fetch", K)] and acts[-1]["partial"], (broken, acts)
-    ok("progress of a failed mounted task is returned even when its failure record is incomplete")
+            assert not nf(acts) and stuck, (broken, acts)
+    ok("an incomplete failure retains progress and blocks publication until reconciled")
     with patched(relay.events, **quiet):
         for task, retry, error in (
             (failed_at(first + 60), ("(oom)", "retry 1 of 3"), None),
@@ -1322,7 +1322,7 @@ def test_drop_refused():
         assert [c.args[1] for c in cleanup.call_args_list] == ["states", "drop"] and K not in ST.keys_of(ST.load_state(), NAME)
         assert set(ST.cold_of(ST.load_state(), NAME)) >= set(record(K)["shared"])
     tq.run(["rm", K])
-    stop = "2026-12-21 16:00:00 " + proto.READY_HOLD
+    stop = proto.stop_record(proto.STOP_HOLD, "1", proto.READY_HOLD)
     rec = record(K, claim_token="current", staged=123)
     st["keys"][NAME][K] = rec
     with (patched(ST, load_state=lambda *f, **kw: st, update_state=lambda fn, *f, **kw: fn(st)),
@@ -2082,13 +2082,13 @@ def test_pause_return():
                     acts = fixture.relay_plan(S0([failed]), NAME, RS(rf), fst)[0]
                 assert ops(acts) == [("drop", K)] and kept in acts[0]["release"] and acts[0]["synced"] == fst["keys"][NAME][K]["synced_failure"], acts
             plain = keymap(K)
-            acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, RS(rtask(K, "stopped")), plain)[0]
+            acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, RS(dict(rtask(K, "stopped"), stopped="stopped by Hub")), plain)[0]
             assert ops(acts) == [("fetch", K)], acts
             plain["keys"][NAME][K]["synced_failure"] = acts[0]["partial"]
-            acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, RS(rtask(K, "stopped")), plain)[0]
+            acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, RS(dict(rtask(K, "stopped"), stopped="stopped by Hub")), plain)[0]
             assert ops(acts) == [("drop", K)] and "stopped" in acts[0]["release"], acts
             ran = dict(tasks={K: dict(runs=[dict(epochs_done=3)])})
-            for stop in ("2026-12-01 10:00:00 user", "2026-12-01 10:00:00 " + proto.READY_HOLD):
+            for stop in ("2026-12-01 10:00:00 user", proto.stop_record(proto.STOP_HOLD, "1", proto.READY_HOLD)):
                 copy, kst = RS(dict(rtask(K, "stopped"), stopped=stop), **ran), keymap(K)
                 acts = fixture.relay_plan(S0([mtask(K, state="stopped")]), NAME, copy, kst)[0]
                 assert ops(acts) == [("fetch", K)] and acts[0]["partial"] == "return-" + stop, (stop, acts)
@@ -2164,7 +2164,7 @@ def test_pause_store_blocker():
         with patched(relay.jobs, jobs=lambda *a, **kw: []):
             assert relay.wind_down(S0([]), H, None, {})[0].startswith(f"{M.label(H)} paused")
             SW.put("pause", NAME, "on", why_="maint", now=now - 20)
-            rs = dict(RS(dict(rtask(K, "stopped"), stopped="1 " + proto.READY_HOLD)),
+            rs = dict(RS(dict(rtask(K, "stopped"), stopped=proto.stop_record(proto.STOP_HOLD, "1", proto.READY_HOLD))),
                       overrides_digest=relay.C.controls_digest(SW.site_doc(NAME, {w["name"]: w["id"] for w in M.workers(NAME)})))
             msg, al = relay.wind_down(S0([mtask(K)]), NAME, rs, keymap(K), dry=True)
         problem = al[proto.alert_id("site", NAME, "pausing")]
@@ -2653,7 +2653,7 @@ def test_stranded():
                 assert [x[:2] for x in back[NAME]] == [(want, K)], (state, back)
                 back, _ = run([young], RS(rtask(K, state), tasks={K: dict(runs=[dict(epochs_done=1)])}))
                 assert [x[:2] for x in back[NAME]] == [("rhold", K)], (state, back)
-            assert run([young], RS(dict(rtask(K, "stopped"), stopped=f"1 {proto.READY_HOLD}"))) == ({}, {})
+            assert run([young], RS(dict(rtask(K, "stopped"), stopped=proto.stop_record(proto.STOP_HOLD, "1", proto.READY_HOLD)))) == ({}, {})
             assert run([young], RS(rtask(K, proto.S_INPUT, "1"))) == ({}, {})
             assert run([young], RS(rtask(K, "claimed", "1"))) == ({}, {})
             back, _ = run([dict(young, claim_token="unpublished")], RS(), {})
@@ -3489,7 +3489,7 @@ def test_promise_across_passes():
     k1, k2, k3 = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0"
     job = lambda j: [j, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
     r1, r2, r3 = [dict(rtask(k, "free"), nice=n, order=n) for k, n in ((k1, 2), (k2, 3), (k3, 9))]
-    held = dict(rtask(k1, "stopped"), nice=2, order=2, stopped=f"1 {proto.READY_HOLD}")
+    held = dict(rtask(k1, "stopped"), nice=2, order=2, stopped=proto.stop_record(proto.STOP_HOLD, "1", proto.READY_HOLD))
     rows = [mtask(k1, nice=2, added=1.0), mtask(k2, nice=3, order=2, added=2.0), mtask(k3, assigned=Y, nice=9, added=3.0)]
     back = [mtask(k1, "free", None, nice=2, added=1.0)] + rows[1:]
 
@@ -4224,8 +4224,8 @@ def test_job_fate():
     def stop_assignment(key, site, token, added, why):
         assert (site, token, added) == (NAME, "fixture-1", 1)
         runs.append(["stop", "--why", why, "--", key])
-        stopped[key] = "2026-12-11 10:00:00 " + why
-        return True
+        stopped[key] = proto.stop_record(proto.STOP_CUT, "2026-12-11 10:00:00", why)
+        return stopped[key]
 
     def job(i, state="RUNNING"):
         return [str(i), SL.jobname(), state, "0:00", "long", "n1"]
@@ -4692,7 +4692,7 @@ def test_directed_progress():
     Y = "site-slurm"
     job = lambda jid: [jid, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
     quiet = dict(retry_log=rlog([]), failures=lambda site, since: {})
-    stopped = "2026-12-21 16:00:00 " + proto.READY_HOLD
+    stopped = proto.stop_record(proto.STOP_HOLD, "1", proto.READY_HOLD)
     held = dict(rtask(A, "stopped"), stopped=stopped)
     st = keymap(A, B)
     rec = st["keys"][NAME][A]

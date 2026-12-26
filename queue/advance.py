@@ -17,7 +17,6 @@ sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import common as C  # noqa: E402
 import db as D  # noqa: E402
-import events  # noqa: E402
 import relay_store as ST  # noqa: E402
 from relay_flow import FETCH  # noqa: E402
 import taskstate as TS  # noqa: E402
@@ -47,12 +46,19 @@ def plan(s):
             key = ws.key_of(path, i+1)
             if key not in keys:
                 candidates.append((w["ws"], key, t))
+    stuck = {}
     if candidates:
+        allowed = []
         with D.reader() as db:
-            again = events.queued_after(db, {key: prev.get("added") for _, key, prev in candidates}) if db else set()
-        candidates = [c for c in candidates if c[1] not in again]
+            for root, key, parent in candidates:
+                grant = ws.advancement(db, parent) if db else None
+                if grant == "open":
+                    allowed.append((root, key, parent))
+                elif grant != "used":
+                    stuck[alert_id("ws", "pipeline", parent["key"])] = f"{key}: cannot verify advancement of {parent['key']}"
+        candidates = allowed
     if not candidates:
-        return [], {}
+        return [], stuck
     try:
         placed = ST.load_state("keys")
         held = ws.staged_dirs(ws.blocking_keys(tasks, jobs, placed))
@@ -60,7 +66,7 @@ def plan(s):
         s.setdefault("unknown", set()).add(("advance", None))
         return [], {alert_id("advance", "store"): f"cannot verify published results ({e})"}
     busy = {**held, **busy}
-    todo, stuck = [], {}
+    todo = []
     for root, key, prev in candidates:
         if root in busy:
             if (owner := busy[root]) is not None:

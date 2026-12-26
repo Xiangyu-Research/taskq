@@ -96,7 +96,7 @@ before = (keys("task"), os.readlink(os.path.join(W, "sub", "abs.txt")))
 rc, out = run(OLD, NEW)
 ok(f"dry run: lists each table, the link record and the link, changes nothing ({rc} {out})",
    rc == 0 and "would change" in out and "hub database task: 2 rows" in out and "progress: 1 rows" in out
-   and "intent: 1 rows" in out and "mark: 1 rows" in out
+   and "intent: 1 rows" in out and "mark: 2 rows" in out
    and "links in workspaces re-pointed: 1" in out
    and before == (keys("task"), os.readlink(os.path.join(W, "sub", "abs.txt"))))
 for args in ((OLD, OLD), ("rel", NEW), (OLD, os.path.join(OLD, "x")), ("/", NEW)):
@@ -201,7 +201,7 @@ ok(f"--apply: the steps' keys and params name NEW ({rc} {out} {sorted(q)})",
 ok("the frozen plan follows the workspace", ws.saved(W) is None and ws.saved(W2)["steps"][1]["key"] == N2
    and ws.saved(W2)["steps"][1]["params"]["ws"] == W2)
 ok("--apply: progress, mark and intent follow the key; the intent's path too",
-   keys("progress") == [N1] and keys("mark") == [N1]
+   keys("progress") == [N1] and keys("mark") == [N1, N1]
    and [tuple(x) for x in db().execute("SELECT key, args FROM intent")] == [(N1, json.dumps({"from": os.path.join(W2, "sub")}))])
 ok("--apply: the event log keeps the old key", [e.get("key") for e in events.query(db()) if e.get("source") == "test"] == [K1])
 ok("--apply: the absolute link points under NEW, the relative one is untouched",

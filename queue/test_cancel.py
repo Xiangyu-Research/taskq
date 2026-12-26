@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 import types
 from datetime import datetime
 from unittest.mock import patch
@@ -295,6 +296,15 @@ def observe(k, t, word, progress=None):
     return events.snapshot(db, [dict(key=k, added=added(k), state=proto.S_CLAIMED if word == "running" else proto.S_FREE,
                                       progress=progress, site="site-res", data=dict(word=word))], t=t)
 
+
+k = "c/clock"
+with patch.object(time, "time", return_value=time.time() - 2):
+    first = enqueue(k)
+    assert rm(k) == 0
+    second = enqueue(k)
+    assert second != first and rm(k) == 0
+    assert events.last_submission(db, k)["added"] == second
+ok("same-time resubmissions keep separate endings", len(rows(k)) == 2)
 
 k = "c/reused"
 old = enqueue(k)

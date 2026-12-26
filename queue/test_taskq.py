@@ -207,8 +207,8 @@ tq("release", "--worker", "104", "D103_y/V_save/0", "--failed", "exit code 1", o
 for f in os.listdir(part("D121_x", "V_save", "2")):
     os.utime(os.path.join(part("D121_x", "V_save", "2"), f), (time.time() - 3600,) * 2)
 claim("110", 10, "failed tasks are not claimed and failures do not stop the queue")
-rc, out = tq("forget", key2)
-check("forget: removes the failure record", rc == 0 and "removed the failure record" in out and taskq.fail_tail(key2) is None)
+rc, out = tq("retry", key2)
+check("retry: removes the failure record", rc == 0 and "removed the failure record" in out and taskq.fail_tail(key2) is None)
 claim("106", key2, "without its failure record it is claimed again")
 tq("release", "--worker", "106", key2, own=True)
 claim("106", 10, "a task this job failed on (--exclude) is not claimed again", "--exclude", key2)
@@ -227,7 +227,7 @@ claim("122", 10, "log moved after the release (someone outside the queue is trai
 
 # an earlier part just stopped (fresh log, unclaimed) and there is a claimable one behind it: wait for it within the patience window
 open(os.path.join(part("D121_x", "V_save", "1"), "train_log_x.txt"), "w").write("x")  # part 1 just stopped
-tq("forget", "D103_y/V_save/0")  # leave one claimable behind it
+tq("retry", "D103_y/V_save/0")  # leave one claimable behind it
 for worker, slots, patience, expected in (("130", 1, 600, 11), ("130", 3, 600, K103), ("131", 1, -1, K103)):
     claim(worker, expected, f"patience {patience}s with {slots} free slot(s) and one busy task ahead",
           "--free-slots", str(slots), "--patience-until", str(time.time() + patience))
@@ -361,8 +361,8 @@ row = status(ENV2, rows=True)[SWK]
 check("status --json: skipped_by (skips stay until taskq retry); retry_at empty for a task that did not fail on an executor",
       row["skipped_by"] == ["site-a", "site-b"] and row["retry_at"] == {} and taskq.skipped(SWK) == {"site-a", "site-b"})
 had = os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(UM)))
-rc, out = tq2("forget", UM)
-check("forget: clears the failure record of a task in this queue so it is claimed again",
+rc, out = tq2("retry", UM)
+check("retry: clears the failure record of a task in this queue so it is claimed again",
       had and rc == 0 and "the failure record" in out and not os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(UM))))
 rc, out = tq2("retry")
 check("retry with nothing to select: exit code gone", rc == taskq.GONE)
@@ -582,7 +582,7 @@ tq7("resume", kt7)
 EQ = os.path.join(T, "exec7")
 os.makedirs(EQ)
 with open(os.path.join(EQ, "tasks.jsonl"), "w") as f:
-    f.write(json.dumps(r7[0]) + "\n")
+    f.write(json.dumps(dict(r7[0], added=123.0)) + "\n")
 
 
 ENVE = dict(ENV, TASKQ_DIR=EQ, TASKQ_DATA=DATA)
@@ -598,7 +598,12 @@ check("missing inputs: cannot record for a task it does not hold; its own -> inp
       and sb[kt7]["input_since"])
 rc, out = tqe("next", "--worker", "964", "--envs", ALL)
 check("missing inputs: not claimed again", rc == 10 or nx(out) != kt7)
-rc, out = tqe("input-ok", kt7)
+def repair(env, key):
+    with patch.dict(os.environ, env), patch.object(taskq, "TQ", env["TASKQ_DIR"]):
+        return taskq._executor_edit("input-ok", key, added=taskq.find_task(key)["added"], input_since=taskq.input_info(key)[0])
+
+
+rc = 0 if repair(ENVE, kt7)["status"] == "ok" else 1
 check("missing inputs: input-ok clears the marker -> claimable as usual", rc == 0 and status(ENVE, rows=True)[kt7]["state"] == "free")
 
 # ---------------- add --recipe command ----------------
@@ -1226,7 +1231,7 @@ rc2, out2 = tqp("next", "--worker", "m1", "--envs", "stats")
 slog("m/miss")
 tqp("missing", "--worker", "m1", "--why", "missing x", "m/miss", own=True)
 tqp("release", "--worker", "m0", "m/plain", own=True)
-tqp("input-ok", "m/miss")
+repair(dict(ENV, TASKQ_DIR=TQP), "m/miss")
 got = [nx(tqp("next", "--worker", f"m{i}", "--envs", "stats")[1]) for i in (2, 3)]
 check("missing: records reason missing; a missing-input release (with a log) is not half-done, so add order holds",
       nx(out) == "m/plain" and nx(out2) == "m/miss" and rel("m/miss")[2:] == ["missing"] and got == ["m/plain", "m/miss"])

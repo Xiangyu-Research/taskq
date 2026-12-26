@@ -404,7 +404,6 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                     f"{key} on {L} is not confirmed for this assignment; keeping its results there", state=ast)
                 return steps
             fid = proto.failure_id(a.get("fail_tail"), name) if ast == proto.S_FAILED else None
-            at = fid[2] if fid else None
             asks = retry[key]["asked"] if fid else []
             asked = any(taskq.same_failure(name, a["fail_tail"], ask) for ask in asks)
             if not asked and newer_tail(name, a.get("fail_tail"), t.get("fail_tail")):
@@ -426,7 +425,10 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
         sync = None
         if held or winding and ast == proto.S_FAILED or (
                 mounted and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"])):
-            sync = progress_receipt(a, at, since, held)
+            sync = progress_receipt(a)
+            if not sync:
+                stuck[alert_id("site", name, "orphan", key)] = alert(f"{key}: missing stop or failure identity on {L}", unknown=True)
+                return steps
             if k.get("synced_failure") != sync:
                 phase, job = history.status(FETCH, key, since, now, sync)
                 if phase in (Phase.START, Phase.DONE):
@@ -563,8 +565,10 @@ def plan(s, name, rs, st, now=None, *, view=None, rt=None, blocking):
                 f"{key} on {L} is {a['state']} and its hub task is not the submission placed there or is claimed again; keeping its"
                 f" placement and results there until it is checked by hand", state=a["state"], reconcile=True)
             return []
-        fid = proto.failure_id(a.get("fail_tail"), name) if a["state"] == proto.S_FAILED else None
-        sync = progress_receipt(a, fid[2] if fid else None, k["staged"], a["state"] == proto.S_STOPPED)
+        sync = progress_receipt(a)
+        if not sync:
+            stuck[alert_id("site", name, "orphan", key)] = alert(f"{key}: missing stop or failure identity on {L}", unknown=True)
+            return []
         if k.get("synced_failure") == sync:
             return [act("drop", key, synced=sync, pause_at=winding["t"])]
         placement = ST.placement_id(name, key, k)
@@ -713,12 +717,13 @@ def ran_there(v, a):
     return bool(a["state"] not in (proto.S_FREE, proto.S_INPUT) or refill.site_progress(v) or v.get("runs"))
 
 
-def progress_receipt(a, failed_at, since, stopped):
-    """The partial-return receipt one stopped or failed executor copy must reach before it may be removed: a stop by its stop
-    record, a failure by its failure time (else, like a stop without a record, by its executor note or entry)."""
-    if stopped and a.get("stopped"):
+def progress_receipt(a):
+    """A partial publication must have a verifiable stop or failure, even for orphan recovery."""
+    if a["state"] == proto.S_STOPPED and a.get("stopped"):
         return partial_return(None, a["stopped"])
-    return partial_return(a["state"], failed_at if failed_at is not None else a.get("note") or a.get("added", since))
+    if a["state"] == proto.S_FAILED and (attempt := proto.attempt(a.get("fail_tail"))):
+        return partial_return(proto.S_FAILED, proto.digest(attempt))
+    return None
 
 
 def recovery_job(placement, sync):
@@ -2153,16 +2158,16 @@ def job_fate(s, name, rs, st, dry, now=None, run=None, *, view=None):
             if not c.get("origin") or c["origin"] != generation(hub.get(k)) or hub[k]["state"] == "done" or c.get("stopped") and not cut_stopped(k, c):
                 cuts.pop(k)
             elif (c["n"] >= proto.JOB_CUTS or c.get("limit")) and not c.get("stopped"):
-                c["reason"] = proto.JOB_LIMIT_WHY if c.get("limit") else proto.JOB_CUT_WHY
+                reason = proto.JOB_LIMIT_WHY if c.get("limit") else proto.JOB_CUT_WHY
                 try:
-                    stopped = taskq.stop_if_assignment(k, name, *c["origin"], c["reason"])
+                    stopped = taskq.stop_if_assignment(k, name, *c["origin"], reason)
                 except (sqlite3.Error, OSError, RuntimeError, SystemExit) as e:
                     lines.append(f"could not stop {k}: {cut_words(c, L)}: {str(e)[:150]}")
                     continue
                 if not stopped:
                     cuts.pop(k)
                     continue
-                c["stopped"] = now
+                c["stopped"] = stopped
                 events.add("relay", f"stopped {k}: {cut_words(c, L)}; taskq resume {k} lets it run again", key=k, site=name)
         rec = {k: v for k, v in dict(known=r["known"], streak=streak, cuts=cuts).items() if v}
         if rec != old:
@@ -2189,8 +2194,8 @@ def fate_problems(name, rec):
 
 
 def cut_stopped(k, c):
-    """k is still stopped by job_fate (its stop record ends with the reason job_fate gave)."""
-    return (taskq.stopped_info(k) or "").endswith(c.get("reason") or proto.JOB_CUT_WHY)
+    stamp = c.get("stopped")
+    return isinstance(stamp, str) and proto.stop_source(stamp) == proto.STOP_CUT and taskq.stopped_info(k) == stamp
 
 
 def cut_words(c, L):
