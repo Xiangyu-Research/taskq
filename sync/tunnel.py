@@ -65,7 +65,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 32  # 32: keep a newer target at install (copy -u), hub API 10
+SERVER_VERSION = 33  # 33: writes to reserved delivery directories never create them, hub API 10
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -253,16 +253,41 @@ def part_path(destination, owner):
     return os.path.join(parent, ".tq-" + ident + PART_SUFFIX)
 
 
+def reservation(root, rel):
+    """Resolve a copy target. The standalone peer must recognize the reserved namespace without queue imports."""
+    path = os.path.abspath(root)
+    root = os.path.realpath(path)
+    reserved = "/data/.receive/"
+    if reserved not in os.path.join(path, rel) and reserved not in os.path.join(root, rel):
+        return root, None
+    address = re.search(r"/data/\.receive/[0-9a-f]{64}/([0-9]+)-([0-9]+)-[0-9a-f]{64}/inbox\Z", path)
+    if not address or root != path or not rel.isascii() or not rel.isdecimal():
+        raise OSError("invalid delivery address")
+    return root, tuple(map(int, address.groups()))
+
+
 @contextmanager
 def owned_parent(root, rel, create=False):
     """Open each target subdirectory below the configured root without following aliases."""
     transfer_names([rel])
-    root = os.path.realpath(root)
-    if create:
+    root, address = reservation(root, rel)
+    if create and not address:
         os.makedirs(root, exist_ok=True)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(root, flags)
     try:
+        if address:
+            # Lock the same directory seal/revoke must take exclusively. A detached
+            # writer may finish there but can never recreate this destination.
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            parent = os.stat("..", dir_fd=fd)
+            if (parent.st_uid != os.geteuid() or parent.st_mode & 0o077
+                    or (parent.st_dev, parent.st_ino) != address
+                    or not os.path.samestat(parent, os.lstat(os.path.dirname(root)))
+                    or not os.path.samestat(os.fstat(fd), os.lstat(root))):
+                raise OSError("revoked delivery address")
+            yield fd, rel
+            return
         nodes = rel.split("/")
         for component in nodes[:-1]:
             try:
@@ -276,7 +301,6 @@ def owned_parent(root, rel, create=False):
             os.close(fd)
             fd = next_fd
         if create:
-            import fcntl
             fcntl.flock(fd, fcntl.LOCK_SH)
         yield fd, nodes[-1]
     finally:
@@ -1585,8 +1609,6 @@ def transfer(name, src, dst, items, *, sending, rule=COPY, versions=None, compar
         items = listed
     if not items:
         return Result(0, 0, 0, [], {})
-    if not sending and not dry_run:
-        os.makedirs(dst, exist_ok=True)
     here = local(name)
     if not here and not sending:
         upload_chunk(CHUNK)
@@ -1946,9 +1968,9 @@ def remote_source(fn):
     if fn in (walk_files, scan):
         plain = source(transient) + "\n" + plain
     if fn is put_links:
-        prefix = ("import hashlib, os, secrets, stat\nfrom contextlib import contextmanager, suppress\n"
+        prefix = ("import fcntl, hashlib, os, re, secrets, stat\nfrom contextlib import contextmanager, suppress\n"
                   f"PART_SUFFIX = {PART_SUFFIX!r}\n")
-        helpers = (transfer_names, part_path, owned_parent, file_at, clear_at)
+        helpers = (transfer_names, part_path, reservation, owned_parent, file_at, clear_at)
         plain = prefix + "\n".join(source(f) for f in helpers) + "\n" + plain
     return plain
 

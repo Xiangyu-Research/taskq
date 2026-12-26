@@ -228,6 +228,14 @@ def readonly(src, *, progress=None):
     return f"{P.WS_COPIES}/input-{digest.hexdigest()}", members, dirs
 
 
+def members(roots, *, inputs=False):
+    for b, (mode, rows) in roots.items():
+        if inputs and mode == "rw":
+            continue
+        for p, v in (rows or {"": None}).items():
+            yield b, join(b, p), v
+
+
 class Inventory:
     """Canonical wire tree. Each relative member is a directory (null), link text or file version."""
     def __init__(self, doc, mounts=None):
@@ -307,11 +315,7 @@ class Inventory:
             for b, (mode, m) in self.roots.items() if mode == "rw"}
 
     def members(self, *, inputs=False):
-        for b, (mode, rows) in self.roots.items():
-            if inputs and mode == "rw":
-                continue
-            for p, v in (rows or {"": None}).items():
-                yield b, join(b, p), v
+        return members(self.roots, inputs=inputs)
 
     def slots(self):
         return {r: str(i) for i, r in enumerate(sorted(r for r, *_ in self.files))}

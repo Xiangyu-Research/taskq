@@ -3,7 +3,7 @@
 process supervisor: the hub runs its transfers, fetches, backups and env builds as jobs in its state dir, and a resident
 executor runs each worker as a job in <root>/proto.ROOT["jobs"].
 
-A job N has flat files in the dir (names in proto.JOB_FILES): N.json (id, name, cmd, cwd, started and the caller's fields, written
+A job N has flat files in the dir (names in proto.JOB_FILES): N.json (id, attempt, name, cmd, cwd, started and the caller's fields, written
 before it starts), N.pid (the wrapper's and the command's pid with their start times, from the wrapper), N.log (what the command
 prints), N.xfer (latest transfer sample when available), N.stop (a stop was asked: when and which signal), N.rc (exit code and end time, renamed in last). Ids come from a counter
 under the dir's lock. A job is in one of proto.JOB_STATES: running, done (exit 0), failed, stopped (ended after a stop was asked) or
@@ -70,6 +70,9 @@ def read_json(p, *, strict=False):
 
 
 def write_json(p, o):
+    # Only N.json creates a job. The attempt travels with the record across chmod and restore.
+    if isinstance(o, dict) and "id" in o and os.path.basename(p) == f"{o['id']}{F['meta']}" and "attempt" not in o:
+        o = dict(o, attempt=secrets.token_hex(12))
     C.atomic_write(p, json.dumps(o, ensure_ascii=False), mode=0o600)
 
 
@@ -426,10 +429,29 @@ def transfer_record(d, step, site, key, cmd, placement):
         raise RuntimeError("cannot verify original Hub transfer job") from None
 
 
+def attempt(job):
+    value = job.get("attempt")
+    if not isinstance(value, str) or len(value) != 24 or any(c not in "0123456789abcdef" for c in value):
+        raise ValueError(f"job {job['id']} has no verifiable attempt")
+    return value
+
+
+def by_attempt(rows):
+    """Refuse ambiguous records before consuming, charging or retiring any of them."""
+    records = {}
+    for job in rows:
+        identity = attempt(job)
+        if records.setdefault(identity, job) != job:
+            raise ValueError(f"conflicting jobs for attempt {identity}")
+    return records
+
+
 def outcome(job, stop, rc):
     if (stop or {}).get("withdraw"):
         job["withdrawn"] = True
-    if (rc or stop or {}).get("retried") == job["ref"]:
+    if "retried" in (rc or stop or {}):
+        if (rc or stop)["retried"] != job.get("attempt", job["ref"]):
+            raise ValueError(f"job {job['id']} has conflicting retry evidence")
         job["retried"] = True
     if not rc:
         return dict(job, state="stopped" if stop else "lost", ended=job["stop"])
@@ -444,12 +466,13 @@ def record(d, jid):
 
 def consume(d, targets):
     """With the jobs lock held, recheck all original attempts before marking their terminal evidence."""
+    targets = by_attempt(targets).values()
     for j in targets:
         if get(d, j["id"], strict=True) != j:
             raise ValueError(f"job {j['id']} changed during retry")
     for j in targets:
         p = path(d, j["id"], "rc" if j["rc"] is not None else "stop")
-        write_json(p, dict(read_json(p, strict=True), retried=j["ref"]))
+        write_json(p, dict(read_json(p, strict=True), retried=j["attempt"]))
 
 
 def current(rows, *, claim=None):
@@ -526,6 +549,7 @@ def transfer_argv(cmd):
 def start(d, name, cmd, cwd=None, env=None, **meta):
     """Start cmd (a bash command line) as job name → its id; meta goes into N.json (wake: see above). Raises Busy when a job of
     that name is running, RuntimeError when the wrapper could not start the command."""
+    meta.pop("attempt", None)
     if meta.get("step") in P.TASK_TRANSFER_STEPS and not transfer_argv(cmd):
         raise RuntimeError("invalid transfer command")
     os.makedirs(d, exist_ok=True)
@@ -739,7 +763,12 @@ def prune(d, now=None):
     from relay_flow import retry_records, channel
     now = now or time.time()
     js = jobs(d, now)
-    newest = {channel(j): j["id"] for j in js}
+    try:
+        by_attempt(js)
+    except ValueError as exc:
+        print(f"preserving jobs: {exc}", file=sys.stderr)
+        return
+    newest = {channel(j): j["id"] for j in js if j["state"] not in ("lost", "running")}
     retained = set()
     keep = retry_records(js)
     cursors = None
@@ -749,7 +778,9 @@ def prune(d, now=None):
             if j["state"] in ("failed", "stopped"):
                 retained.add(group)
             continue
-        if j["id"] in keep or (j.get("step") not in P.TASK_TRANSFER_STEPS and j["state"] == "failed" and newest[group] == j["id"]) or (j["state"] == "done" and group in retained):
+        # The last request must outlive any older failure it supersedes.
+        if j["id"] in keep or (newest.get(group) == j["id"] and (
+                group in retained or j.get("step") not in P.TASK_TRANSFER_STEPS and j["state"] == "failed")):
             continue
         # Never destroy an unaccounted tail. Missing, old or truncated samples
         # with a file on disk need inspection, even when retry protection expires.
@@ -767,7 +798,7 @@ def prune(d, now=None):
                     except (OSError, ValueError, sqlite3.Error, AttributeError):
                         return
             sample = sample_for(d, j)
-            identity = j["ref"]
+            identity = j["attempt"]
             if not covered(sample) or not isinstance(cursors, dict) or cursors.get(identity) != [sample["sent"], True]:
                 retained.add(group)
                 continue
@@ -847,7 +878,7 @@ def main(argv):
         except (OSError, ValueError, TypeError) as e:
             ap.error(f"cannot read jobs: {e}")
         if a.json:
-            print(json.dumps([{k: v for k, v in j.items() if k not in ("cmd", "claim_token", "ref")} for j in js], ensure_ascii=False))
+            print(json.dumps([{k: v for k, v in j.items() if k not in ("cmd", "claim_token", "ref", "attempt")} for j in js], ensure_ascii=False))
         for j in js if not a.json else ():
             when = time.strftime("%m-%d %H:%M", time.localtime(j["started"]))
             print(f"{j['id']:>5}  {j['state']:<8} {'' if j['rc'] is None else j['rc']:>4}  {when}  {j['name']}")

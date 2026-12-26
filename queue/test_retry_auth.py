@@ -1,5 +1,8 @@
 """taskq retry: the automatic budget window, the exact failure a manual retry authorizes, and what the command promises."""
+import json
 import os
+import shutil
+import tempfile
 import sys
 import time
 from unittest.mock import patch
@@ -138,6 +141,26 @@ for _ in range(2):
     telemetry.record(conn, now, {}, jobs.jobs(directory), directory)
 bucket = telemetry.bucket_key(telemetry.HOUR, now)
 assert telemetry.D.get_meta(conn, bucket)["traffic"][R.M.hub()][site] == 500
+with tempfile.TemporaryDirectory() as tmp:
+    restored = shutil.copytree(directory, os.path.join(tmp, "restored"))
+    os.chmod(jobs.path(directory, 7, "meta"), 0o600)
+    for path in (directory, restored):
+        records = jobs.jobs(path, strict=True)
+        telemetry.record(conn, now, {}, records, path)
+        ok("permission changes and restored jobs preserve consumption and accounting",
+           jobs.get(path, 7).get("retried") and telemetry.D.get_meta(conn, bucket)["traffic"][R.M.hub()][site] == 500)
+
+    meta_path = jobs.path(restored, 7, "meta")
+    fixture.write(meta_path, json.dumps(meta))
+    cursor = telemetry.D.get_meta(conn, P.TRAFFIC_CURSOR)
+    try:
+        telemetry.record(conn, now, {}, jobs.jobs(restored), restored)
+        raise AssertionError("unidentified attempt was metered")
+    except ValueError:
+        pass
+    jobs.prune(restored, now+P.JOB_KEEP+1)
+    assert os.path.exists(meta_path) and telemetry.D.get_meta(conn, P.TRAFFIC_CURSOR) == cursor
+
 jobs.prune(directory, now+P.JOB_KEEP+1)
 ok("retry leaves the unmetered tail intact, pruning reclaims only after exactly 500 bytes", not jobs.get(directory, 7))
 jobs.write_json(jobs.path(directory, 7, "meta"), meta)

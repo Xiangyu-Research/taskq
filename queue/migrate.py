@@ -97,7 +97,7 @@ def check_format(label, version):
         return f"{label}: cannot read the format stamp"
     if version > proto.FORMAT:
         return f"{label}: format {version} is newer than this taskq, update taskq first"
-    if version in (7, 8):
+    if version in (7, 8, 9):
         return f"{label}: format {version} requires coordinated offline conversion (see queue/README.md)"
     if version < proto.FORMAT:
         return f"{label}: format {version} needs self migrate of an older taskq first"
@@ -179,8 +179,8 @@ def offline(root, apply, *, inventories=(), quarantine=()):
     home = Path(cfg.state() if hub else root).resolve(strict=True)
     stamp = home / (proto.FORMAT_FILE if hub else proto.ROOT["format"])
     version = C.format_on_disk(stamp)
-    if stamp.resolve() != stamp or version not in (7, 8, proto.FORMAT):
-        raise Stop(f"{stamp}: offline conversion requires format 7 or 8")
+    if stamp.resolve() != stamp or version not in (7, 8, 9, proto.FORMAT):
+        raise Stop(f"{stamp}: offline conversion requires format 7, 8 or 9")
     print(f"local inventory {home} ({version} -> {proto.FORMAT})")
     if version == proto.FORMAT:
         print("already converted")
@@ -190,6 +190,11 @@ def offline(root, apply, *, inventories=(), quarantine=()):
     blockers = {}
     directory = str(home / (proto.JOBS if hub else proto.ROOT["jobs"]))
     attempts = jobs.jobs(directory, strict=True)
+    legacy = [j for j in attempts if "attempt" not in j]
+    for j in legacy:
+        # Freeze the original cursor before rewriting metadata changes its physical reference.
+        j["attempt"] = j["ref"] if version == 9 else proto.digest([j["id"], j["started"]])[:24]
+    jobs.by_attempt(attempts)
     blockers["live jobs"] = [j["id"] for j in attempts if j["state"] == "running"]
     with (pass_lock() if hub and apply else contextlib.nullcontext()):
         if hub:
@@ -205,11 +210,13 @@ def offline(root, apply, *, inventories=(), quarantine=()):
                 blockers["unsettled traffic"] = []
                 for j in attempts:
                     old = f'{j["id"]}:{j["started"]}'
-                    if old in positions:
-                        positions[j["ref"]] = positions.pop(old)
+                    if version < 9 and old in positions:
+                        if j["attempt"] in positions:
+                            raise Stop(f"conflicting traffic cursors for job {j['id']}")
+                        positions[j["attempt"]] = positions.pop(old)
                     if os.path.lexists(jobs.path(directory, j["id"], "xfer")):
                         sample = jobs.sample_for(directory, j)
-                        if not jobs.covered(sample) or positions.get(j["ref"]) != [sample["sent"], True]:
+                        if not jobs.covered(sample) or positions.get(j["attempt"]) != [sample["sent"], True]:
                             blockers["unsettled traffic"].append(j["id"])
                     if j["state"] in ("failed", "stopped"):
                         print("failure evidence", j["id"], j["name"])
@@ -256,12 +263,14 @@ def offline(root, apply, *, inventories=(), quarantine=()):
             import delivery
             import site_ops
             import json
-            manifests = {}
+            manifests, verified = {}, {}
             for file in inventories:
                 inv = mounted.Inventory(json.loads(Path(file).read_text()))
-                diff = delivery.compare(str(data), inv, mounted.Verified(), site_ops, skip_private=True)
+                roots = {b: inv.roots[b] for b in inv.shared}
+                diff = delivery.compare(str(data), roots, mounted.Verified(), site_ops)
                 for rel in inv.shared:
                     manifests[os.path.basename(rel)] = diff.get(rel, [])
+                    verified[os.path.basename(rel)] = inv.roots[rel][1]
             pending = set(quarantine)
             if pending - set(shared):
                 raise Stop(f"unknown quarantine targets {pending - set(shared)}")
@@ -285,11 +294,20 @@ def offline(root, apply, *, inventories=(), quarantine=()):
             raise Stop("finish all outstanding work on the old version before switching")
         if hub:
             snapshot(str(home), version, print)
+        for j in legacy:
+            path = jobs.path(directory, j["id"], "meta")
+            jobs.write_json(path, dict(jobs.read_json(path, strict=True), attempt=j["attempt"]))
+        if legacy:
+            C.fsync_paths([directory])
+        if hub:
             with contextlib.closing(db.connect()) as conn, db.tx(conn):
                 if positions:
                     db.set_meta(conn, proto.TRAFFIC_CURSOR, cursor)
                 conn.executemany("INSERT OR IGNORE INTO mark(kind,key,body) VALUES(?,?,?)", grants)
         else:
+            for name in sorted(set(shared) - pending):
+                rel = proto.WS_COPIES + "/" + name
+                delivery.remember_shared(str(home), rel, str(data / rel), verified[name])
             for name in sorted(pending):
                 print("isolated", delivery.quarantine(str(home), str(data / proto.WS_COPIES / name)))
         C.write_format(proto.FORMAT, str(stamp))
@@ -302,8 +320,8 @@ def main(argv):
     g.add_argument("--list", action="store_true", help="only list what is pending and what it would change (the default)")
     g.add_argument("--apply", action="store_true", help="initialize an empty database (snapshot of the hub state first)")
     local = ap.add_mutually_exclusive_group()
-    local.add_argument("--offline-root", help="inspect a stopped executor or Store root locally, --apply converts format 7 or 8")
-    local.add_argument("--offline-hub", action="store_true", help="inspect this stopped Hub locally, --apply converts format 7 or 8")
+    local.add_argument("--offline-root", help="inspect a stopped executor or Store root locally, --apply converts format 7, 8 or 9")
+    local.add_argument("--offline-hub", action="store_true", help="inspect this stopped Hub locally, --apply converts format 7, 8 or 9")
     ap.add_argument("--inventory", action="append", default=[], help="trusted Store workspace inventory JSON (repeatable)")
     ap.add_argument("--quarantine", action="append", default=[], metavar="NAME", help="isolate this unreferenced shared root after drain")
     a = ap.parse_args(argv)

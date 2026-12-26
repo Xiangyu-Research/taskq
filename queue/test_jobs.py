@@ -432,6 +432,34 @@ for n in range(1, 21):
         history = History(J.jobs(self.d), {"k": dict(claim_token="token")}, "site")
         self.assertIs(history.status(STAGE, "k", time.time())[0], Phase.STUCK)
 
+    def test_consumed_repair(self):
+        from relay_flow import STAGE, repair, unresolved, retry_records
+        def claim(key):
+            return dict(assigned="site", token="lease")
+        def fail(i, event):
+            J.write_json(J.path(self.d, i, "meta"), dict(id=i, started=100, name="relay_stage:k", key="k",
+                         step=STAGE.step, claim_token="lease", to="site", placement=repair(10, event)))
+            J.write_json(J.path(self.d, i, "rc"), dict(rc=1, ended=101))
+        fail(1, 21)
+        fail(2, 22)
+        fail(3, 22)
+        rows = J.jobs(self.d, strict=True)
+        group, = unresolved(rows, claim)
+        self.assertEqual([j["id"] for j in group], [3, 2])
+        with J.Lock(self.d):
+            J.consume(self.d, group)
+        # Preserve older evidence past expiry, then allow both generations to retire.
+        J.write_json(J.path(self.d, 1, "xfer"), dict(started=100, phase="scanning"))
+        for step in range(3):
+            rows = J.jobs(self.d, strict=True)
+            self.assertFalse(J.current(rows, claim=claim))
+            self.assertFalse(retry_records(rows))
+            self.assertFalse(unresolved(rows, claim))
+            if step == 1:
+                os.unlink(J.path(self.d, 1, "xfer"))
+            J.prune(self.d)
+        self.assertFalse(rows)
+
     def test_retry_clocks(self):
         from relay_flow import History, STAGE, RESTAGE, FETCH, Phase
         from relay_flow import repair

@@ -105,6 +105,7 @@ ROOT = dict(
     jobs="state/jobs",           # a resident executor's workers, run as jobs (queue/jobs.py, sites/resident.py)
     envs_ok="state/envs",        # marker that an env is built <env>.ok (sites/envs.py)
     copies="state/copies",
+    shared="state/shared",
     quarantine="data/.quarantine",
     inbox="data/.receive",
     data_lock="state/data.lock",  # lock for placing and removing inputs (site_ops.lock)
@@ -129,7 +130,7 @@ MKDIRS = ("code", "queue", "tmp", "state", "data/logs/tasks", "data/logs/workers
 # The on-disk format this code reads and writes. Each place records the format its state is in, one line with the number:
 # the hub state dir (<state dir>/FORMAT_FILE) and every executor and store root (ROOT format). Hub passes and workers of
 # this code run only where the stamp says exactly FORMAT (common.format_problem).
-FORMAT = 9
+FORMAT = 10
 FORMAT_FILE = "format"
 assert ROOT["format"] == ROOT["state"] + "/" + FORMAT_FILE
 SNAPSHOTS = "snapshots"  # under the hub state dir: <time>-format<N>/ copies of the hub database and stamp self migrate takes before applying

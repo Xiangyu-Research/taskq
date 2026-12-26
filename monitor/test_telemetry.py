@@ -93,7 +93,7 @@ ok("only running allocations supply cluster metrics, even with reports from prev
 ok("GPU memory requires a matched numerator and denominator",
    T.gpu_summary([dict(used=400),dict(total=900)]) == dict(util=None, used=None, total=None))
 
-live = dict(id=42, ref="attempt", started=at-1000, state="running", step="relay_fetch", to="site-slurm")
+live = dict(id=42, attempt="a"*24, started=at-1000, state="running", step="relay_fetch", to="site-slurm")
 filename = jobs.path(directory, 42, "xfer")
 
 
@@ -144,7 +144,7 @@ ok("traffic counts increments across snapshots once per stream and keeps the two
    all(sum(sum(r["bytes"]) for r in s["routes"]) == 1150 for s in doc["samples"].values()), routes)
 ok("a total alone cannot establish a transfer time or direction", not list(T.traffic(live, dict(sent=200,last=at), 10)))
 snap = jobs.read_json(filename)
-identity = live["ref"]
+identity = live["attempt"]
 finished = dict(live, state="failed", rc=1)
 for bad in (dict(snap, traffic_bins=snap["traffic_bins"][1:]), dict(snap, sent=None),
             dict(snap, model=3), dict(started=live["started"], phase="scanning", sent=1)):

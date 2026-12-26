@@ -222,7 +222,12 @@ try:
     switch.put("drain", site, "on")
     assert not attempt()
     switch.drop("drain", site)
+    db = taskq.ST().conn()
+    with switch.D.tx(db):
+        db.execute("DELETE FROM log WHERE source='switch'")
     fresh = switch.put("pause", site, "on", now=now)
+    with switch.D.tx(db):
+        assert not switch.settle_pause(db, site, original["t"], "stale")
     assert fresh["t"] != original["t"] and not attempt()
     assert not attempt(pause_at=fresh["t"], transfer=(job, "previous"))
     with patch.object(taskq, "find_task", return_value=dict(current, nice=current["nice"]+1)):
@@ -230,6 +235,8 @@ try:
     ok("cancel, drain, same-time re-pause, reused job and changed priority cannot cancel a live send",
        relay.jobs.get(d, job)["state"] == "running")
     ok("the original live pause can withdraw the exact transfer", bool(attempt(pause_at=fresh["t"])))
+    with switch.D.tx(db):
+        assert switch.settle_pause(db, site, fresh["t"], "current")
 finally:
     relay.jobs.stop_all(d, job)
 fixture.finish()

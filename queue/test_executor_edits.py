@@ -144,7 +144,7 @@ fixture.passed("only matching stdout results count, with malformed frames and ab
 
 with patch.object(RM.C, "run", return_value=(1, "", "usage: site_ops.py <place|sent|status>")) as run:
     assert admit(site, "add", key, spec=sp, nice=0).status == "unknown"
-    assert run.call_count == 1 and run.call_args.args[0][-1].endswith("site_ops.py queue workspace-9")
+    assert run.call_count == 1 and run.call_args.args[0][-1].endswith("site_ops.py queue workspace-10")
 assert RM.edit(site, "remove", key).status == "unknown"
 assert RM.edit(site, "remove", key, idle=(added, "claimed")).status == "unknown"
 fixture.passed("older executors receive no fallback edits, missing or invalid guards never confirm removal")

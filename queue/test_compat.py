@@ -170,7 +170,7 @@ def missing(old, new, path=""):
 
 # ================= pinned =================
 ok("pinned exit codes and versions are proto's (status/collect version, @@JSON, worker next/beat, handoff)",
-   (proto.VERSION, proto.JSON_MARK, proto.HANDOFF, proto.FORMAT, proto.XFER_MODEL) == (VERSION, MARK, HANDOFF_V, 9, 2)
+   (proto.VERSION, proto.JSON_MARK, proto.HANDOFF, proto.FORMAT, proto.XFER_MODEL) == (VERSION, MARK, HANDOFF_V, 10, 2)
    and {k: proto.EXIT[k] for k in WORKER_RC} == WORKER_RC)
 ok(f"the launcher path inside a bundle is {LAUNCHER}", f"{proto.BUNDLE_CORE}/queue/worker_start.sh" == LAUNCHER
    and os.path.isfile(os.path.join(CORE, "queue", "worker_start.sh")))

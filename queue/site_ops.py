@@ -3,7 +3,7 @@
 machine's root (local machines too). Root R is TASKQ_ROOT; store operations also get the data dir (data). Operations import
 only what they need, and progress goes to stderr.
 
-    python3 site_ops.py <op> [workspace-9]    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
+    python3 site_ops.py <op> [workspace-10]    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
                                 on failure: non-zero exit, error on stderr. Operations: status, states, progress, queue, prepare_copy,
                                 list, drop, gc, env_mark, env_states, inventory, send, publish, baseline, collect,
                                 facts, backup (orchestrated by tunnel.backup)
@@ -197,9 +197,9 @@ def op_list(A):
     return dict(items=items, links=links, mounted_dirs=dirs, **({"success": before["success"]} if "success" in before else {}))
 
 
-def remove(data, rel, *, shared=None):
+def remove(data, rel):
     """Remove an entire copy, never following the mounted directory or its contents through symlinks."""
-    if not proto.copy_root(rel, shared=shared):
+    if not proto.copy_root(rel, shared=False):
         raise Bad(f"bad path: {rel}")
     import mounted
     index = mounted.Verified(root(), rel)
@@ -251,7 +251,7 @@ def op_drop(a):
             if present:
                 W.bound(R, out)
         if present:
-            remove(data, out, shared=False)
+            remove(data, out)
         if "added" in row:
             try:
                 fd = os.open(logs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -541,7 +541,10 @@ def op_gc(A):
         if os.path.isdir(receivers) and not os.path.islink(receivers):
             for name in os.listdir(receivers):
                 if proto.copy_root(proto.WS_COPIES + "/" + name, shared=False):
-                    delivery.revoke(os.path.join(receivers, name))
+                    try:
+                        delivery.revoke(os.path.join(receivers, name))
+                    except (OSError, ValueError) as e:
+                        print(f"gc: preserving receiver {name}: {e}", file=sys.stderr)
         refs = delivery.references(data) if free < soft else {}
         for rel in A["cold"]:
             if rel in refs:
@@ -549,18 +552,8 @@ def op_gc(A):
             if free >= soft:
                 break
             try:
-                import mounted
-                if not proto.copy_root(rel, shared=True):
-                    raise Bad(f"not a shared version: {rel}")
-                p = os.path.join(data, rel)
-                if os.path.lexists(p):
-                    index = mounted.Verified(R, rel)
-                    index.load()
-                    st = os.lstat(p)
-                    if index.previous.get("") != [st.st_dev, st.st_ino]:
-                        raise Bad(f"unknown cache owner: {rel}")
-                remove(data, rel, shared=True)
-            except Bad as e:
+                delivery.collect(R, rel, sys.modules[__name__])
+            except (Bad, ValueError, OSError) as e:
                 print(f"gc: {e}", file=sys.stderr)
                 continue
             removed.append(rel)

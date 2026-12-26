@@ -498,6 +498,15 @@ def current_submissions(db, keys, batch=500):
     return out
 
 
+def _append_progress(db, rows):
+    """Allocate each sample on the key's timeline, including collisions within this batch."""
+    for t, key, *fields in rows:
+        while not db.execute("INSERT INTO progress(t,key,added,state,progress,site,data) VALUES(?,?,?,?,?,?,?) "
+                             "ON CONFLICT(key,t) DO NOTHING", (t, key, *fields)).rowcount:
+            t = math.nextafter(t, math.inf)
+    return len(rows)
+
+
 def snapshot(db, tasks, t=None):
     """Record each current submission's first sample and its changes in state, progress, site or word. A record that is not a
     sample, names a submission no longer in the Hub queue, or is older than the latest recorded sample is not written."""
@@ -519,8 +528,7 @@ def snapshot(db, tasks, t=None):
                 # publish proven state changes and stronger independent evidence.
                 continue
             rows.append((t, x["key"], x["added"], *current[:3], json.dumps(x["data"], ensure_ascii=False)))
-        db.executemany("INSERT INTO progress(t,key,added,state,progress,site,data) VALUES(?,?,?,?,?,?,?)", rows)
-    return len(rows)
+        return _append_progress(db, rows)
 
 
 def close(db, removed, t=None):
@@ -534,11 +542,8 @@ def close(db, removed, t=None):
             continue
         last, = db.execute("SELECT MAX(t) FROM progress WHERE key=? AND added=?", (key, added)).fetchone()
         at = t if last is None or last < t else math.nextafter(last, math.inf)
-        while db.execute("SELECT 1 FROM progress WHERE key=? AND t=?", (key, at)).fetchone():
-            at = math.nextafter(at, math.inf)
-        rows.append((at, key, added, json.dumps(dict(word=word, why=proto.CLOSE_WHY[word], closed=True))))
-    db.executemany("INSERT INTO progress(t,key,added,state,progress,site,data) VALUES(?,?,?,NULL,NULL,NULL,?)", rows)
-    return len(rows)
+        rows.append((at, key, added, None, None, None, json.dumps(dict(word=word, why=proto.CLOSE_WHY[word], closed=True))))
+    return _append_progress(db, rows)
 
 
 def admission_time(db, key):

@@ -253,10 +253,10 @@ def put(name, target, value, until=None, why_="", who=None, now=None, *, automat
                     r.update(value=got["value"], t=got["t"])
                 else:
                     import math
-                    # Preserve the existing request stamp across clear/re-pause at the same clock tick.
-                    while c.execute("SELECT 1 FROM log WHERE source='switch' AND site=? AND kind='set' AND t=?",
-                                    (target, r["t"])).fetchone():
-                        r["t"] = math.nextafter(r["t"], math.inf)
+                    last = D.get_meta(c, "pause:" + target, 0)
+                    if now <= last:
+                        r["t"] = math.nextafter(last, math.inf)
+                D.set_meta(c, "pause:" + target, r["t"])
             if automatic:
                 rows = c.execute("SELECT until FROM switch WHERE name=? AND target IN (?,?)",
                                  (name, target, target.partition("/")[0])).fetchall()

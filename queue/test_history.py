@@ -6,6 +6,7 @@ import time
 from contextlib import redirect_stdout
 from datetime import datetime
 from io import StringIO
+from unittest.mock import patch
 
 from testdata import fixture
 
@@ -187,4 +188,14 @@ for i, (state, word) in enumerate((("claimed", "running"), ("done", "done"), ("c
     put("h/twice", t7 + 10 * i, state, json.dumps(dict(word=word, gpu_share=1.0)), add=t7)
 after = workload.cumulative(db, datetime.now())[0]["hour"][-1][2]
 ok("a submission finishing twice is credited once, at its first finish", after - before == 10, (before, after))
+with db_mod.tx(db):
+    events.close(db, [(dict(key="same", added=at), Q.proto.CANCELLED)], t=at)
+with patch.object(events.time, "time", return_value=at):
+    fresh = events.admission_time(db, "same")
+fixture.submitted(db, ("same", fresh), ("peer", at))
+rows = [dict(key=k, added=a, data=dict(word=Q.proto.S_DONE)) for k, a in (("same", fresh), ("peer", at))]
+assert events.snapshot(db, rows, t=at) == 2
+history = db.execute("SELECT added,t FROM progress WHERE key='same' ORDER BY t").fetchall()
+ok("same tick requeue keeps the close, new sample and rest of batch in order",
+   len(history) == 2 and history[0] == (at, at) and history[1][0] == fresh != at and history[1][1] > at)
 fixture.finish()

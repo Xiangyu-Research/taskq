@@ -270,42 +270,38 @@ def _transfers(rows):
     """Lost processes neither consume retry budget nor supersede earlier evidence."""
     for job in rows:
         step, key = job.get("step"), job.get("key")
-        if step in proto.TASK_TRANSFER_STEPS and key and job["state"] != "lost" and not job.get("retried") and not job.get("withdrawn"):
+        if step in proto.TASK_TRANSFER_STEPS and key and job["state"] != "lost":
             if not job.get("claim_token") and not job.get("placement"):
                 continue
             yield (step, key, job.get("to"), job.get("claim_token"), job.get("placement")), job
 
 
-def unresolved(rows, claim):
-    """Latest operation per channel under the live assignment, newest attempt first."""
+def _latest(rows, claim=None):
+    """Select the newest request per channel before filtering consumed attempts."""
     current = {}
     for identity, job in _transfers(reversed(rows)):
-        _, key, site, token, _ = identity
-        lease = claim(key) or {}
-        if not token or lease.get("token") != token or lease.get("assigned") != site:
-            continue
+        if claim:
+            _, key, site, token, _ = identity
+            lease = claim(key) or {}
+            if not token or lease.get("token") != token or lease.get("assigned") != site:
+                continue
         group = channel(job)
-        if group not in current:
-            current[group] = identity, []
-        generation, attempts = current[group]
-        if generation == identity:
+        generation, attempts = current.setdefault(group, (identity, []))
+        if generation == identity and not job.get("retried") and not job.get("withdrawn"):
             attempts.append(job)
-    return [attempts for _, attempts in current.values() if failed(attempts[0])]
+    return [attempts for _, attempts in current.values() if attempts]
+
+
+def unresolved(rows, claim):
+    """Latest operation per channel under the live assignment, newest attempt first."""
+    return [attempts for attempts in _latest(rows, claim) if failed(attempts[0])]
 
 
 def retry_records(rows):
     """Keep failures for each current transfer, including while its next attempt runs."""
-    latest, count, keep = {}, {}, set()
-    for generation, job in _transfers(reversed(rows)):
-        group = channel(job)
-        current, state = latest.setdefault(group, (generation, job["state"]))
-        if current != generation or state == "done" or not failed(job):
-            continue
-        n = count.get(group, 0)
-        if n <= len(proto.XFER_WAITS):
-            keep.add(job["id"])
-            count[group] = n + 1
-    return keep
+    from itertools import islice
+    return {j["id"] for attempts in _latest(rows) if attempts[0]["state"] != "done"
+            for j in islice(filter(failed, attempts), len(proto.XFER_WAITS) + 1)}
 
 
 class History:
@@ -316,6 +312,8 @@ class History:
         self.staging = set()
         self.code = code
         for (step, key, target, token, placement), job in _transfers(rows):
+            if job.get("retried") or job.get("withdrawn"):
+                continue
             task = queue.get(key) or {}
             owner = site or task.get("assigned")
             if not owner or target != owner:

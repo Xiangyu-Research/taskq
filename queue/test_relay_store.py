@@ -81,12 +81,13 @@ def gc_local(tmp):
     os.link(os.path.join(data, hard), outside)
     os.symlink(outside, os.path.join(data, link))
 
+    import delivery
     import mounted
-    for b in (old, hard, link, new):
-        idx = mounted.Verified(root, b)
-        st = os.lstat(os.path.join(data, b))
-        idx.current = {"": [st.st_dev, st.st_ino]}
-        idx.save()
+    for b in (old, hard, new):
+        path = os.path.join(data, b)
+        files, dirs, _ = mounted.tree(path)
+        delivery.remember_shared(root, b, path, files | dict.fromkeys(dirs))
+
     def gc(*free):
         with patch.object(SO, "root", return_value=root), \
                 patch.object(shutil, "disk_usage", side_effect=[SimpleNamespace(free=n) for n in free]) as usage:
@@ -97,9 +98,9 @@ def gc_local(tmp):
     assert gc(10**9) == dict(freed=0, removed=[], free=10**9)
     assert os.path.exists(os.path.join(data, old))
     ok("gc: free space has recovered since the Hub request, removing nothing")
-    result = gc(0, 40, 40, 40, 10**9)
-    assert result == dict(freed=10**9, removed=cold[:-1], free=10**9), result
-    assert os.listdir(os.path.join(data, "mounted")) == [os.path.basename(new)]
+    result = gc(0, 40, 40, 10**9)
+    assert result == dict(freed=10**9, removed=[old, gone, hard], free=10**9), result
+    assert set(os.listdir(os.path.join(data, "mounted"))) == {os.path.basename(p) for p in (new, link)}
     assert os.path.getsize(outside) == 8192
     ok("gc rechecks free space after each root, counts absent paths and never follows links")
 

@@ -67,7 +67,7 @@ def snapshot():
     return (open(queue, "rb").read(), E.keys(), E.taskq.claim_info(key))
 before = snapshot()
 assert before[1][key]["accepted"] and before[2]
-for core, options in [(OLDC, ["drop", "workspace-9"]), (sys.argv[4], ["drop"])]:
+for core, options in [(OLDC, ["drop", "workspace-10"]), (sys.argv[4], ["drop"])]:
     mixed = subprocess.run([sys.executable, os.path.join(core, "queue", "site_ops.py"), *options],
                            env=dict(os.environ, TASKQ_ROOT=E.SITE["root"]), input="{}", capture_output=True, text=True)
     assert mixed.returncode and "usage: site_ops" in mixed.stderr and snapshot() == before, mixed

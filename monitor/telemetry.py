@@ -128,8 +128,9 @@ def bucket_key(prefix, at):
 
 def record(db, now, sites, hub_jobs, directory):
     """One writer. Save the counters and their cursors together, including short jobs between passes."""
-    samples = {j["ref"]: jobs.sample_for(directory, j) for j in hub_jobs or ()
-               if j.get("step") != P.ENV_BUILD and j.get("started") and j.get("id")}
+    transfers = jobs.by_attempt(j for j in hub_jobs or ()
+                                if j.get("step") != P.ENV_BUILD and j.get("started") and j.get("id"))
+    samples = {identity: (j, jobs.sample_for(directory, j)) for identity, j in transfers.items()}
     with D.tx(db):
         _record(db, now, sites, hub_jobs, samples)
 
@@ -150,14 +151,8 @@ def _record(db, now, sites, hub_jobs, samples):
             updates[at].append(("usage", name, cpu, gpu))
         cursor["sites"][name] = at
     missing = {}
-    for j in hub_jobs or ():
-        if j.get("ref") not in samples:
-            continue
-        identity = j["ref"]
-        if identity in cursor["jobs"]:
-            continue
+    for identity, (j, sample) in samples.items():
         seen, ended = previous.get("jobs", {}).get(identity, (0, False))
-        sample = samples[identity]
         if not ended or not sample or sample["sent"] != seen:
             ended = False
             if (jobs.covered(sample) and type(seen) is int and 0 <= seen <= sample["sent"]

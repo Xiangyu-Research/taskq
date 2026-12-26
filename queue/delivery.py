@@ -1,12 +1,14 @@
 """Executor-only assembly. No network operations. Lock order is data, then queue for the final edit."""
 import ctypes
 import fcntl
+import json
 import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 
 import common as C
 import proto as P
@@ -51,6 +53,9 @@ def revoke(parent, tag="", *, address=None):
             check_area(path)
         except FileNotFoundError:
             continue
+        except OSError as exc:
+            print(f"preserving unverified receiver {path}: {exc}", file=sys.stderr)
+            continue
         try:
             with exclusive(path):
                 release_area(path)
@@ -69,7 +74,12 @@ def reserve(root, out, a):
     nonce = os.urandom(8).hex()
     name = f"{dev}-{ino}-{a['proof'][:32]}{nonce}{request_tag(a, nonce)}"
     path = os.path.join(parent, name)
-    rename(temp, path)
+    try:
+        rename(temp, path)
+    except OSError:
+        with suppress(OSError):
+            os.rmdir(temp)
+        raise
     os.mkdir(os.path.join(path, "inbox"), 0o700)
     return name
 
@@ -176,6 +186,67 @@ def quarantine(root, path):
     return saved
 
 
+def shared_path(root, rel):
+    if not P.copy_root(rel, shared=True):
+        raise ValueError(f"not a shared version: {rel}")
+    path = os.path.join(root, P.ROOT["shared"], os.path.basename(rel))
+    if os.path.realpath(path) != path:
+        raise ValueError(f"linked shared receipt: {rel}")
+    return path
+
+
+def shared_identity(path):
+    st = os.lstat(path)
+    if (not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode))
+            or st.st_uid != os.geteuid() or os.path.realpath(path) != path):
+        raise OSError(f"unsafe shared root: {path}")
+    return [st.st_dev, st.st_ino]
+
+
+def remember_shared(root, rel, path, members):
+    """Persist the verified inventory before publication. Only the local hash cache is disposable."""
+    receipt = shared_path(root, rel)
+    body = [shared_identity(path), {k: v and v[:3] for k, v in members.items()}]
+    C.atomic_write(receipt, json.dumps([P.digest([rel, body]), body], separators=(",", ":")), mode=0o600)
+    C.fsync_paths([os.path.dirname(receipt), os.path.join(root, P.ROOT["state"])])
+
+
+def shared_owner(root, rel, path):
+    with open(shared_path(root, rel), opener=C.open_log) as f:
+        record = json.load(f)
+    if not isinstance(record, list) or len(record) != 2 or record[0] != P.digest([rel, record[1]]):
+        raise ValueError(f"damaged shared receipt: {rel}")
+    identity, members = record[1]
+    if identity != shared_identity(path):
+        raise ValueError(f"unknown cache owner: {rel}")
+    return identity, members
+
+
+def collect(root, rel, ops):
+    """Under the placement lock, detach an unreferenced root and delete only a complete copy."""
+    import mounted
+    receipt = shared_path(root, rel)
+    path = os.path.join(root, P.ROOT["data"], rel)
+    if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
+        raise ValueError(f"linked cache parent: {rel}")
+    if os.path.lexists(path):
+        identity, members = shared_owner(root, rel, path)
+        saved = quarantine(root, path)
+        parent, name = os.path.split(saved)
+        roots = {name: ("ro", members)}
+        if shared_identity(saved) != identity or compare(parent, roots, mounted.Verified(), ops):
+            print(f"gc: preserved changed input {rel} at {saved}", file=sys.stderr)
+        else:
+            if os.path.isdir(saved):
+                shutil.rmtree(saved)
+            else:
+                os.unlink(saved)
+            C.fsync_paths([parent])
+    with suppress(FileNotFoundError):
+        os.unlink(receipt)
+    mounted.Verified(root, rel).discard()
+
+
 def install(root, inv, a, old, diff, tree):
     data = os.path.join(root, P.ROOT["data"])
     top = os.path.join(data, P.WS_COPIES)
@@ -189,6 +260,7 @@ def install(root, inv, a, old, diff, tree):
         if os.path.lexists(dst):
             # Never leave displaced, possibly foreign members under a disposable receiver.
             quarantine(root, dst)
+        remember_shared(root, b, src, inv.roots[b][1])
         rename(src, dst)
         C.fsync_paths([top])
     if "repair" in a:
@@ -216,13 +288,12 @@ def install(root, inv, a, old, diff, tree):
 
 
 def release_area(path):
-    with suppress(FileNotFoundError):
+    with suppress(FileNotFoundError), ExitStack() as locks:
         check_area(path)
         for name in os.listdir(path):
             child = os.path.join(path, name)
             if stat.S_ISDIR(os.lstat(child).st_mode):
-                with exclusive(child):
-                    pass
+                locks.enter_context(exclusive(child))
         shutil.rmtree(path)
 
 
@@ -280,37 +351,34 @@ def busy_copies(a, changed, ops):
                   or not idle[k].get("input_since") or not taskq.ST().no_claim(k))
 
 
-def compare(data, inv, cache, ops, *, inputs=False, check="precheck", skip_private=False):
+def compare(data, roots, cache, ops, *, inputs=False, check="precheck", skip_private=False):
     """Read-only. Report differences grouped by the declaring root, including empty directories."""
-    out = inv.out
-    wanted = {r: (base, v) for base, r, v in inv.members(inputs=inputs)}
-    rw = {b for b, (mode, _) in inv.roots.items() if mode == "rw"}
+    import mounted
+    wanted = {r: (base, v) for base, r, v in mounted.members(roots, inputs=inputs)}
+    rw = {b for b, (mode, _) in roots.items() if mode == "rw"}
     changes = {}
     files = []
     def change(path):
         changes.setdefault(wanted[path][0], []).append(path)
 
-    def inspect(path):
+    def inspect(path, shared):
         p = os.path.join(data, path)
         if inputs and path in rw:
             if os.path.islink(p):
                 raise ops.Bad(f"linked writable root: {path}")
             return
-        shared = os.path.join(*path.split("/")[:2])
-        if shared not in inv.roots or inv.roots[shared][0] != "ro":
-            shared = None
         if path not in wanted:
             if shared:
                 changes.setdefault(shared, []).append(path)
                 return
-            if inputs and C.under(path, out):
+            if inputs:
                 return
             raise ops.Bad(f"workspace copy contains unexpected entries: {path}; keeping the copy for inspection")
         _, value = wanted[path]
         st = os.lstat(p)
         if value is None and stat.S_ISDIR(st.st_mode):
             for n in os.listdir(p):
-                inspect(os.path.join(path, n))
+                inspect(os.path.join(path, n), shared)
         elif isinstance(value, str) and stat.S_ISLNK(st.st_mode):
             if os.readlink(p) != value:
                 change(path)
@@ -323,11 +391,11 @@ def compare(data, inv, cache, ops, *, inputs=False, check="precheck", skip_priva
         seen.add(path)
 
     seen = set()
-    for b in (out, *inv.shared):
-        if b == out and skip_private:
+    for b, (mode, _) in roots.items():
+        if mode == "rw" or mode == "private" and skip_private:
             continue
         if C.exists(os.path.join(data, b)) or os.path.islink(os.path.join(data, b)):
-            inspect(b)
+            inspect(b, b if mode == "ro" else None)
     for r in wanted.keys() - seen:
         change(r)
     for r in ops.absent(data, files, cache=cache, check=check):
@@ -385,11 +453,14 @@ def prepare(a, ops):
         if os.path.islink(os.path.join(data, P.WS_COPIES)):
             raise ops.Bad("invalid copy directory")
         old = old_copy(R, inv, a)
-        for index in scopes.values():
+        for b, index in scopes.items():
+            path = os.path.join(data, b)
+            if b != inv.out and os.path.lexists(path):
+                shared_owner(R, b, path)
             index.load()
             cache.previous.update(index.previous)
         replace = old and not inputs and old.get("request") != a["proof"]
-        diff = compare(data, inv, cache, ops, inputs=inputs, skip_private=replace, check=a.get("check", "precheck"))
+        diff = compare(data, inv.roots, cache, ops, inputs=inputs, skip_private=replace, check=a.get("check", "precheck"))
         if busy := authorize(a, inv, diff, data, ops):
             return dict(busy=busy)
         if "stopped" in a:
@@ -402,11 +473,6 @@ def prepare(a, ops):
             diff = {b: v for b, v in diff.items() if b in inv.shared}
             diff[inv.out] = [r for b, r, _ in inv.members() if b not in inv.shared]
         for b in set(inv.shared).intersection(diff):
-            p = os.path.join(data, b)
-            if os.path.lexists(p):
-                st = os.lstat(p)
-                if scopes[b].previous.get("") != [st.st_dev, st.st_ino]:
-                    raise ops.Bad(f"cannot replace unowned shared input: {b}")
             diff[b] = [r for base, r, _ in inv.members() if base == b]
         if "inbox" not in a:
             paths = {r for group in diff.values() for r in group}
@@ -440,26 +506,22 @@ def commit(R, data, inv, a, old, diff, tree, scopes, cache, ops):
                     return dict(busy=sorted(other))
                 path = os.path.join(data, b)
                 if os.path.lexists(path):
-                    st = os.lstat(path)
-                    if scopes[b].previous.get("") != [st.st_dev, st.st_ino]:
-                        raise ops.Bad(f"shared input changed: {b}")
+                    shared_owner(R, b, path)
         install(R, inv, a, old, diff, tree)
     for path, row in list(cache.current.items()):
         if C.under(path, tree):
             cache.current[os.path.join(data, os.path.relpath(path, tree))] = row
     inputs = "repair" in a
-    if compare(data, inv, cache, ops, inputs=inputs, check="recheck"):
+    if compare(data, inv.roots, cache, ops, inputs=inputs, check="recheck"):
         raise ops.Bad("workspace changed before acceptance")
     for _, r, value in inv.members(inputs=inputs):
         if isinstance(value, str) and not C.exists(os.path.join(data, r)):
             raise ops.Bad(f"dangling or cyclic workspace link: {r}")
     for b, index in scopes.items():
         p = os.path.join(data, b)
-        st = os.lstat(p)
         index.current = {k: v for k, v in cache.current.items() if C.under(k, p)}
         if inputs and b == inv.out:
             index.current = {**index.previous, **index.current}
-        index.current[""] = [st.st_dev, st.st_ino]
         index.save()
     return installed(R, data, inv.out)
 

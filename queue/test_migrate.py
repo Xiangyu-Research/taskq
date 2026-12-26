@@ -251,14 +251,29 @@ def offline_hub(version):
     """Exercise Hub conversion and rollback at the last durable boundary before new work."""
     import shutil
     from contextlib import closing
+    import jobs
     home = Path(T, f"hub-{version}")
     with patch.dict(os.environ, TASKQ_STATE=str(home), TASKQ_DB=str(home / proto.DB), TASKQ_FORMAT_ANY="0"):
         with closing(D.connect(create=True)) as conn:
             fixture.submitted(conn, ("chain@1", 12))
             conn.execute("UPDATE task SET params=?", (json.dumps(dict(ws="/chain", step=1, n=2)),))
             conn.execute("INSERT INTO claim VALUES('chain@1','{}',12)")
+        directory = str(home / proto.JOBS)
+        meta = jobs.path(directory, 1, "meta")
+        write(meta, json.dumps(dict(id=1, started=10, name="relay_stage:x")))
+        rc = jobs.path(directory, 1, "rc")
+        jobs.write_json(rc, dict(rc=1, ended=15))
+        old = jobs.get(directory, 1)["ref"] if version == 9 else "1:10"
+        if version == 9:
+            jobs.write_json(rc, dict(rc=1, ended=15, retried=old))
+        update = dict(phase="copying", moved=500, traffic=500, total=500, round=1, confirmed=0, stream_started=10,
+                      receiving=False, channel="site-res")
+        jobs.write_json(jobs.path(directory, 1, "xfer"), jobs.merge(dict(model=proto.XFER_MODEL, started=10), update, 12, 12))
+        with closing(D.connect()) as conn:
+            D.set_meta(conn, proto.TRAFFIC_CURSOR, dict(jobs={old: [500, True]}))
         C.write_format(version)
         MG.offline(None, False)
+        assert "attempt" not in jobs.read_json(meta)
         try:
             MG.offline(None, True)
         except MG.Stop:
@@ -277,10 +292,17 @@ def offline_hub(version):
             else:
                 raise AssertionError("missed interruption")
         original, = (home / proto.SNAPSHOTS).iterdir()
+        attempt = jobs.attempt(jobs.get(directory, 1, strict=True))
+        before = os.stat(meta)
         assert C.format_on_disk() == version
         MG.offline(None, True)
         MG.offline(None, True)
         assert C.format_on_disk() == F and not C.format_problem()
+        assert os.path.samestat(before, os.stat(meta))
+        row = jobs.get(directory, 1, strict=True)
+        assert jobs.attempt(row) == attempt and bool(row.get("retried")) == (version == 9)
+        with closing(D.connect()) as conn:
+            assert D.get_meta(conn, proto.TRAFFIC_CURSOR)["jobs"] == {attempt: [500, True]}
         with closing(D.connect()) as conn:
             assert conn.execute("SELECT * FROM mark").fetchall() == [(proto.ADVANCE, "chain@1", "unverified")]
         for file in (proto.DB, proto.FORMAT_FILE):
@@ -292,7 +314,7 @@ def offline_hub(version):
         ok(f"offline Hub {version}: blocked, interrupted, repeated, restored before first new write", True)
 
 
-for source_format in (7, 8):
+for source_format in (7, 8, 9):
     offline_hub(source_format)
 
 fixture.finish()

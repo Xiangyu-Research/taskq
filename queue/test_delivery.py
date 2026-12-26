@@ -1,5 +1,6 @@
 """Crash and data ownership tests for workspace deliveries."""
 import os
+import sys
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from unittest.mock import patch
 from testdata import fixture
 
 fixture.use_hub()
+sys.path.insert(0, os.path.join(fixture.CORE, "sync"))
 import mounted as M  # noqa: E402
 import proto as P  # noqa: E402
 import site_ops as O  # noqa: E402
@@ -358,6 +360,147 @@ class Delivery(TestCase):
         self.assertFalse((self.data / shared / "unexpected.tunnelpart").exists())
         saved, = (self.root / P.ROOT["quarantine"]).rglob("unexpected.tunnelpart")
         self.assertEqual(saved.read_text(), "preserve")
+
+    def test_receiver_revoke(self):
+        import delivery
+        import hashlib
+        import io
+        import tunnel
+        first = O.op_prepare_copy(self.req)
+        dst = Path(delivery.inbox(str(self.root), self.ex.out, first["inbox"]))
+        name = self.ex.slots()[first["missing"][0]]
+        payload = b"late"
+        def receive():
+            frame = io.BytesIO(payload + hashlib.md5(payload).digest())
+            tunnel.receive_file(str(dst), name, len(payload), 1700000000000000000, 0o600, frame, "late")
+        receive()
+        self.assertTrue(O.op_drop(dict(key="job", request=self.req["proof"])))
+        with self.assertRaises(OSError):
+            receive()
+        src = self.ro / "first"
+        self.assertEqual(tunnel.local_copy({name: str(src)}, str(dst), {name: [6, src.stat().st_mtime_ns]})[name], tunnel.FAILED)
+        self.assertTrue(tunnel.put_links(str(dst), {"nested/file": "x"}))
+        with self.assertRaises(OSError), tunnel.owned_parent(str(dst / "nested"), "1", create=True):
+            pass
+        with self.assertRaises(OSError):
+            O.op_prepare_copy(dict(self.req, inbox=first["inbox"]))
+        self.assertFalse(dst.parent.exists())
+        # Left by an interrupted reservation or an old writer.
+        left = dst.parent.parent / "unbound"
+        left.mkdir()
+        (left / "unknown").write_text("keep")
+        with patch.object(delivery, "rename", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            O.op_prepare_copy(self.req)
+        self.deliver()
+        self.assertTrue(O.op_drop(dict(key="job", proof=self.proof)))
+        self.gc_shared()
+        self.assertFalse((self.data / self.ex.shared[0]).exists())
+        self.assertEqual((left / "unknown").read_text(), "keep")
+        self.deliver()
+
+    def test_inbox_handle(self):
+        import delivery
+        import tunnel
+        prep = O.op_prepare_copy(self.req)
+        dst = Path(delivery.inbox(str(self.root), self.ex.out, prep["inbox"]))
+        with tunnel.owned_parent(str(dst), "1", create=True) as (fd, leaf):
+            self.assertTrue(O.op_drop(dict(key="job", request=self.req["proof"])))
+            os.close(os.open(leaf, os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd))
+            self.assertFalse(dst.exists())
+            dst.mkdir(parents=True, mode=0o700)
+            with self.assertRaises(OSError), tunnel.owned_parent(str(dst), "1", create=True):
+                pass
+            self.deliver()
+            self.assertIn(leaf, os.listdir(fd))
+        self.assertFalse((self.private / "1").exists())
+
+    def gc_shared(self):
+        return O.op_gc(dict(soft_gb=10**6, cold=self.ex.shared))
+
+    def test_cold_and_rebuild(self):
+        for change in ("extra", "bytes", "empty", "link", "index", "clean"):
+            with self.subTest(change=change):
+                self.setUp()
+                self.deliver()
+                shared, = self.ex.shared
+                path = self.data / shared
+                self.assertFalse(self.gc_shared()["removed"])
+                O.op_drop(dict(key="job", proof=self.proof))
+                if change in ("clean", "index"):
+                    M.Verified(str(self.root), shared).discard()
+                if change == "bytes":
+                    stamp = (path / "first").stat().st_mtime_ns
+                    (path / "first").write_text("change")
+                    os.utime(path / "first", ns=(stamp, stamp))
+                elif change == "empty":
+                    (path / "extra").mkdir()
+                elif change == "link":
+                    (path / "pointer").symlink_to(self.ro / "first")
+                elif change != "clean":
+                    (path / "surplus.tunnelpart").write_text("keep")
+                if change == "index":
+                    self.deliver()
+                else:
+                    with patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=10)):
+                        self.assertEqual(self.gc_shared(), dict(removed=[shared], freed=0, free=10))
+                    self.assertFalse(path.exists())
+                isolated = list((self.root / P.ROOT["quarantine"]).glob("input-*"))
+                if change == "clean":
+                    self.assertFalse(isolated)
+                    continue
+                saved, = isolated
+                if change == "bytes":
+                    self.assertEqual((saved / "first").read_text(), "change")
+                elif change == "empty":
+                    self.assertTrue((saved / "extra").is_dir())
+                elif change == "link":
+                    self.assertTrue((saved / "pointer").is_symlink())
+                else:
+                    self.assertEqual((saved / "surplus.tunnelpart").read_text(), "keep")
+
+    def test_shared_receipt(self):
+        import delivery
+        shared, = self.ex.shared
+        path = self.data / shared
+        receipt = Path(delivery.shared_path(str(self.root), shared))
+        with patch.object(delivery, "remember_shared", side_effect=OSError("full")), self.assertRaises(OSError):
+            self.deliver()
+        self.assertFalse(path.exists())
+        self.deliver()
+        O.op_drop(dict(key="job", proof=self.proof))
+        receipt.write_text("null")
+        (path / "extra").write_text("preserve")
+        self.assertFalse(self.gc_shared()["removed"])
+        with self.assertRaises(ValueError):
+            self.deliver()
+        self.assertEqual((path / "extra").read_text(), "preserve")
+
+    def test_file_gc(self):
+        self.sp["params"]["mounted"]["mounts"][1]["source"] = str(self.ro / "first")
+        self.prepare()
+        self.deliver()
+        shared, = self.ex.shared
+        target = self.data / shared
+        self.assertTrue(target.is_file())
+        O.op_drop(dict(key="job", proof=self.proof))
+        self.assertEqual(self.gc_shared()["removed"], [shared])
+        self.assertFalse(target.exists())
+        self.assertFalse(list((self.root / P.ROOT["quarantine"]).iterdir()))
+
+    def test_migrated_gc(self):
+        import migrate
+        import json
+        shared, = self.ex.shared
+        target = self.data / shared
+        shutil.copytree(self.ro, target)
+        fixture.write(self.root / P.ROOT["format"], "7\n")
+        fixture.write(self.root / P.ROOT["queue"] / P.QUEUE["tasks"], "")
+        (self.root / P.ROOT["tmp"]).mkdir(exist_ok=True)
+        manifest = self.home / "trusted.json"
+        manifest.write_text(json.dumps(self.ex.wire))
+        migrate.offline(self.root, True, inventories=[manifest])
+        self.assertEqual(self.gc_shared()["removed"], [shared])
+        self.assertFalse(target.exists())
 
     def test_real_exdev(self):
         import tempfile
