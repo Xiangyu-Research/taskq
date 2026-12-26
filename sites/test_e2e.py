@@ -659,11 +659,8 @@ def step_stop():
     step("cleanup with little free space while tasks still need their inputs (relay.cleanup): the unused cold path goes, no input a staged task uses, even one marked cold",
          freed and not os.path.exists(os.path.join(D, old)) and old not in ST.cold_of(ST.load_state(), NAME)
          and as_store(before) and input_files() == before, lambda: (notes, before, input_files()))
-    # Simulate the wrapper exiting after the checkpoint but before removing
-    # its reservation. The next attempt must resume and publish its own result.
-    pending = os.path.join(D, ws.mounted_copy(SLOW), ws.done_rel(1) + proto.TMP)
-    if not os.path.lexists(pending):
-        wb(pending, os.urandom(proto.LAUNCH_NONCE).hex().encode())
+    # A file in the task's private output cannot claim successful execution.
+    wb(os.path.join(D, ws.mounted_copy(SLOW), ws.done_rel(1)), b"spurious")
     central(f"resume {SLOW}")
 
 

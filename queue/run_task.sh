@@ -45,7 +45,7 @@ JOBTAG=$TASK_JOBTAG
 PART=${TASK_PART:-1}
 COMMIT=$(basename "$(readlink -f "$REPO")")
 launch_id=
-spec_py() { TASKQ_LAUNCH_ID=$launch_id python3 "$HERE/spec.py" "$1" --stdin <<< "$SPEC_JSON"; }  # spec.py shell / done with this task's spec
+spec_py() { python3 "$HERE/spec.py" "$1" --stdin <<< "$SPEC_JSON"; }  # spec.py shell / done with this task's spec
 early() {  # stop before training: write the reason to stderr and this task's part log
     echo "$1" >&2
     local k=${TASK_KEY:-}
@@ -142,6 +142,12 @@ command_ended() {
     append_record "$note"
     printf '%s\n' "$note"
 }
+finish_run() {
+    if [[ -z $launch_id ]]; then marker done; return; fi
+    python3 "$HERE/taskq.py" finish-run "$1" -- "$TASK_KEY" <<< "[$LAUNCH_CLAIM,\"$launch_id\"]" || return "$TQ_EXIT_DONE_UNREADABLE"
+    [[ $1 == success ]] && return "$TQ_EXIT_DONE_YES"
+    return "$TQ_EXIT_DONE_NO"
+}
 on_term() {  # stop the training (whole session, forced after STOP_WAIT seconds), exit once it is gone
     trap '' TERM INT
     [[ -n $WPID ]] && kill "$WPID" 2> /dev/null
@@ -151,7 +157,7 @@ on_term() {  # stop the training (whole session, forced after STOP_WAIT seconds)
             command_ended "$TQ_EXIT_RUN_TERM" "cannot confirm training session ended"
             exit "$TQ_EXIT_RUN_UNREADABLE"
         fi
-        [[ $TASK_WS == 1 ]] && spec_py failed
+        [[ -z $launch_id ]] || finish_run failed
     fi
     command_ended "$TQ_EXIT_RUN_TERM" "stopped by the worker"
     exit "$TQ_EXIT_RUN_TERM"
@@ -162,22 +168,22 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 printf "$TQ_LOG_HEAD_FMT\n" "${JOBTAG}_${PART}" "$(hostname -s)" "$TASK_KEY" "$PART" "$TASK_ENV" "$COMMIT" "$(ts)" >> "$LOG"
 echo "$(ts) start: $TASK_KEY (env $TASK_ENV, log $LOG)"
 trap '[[ -n $WPID ]] && kill "$WPID" 2> /dev/null' EXIT
-if [[ -n $LAUNCH_CLAIM ]] && ! python3 "$HERE/taskq.py" launch-check -- "$TASK_KEY" <<< "$LAUNCH_CLAIM" >> "$LOG" 2>&1; then
-    not_started "the queue did not confirm this task can still start"
-    exit "$TQ_EXIT_RUN_UNREADABLE"
-fi
-unset LAUNCH_CLAIM
 if [[ -n ${TASK_ENV_PINS:-} ]] && ! ACT=$(pinned_activation); then
     not_started "the verified environment changed before launch; waiting for the pinned version"
     exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
-msg=$(spec_py begin); rc=$?
+if [[ -n $LAUNCH_CLAIM ]]; then
+    msg=$(python3 "$HERE/taskq.py" launch-check -- "$TASK_KEY" <<< "[$LAUNCH_CLAIM,$SPEC_JSON]" 2>> "$LOG"); rc=$?
+else
+    msg=$(spec_py inputs); rc=$?
+fi
 (( rc == TQ_EXIT_RUN_MISSING )) && { not_started "$msg"; exit "$rc"; }
-(( rc == 0 )) || { not_started "cannot verify inputs or reserve the completion marker"; exit "$TQ_EXIT_RUN_UNREADABLE"; }
+(( rc == 0 )) || { not_started "the queue did not confirm this task can still start"; exit "$TQ_EXIT_RUN_UNREADABLE"; }
 launch_id=$msg
 # Activate and publish the session before applying task variables. Keep launcher
 # parameters in positional arguments so a task's TASK_CMD or ACT cannot replace them.
-( eval "$ACT" && cd "$RUN_DIR" || exit 1
+( unset LAUNCH_CLAIM launch_id msg
+  eval "$ACT" && cd "$RUN_DIR" || exit 1
   export -f task_env
   # Publish the actual session id before running user code. A dead wrapper can no
   # longer hide its already orphaned training between worker polls.
@@ -213,7 +219,7 @@ if (( state != 0 )); then
     command_ended "$rc" "cannot confirm training session ended"
     exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
-if (( rc == 0 )); then marker complete; else marker failed; fi
+if (( rc == 0 )); then finish_run success; else finish_run failed; fi
 drc=$?
 if (( drc == TQ_EXIT_DONE_YES )); then
     append_record "$TQ_DONE_LINE $(ts)"; echo "$(ts) done: $TASK_KEY"; exit "$TQ_EXIT_RUN_DONE"

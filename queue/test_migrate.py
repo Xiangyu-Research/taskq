@@ -79,6 +79,32 @@ ok("format stamp: on the hub it is <state dir>/format", C.format_path() == os.pa
 os.environ["TASKQ_FORMAT_ANY"] = "1"
 
 
+offline = Path(T, "offline")
+stamp7 = offline / proto.ROOT["format"]
+write(stamp7, "7\n")
+(offline / "data").mkdir()
+(offline / "tmp").mkdir()
+tasks = offline / proto.ROOT["queue"] / Q["tasks"]
+write(tasks, '{"key":"busy","order":1,"nice":0}\n')
+for pending in ("queue", "unknown", "claim", "copies"):
+    if pending != "queue":
+        tasks.write_text("")
+        item = {"unknown": offline / "data/mounted/unknown", "claim": offline / "queue" / Q["claims"] / "busy",
+                "copies": offline / proto.ROOT["copies"] / "left"}[pending]
+        write(item, "evidence")
+    try:
+        MG.offline(offline, True)
+        raise AssertionError(pending)
+    except MG.Stop:
+        assert stamp7.read_text() == "7\n"
+    if pending != "queue":
+        item.unlink()
+MG.offline(offline, False)
+assert stamp7.read_text() == "7\n"
+MG.offline(offline, True)
+assert stamp7.read_text() == "8\n"
+ok("a drained root is upgraded explicitly, queue and unknown ownership prevent switching", True)
+
 write(HUB_STAMP, f"{F}\n")
 for root in ROOTS.values():
     write(os.path.join(root, proto.ROOT["format"]), f"{F}\n")

@@ -324,3 +324,10 @@ def delivered(root, out, added=None, proof="a"*64):
     if added:
         row["added"] = added
     ws_files.save_owner(root, out, row)
+
+
+def succeeded(root, out):
+    import ws_files as W
+    root = os.path.realpath(root)
+    added = W.bound(root, out)["added"]
+    W.finish(root, out, added, W.begin(root, out, added), True)

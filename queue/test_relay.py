@@ -529,11 +529,11 @@ def test_plan():
     local = ST.record(K, dict(claim_token="current", staged=10, accepted=True, remote_added=900.0, frozen=FZ)).spec()
     receipt = dict(keys={NAME: {K: dict(claim_token="current", staged=10, accepted=True, remote_added=900.0, frozen=FZ)}})
     consume = iter(({}, {"files": 1, "links": 0, "deleted": []}, {"files": 1, "links": 0, "deleted": [],
-                    "receipt": proto.result_receipt("current", NAME, local, [], [], [])}))
+                    "receipt": proto.result_receipt("current", NAME, local, [], [], [], success="a"*64)}))
     with (patched(RT.ST, load_state=lambda *fields, **kw: receipt, update_state=lambda fn, *fields, **kw: fn(receipt)),
           patched(RT.taskq, claim_info=lambda _: dict(token="current", assigned=NAME), Lock=nullcontext),
           patched(RT, pipeline_mounts=lambda _: dict(mounts=[])),
-          patched(RT.RM, op=lambda *a, **kw: dict(done=True, items=[], links=[], mounted_dirs=[]),
+          patched(RT.RM, op=lambda *a, **kw: dict(success="a"*64, items=[], links=[], mounted_dirs=[]),
                   store_op=lambda *a, **kw: next(consume))):
         with raises(RT.RelayError):
             RT.fetch(NAME, K, token="current", say=lambda _: None)
@@ -551,7 +551,7 @@ def test_plan():
     assert identifier == hashlib.sha256(json.dumps([NAME, K, "old", 10, 900.0, ST.record(K, orphan["keys"][NAME][K]).definition],
                                                    separators=(",", ":")).encode()).hexdigest()
     assert ST.placement_id(NAME, K, dict(staged=10)) is None
-    proof = proto.result_receipt(identifier, NAME, orphan_spec, [], [], [])
+    proof = proto.result_receipt(identifier, NAME, orphan_spec, [], [], [], success="a"*64)
     calls = []
 
     def orphan_store(op, *args, **kw):
@@ -562,7 +562,7 @@ def test_plan():
     with (patched(RT.ST, load_state=lambda *fields, **kw: orphan, update_state=lambda fn, *fields, **kw: fn(orphan)),
           patched(RT.taskq, claim_info=lambda _: None, Lock=nullcontext), patched(RT, pipeline_mounts=lambda _: dict(mounts=[]),
           target_lock=lambda *a, **kw: nullcontext(True)),
-          patched(RT.RM, op=lambda *a, **kw: dict(done=True, items=[], links=[], mounted_dirs=[]), store_op=orphan_store)):
+          patched(RT.RM, op=lambda *a, **kw: dict(success="a"*64, items=[], links=[], mounted_dirs=[]), store_op=orphan_store)):
         with raises(RT.RelayError):
             RT.fetch(NAME, K, placement=identifier, say=lambda _: None)
         assert orphan["keys"][NAME][K]["orphan_receipt"] == dict(placement=identifier, proof=None)
@@ -580,7 +580,7 @@ def test_plan():
               patched(RT.taskq, claim_info=lambda _: None, Lock=nullcontext, find_task=lambda _: dict(key=K, added=added, state="stopped"),
                       ST=lambda: SimpleNamespace(db=None)),
               patched(RT, pipeline_mounts=lambda _: dict(mounts=[]), target_lock=lambda *a, **kw: nullcontext(True)),
-              patched(RT.RM, op=lambda *a, **kw: dict(done=False, items=[], links=[], mounted_dirs=[]),
+              patched(RT.RM, op=lambda *a, **kw: dict(items=[], links=[], mounted_dirs=[]),
                       store_op=lambda op, data, **kw: (published.append(data["partial"]), dict(files=0, links=0, deleted=[], receipt=returned))[1])):
             if want is None:
                 with raises(RT.RelayError):
@@ -894,13 +894,14 @@ def test_plan():
     stopped = S0([mtask(K, "stopped", claim_token="cancelled")])
     pending = dict(keys={NAME: {K: record(K, claim_token="cancelled", staged=1002)}})
     rec = pending["keys"][NAME][K]
+    rec["inventory"] = "c"*64
     retired, _ = fixture.relay_plan(S0([]), NAME, RS(), pending)
     assert ops(retired) == [("abandon", K)]
     active, _ = fixture.relay_plan(S0([], [dict(sj("running"), claim_token="cancelled")]), NAME, RS(), pending)
     assert not active
     acts, _ = fixture.relay_plan(stopped, NAME, RS(), pending)
     assert ops(acts) == [("abandon", K)] and acts[0]["release"], acts
-    with patched(ST, update_state=lambda fn, *args, **kw: fn(pending), load_state=lambda *args, **kw: pending), patched(RM, op=lambda *a: {}):
+    with patched(ST, update_state=lambda fn, *args, **kw: fn(pending), load_state=lambda *args, **kw: pending), patch.object(RM, "op", side_effect=lambda _, op, data: op == "drop" or {}) as rpc:
         # Even a done task must keep exclusive ownership of output paths until its store fetch retires the record.
         assert not ST.droppable(ST.keys_of(pending, NAME), "other", [rec["private"]])
         with raises(RT.RelayError):
@@ -911,6 +912,7 @@ def test_plan():
             RT.abandon(NAME, K, relay.Placement("cancelled", 1001))
         assert K in ST.keys_of(pending, NAME)
         RT.abandon(NAME, K, relay.Placement("cancelled", 1002))
+        rpc.assert_called_with(NAME, "drop", dict(key=K, proof=proto.delivery_proof(NAME, K, "cancelled", rec["inventory"])))
         assert not ST.keys_of(pending, NAME) and rec["shared"][0] in ST.cold_of(pending, NAME)
     ok("only the cancelled unqueued generation is retired; tracked outputs stay protected until then")
 
@@ -1606,7 +1608,7 @@ def test_claim_round():
 
         def listing(*a, **kw):
             ci["token"] = "later"
-            return dict(done=True, items=[], links=[], mounted_dirs=[])
+            return dict(success="a"*64, items=[], links=[], mounted_dirs=[])
 
         with patched(ST, load_state=lambda *fields, **kw: st), patched(RM, op=listing, store_op=lambda *a, **kw: sent.append("publish")), \
                 patched(RT, pipeline_mounts=lambda _: dict(mounts=[])):
@@ -3104,12 +3106,16 @@ command="test -f out/result && mkdir out/empty"
             stamp = changed.stat().st_mtime_ns
             changed.write_text("two")
             os.utime(changed, ns=(stamp, stamp))
-            # Previously dispatched copies have a size/time baseline until the first sync.
+            # An older baseline cannot be reconstructed from a live directory.
             record = hub / proto.WS_SENT
-            old = json.loads(record.read_text())
+            original = record.read_text()
+            old = json.loads(original)
             for meta in old["writable"]["out"][0].values():
                 del meta[2:]
             record.write_text(json.dumps(old))
+            with raises_regex(RT.RelayError, "baseline digest"):
+                RT.fetch(NAME, key, token=token, partial="failed-1")
+            record.write_text(original)
             (output / "prior").unlink()
             with raises_regex(RT.RelayError, "changed outside"):
                 RT.fetch(NAME, key, token=token, partial="failed-1")
@@ -3124,7 +3130,7 @@ command="test -f out/result && mkdir out/empty"
         else:
             assert (copy / "data").resolve() == cached and not (copy / "ignored").exists()
         subprocess.run(["bash", "-c", spec["cmd"]], cwd=copy, check=True)
-        write_bytes(str(copy / spec["done"][0]), b"")
+        fixture.succeeded(RROOT, spec["out"])
         if not index:
             (output / "concurrent").write_text("never drop")
             with raises_regex(RT.RelayError, "changed outside"):
@@ -3207,7 +3213,7 @@ def test_ws_links():
     r = subprocess.run(["bash", "-c", sp1["cmd"]], cwd=copy, capture_output=True, text=True)
     assert r.returncode == 0 and open(os.path.join(copy, "out.txt")).read() == "F1G", r.stderr
     write_bytes(os.path.join(D, "logs", "tasks", S.safe(k1) + "__77_part1.log"), b"log")
-    write_bytes(os.path.join(copy, sp1["done"][0]), b"")
+    fixture.succeeded(RROOT, sp1["out"])
     RT.fetch(NAME, k1, say=said.append, token="t1")
     assert not os.path.exists(os.path.join(ws1, "out.txt")) and os.path.exists(os.path.join(ws1, proto.WS_DONE, "1"))
     for key in (k1, k2):
@@ -3968,7 +3974,7 @@ def test_err_tail():
     with patched(RT, pipeline_mounts=lambda _: dict(mounts=[])), \
             patched(ST, keys_of=lambda st, n: {"k": record("k", claim_token="t", remote_added=900.0)}, fetch_receipt=lambda *a, **kw: None), \
             patched(RT.taskq, claim_info=lambda _: dict(assigned=NAME, token="t")):
-        with patched(RM, op=lambda *a, **kw: dict(done=True, items=[], links=[], mounted_dirs=[]), store_op=op_fail), raises(RT.RelayError) as err:
+        with patched(RM, op=lambda *a, **kw: dict(success="a"*64, items=[], links=[], mounted_dirs=[]), store_op=op_fail), raises(RT.RelayError) as err:
             RT.fetch(NAME, "k", token="t", say=lambda m: None)
         assert "to the store" in str(err.exception) and "site_ops failed" in str(err.exception), err.exception
         with patched(RM, op=op_fail), raises_regex(RT.RelayError, "could not list outputs of k"):
@@ -3998,7 +4004,7 @@ def test_copy_isolation():
     p = Path(T) / "cache-hit"
     p.write_bytes(b"workspace")
     os.link(p, Path(T) / "cache-source")
-    files = [[p.name, p.stat().st_size, p.stat().st_mtime_ns]]
+    files = [[p.name, p.stat().st_size, p.stat().st_mtime_ns, SO.C.sha256(p)]]
     assert SO.absent(T, files) == [p.name]
     ok("an existing hard link cannot satisfy a writable workspace")
 
@@ -4038,13 +4044,12 @@ def test_logs_exact():
     other = ["X__tr__0__123_part1.log", "X__tr__0__w7e2837_part1.log", "X__trx__1_part1.log"]
     for f in mine + other:
         open(os.path.join(L, f), "w").close()
-    os.makedirs(os.path.join(R, "data", "out", "X"))
-    rc, res, err = run_op("list", R, dict(out="out/X", marker=".taskq/done/1", rw_targets=[], key="X/tr"))
-    assert rc == 0 and sorted(os.path.basename(i[0]) for i in res["items"]) == sorted(mine), (rc, res, err)
     import ws
     out = ws.mounted_copy("X/tr")
     os.makedirs(os.path.join(R, "data", out))
     fixture.delivered(R, out, 5)
+    rc, res, err = run_op("list", R, dict(out=out, added=5, rw_targets=[], key="X/tr"))
+    assert rc == 0 and sorted(os.path.basename(i[0]) for i in res["items"]) == sorted(mine), (rc, res, err)
     rc, n, err = run_op("drop", R, dict(key="X/tr", added=5))
     assert rc == 0 and sorted(os.listdir(L)) == sorted(other), (rc, err, os.listdir(L))
     ok("part logs are recognized as <key>__<job>_part<N>.log: logs of a key that extends the prefix (a/b and a/b/c) are not fetched or removed")

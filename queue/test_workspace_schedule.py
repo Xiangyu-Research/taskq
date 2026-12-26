@@ -91,6 +91,8 @@ for k in placements:
 copy = executor / "data" / export["out"]
 copy.mkdir(parents=True)
 fixture.delivered(executor, export["out"], left["added"])
+(executor / "data" / right["spec"]["out"]).mkdir()
+fixture.delivered(executor, right["spec"]["out"], right["added"])
 fixture.write(copy / "scratch", "unrelated")
 idle = (left["added"], 123)
 

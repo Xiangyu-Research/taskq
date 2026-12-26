@@ -900,6 +900,9 @@ def cmd_launch_check(a):
     from types import SimpleNamespace
     try:
         data = json.load(sys.stdin)
+        expected = None
+        if isinstance(data, list):
+            data, expected = data
         if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in ("worker", "token")):
             return _err("invalid start permit", REFUSED)
         control = data.get("control_worker_id")
@@ -923,8 +926,43 @@ def cmd_launch_check(a):
                 return _err("the worker lease could not be confirmed for launch", REFUSED)
             if not allocation_fits(deadline):
                 return _err("insufficient allocation time after preparing the task", REFUSED)
+            row = find_task(a.key)
+            sp = (row or {}).get("spec") or {}
+            if proto.copy_root(sp.get("out", ""), shared=False):
+                import ws_files as W
+                if not expected or not frozen.identical(S.sendable(sp), S.sendable(expected)):
+                    return _err("executor definition changed", REFUSED)
+                root = os.path.realpath(os.environ["TASKQ_ROOT"])
+                W.bound(root, sp["out"], added=row["added"])
+                if rc := S.prepare_inputs(sp, cfg.data_dir()):
+                    return rc
+                print(W.begin(root, sp["out"], row["added"], guard=queue_publish_fence))
+            elif expected:
+                if proto.copy_root(expected["out"], shared=False):
+                    return _err("executor submission missing", REFUSED)
+                return S.prepare_inputs(expected, cfg.data_dir())
     except (OSError, ValueError, sqlite3.Error) as e:
         return _err(f"cannot check the queue before launching: {e}", REFUSED)
+    return 0
+
+
+def cmd_finish_run(a):
+    """Only the original worker and still-current launch may publish after reaping the session."""
+    import ws_files as W
+    try:
+        permit, nonce = json.load(sys.stdin)
+        with launch_lock():
+            lease = claim_info(a.key)
+            if (not proto.owns_lease(lease, permit["worker"], permit["token"]) or lease.get("assigned")
+                    or format_problem() or a.result == "success" and ST().get("stopped", a.key, strict=True) is not None):
+                return REFUSED
+            row = find_task(a.key)
+            if not row:
+                return REFUSED
+            W.finish(os.path.realpath(os.environ["TASKQ_ROOT"]), row["spec"]["out"], row["added"], nonce,
+                     a.result == "success", guard=queue_publish_fence)
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        return REFUSED
     return 0
 
 
@@ -1400,7 +1438,7 @@ def _admit(row, request, current):
     if "added" in owner and not proto.same_submission(current, owner["added"]):
         raise ValueError("execution copy already admitted")
     if current and "added" not in owner:
-        W.save_owner(root, out, dict(owner, added=current["added"]))
+        W.save_owner(root, out, dict(owner, added=current["added"]), guard=queue_publish_fence)
 
 
 def add_tasks(new, *, receive=False, verify_only=False, partial=False, dry_run=False, receipts=None):
@@ -1630,6 +1668,8 @@ def receive(a):
         rows = rows if isinstance(rows, list) else [rows]
         if not rows or not all(isinstance(x, dict) for x in rows):
             raise S.SpecError("expected a list of frozen steps")
+        if any(isinstance(x.get("out"), str) and proto.copy_root(x["out"], shared=False) for x in rows):
+            raise S.SpecError("workspace admission requires delivery evidence")
         new = [dict(nice=a.nice, spec=x) for x in rows]
         rc, messages, errors = add_tasks(new, receive=True, verify_only=a.verify_only)
         for msg in messages:
@@ -2138,6 +2178,9 @@ def _parser(alias):
         else:
             p.add_argument("key")
     route("launch-check", cmd_launch_check).add_argument("key")
+    finish = route("finish-run", cmd_finish_run)
+    finish.add_argument("result", choices=("success", "failed"))
+    finish.add_argument("key")
     sub.choices["beat"].add_argument("--idle-since", type=float, help=argparse.SUPPRESS)
     sub.choices["beat"].add_argument("--strict", action="store_true", help=f"some claims are no longer ours: print those keys and exit {LOST}")
     p = sub.choices["release"]

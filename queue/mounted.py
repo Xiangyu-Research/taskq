@@ -7,9 +7,10 @@ import os
 import shutil
 import signal
 import stat
+import sys
 import tempfile
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 
 import common as C
 import proto as P
@@ -71,6 +72,7 @@ def version(st):
 class Verified:
     """Local evidence only. Never trust the other endpoint's cache."""
     def __init__(self, root=None, scope=None):
+        self.root = root
         if root is not None:
             name = hashlib.sha256(os.fsencode(scope)).hexdigest()
             self.path = os.path.join(root, P.ROOT["state"], "verified", name)
@@ -121,7 +123,7 @@ def fingerprint(path, meta, *, st=None, cache=None):
     return digest
 
 
-def check_links(links):
+def check_links(links, members=None):
     """Resolve each writable link inside its mount, expanding symlinks before '..'."""
     for rel, dest in links.items():
         parts = rel.split("/")[:-1]
@@ -136,8 +138,11 @@ def check_links(links):
                     raise ValueError(f"link leaves writable mount: {rel}")
                 parts.pop()
             elif part not in ("", "."):
-                alias = links.get("/".join([*parts, part]))
+                name = "/".join([*parts, part])
+                alias = links.get(name)
                 if alias is None:
+                    if members is not None and (name not in members or todo and members[name] is not None):
+                        raise ValueError(f"dangling writable link: {rel}")
                     parts.append(part)
                     continue
                 followed += 1
@@ -253,7 +258,7 @@ class Inventory:
                 if "" not in members or any(members.get(os.path.dirname(r), False) is not None for r in members if r):
                     raise ValueError(f"incomplete inventory: {base}")
             if mode == "rw":
-                check_links({r: v for r, v in members.items() if isinstance(v, str)})
+                check_links({r: v for r, v in members.items() if isinstance(v, str)}, members)
             self.roots[base] = mode, members
         if out not in self.roots or self.roots[out][1][""] is not None:
             raise ValueError("missing private directory")
@@ -338,11 +343,11 @@ def export(spec, data, *, inputs=readonly, measure=False, progress=None, cache=N
     private, shared = sum(n for n, _ in ordinary.values()), {}
     cache_keys, roots = {}, []
     plain = {"": None, **dict.fromkeys(directories)}
-    def file(p, meta, ct=None):
+    def file(p, meta, ct=None, evidence=cache):
         st = os.lstat(p)
         if ct is not None and st.st_ctime_ns != ct:
             raise ValueError(f"source changed during inventory: {p}")
-        return [*meta, fingerprint(p, meta, st=st, cache=cache), st.st_ctime_ns]
+        return [*meta, fingerprint(p, meta, st=st, cache=evidence), st.st_ctime_ns]
     if not measure:
         for r, meta in ordinary.items():
             plain[r] = file(join(root, r), meta)
@@ -362,7 +367,12 @@ def export(spec, data, *, inputs=readonly, measure=False, progress=None, cache=N
                 shared[key] = sum(row[1] for row in members)
                 if not measure:
                     rows = [[d, None] for d in ds]
-                    rows.extend([r, file(path, [n, mt], ct)] for r, n, mt, path, ct in members)
+                    source = Verified(cache.root, "source/" + key) if cache and cache.root else None
+                    if source:
+                        source.load()
+                    rows.extend([r, file(path, [n, mt], ct, source)] for r, n, mt, path, ct in members)
+                    if source:
+                        source.save()
                     roots.append([key, "ro", rows])
             plain[t] = os.path.relpath(cache_keys[src], os.path.dirname(target))
             continue
@@ -396,6 +406,13 @@ def inventory(data, out, targets, *, progress=None, cache=None, found=None):
     return files, dirs, links
 
 
+def check_baseline(writable):
+    for files, _, _ in writable.values():
+        for row in files.values():
+            if len(row) != 3 or not isinstance(row[2], str) or len(row[2]) != 64:
+                raise ValueError("missing writable baseline digest")
+
+
 def remember(a):
     """The generation and pre-transfer inventory fence publication and partial retries."""
     fields = ("step", "to", "writable", "token")
@@ -403,6 +420,16 @@ def remember(a):
     saved = W.read_sent(a["ws"]) or {}
     if saved.get("publishing"):
         raise ValueError("previous publication is still pending")
+    check_baseline(record["writable"])
+    if saved and not (a.get("verify") or a.get("new_token")):
+        if saved.get("token") == record["token"] and all(saved.get(k) == record[k] for k in fields):
+            return True
+        if saved.get("token") == record["token"] and "published" in saved:
+            return False
+        if a.get("previous") != P.digest(saved):
+            return False
+    if not saved and a.get("previous"):
+        return False
     new_token = a.get("new_token")
     if a.get("verify") or new_token:
         if any(saved.get(k) != record[k] for k in ("step", "to")) or not isinstance(saved.get("writable"), dict):
@@ -419,7 +446,7 @@ def remember(a):
         if not new_token:
             return True
         record["token"] = new_token
-    C.atomic_write(join(a["ws"], P.WS_SENT), json.dumps(record))
+    W.write_sent(a["ws"], record)
     return True
 
 
@@ -435,7 +462,7 @@ def matches(actual, recorded, *, baseline=False):
     """Compare all evidence recorded at dispatch. Only transfer destinations allow clock rounding."""
     if isinstance(actual, list) and isinstance(recorded, list):
         if baseline:
-            return len(recorded) in (2, 3) and actual[:len(recorded)] == recorded
+            return len(recorded) == 3 and actual == recorded
         return W.same(actual, recorded)
     return actual == recorded
 
@@ -480,6 +507,66 @@ def rename_verified(src, dst, row):
             if stamp and stamp[:-1] == row[:-2]:
                 return stamp + [row[-1]]
     return None
+
+
+def fetch_name(path, proof):
+    dev, ino = W.identity(path)
+    return f".fetch-{dev}-{ino}-{proof}"
+
+
+def reclaim(parent, proof, *, single=False):
+    """Recover only an unlocked private inode from this publication. Never infer ownership in a writable mount."""
+    if not C.exists(parent):
+        return
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            if not entry.name.endswith("-" + proof) or not entry.name.startswith(".fetch-"):
+                continue
+            try:
+                if fetch_name(entry.path, proof) != entry.name:
+                    raise ValueError(f"replaced fetch area: {entry.path}")
+                fd = os.open(entry.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if single:
+                        names = os.listdir(fd)
+                        if names == ["member"]:
+                            # Interrupted before the inode could be bound. Isolate it and retry elsewhere.
+                            print(f"preserving unidentified publication member in {entry.path}", file=sys.stderr)
+                            continue
+                        for name in names:
+                            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                            if name != f"member-{st.st_dev}-{st.st_ino}" or st.st_nlink != 1:
+                                raise ValueError(f"unidentified publication temporary file: {entry.path}")
+                    shutil.rmtree(entry.path)
+                finally:
+                    os.close(fd)
+            except (FileNotFoundError, BlockingIOError):
+                continue
+
+
+@contextmanager
+def receiver(parent, proof, *, single=False):
+    """Directory lock lasts through publication, including any co-located prefetch."""
+    W.identity(parent)
+    tmp = tempfile.mkdtemp(dir=parent)
+    fd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        path = join(parent, fetch_name(tmp, proof))
+        os.rename(tmp, path)
+        try:
+            yield path
+        finally:
+            if not os.path.samestat(os.fstat(fd), os.lstat(path)):
+                raise ValueError(f"fetch area replaced: {path}")
+            if single:
+                if not os.listdir(fd):
+                    os.rmdir(path)
+            else:
+                shutil.rmtree(path)
+    finally:
+        os.close(fd)
 
 
 def volume(path):
@@ -533,35 +620,39 @@ def install(src, dst, link, tmp, proof, row):
             raise
     os.makedirs(tmp, exist_ok=True)
     W.identity(tmp)
-    base = tempfile.mkdtemp(dir=tmp, prefix=".fetch-" + proof + "-")
-    part = join(base, "member")
-    if link is None:
-        os.close(os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    else:
-        os.symlink(link, part)
-    st = os.lstat(part)
-    try:
+    with receiver(tmp, proof, single=True) as base:
+        part = join(base, "member")
         if link is None:
-            shutil.copy2(src, part)
-            C.fsync_paths([part])
-            if not row or C.sha256(part) != row[-1]:
-                raise ValueError("cross-volume copy changed")
-        if not os.path.samestat(st, os.lstat(part)):
-            raise ValueError("publication temporary file replaced")
-        os.replace(part, dst)
-    finally:
-        if os.path.lexists(part):
+            os.close(os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        else:
+            os.symlink(link, part)
+        st = os.lstat(part)
+        owned = join(base, f"member-{st.st_dev}-{st.st_ino}")
+        os.rename(part, owned)
+        part = owned
+        try:
+            if link is None:
+                shutil.copy2(src, part)
+                C.fsync_paths([part])
+                if not row or C.sha256(part) != row[-1]:
+                    raise ValueError("cross-volume copy changed")
             if not os.path.samestat(st, os.lstat(part)):
                 raise ValueError("publication temporary file replaced")
-            os.unlink(part)
-        os.rmdir(base)
+            os.replace(part, dst)
+        finally:
+            if os.path.lexists(part):
+                if not os.path.samestat(st, os.lstat(part)):
+                    raise ValueError("publication temporary file replaced")
+                os.unlink(part)
+
 
 
 def destinations(a, sp, rw):
     """Map each declared output once and validate the entire tree before touching the Store."""
     out, dirs, safe_key = sp["out"], a["mounted_dirs"], P.safe(sp["key"])
     targets = {}
-    def destination(r):
+    by_mount = {src: {} for src in rw.values()}
+    def destination(r, value):
         if not r or C.rel_under(r) != r or not C.under(r, out):
             raise ValueError(f"bad mounted result {r}")
         rel = os.path.relpath(r, out)
@@ -569,35 +660,31 @@ def destinations(a, sp, rw):
             if C.under(rel, tgt):
                 dst = os.path.normpath(os.path.join(src, os.path.relpath(rel, tgt)))
                 targets[r] = dst
+                by_mount[src][os.path.relpath(dst, src)] = value
                 return dst, src
         raise ValueError(f"undeclared writable result {r}")
     logs, want, links = {}, {}, {}
-    present = False
     for r, n, mt, digest in a["items"]:
         if not isinstance(digest, str) or len(digest) != 64:
             raise ValueError(f"missing result digest: {r}")
-        if r == join(out, sp["done"][0]):
-            present = True
-        elif os.path.dirname(r) == P.TASK_LOGS and P.is_part_log(os.path.basename(r), safe_key) and C.rel_under(r) == r:
+        if os.path.dirname(r) == P.TASK_LOGS and P.is_part_log(os.path.basename(r), safe_key) and C.rel_under(r) == r:
             logs[r] = [n, mt, digest]
         else:
-            destination(r)
             want[r] = [n, mt, digest]
-    if bool(a.get("partial")) == present:
-        raise ValueError("completion marker inconsistent with publication")
-    if len(a["items"]) != len(want) + len(logs) + present:
+            destination(r, want[r])
+    if len(a["items"]) != len(want) + len(logs):
         raise ValueError("duplicate result inventory entry")
     for r in dirs:
-        destination(r)
-    by_mount = {src: {} for src in rw.values()}
+        destination(r, None)
     for r, dest in a["links"]:
-        dst, top = destination(r)
+        if not isinstance(dest, str) or "\0" in dest:
+            raise ValueError(f"invalid writable link: {r}")
+        dst, top = destination(r, dest)
         if dst == top:
             raise ValueError(f"link leaves writable mount: {r}")
-        by_mount[top][os.path.relpath(dst, top)] = dest
         links[r] = dest
-    for group in by_mount.values():
-        check_links(group)
+    for members in by_mount.values():
+        check_links({r: v for r, v in members.items() if isinstance(v, str)}, members)
     if len(targets) != len(want) + len(links) + len(dirs) or len(links) != len(a["links"]):
         raise ValueError("overlapping mounted results")
     leaves = want.keys() | links.keys()
@@ -629,9 +716,10 @@ def publish(a, data, sp, tunnel, ops):
     sent = W.read_sent(root)
     if not sent or not a.get("token") or sent.get("token") != a["token"] or sent["to"] != frm or sent["step"] != sp["params"]["step"]:
         raise ValueError("wrong mounted workspace generation")
+    check_baseline(sent["writable"])
     marker = sp["done"][0]
     success = not a.get("partial")
-    proof = P.result_receipt(a.get("placement") or a["token"], frm, sp, a["items"], a["links"], dirs, partial=a.get("partial"))
+    proof = P.result_receipt(a.get("placement") or a["token"], frm, sp, a["items"], a["links"], dirs, partial=a.get("partial"), success=a.get("success"))
     targets, logs, want, links = destinations(a, sp, rw)
     wanted = entries(want, dirs, links)
     remote = f"{ops.reach(frm)}/{P.ROOT['data']}"
@@ -664,30 +752,20 @@ def publish(a, data, sp, tunnel, ops):
             raise ValueError("mounted generation changed while fetching")
         validate(mounts, root, data)
 
-    def marker_stamp():
-        path = join(root, marker)
-        if W.complete(root, marker):
-            st = os.lstat(path)
-            return [st.st_size, st.st_mtime_ns]
-        if C.exists(path + P.TMP):
-            raise ValueError("pending Store completion marker")
-        return None
-
     def commit(stamp):
         sent.pop("publishing", None)
         sent["published"] = dict(receipt=proof, marker=stamp)
-        C.atomic_write(join(root, P.WS_SENT), json.dumps(sent))
-        C.fsync_paths([meta])
+        W.write_sent(root, sent)
 
     retry = bool(sent.get("publishing"))
     cache = Verified(ops.root(), root)
     previous_commit = sent.get("published") or {}
-    if retry or previous_commit.get("receipt") == proof or previous_commit.get("marker") or marker_stamp():
+    if retry or previous_commit.get("receipt") == proof or previous_commit.get("marker") or W.marker_stamp(root, marker):
         with ops.lock(ops.root()):
             recheck()
             if retry and sent["publishing"] != proof:
                 raise ValueError("a different result publication is incomplete")
-            stamp = marker_stamp()
+            stamp = W.marker_stamp(root, marker)
             if not retry and previous_commit.get("receipt") == proof:
                 if stamp != previous_commit["marker"]:
                     raise ValueError("published completion marker changed")
@@ -698,7 +776,7 @@ def publish(a, data, sp, tunnel, ops):
             if previous_commit.get("marker"):
                 # An orphan may have lost the Hub assignment after the Store committed.
                 if (not a.get("placement") or stamp != previous_commit["marker"] or previous_commit["receipt"] !=
-                        P.result_receipt(a["token"], frm, sp, a["items"], a["links"], dirs)):
+                        P.result_receipt(a["token"], frm, sp, a["items"], a["links"], dirs, success=a["success"])):
                     raise ValueError("a different final result was already published")
             if stamp:
                 # A marker can precede the durable receipt. Only confirm exact contents.
@@ -739,12 +817,17 @@ def publish(a, data, sp, tunnel, ops):
         count.report()
 
     # Reserved under .taskq so backup scans can skip unpublished results.
-    with tempfile.TemporaryDirectory(dir=meta, prefix=".fetch-") as inbox:
+    reclaim(meta, proof)
+    if retry:
+        reclaim(join(ops.root(), P.ROOT["tmp"]), proof, single=True)
+    with receiver(meta, proof) as inbox:
         prefetch = a.get("prefetch")
         if prefetch:
             if not prefetch.startswith(".fetch-") or os.path.basename(prefetch) != prefetch:
                 raise ValueError("invalid fetch directory")
             prefetch = join(meta, prefetch)
+            if fetch_name(prefetch, P.digest(["prefetch", out])) != a["prefetch"]:
+                raise ValueError("unowned prefetch directory")
             ops.check_inbox(prefetch)
         paths, staged = ops.fetch(tunnel, frm, remote, inbox, {**want, **logs}, select, prefetch=prefetch,
                                   received=evidence.get("received"))
@@ -752,7 +835,7 @@ def publish(a, data, sp, tunnel, ops):
         with ops.lock(ops.root()):
             elapsed("lock wait")
             recheck()
-            if marker_stamp():
+            if W.marker_stamp(root, marker):
                 raise ValueError("unexpected Store completion marker")
             old, old_dirs = set(), set()
             for tgt, src in rw.items():
@@ -779,8 +862,7 @@ def publish(a, data, sp, tunnel, ops):
             sizes = ((targets[r], want[r][0] if r in incoming else 0) for r in (*incoming, *links, *dirs))
             tmp = receiving_volume(ops.root(), inbox, rw.values(), sizes, proof)
             sent["publishing"] = proof
-            C.atomic_write(join(root, P.WS_SENT), json.dumps(sent))
-            C.fsync_paths([meta])
+            W.write_sent(root, sent)
             new_dirs = {targets[d] for d in dirs}
             new = {targets[r] for r in (*want, *links)}
             gone = sorted(old - new)
@@ -812,9 +894,8 @@ def publish(a, data, sp, tunnel, ops):
             sent["writable"] = confirm()
             elapsed("final verification")
             if success:
-                C.atomic_write(join(root, marker), "")
-                C.fsync_paths([os.path.dirname(join(root, marker))])
-            stamp = marker_stamp()
+                W.commit_step(root, marker)
+            stamp = W.marker_stamp(root, marker)
             if bool(stamp) != success:
                 raise ValueError("completion marker changed during publication")
             commit(stamp)

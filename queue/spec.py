@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Validation and inspection of workspace steps frozen on the hub.
 
-  spec.py shell|done|begin|complete|failed --spec <JSON>
-  spec.py shell|done|begin|complete|failed --stdin   read a frozen spec without exposing arguments
+  spec.py shell|done --spec <JSON>
+  spec.py shell|done --stdin   read a frozen spec without exposing arguments
   spec.py collect --json < input.json machine-local collect() (cross-version reads use it): input {"specs": [spec...], "root": data dir
                                      (optional, as done), "wait": seconds (optional, default COLLECT_WAIT)}; output one @@JSON line
                                      {"version": ..., "tasks", "seglogs"[, "stuck", "errors"]}
@@ -241,14 +241,17 @@ def at_store(s):
     return dict(s, out=s["ws"]) if s.get("ws") else s
 
 
-def is_done(s, root):
+def is_done(s, root, added=None):
     """Done: every done item exists under out (one of a | separated item suffices).
     A missing file means not done; other read failures (disk gone) raise OSError and are not treated as not done."""
     fd = out_dir(s, root)
     os.stat(root)
-    if s.get("ws") and s.get("done") and s["done"][0].startswith(P.WS_DONE + "/"):
+    if s.get("ws") and s["out"] == s["ws"] and s.get("done") and s["done"][0].startswith(P.WS_DONE + "/"):
         import ws_files
         return ws_files.complete(fd, s["done"][0])
+    if P.copy_root(s["out"], shared=False):
+        import ws_files
+        return "success" in ws_files.execution(root, s["out"], added)
     return not P.done_missing(P.done_items(s.get("done")), lambda a: _C.exists(os.path.join(fd, a)))
 
 
@@ -333,7 +336,7 @@ def facts(items, root):
     for it in items:
         s = it["spec"]
         lean = it.get("lean")
-        done = is_done(s, root)
+        done = is_done(s, root, it.get("since"))
         row = out[s["key"]] = dict(done=done, log_age=None if lean and done else log_age(s, root), at=at)
         if not lean:
             fd = out_dir(s, root)
@@ -882,9 +885,6 @@ def env_function(s, data, repo=REPO):
     return "\n".join(["task_env() {", ":", *exports, "}"])
 
 
-MARKER_COMMANDS = ("done", "begin", "complete", "failed")
-
-
 def main(argv):
     sys.path.insert(0, HERE)
     import cfg
@@ -899,7 +899,7 @@ def main(argv):
         print(f"spec.py: {e}", file=sys.stderr)
         return P.EXIT["done_bad"]
     except OSError as e:
-        if cmd not in MARKER_COMMANDS:
+        if cmd not in ("done", "inputs"):
             raise
         print(f"spec.py: cannot read the data dir: {e}", file=sys.stderr)
         return DISK_RC
@@ -942,7 +942,7 @@ def stdin_spec():
 def _main(cmd, args):
     if cmd == "collect":
         return collect_cmd(args)
-    if cmd != "shell" and cmd not in MARKER_COMMANDS:
+    if cmd not in ("shell", "done", "inputs"):
         print(f"spec.py: unknown command {cmd}", file=sys.stderr)
         return 2
     if args == ["--stdin"]:
@@ -952,65 +952,27 @@ def _main(cmd, args):
     else:
         raise SpecError(f"{cmd} needs --spec <JSON> or --stdin")
     data = local_data()
-    if cmd in MARKER_COMMANDS and not data:
+    if cmd != "shell" and not data:
         raise SpecError("cannot tell this machine's data dir (TASKQ_DATA or machines.py data)")
     if cmd == "shell":
         print(shell_lines(s, data) + "\n" + env_function(s, data))
         return 0
-    return marker_command(cmd, s, data)
+    if cmd == "inputs":
+        if P.copy_root(s["out"], shared=False):
+            raise OSError("a staged task requires its worker lease")
+        return prepare_inputs(s, data)
+    return P.EXIT["done_yes"] if is_done(s, data) else P.EXIT["done_no"]
 
 
-def marker_command(cmd, s, data):
-    """Run one marker operation in this short-lived CLI process."""
-    root = os.path.join(data, expand(s["out"], data))
-    pipeline = _pipeline_step(s)
-    if pipeline:
-        # This CLI process only operates on an already staged copy. Anchor writes in
-        # that directory so atomic_write cannot recreate it after a concurrent move.
-        fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fchdir(fd)
-        finally:
-            os.close(fd)
-        root = "."
-    elif cmd != "begin":
-        return P.EXIT["done_yes"] if is_done(s, data) else P.EXIT["done_no"]
-    else:
-        os.makedirs(root, exist_ok=True)
-    if cmd == "begin":
-        for mount in (s.get("params", {}).get("mounted") or {}).get("mounts", []):
-            if mount["mode"] == "ro" and not _C.exists(os.path.join(root, mount["target"])):
-                print(f"missing read-only mount: {mount['target']}")
-                return P.EXIT["run_missing"]
-        if not pipeline:
-            return 0
-    import ws_files
-    marker = s["done"][0]
-    present = ws_files.complete(root, marker, include_pending=cmd != "done")
-    if cmd == "begin":
-        # Ignore command-created markers while running, including after an abrupt kill.
-        try:
-            os.lstat(marker + P.TMP)
-        except FileNotFoundError:
-            pass
-        else:
-            ws_files.reservation(marker + P.TMP)
-        nonce = os.urandom(P.LAUNCH_NONCE).hex()
-        _C.atomic_write(marker + P.TMP, nonce)
-        print(nonce)
-        return 0
-    if cmd != "done":
-        launch = os.environ.get("TASKQ_LAUNCH_ID", "")
-        ws_files.reservation(marker + P.TMP, expected=launch)
-        if cmd == "complete":
-            _C.atomic_write(marker, "")
-        elif present:
-            os.unlink(marker)
-        ws_files.reservation(marker + P.TMP, expected=launch)
-        os.unlink(marker + P.TMP)
-        _C.fsync_paths(ws_files.dirs_up(root, [marker]), missing_ok=True)
-        present = ws_files.complete(root, marker)
-    return P.EXIT["done_yes"] if present else P.EXIT["done_no"]
+def prepare_inputs(s, data):
+    path = os.path.join(data, expand(s["out"], data))
+    if not P.copy_root(s["out"], shared=False):
+        os.makedirs(path, exist_ok=True)
+    for mount in (s.get("params", {}).get("mounted") or {}).get("mounts", []):
+        if mount["mode"] == "ro" and not _C.exists(os.path.join(path, mount["target"])):
+            print(f"missing read-only mount: {mount['target']}")
+            return P.EXIT["run_missing"]
+    return 0
 
 
 def local_data():

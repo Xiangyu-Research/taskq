@@ -67,7 +67,7 @@ def snapshot():
     return (open(queue, "rb").read(), E.keys(), E.taskq.claim_info(key))
 before = snapshot()
 assert before[1][key]["accepted"] and before[2]
-for core, options in [(OLDC, ["drop", "workspace-1"]), (sys.argv[4], ["drop"])]:
+for core, options in [(OLDC, ["drop", "workspace-8"]), (sys.argv[4], ["drop"])]:
     mixed = subprocess.run([sys.executable, os.path.join(core, "queue", "site_ops.py"), *options],
                            env=dict(os.environ, TASKQ_ROOT=E.SITE["root"]), input="{}", capture_output=True, text=True)
     assert mixed.returncode and "usage: site_ops" in mixed.stderr and snapshot() == before, mixed
@@ -265,7 +265,20 @@ def live_jobs():
 
 
 try:
-    C.write_format(proto.FORMAT)
+    import migrate
+    C.write_format(7)  # the fixture Hub does not normally write its stamp
+    for root in (ROOT, M.MACHINES[M.store()]["root"]):
+        stamp = os.path.join(root, proto.ROOT["format"])
+        assert C.format_on_disk(stamp) == 7
+        migrate.offline(root, False)
+        assert C.format_on_disk(stamp) == 7
+        migrate.offline(root, True)
+        assert C.format_on_disk(stamp) == proto.FORMAT
+    migrate.offline(None, False)
+    assert C.format_on_disk() == 7
+    migrate.offline(None, True)
+    assert C.format_on_disk() == proto.FORMAT
+    ok("read-only inventory followed by a coordinated upgrade of all three stamps", True)
     ok("drained Hub has no pending claims or placements", not ro_db("SELECT * FROM claim") and not ro_db("SELECT * FROM placed"))
     ok("old worker is gone before switching", not live_jobs())
     old_result = os.path.join(SD, "cut", "out_a", "result.json")
@@ -288,6 +301,13 @@ try:
     msgs, stuck = run_pass()
     cur = os.path.basename(os.path.realpath(os.path.join(ROOT, proto.ROOT["current"])))
     ok("the first drained pass deploys the candidate", cur == NBID and NBID != st["bid"], (cur, msgs, stuck))
+    replay = subprocess.run([sys.executable, os.path.join(CORE, "queue", "site_ops.py"), "drop"],
+                            input="{}", text=True, capture_output=True, env=dict(os.environ, TASKQ_ROOT=ROOT))
+    assert replay.returncode and "usage: site_ops" in replay.stderr
+    stale = subprocess.run([sys.executable, "-c", "import common; assert common.format_problem()"],
+                           env=dict(st["env"], TASKQ_ROOT=ROOT, TASKQ_FORMAT_ANY="0", TASKQ_DIR=""),
+                           cwd=os.path.join(OLDC, "queue"))
+    ok("old command replay rejected, old code cannot reopen the upgraded root", not stale.returncode)
     import pipeline
     import ws
     rootb = os.path.join(SD, "cut", "b")

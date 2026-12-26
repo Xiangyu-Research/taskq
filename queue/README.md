@@ -681,8 +681,11 @@ ended, and a number now held by another process proves the old session empty. It
 its session is verified clear, also when it shuts down. While it waits, its usage report carries `stopping_since`; once that is older than
 `GIVEUP`, the hub lists the problem `site:<machine>:stopping:<worker>`. To give up on such a session, kill the worker with SIGKILL:
 nothing is released, and its claims expire after `STALE_BEAT` and run again. A failure the runner reported before a stop stays a
-failure. `spec.py begin` writes a random nonce into the completion reservation and prints it; only the launch holding that nonce
-may complete or fail it, and a stopped runner whose session cannot be confirmed gone leaves the reservation in place.
+failure. For a mounted step the last lease check, input check and launch registration share the queue lock.
+The launcher holds a fresh nonce privately and passes it back over stdin only after reaping the training session.
+`finish-run` checks the original lease, executor submission, directory and launch under the same lock.
+Success replaces the launch hash with a completion proof. Failure clears that launch. An unconfirmed session
+retains its launch evidence. Files created inside the copy cannot mark execution successful.
 The worker settles each result against its original claim token. It retries uncertain writes for a limited
 time without renewing finished tasks.
 
@@ -695,7 +698,7 @@ when the new side accepts the very same handoff (its digest) and nothing changed
 the new worker checks it again and adopts the tasks without restarting them, then checks each session's start time before it
 signals or counts it. Idle and busy switches both require the v2 launcher probe, the original launch environment and the exact integer task count.
 A supervised command starts only after publishing its session leader and positive birth time. A missing birth is never reconstructed.
-A pipeline reservation must contain one 32-character lowercase hexadecimal launch nonce and belong to this user with a single link.
+Worker handoff requires compatible disk formats. A format change requires the coordinated cutover below.
 Any failed check of the new bundle (its environment, its probe, a refused or unreadable dry read, the exec) holds the worker: it
 keeps supervising and renewing what runs, claims nothing new, gives the reason as its gate (said once, again only when it changes)
 and reports `held_since`, and tries again after a short wait; the hold ends when `current` names a bundle it can switch to or its
@@ -996,18 +999,33 @@ Keep files stable until staging finishes.
 
 ### Store and site_ops
 
-All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
+All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op> [workspace-8]` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
 operations is at the top of site_ops.py.
 
 ### Data, cleanup and fetching
 
-- Each placement owns a private executor copy. Ordinary files are scratch. Only rw mounts and task logs return.
-  A ro mount points to a shared version of the source. Its cache key includes directories, file names, sizes,
-  modification times and change times. Staging verifies all members after creating the last link. Temporary writes reserve exclusive names.
-  To repair missing shared inputs under the staging lock, the executor must confirm every affected task is
-  waiting for inputs with no worker or claim. A running task or an uncertain state postpones repair.
-  Unknown entries, including old completion markers, stop staging without deleting anything.
+- Each placement owns one private executor copy. Ordinary files are scratch. Only rw mounts and task logs return.
+  The Store sends a canonical inventory grouped by private, writable and versioned read-only roots. An empty root has a
+  directory member. A missing writable source has no members and starts as an empty directory in the copy.
+  Checks include file digest, directory membership, type, link text and boundaries. The executor verifies a shared
+  version independently of any private copy. Its local digest index can be reused only with stable device, inode,
+  size, mtime and ctime. Coarse change times or a missing index force a fresh read.
+- The Hub serializes placement and cleanup per site. The executor creates a private receiver under `data/.receive`.
+  The tunnel writes numbered files. Assembly seals the inbox against writers and checks only declared members.
+  The executor takes the data lock before the queue lock for final installation. No network transfer runs under either.
+  It installs shared roots before private ones with atomic no-replace or exchange and checks the final layout.
+  Linux renameat2 support and a common mount for the receiver and executor copies are required.
+- Before exposing a private root, the executor records its device and inode with a digest of site, key, assignment
+  and inventory in `state/copies`. A retry can discard an unaccepted tree only with its original directory identity
+  and no matching queue entry. The Hub saves placement and Store baseline before admission. The executor writes
+  the queue row first, then binds its exact `added` time to the copy record under the lock. A crash between those writes
+  blocks launch. Verification with the original proof and frozen row can complete the binding. A lost reply after
+  launch needs no reset of the writable tree. Stopped reassignment verifies that tree against the returned checkpoint.
+- Repair requires the original submission and input event. Missing ordinary inputs may be restored. A damaged
+  shared version is replaced only if owned and unused or all affected original users are waiting for input without
+  workers, claims or control errors. The writable tree, including intentional deletions, stays with the task.
+  Unexpected or unowned roots are protected for inspection. Cold cache cleanup cannot substitute for repair.
 - Unordered pipelines cannot share overlapping sources when either writes. Submit with an explicit after dependency.
   Dispatch checks occupied sources again, including ancestor paths.
 - A placement stores private and shared roots, a digest for resends and the private copy’s initial allocated bytes.
@@ -1017,7 +1035,12 @@ operations is at the top of site_ops.py.
 - Fetch checks the assignment against the Store’s sent inventory. If the claim is gone, an exact placement receipt
   also fences publication. The Store verifies the incoming files in a temporary directory, checks for concurrent edits,
   mirrors rw changes and deletions, then writes the completion marker last. A partial sync never publishes success.
-  Replies bind the result listing to the assignment or orphan placement and, for partial results, the failed or stopped attempt.
+  A full result binds the execution proof to the listing and assignment or orphan placement. Progress binds
+  the failure or stop identity. The Store records the publishing receipt before changing any writable member.
+  On each target mount it needs space and a private staging area. Same-mount files move from the fetch inbox.
+  For other mounts the configured Store root's `tmp` must be on the destination mount. Installation is per file.
+  The Store confirms the final tree and both log copies before committing `.taskq/done/<step>` and the final receipt
+  in `.taskq/sent.json`. Completion queries never need to read the dispatch inventory.
   If the reply is lost, a retry verifies the published contents before acknowledging them. A completion marker alone
   cannot authorize removal of an executor's finished copy.
   When the Hub also runs the Store, a signed transfer allocation can send inventory batches during the scan.
@@ -1365,11 +1388,30 @@ another, a scheduling pass does nothing but say (and push once) that `taskq self
 stage/fetch` refuse, and `taskq worker next` claims nothing (exit code 12, paused; tasks already running keep going); `taskq plan` notes it. Workers
 of older bundles do not read the stamp. A new root made by relay and a new hub (no database yet) are stamped with the current format.
 
-`taskq self migrate` checks the Hub and all configured roots against `proto.FORMAT`. Only Hub schema 17 is supported.
-`--apply` initializes a genuinely empty database under the pass lock after a snapshot, with retention set by
-`proto.SNAPSHOT_KEEP`. Existing databases stay unchanged. Convert older backups on an isolated copy using a release
-that supports their schema. Resolve unsupported controls and active constraints there before switching. Preserve the
-original frozen definition of every placed task.
+`taskq self migrate` checks the Hub and all configured roots. Only Hub schema 17 is supported.
+The default `--apply` initializes an empty Hub database under the pass lock after a snapshot. It does not
+upgrade existing roots remotely.
+
+Format 8 introduces mandatory `workspace-8` arguments on workspace operations, including queue edits, and a
+different execution record. Upgrade all writers together. The public status, collect, tunnel and Worker handoff
+versions remain unchanged.
+
+1. Restrict new assignments under the old release. Keep contact for old jobs to finish, return results and retire
+   their copies. Reconcile uncertain removals, pending publication, old part journals, incomplete baselines and
+   suspicious missing files there. Preserve both originals when intent is unclear. Respect paused sites.
+2. Check fresh reports, scheduler queues, detached receivers, command sessions and idle workers independently.
+   Stop all writers, including Hub passes and launchers. Archive old binaries, database, stamps and result evidence.
+   Test the actual target mounts and free space. A missing report is a blocker.
+3. With the candidate available offline run `taskq self migrate --offline-root PATH` locally on each root, then
+   `taskq self migrate --offline-hub` at the Hub. These local inventories cannot prove external processes have
+   exited. Review those checks separately. After approval repeat each command with `--apply` to stamp drained
+   format 7 state. No queue row, old result or shared input needs bulk conversion. The Hub takes a snapshot.
+4. Switch bundles and verify the format check across the installation before reopening assignments. Observe
+   admission, hot reuse, partial progress, successful publication, next-step eligibility and last-user cache cleanup.
+   Stop on identity errors, unaccounted writers, content conflicts or early release.
+5. Before any new writes the old installation can resume with its original stamps. After conversion keep
+   scheduling closed and reconcile with the writer for each format. Never roll old binaries back onto new state
+   or overwrite later user results with an old snapshot.
 
 ### Moving a dir tree
 

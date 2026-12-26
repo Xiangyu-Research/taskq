@@ -58,10 +58,11 @@ class Delivery(TestCase):
                 shutil.copy2(Path(src) / r, Path(inbox) / r)
             items(receive)
             return []
-        marker = self.sp["done"][0]
-        if not partial:
-            fixture.write(self.private / marker, "")
-        listing = listing or O.op_list(dict(key="job", out=self.sp["out"], marker=marker, rw_targets=["out"]))
+        if not listing:
+            fixture.delivered(self.root, self.ex.out, 1)
+            if not partial:
+                fixture.succeeded(self.root, self.ex.out)
+            listing = O.op_list(dict(key="job", out=self.ex.out, added=1, rw_targets=["out"]))
         with patch.object(O, "reach", return_value=str(self.root)):
             return M.publish(dict(listing, frm="site", token="test", partial=partial), str(self.store),
                              self.sp, SimpleNamespace(pull=pull), O)
@@ -87,6 +88,15 @@ class Delivery(TestCase):
         self.deliver()
         self.assertEqual((self.private / self.names[0]).read_text(), "user")
         self.assertFalse(O.op_prepare_copy(self.req)["missing"])
+
+    def test_shared_source_hit(self):
+        other = self.home.parent / "another"
+        other.mkdir()
+        self.sp.update(ws=str(other), key="other", out=ws.mounted_copy("other"))
+        with patch.object(M.C, "sha256", wraps=M.C.sha256) as hashed:
+            self.prepare()
+        if (self.ro / "first").stat().st_ctime_ns % P.MTIME_RES:
+            self.assertNotIn(self.ro / "first", [Path(c.args[0]) for c in hashed.call_args_list])
 
     def test_cache_identity(self):
         self.deliver()
@@ -137,6 +147,90 @@ class Delivery(TestCase):
         self.assertFalse(self.publish("failed-1")["deleted"])
         self.assertEqual((self.rw / "keep.tunnelpart").read_text(), "declared")
 
+    def test_marker_cut(self):
+        import spec
+        import ws_files as W
+        self.deliver()
+        out = self.sp["out"]
+        fixture.delivered(self.root, out, 1)
+        fake = self.private / self.sp["done"][0]
+        fixture.write(fake, "not success")
+        self.assertFalse(spec.is_done(self.sp, str(self.data)))
+        request = dict(key="job", added=1, out=out, rw_targets=["out"])
+        def run(kill):
+            nonce = W.begin(self.root, out, 1)
+            replace = os.replace
+            def stop(src, dst, **kw):
+                if str(dst) == W.owner_path(self.root, out):
+                    kill()
+                replace(src, dst, **kw)
+            with patch.object(os, "replace", side_effect=stop):
+                W.finish(self.root, out, 1, nonce, True)
+        fixture.crash_at(run)
+        self.assertFalse(spec.is_done(self.sp, str(self.data)))
+        self.assertNotIn("success", O.op_list(request))
+        (self.private / self.names[0]).unlink()
+        task = dict(state="input", key="job", input_since=4, added=1)
+        self.req["repair"] = dict(added=1, input_since=4, users={}, previous=self.ex.shared)
+        with patch.object(O, "local_status", return_value=dict(tasks=[task])):
+            self.deliver()
+        self.assertTrue((self.private / self.names[0]).exists())
+        first = W.begin(self.root, out, 1)
+        second = W.begin(self.root, out, 1)
+        for success in (True, False):
+            with self.assertRaises(OSError):
+                W.finish(self.root, out, 1, first, success)
+        W.finish(self.root, out, 1, second, True)
+        result = O.op_list(request)
+        self.assertTrue(result["success"])
+        self.assertNotIn(str(fake.relative_to(self.data)), [r[0] for r in result["items"]])
+        self.assertTrue(spec.is_done(self.sp, str(self.data)))
+        with self.assertRaises((O.Bad, OSError)):
+            O.op_list(dict(request, added=2))
+        self.private.rename(self.private.with_name("retired"))
+        with self.assertRaises(OSError):
+            spec.is_done(self.sp, str(self.data))
+
+    def test_late_baseline(self):
+        import ws_files as W
+        self.deliver()
+        old = dict(ws=str(self.home), step=1, token="test", to="site", writable=self.ex.writable)
+        self.assertTrue(M.remember(dict(old, new_token="other")))
+        self.assertFalse(M.remember(old))
+        self.assertEqual(W.read_sent(str(self.home))["token"], "other")
+
+    def test_untrusted_success(self):
+        with self.assertRaises(ValueError):
+            P.result_receipt("test", "site", self.sp, [], [], [], success=True)
+        self.assertNotEqual(*(P.result_receipt("test", "site", self.sp, [], [], [], success=s*64) for s in "ab"))
+
+    def test_receiver_in_use(self):
+        import delivery
+        import fcntl
+        check = O.op_prepare_copy(self.req)
+        path = delivery.inbox(str(self.root), self.ex.out, check["inbox"])
+        fd = os.open(path, os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            with self.assertRaises(BlockingIOError):
+                O.op_prepare_copy(dict(self.req, inbox=check["inbox"]))
+            self.deliver()
+            os.close(os.open("late", os.O_CREAT | os.O_EXCL, dir_fd=fd))
+            self.assertFalse((self.private / "late").exists())
+        finally:
+            os.close(fd)
+        self.deliver()
+        self.assertFalse(list(self.data.rglob("late")))
+
+    def test_initial_replay(self):
+        import ws_files as W
+        self.deliver()
+        (self.private / "out/first").write_text("progress")
+        self.publish("failure")
+        after = W.read_sent(str(self.home))
+        self.assertFalse(M.remember(dict(ws=str(self.home), step=1, token="test", to="site", writable=self.ex.writable)))
+        self.assertEqual(after, W.read_sent(str(self.home)))
+
     def test_wrong_inbox(self):
         check = O.op_prepare_copy(self.req)
         fixture.receive(self.root, dict(check, files=check["missing"]), self.ex.wire, self.sp)
@@ -160,13 +254,47 @@ class Delivery(TestCase):
                 self.publish("tmpfs")
             self.assertTrue((target / self.names[1]).is_file())
             # The Store's managed tmp volume is now on the destination mount.
-            listing = O.op_list(dict(key="job", out=self.sp["out"], marker=self.sp["done"][0], rw_targets=["out"]))
+            listing = O.op_list(dict(key="job", out=self.sp["out"], added=1, rw_targets=["out"]))
             store = Path(path) / "store"
             with patch.dict(os.environ, TASKQ_ROOT=str(store)), patch.object(O, "root", return_value=str(store)):
                 (store / "data").mkdir(parents=True)
                 self.publish("tmpfs", listing)
             self.assertEqual((target / "new").read_text(), "across")
             self.assertFalse((target / self.names[1]).exists())
+
+    def test_before_member_identity(self):
+        import errno
+        self.deliver()
+        (self.private / "out/new").write_text("published")
+        def run(kill):
+            rename, replace = os.rename, os.replace
+            def cross(src, dst, **kw):
+                if Path(dst) == self.rw / "new":
+                    raise OSError(errno.EXDEV, "other disk")
+                return replace(src, dst, **kw)
+            def interrupted(src, dst, **kw):
+                if Path(src).name == "member":
+                    kill()
+                return rename(src, dst, **kw)
+            with patch.object(os, "replace", side_effect=cross), patch.object(os, "rename", side_effect=interrupted):
+                self.publish("early")
+        fixture.crash_at(run)
+        unknown, = (self.root / "tmp").glob(".fetch-*/member")
+        unknown.write_text("external")
+        self.publish("early")
+        self.assertEqual(unknown.read_text(), "external")
+        self.assertEqual((self.rw / "new").read_text(), "published")
+
+    def test_dangling_wire(self):
+        for text in ("absent", "first/../first", "first/"):
+            invalid = self.ex.wire
+            rows, = (rows for _, mode, rows in invalid["roots"] if mode == "rw")
+            rows.append(["dangling", text])
+            with self.assertRaises(ValueError):
+                M.Inventory(invalid)
+            with self.assertRaises(ValueError):
+                M.destinations(dict(items=[], mounted_dirs=[self.ex.out + "/out"],
+                                    links=[[self.ex.out + "/out/alias", text]]), self.sp, {"out": str(self.rw)})
 
     def test_publish_cut(self):
         import errno
@@ -189,6 +317,20 @@ class Delivery(TestCase):
         for _ in range(2):
             self.publish("cut")
         self.assertEqual((self.rw / "new").read_text(), "published")
+        self.assertFalse(list((self.root / "tmp").glob(".fetch-*")))
+        self.assertFalse(list((self.home / P.WS_DIR).glob(".fetch-*")))
+
+    def test_scan_changed(self):
+        import ws_files as W
+        self.deliver()
+        fixture.delivered(self.root, self.ex.out, 1)
+        inventory = M.inventory
+        def restarted(*args, **kw):
+            result = inventory(*args, **kw)
+            W.begin(self.root, self.ex.out, 1)
+            return result
+        with patch.object(M, "inventory", side_effect=restarted), self.assertRaises(O.Bad):
+            O.op_list(dict(key="job", out=self.ex.out, added=1, rw_targets=["out"]))
 
     def test_cache_dirs(self):
         self.deliver()
@@ -196,6 +338,19 @@ class Delivery(TestCase):
         diff = O.op_prepare_copy(self.req)
         self.assertFalse((self.private / "ro/empty").exists())
         self.assertTrue(diff["changed"])
+        shared, = self.ex.shared
+        self.assertEqual(O.op_prepare_copy(dict(self.req, users={shared: ["peer"]})), dict(busy=["peer"]))
+        fixture.delivered(self.root, self.ex.out, 1)
+        self.req["repair"] = dict(added=1, input_since=7, previous=[shared], users={shared: {"peer": 2}})
+        idle = dict(key="job", state="input", added=1, input_since=7)
+        peer = dict(key="peer", state="input", added=2, input_since=5)
+        for peers in ([], [dict(peer, state="running")], [dict(peer, control_error=True)]):
+            with patch.object(O, "local_status", return_value=dict(tasks=[idle, *peers])):
+                self.assertEqual(O.op_prepare_copy(self.req), dict(busy=["peer"]))
+                self.assertFalse((self.private / "ro/empty").exists())
+        with patch.object(O, "local_status", return_value=dict(tasks=[idle, peer])):
+            self.deliver()
+        self.assertTrue((self.private / "ro/empty").is_dir())
 
     def test_duplicate_inventory(self):
         with self.assertRaises((ValueError, O.Bad)):

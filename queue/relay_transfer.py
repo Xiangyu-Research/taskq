@@ -6,7 +6,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -116,10 +115,10 @@ def check_stopped(name, request, ex):
     """The last partial fetch must have published every checkpoint before we rebind a stopped copy."""
     from mounted import entries, flatten, matches
     key, out = request["key"], request["out"]
-    result = meta_op(name, "list", dict(key=key, out=out, marker=request["marker"], rw_targets=list(ex.writable)), None)
+    result = meta_op(name, "list", dict(key=key, out=out, added=request["stopped"], rw_targets=list(ex.writable)), None)
     actual = entries({r: v for r, *v in result["items"] if C.under(r, out)}, result["mounted_dirs"], dict(result["links"]))
     expected = flatten(out, ex.writable)
-    if result["done"] or actual.keys() != expected.keys() or not all(matches(v, expected[r]) for r, v in actual.items()):
+    if result.get("success") or actual.keys() != expected.keys() or not all(matches(v, expected[r]) for r, v in actual.items()):
         raise RelayError(f"{key}: stopped executor results differ from the Store; keeping the copy")
 
 
@@ -145,7 +144,8 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
     if waiting(key, say):
         return outcome("deferred")
     mounted = pipeline_mounts(real)
-    ex = meta_op(None, "inventory", dict(spec=real), None)
+    ex = meta_op(None, "inventory", dict(spec=real, initial=True), None)
+    previous_sent = ex.pop("previous", None)
     if ex.get("out") != real["out"]:
         raise RelayError("store did not return a mounted inventory")
     try:
@@ -154,7 +154,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
         raise RelayError(f"invalid Store inventory: {e}") from None
     private, shared = ex.out, ex.shared
     roots = [private, *shared]
-    request = dict(key=key, marker=real["done"][0], **ex.wire)
+    request = dict(key=key, **ex.wire)
     inventory = proto.digest(ex.wire)
     request["proof"] = proto.delivery_proof(name, key, token, inventory)
 
@@ -252,7 +252,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             if not kept:
                 ST.update_state(lambda st: ST.chill(st, name, set(shared)), "keys", "cold", site=name)
         if idle is None:
-            confirm_sent(name, real, token, ex)
+            confirm_sent(name, real, token, ex, previous=previous_sent)
         if cancelled():
             return outcome("cancelled")
         if idle is None:
@@ -473,7 +473,9 @@ def admission(name, key, row):
         raise RelayError(f"{key}: invalid copy")
     if copy.accepted:
         return dict(added=copy.remote_added)
-    return dict(proof=proto.delivery_proof(name, key, copy.placement.claim_token, row.get("inventory")))
+    if not row.get("inventory"):
+        raise RelayError(f"{key}: missing delivery inventory")
+    return dict(proof=proto.delivery_proof(name, key, copy.placement.claim_token, row["inventory"]))
 
 
 def verify_baseline(name, row, real, ex):
@@ -556,7 +558,9 @@ def list_results(name, request, real, stack):
     meta = os.path.join(root, proto.WS_DIR)
     if os.path.islink(meta) or not os.path.isdir(meta):
         raise RelayError("missing or linked workspace metadata")
-    inbox = stack.enter_context(tempfile.TemporaryDirectory(dir=meta, prefix=".fetch-"))
+    scope = proto.digest(["prefetch", out])
+    mounted.reclaim(meta, scope)
+    inbox = stack.enter_context(mounted.receiver(meta, scope))
     tunnel = transfer_job.sync().tunnel()
     cache = mounted.Verified(os.path.expanduser(RM.root(M.store())), root)
     cache.load()
@@ -566,8 +570,6 @@ def list_results(name, request, real, stack):
     def inventory(emit):
         def receive(rows):
             for r, n, mt, digest in rows:
-                if r == os.path.join(out, request["marker"]):
-                    continue
                 if (r in offered or type(n) is not int or n < 0 or type(mt) is not int
                         or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
                     raise ValueError("invalid streamed result")
@@ -624,7 +626,7 @@ def _fetch(name, key, say, token, placement, partial, stack):
         raise RelayError(f"{key}: the staging record belongs to a different claim")
     real = copy.spec()
     mounted = pipeline_mounts(real)
-    request = dict(out=real["out"], key=key, marker=real["done"][0],
+    request = dict(out=real["out"], key=key, added=copy.remote_added,
                    rw_targets=[m["target"] for m in mounted["mounts"] if m["mode"] == "rw"])
     try:
         started = time.monotonic()
@@ -632,11 +634,11 @@ def _fetch(name, key, say, token, placement, partial, stack):
         say(f"result inventory and prefetch: {time.monotonic() - started:.3f}s")
     except (RuntimeError, ValueError) as e:
         raise RelayError(f"could not list outputs of {key}: {e}") from None
-    if not res["done"] and not partial:
+    if not res.get("success") and not partial:
         raise RelayError(f"{key} is not done on {M.label(name)} yet")
-    if partial and res["done"]:
+    if partial and res.get("success"):
         raise RelayError(f"{key}: now complete, not publishing a partial result")
-    proof = proto.result_receipt(token or placement, name, real, res["items"], res["links"], res["mounted_dirs"], partial=partial)
+    proof = proto.result_receipt(token or placement, name, real, res["items"], res["links"], res["mounted_dirs"], partial=partial, success=res.get("success"))
     # cmd_release checks for a running fetch under the same lock. Once accepted here,
     # the assignment cannot change while the store verifies and commits the results.
     full_fetch = not partial and bool(token)
@@ -663,7 +665,7 @@ def _fetch(name, key, say, token, placement, partial, stack):
             r = RM.store_op("publish", dict(frm=name, spec=real, items=res["items"], links=res["links"], prefetch=prefetch,
                                          evidence=evidence,
                                          token=k.get("claim_token"), placement=placement,
-                                         mounted_dirs=res["mounted_dirs"], partial=partial),
+                                         mounted_dirs=res["mounted_dirs"], partial=partial, success=res.get("success")),
                             timeout=proto.MOVE_TIMEOUT, say=say)
         except RuntimeError as e:
             raise RelayError(f"could not fetch {key} to the store: {e}") from None
@@ -759,9 +761,16 @@ def abandon(name, key, placement, *, note=None, validate=None):
         if not held or not executor_absent(name, key):
             raise RelayError(f"{key}: staging may have queued it on {name}; retry next pass")
 
-        def retire(row, lease):
+        def check(row, lease):
             if validate and (why := validate()):
                 raise RelayError(why)
+        # Revoke the unaccepted tree under the executor's admission lock before forgetting its proof.
+        _edit_copy(name, key, copy, note, check)
+        if RM.op(name, "drop", dict(key=key, **admission(name, key, rec))) is not True:
+            raise RelayError(f"{key}: unaccepted copy cleanup unconfirmed")
+
+        def retire(row, lease):
+            check(row, lease)
             if lease and (why := taskq.return_assignment(name, key, lease, note)):
                 raise RelayError(why)
             return True

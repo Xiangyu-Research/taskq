@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-from unittest.mock import patch as inject
 import subprocess
 
 from testdata import fixture
@@ -10,7 +9,8 @@ fixture.use()
 os.environ["HOME"] = fixture.tmpdir()
 os.environ["TASKQ_MACHINE"] = "hub"
 os.environ["TASKQ_STATE"] = fixture.tmpdir()
-data = Path(fixture.tmpdir()).resolve()
+data = Path(fixture.tmpdir()).resolve() / "data"
+data.mkdir()
 os.environ["TASKQ_DATA"] = str(data)
 import cfg  # noqa: E402
 import proto as P  # noqa: E402
@@ -195,8 +195,9 @@ fixture.ok("equal length does not imply the same prerequisite, cycles through sa
 
 def run_step(command):
     sp = spec.sendable(dict(step, cmd=command))
-    return subprocess.run(["bash", str(Path(__file__).with_name("run_task.sh")), "--stdin"], env=dict(os.environ, TASK_JOBTAG="fixture"),
-                          input=json.dumps(sp), text=True, capture_output=True)
+    return subprocess.run(["python3", str(Path(fixture.FIX) / "launch.py"), json.dumps(sp),
+                           str(Path(__file__).with_name("run_task.sh"))], env=dict(os.environ, TASK_JOBTAG="fixture"),
+                          text=True, capture_output=True)
 
 
 copy = data / step["out"]
@@ -211,60 +212,24 @@ copy.unlink()
 assert (external / "item").read_text() == "preserved"
 fixture.ok("a missing or linked staged copy cannot become an empty successful publication", True)
 
-# Already staged copies may be picked up by a new worker after the bundle switches.
 copy.mkdir()
-assert run_step("mv .taskq old-reservation").returncode == 5 and not done.exists()
-fixture.ok("the worker cannot publish to a copy that lost its pending marker", True)
-legacy = 'bash -c "$(printf %s dHJ1ZQ== | base64 -d)" && mkdir -p .taskq/done && : > .taskq/done/1.part && mv -f .taskq/done/1.part .taskq/done/1'
-for command, rc in [("false", 1), ("mkdir -p .taskq/done && touch .taskq/done/1; exit 8", 1), ("echo '{data} {repo}' > literal", 0), (legacy, 0)]:
+for command, rc in [("false", 1), ("mkdir -p .taskq/done && touch .taskq/done/1; exit 8", 1), ("echo '{data} {repo}' > literal", 0)]:
     run = run_step(command)
-    assert run.returncode == rc and done.is_file() == (rc == 0), (run.returncode, run.stdout, run.stderr)
-    if not rc:
-        assert not done.is_symlink() and spec.is_done(step, str(data))
-        done.unlink()
+    assert run.returncode == rc and spec.is_done(step, str(data)) == (rc == 0), (run.returncode, run.stdout, run.stderr)
 assert (copy / "literal").read_text() == "{data} {repo}\n"
-fixture.ok("the worker runs literal commands and previously staged copies, only marking successful exits", True)
+fixture.ok("command-created files never attest to success; commands retain literal braces", True)
 
-
-def marker(cmd, launch=""):
-    run = subprocess.run(["python3", str(Path(__file__).with_name("spec.py")), cmd, "--stdin"], text=True, capture_output=True,
-                         input=json.dumps(spec.sendable(step)), env=dict(os.environ, TASKQ_LAUNCH_ID=launch))
-    return run.returncode, run.stdout.strip()
-
-
-(rc1, first), (rc2, second) = marker("begin"), marker("begin")
-assert rc1 == rc2 == 0 and first and second and first != second, (first, second)
-assert marker("complete", first)[0] == P.EXIT["done_unreadable"] and not done.exists()
-assert marker("failed", first)[0] == P.EXIT["done_unreadable"]
-assert marker("complete", second)[0] == P.EXIT["done_yes"] and done.is_file()
-done.unlink()
-fixture.ok("an older launch of the same step can neither complete nor fail the newer launch's reservation", True)
-rc, launch = marker("begin")
-pending = Path(str(done) + P.TMP)
-pending.chmod(0o600)
-os.link(pending, str(pending) + ".extra")
-assert marker("complete", launch)[0] == P.EXIT["done_unreadable"] and not done.exists()
-os.unlink(str(pending) + ".extra")
-pending.chmod(0o644)
-assert rc == 0 and marker("complete", launch)[0] == P.EXIT["done_yes"] and done.is_file(), launch
-done.unlink()
-fixture.ok("permission and link changes to the reservation during the run do not block its own completion", True)
-
-pending.write_text("f"*32)
-with inject.object(os, "geteuid", return_value=os.geteuid()+1), raises(OSError, "invalid completion"):
-    ws_files.reservation(pending)
-read = os.read
-def replacing(fd, n):
-    data = read(fd, n)
-    pending.unlink()
-    pending.write_bytes(data)
-    return data
-with inject.object(os, "read", replacing), raises(OSError, "invalid completion"):
-    ws_files.reservation(pending)
-pending.write_text("")
-assert marker("begin")[0] == P.EXIT["done_unreadable"] and pending.read_bytes() == b""
-pending.unlink()
-fixture.ok("wrong owner, replacement and an empty reservation block publication and reuse", True)
+owner = Path(ws_files.owner_path(str(data.parent), step["out"]))
+with patch.object(os, "geteuid", return_value=os.geteuid()+1), raises(OSError, "unsafe"):
+    spec.is_done(step, str(data))
+os.link(owner, str(owner) + ".extra")
+with raises(OSError, "unsafe"):
+    spec.is_done(step, str(data))
+os.unlink(str(owner) + ".extra")
+owner.write_text("{}")
+with raises(OSError, "invalid"):
+    spec.is_done(step, str(data))
+fixture.ok("wrong owner, hard links and invalid records block execution", True)
 
 # A dependency orders the whole mount, including aliases through ancestor paths.
 source = data / "overlap"

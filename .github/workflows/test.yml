@@ -24,6 +24,7 @@ jobs:
         run: |
           test "$(git rev-parse --is-shallow-repository)" = false
           git cat-file -e '12e27a1cba7d46fa2f82ca719df0a5daf5afead1^{commit}'
+          git cat-file -e 'f5f6ab5aba4e7f255b36ca856fcc9be71d097be9^{commit}'
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

@@ -60,7 +60,7 @@ def transfer(req):
 assert not transfer(request)["missing"]
 fixture.delivered(root, out, added=2)
 with patch.object(SO.C, "sha256", wraps=SO.C.sha256) as digest:
-    listing = SO.op_list(dict(out=out, key=key, marker=".taskq/done/1", rw_targets=["rw"]))
+    listing = SO.op_list(dict(out=out, key=key, added=2, rw_targets=["rw"]))
     assert len(listing["items"]) == 2 and not digest.called
 fixture.passed("the result scan reuses verified writable inputs")
 assert os.readlink(dest / "rw/ref") == "alias/../x" and (dest / "rw/ref").read_text() == "inner"

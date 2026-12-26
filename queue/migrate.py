@@ -97,6 +97,8 @@ def check_format(label, version):
         return f"{label}: cannot read the format stamp"
     if version > proto.FORMAT:
         return f"{label}: format {version} is newer than this taskq, update taskq first"
+    if version == 7:
+        return f"{label}: format 7 requires coordinated offline conversion (see queue/README.md)"
     if version < proto.FORMAT:
         return f"{label}: format {version} needs self migrate of an older taskq first"
     print(f"{label}: format {version}, nothing to do")
@@ -159,17 +161,90 @@ def migrate_hub(apply):
         print(f"hub database {path}: schema {D.VERSION}")
 
 
+def offline(root, apply):
+    """Local-only, coordinated migration. All old launchers, receivers and schedulers must be stopped externally."""
+    import cfg
+    import jobs
+    from pathlib import Path
+
+    def entries(path):
+        if path.is_symlink():
+            raise Stop(f"linked control directory {path}")
+        try:
+            return os.listdir(path)
+        except FileNotFoundError:
+            return []
+
+    hub = root is None
+    home = Path(cfg.state() if hub else root).resolve(strict=True)
+    stamp = home / (proto.FORMAT_FILE if hub else proto.ROOT["format"])
+    if stamp.resolve() != stamp or C.format_on_disk(stamp) != 7:
+        raise Stop(f"{stamp}: offline conversion requires format 7")
+    print(f"local inventory {home} (7 -> {proto.FORMAT})")
+    blockers = {}
+    with (pass_lock() if hub and apply else contextlib.nullcontext()):
+        if hub:
+            import db
+            conn = db.connect(ro=True)
+            if conn is None:
+                raise Stop("Hub database unavailable")
+            with contextlib.closing(conn):
+                print("queue", conn.execute("SELECT key FROM task").fetchall())
+                blockers["claims"] = conn.execute("SELECT key FROM claim").fetchall()
+                blockers["placements"] = conn.execute("SELECT site,key FROM placed").fetchall()
+        else:
+            import qstore
+            store = qstore.FileStore(str(home / proto.ROOT["queue"]))
+            if not store.exists() or os.path.realpath(store.where()) != store.where():
+                raise Stop("queue missing or linked")
+            rows, bad = store.read_tasks()
+            blockers["queue"] = [t["key"] for t in rows] + [n for n, _ in bad]
+            blockers["claims"] = entries(Path(store.path(proto.QUEUE["claims"])))
+            data = home / proto.ROOT["data"]
+            shared, unknown = [], []
+            for name in entries(data / proto.WS_COPIES):
+                path = data / proto.WS_COPIES / name
+                if proto.copy_root(proto.WS_COPIES + "/" + name, shared=True) and not path.is_symlink():
+                    shared.append(name)
+                else:
+                    unknown.append(name)
+            print("shared candidates requiring verification", shared)
+            blockers["private or unknown roots"] = unknown
+            for k in ("copies", "inbox"):
+                blockers[k] = entries(home / proto.ROOT[k])
+            for path in (data, home / proto.ROOT["tmp"]):
+                print(path, "device", path.stat().st_dev, "free bytes", shutil.disk_usage(path).free)
+        blockers["live jobs"] = [j["id"] for j in jobs.jobs(str(home / (proto.JOBS if hub else proto.ROOT["jobs"])), strict=True)
+                                 if j["state"] == "running"]
+        print("local blockers", blockers)
+        print("external processes, scheduler, remote reports and unfinished Store publications require separate checks")
+        if not apply:
+            return
+        if any(blockers.values()):
+            raise Stop("finish all outstanding work on the old version before switching")
+        if hub:
+            snapshot(str(home), 7, print)
+        C.write_format(proto.FORMAT, str(stamp))
+        C.fsync_paths([str(stamp.parent)])
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="taskq self migrate", description=__doc__.split("\n")[0])
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--list", action="store_true", help="only list what is pending and what it would change (the default)")
     g.add_argument("--apply", action="store_true", help="initialize an empty database (snapshot of the hub state first)")
+    local = ap.add_mutually_exclusive_group()
+    local.add_argument("--offline-root", help="inspect a stopped executor or Store root locally, --apply converts format 7")
+    local.add_argument("--offline-hub", action="store_true", help="inspect this stopped Hub locally, --apply converts format 7")
     a = ap.parse_args(argv)
     import cfg
     cfg.use_config()
     sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
     try:
-        migrate_hub(a.apply)
+        if a.offline_root is not None or a.offline_hub:
+            offline(a.offline_root, a.apply)
+        else:
+            migrate_hub(a.apply)
     except (Stop, ValueError, OSError, sqlite3.Error) as e:
         print(f"taskq self migrate: {e}", file=sys.stderr)
         return 1

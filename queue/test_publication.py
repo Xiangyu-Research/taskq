@@ -22,7 +22,8 @@ raises = TestCase().assertRaisesRegex
 base = Path(fixture.tmpdir())
 root, local, data, remote = [base / name for name in ("ws", "outputs", "store", "executor")]
 os.environ["TASKQ_ROOT"] = str(remote)
-key, out, marker = "job", "mounted/job", P.WS_DONE + "/1"
+import ws  # noqa: E402
+key, out, marker = "job", ws.mounted_copy("job"), P.WS_DONE + "/1"
 files = remote / "data" / out / "out"
 log = P.task_log(key, "100")
 spec = dict(ws=str(root), out=out, done=[marker], key=key,
@@ -30,7 +31,7 @@ spec = dict(ws=str(root), out=out, done=[marker], key=key,
 
 
 def request(partial=None):
-    listing = O.op_list(dict(out=out, marker=marker, key=key, rw_targets=["out"]))
+    listing = O.op_list(dict(out=out, added=1, key=key, rw_targets=["out"]))
     return dict(listing, frm="source", token="t", partial=partial)
 
 
@@ -70,7 +71,11 @@ fixture.write(files / "first", "one")
 fixture.write(remote / "data" / log, "log")
 (files / "link").symlink_to("first")
 (files / "dir").mkdir()
+fixture.delivered(remote, out, 1)
 sent = dict(ws=str(root), token="t", to="source", step=1, writable={"out": M.tree(local, hashes=False)})
+with raises(ValueError, "digest"):
+    M.remember(sent)
+sent["writable"] = {"out": M.tree(local)}
 M.remember(sent)
 check = dict(sent, verify=True, writable={"out": M.tree(local)})
 assert M.remember(check)
@@ -115,9 +120,10 @@ index.unlink()
 existing = local / "first"
 evidence = dict(existing={str(existing): M.version(existing.stat()) + [M.C.sha256(existing)]})
 with patch.object(M.C, "sha256", wraps=M.C.sha256) as digest:
-    simple = dict(req, partial="unchanged", prefetch=".fetch-test", evidence=evidence,
-                  items=[row for row in req["items"] if row[0] != log])
-    assert publish(simple)["files"] == 0 and not digest.called
+    with M.receiver(str(root / P.WS_DIR), P.digest(["prefetch", out])) as inbox:
+        simple = dict(req, partial="unchanged", prefetch=os.path.basename(inbox), evidence=evidence,
+                      items=[row for row in req["items"] if row[0] != log])
+        assert publish(simple)["files"] == 0 and not digest.called
 fixture.passed("the Store reuses a co-located prefetch comparison when the persistent index is missing")
 
 def edit_while_fetching(*args, **kw):
@@ -163,7 +169,7 @@ copy = shutil.copy2
 
 
 def crash(src, dst):
-    if Path(dst).name == "member":
+    if Path(dst).name.startswith("member-"):
         fixture.write(dst, "half")
         raise RuntimeError("killed")
     return copy(src, dst)
@@ -175,7 +181,7 @@ assert not list(local.glob(".taskq-*.tmp"))
 
 
 def substitute(src, dst):
-    if Path(dst).name == "member":
+    if Path(dst).name.startswith("member-"):
         Path(dst).rename(Path(dst).with_name("held"))
         fixture.write(dst, "user")
     else:
@@ -184,8 +190,13 @@ def substitute(src, dst):
 
 with patch.object(M.os, "replace", cross_device), patch.object(M.shutil, "copy2", substitute), raises(ValueError, "temporary file replaced"):
     publish(req)
-part, = (remote / "tmp").glob(".fetch-*/member")
+part, = (remote / "tmp").glob(".fetch-*/member-*")
 assert part.read_text() == "user"
+with raises(ValueError, "unidentified publication"):
+    publish(req)
+# Operator preserves both unknown files outside the managed namespace after inspection.
+saved = part.parent.rename(base / "quarantined")
+part = saved / part.name
 extra = local / "second.1234.tmp"
 fixture.write(extra, "user")
 with raises(ValueError, "changed outside"):
@@ -200,7 +211,7 @@ with patch.object(M.os, "replace", cross_device), patch.object(M.C, "sha256", wr
 assert (local / "second").read_text() == "two"
 fixture.passed("interrupted cross-volume publication recovers only its exact temporary inode")
 
-fixture.write(remote / "data" / out / marker)
+fixture.succeeded(remote, out)
 req = request()
 write = M.C.atomic_write
 original = (root / P.WS_SENT).read_text()
@@ -208,7 +219,7 @@ original = (root / P.WS_SENT).read_text()
 
 def reassign(*args, **kw):
     pull(*args, **kw)
-    M.remember(dict(ws=str(root), token="new", to="source", step=1, writable={"out": M.tree(local)}))
+    assert M.remember(dict(ws=str(root), token="new", to="source", step=1, previous=P.digest(json.loads(original)), writable={"out": M.tree(local)}))
 
 
 with raises(ValueError, "generation changed"):

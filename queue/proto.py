@@ -128,7 +128,7 @@ MKDIRS = ("code", "queue", "tmp", "state", "data/logs/tasks", "data/logs/workers
 # The on-disk format this code reads and writes. Each place records the format its state is in, one line with the number:
 # the hub state dir (<state dir>/FORMAT_FILE) and every executor and store root (ROOT format). Hub passes and workers of
 # this code run only where the stamp says exactly FORMAT (common.format_problem).
-FORMAT = 7
+FORMAT = 8
 FORMAT_FILE = "format"
 assert ROOT["format"] == ROOT["state"] + "/" + FORMAT_FILE
 SNAPSHOTS = "snapshots"  # under the hub state dir: <time>-format<N>/ copies of the hub database and stamp self migrate takes before applying
@@ -136,7 +136,7 @@ SNAPSHOT_KEEP = 3        # self migrate keeps this many snapshots (the newest)
 
 
 TMP = ".tmp"            # suffix of half-written files (exclusive name), renamed when done
-LAUNCH_NONCE = 16        # random bytes (written as hex) in a completion reservation: the launch that made it
+LAUNCH_NONCE = 16        # random bytes held only by the task launcher
 OUT_GB = 10             # default output allowance in GB for placement and staging (budget.out_gb)
 
 
@@ -224,7 +224,7 @@ BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (sync/agent
 # ---------------- workspaces (queue/ws.py): each step runs one command in a private copy; only writable mounts return ----------------
 WS_FILE = "pipeline.toml"     # the pipeline file at the top of a workspace (schema.PIPELINE_FIELDS)
 WS_DIR = ".taskq"             # taskq's own files inside a workspace (reserved for task metadata)
-WS_DONE = ".taskq/done"       # <WS_DONE>/<step>: in the copy, written by the worker after success; in the workspace dir, written last once the step is back
+WS_DONE = ".taskq/done"       # <WS_DONE>/<step>: Store only, after validating the published step
 WS_SENT = ".taskq/sent.json"  # assignment identity and writable baseline for publication
 WS_LOGS = ".taskq/logs"       # in the workspace dir: the steps' part logs, brought back with it
 WS_SEP = "@"                  # task key of a step: <workspace dir path without the leading />@<step> (steps count from 1)
@@ -247,7 +247,7 @@ SAFE = "__"
 def site_args(op):
     # A mandatory argument also makes earlier site_ops reject this request before reading stdin.
     if op in ("inventory", "prepare_copy", "send", "queue", "list", "baseline", "publish", "drop", "gc"):
-        return [op, "workspace-1"]
+        return [op, f"workspace-{FORMAT}"]
     return [op]
 
 
@@ -257,11 +257,17 @@ def delivery_proof(site, key, token, inventory):
     return digest(["workspace", site, key, token, inventory])
 
 
-def result_receipt(token, site, spec, items, links, dirs, *, partial=None):
+def result_receipt(token, site, spec, items, links, dirs, *, partial=None, success=None):
     """Bind one exact result listing to its assignment or orphan and, for partials, its failure."""
     fields = [token, site, spec, sorted(items), sorted(links), sorted(dirs)]
     if partial:
+        if success is not None:
+            raise ValueError("cannot combine progress with a success proof")
         fields.append(partial)
+    elif not isinstance(success, str) or not re.fullmatch("[a-f0-9]{64}", success):
+        raise ValueError("missing successful execution proof")
+    else:
+        fields.append(["success", success])
     return digest(fields)
 
 
@@ -887,7 +893,7 @@ ENV["TASKQ_CONTROL_WORKER"] = ("run", "the worker's machine-table template id fo
 ENV["TASKQ_ALLOC_END"] = ("run", "worker allocation end in epoch seconds for next; 0 for unknown, unset for no limit")
 ENV["TASKQ_SESSION_FD"] = ("run", "private pipe from the new training session to its worker; closed before running the task")
 ENV["TASKQ_LAUNCH_FD"] = ("run", "private unlinked file containing the worker lease to recheck immediately before running")
-ENV["TASKQ_LAUNCH_ID"] = ("run", "the random nonce spec.py begin wrote into this run_task.sh launch's completion reservation; only that launch may complete or fail it")
+
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
 ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in the switches and intents it makes; bin/taskq sets it to the caller when it runs a command in the hub's container (HUB_EXEC); default <user>@<host>")
 ENV["TASKQ_AT"] = ("run", "JSON with project, origin and commit from bin/taskq for forwarded changes. The Hub verifies the checkout and waits for that revision (GIT_WAIT)")

@@ -214,7 +214,7 @@ for what, rec in (("being dropped", dict(drop_pending=token)), ("already dropped
     ok(f"a copy {what}: no listing, publication or receipt", calls == [] and G.load_state("keys")["keys"][site][legacy] == before, calls)
 
 record(accepted=True, remote_added=123.0, frozen=frozen)
-listing = dict(done=True, items=[], links=[], mounted_dirs=[])
+listing = dict(success="a"*64, items=[], links=[], mounted_dirs=[])
 for change, edit in (("its staging", dict(staged=time.time() + 5)), ("its executor entry", dict(remote_added=124.0)),
                      ("its frozen definition", dict(frozen=RT.frozen_placement(dict(lt["spec"], cmd="other"), worker))),
                      ("its acceptance", dict(accepted=False, remote_added=None)), ("a removal", dict(drop_pending=token))):

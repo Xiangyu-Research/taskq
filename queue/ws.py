@@ -48,7 +48,7 @@ def parse_key(key):
 
 
 def done_rel(step):
-    """The done marker of a step, relative to the workspace dir (and to its copy)."""
+    """The done marker of a step, relative to the Store workspace dir."""
     return f"{P.WS_DONE}/{step}"
 
 

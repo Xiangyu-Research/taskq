@@ -42,7 +42,7 @@ def child():
     finally:
         RM.C.argv_on, RM.C.run = keep
     remote["site_ops"], remote["store site_ops"], remote["queue edit"] = got
-    assert got[-1].endswith("site_ops.py queue workspace-1")
+    assert got[-1].endswith("site_ops.py queue workspace-8")
     assert all(f"{BC}/queue/site_ops.py" in c and f"/{proto.ROOT['current']} &&" in c for c in got), got
 
     got = []

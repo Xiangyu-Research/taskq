@@ -1715,13 +1715,17 @@ def pull(name, src, dst, items, *, have=None, verified=None):
     return transfer(name, src, dst, [(r, (int(n), int(m))) for r, n, m in items], sending=False, verified=verified).failed
 
 
-def active_part(path):
+def transient(path):
     """A name is only a hint. Exclude an actual locked transfer, including in the standalone scanner."""
     import fcntl
     import os
     import re
     import stat
-    if not re.fullmatch(r"\.tq-[0-9a-f]{40}\.tunnelpart", os.path.basename(path)):
+    parent, name = os.path.split(path)
+    if name.startswith(".fetch-") and os.path.basename(parent) == ".taskq":
+        st = os.lstat(path)
+        return stat.S_ISDIR(st.st_mode) and bool(re.fullmatch(rf"\.fetch-{st.st_dev}-{st.st_ino}-[0-9a-f]{{64}}", name))
+    if not name.startswith(".tq-") or not re.fullmatch(r"\.tq-[0-9a-f]{40}\.tunnelpart", name):
         return False
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -1743,10 +1747,9 @@ def walk_files(top):
     import stat
 
     def walk(directory):
-        metadata = os.path.basename(os.path.join(top, directory).rstrip("/")) == ".taskq"
         with os.scandir(os.path.join(top, directory)) as entries:
             for item in entries:
-                if active_part(item.path):
+                if transient(item.path):
                     continue
                 rel = os.path.join(directory, item.name)
                 try:
@@ -1756,9 +1759,6 @@ def walk_files(top):
                     elif stat.S_ISLNK(st.st_mode):
                         yield rel, os.readlink(item.path)
                     elif stat.S_ISDIR(st.st_mode):
-                        # mounted.publish stages unpublished results in a private inbox.
-                        if metadata and item.name.startswith(".fetch-"):
-                            continue
                         if os.path.islink(item.path):
                             raise RuntimeError(f"backup source directory changed: {rel}")
                         yield from walk(rel)
@@ -1908,7 +1908,7 @@ def scan(top, rels=None, links=False, regular=False):
     entries = {}
 
     def entry(rel, required=False):
-        if rels is None and active_part(os.path.join(top, rel)):
+        if rels is None and transient(os.path.join(top, rel)):
             return
         path = os.path.join(top, rel) if rel or rels is not None else top
         try:
@@ -1937,7 +1937,8 @@ def scan(top, rels=None, links=False, regular=False):
         def failed(error):
             raise error
 
-        for d, _, names in os.walk(top, onerror=failed):
+        for d, dirs, names in os.walk(top, onerror=failed):
+            dirs[:] = [n for n in dirs if not transient(os.path.join(d, n))]
             top_rel = os.path.relpath(d, top)
             for name in names:
                 entry(name if top_rel == "." else os.path.join(top_rel, name), required=True)
@@ -1952,7 +1953,7 @@ def remote_source(fn):
         return inspect.getsource(f)
     plain = source(fn)
     if fn in (walk_files, scan):
-        plain = source(active_part) + "\n" + plain
+        plain = source(transient) + "\n" + plain
     if fn is put_links:
         prefix = ("import hashlib, os, secrets, stat\nfrom contextlib import contextmanager, suppress\n"
                   f"PART_SUFFIX = {PART_SUFFIX!r}\n")
@@ -2026,14 +2027,14 @@ def put_links(top, links):
             with owned_parent(top, rel, create=True) as (fd, leaf):
                 part = part_path(leaf, secrets.token_hex(16))
                 try:
-                    try:
-                        is_directory = stat.S_ISDIR(file_at(fd, leaf).st_mode)
-                    except FileNotFoundError:
-                        is_directory = False
-                    if is_directory:
-                        bad.append(rel)
-                        continue
-                    os.symlink(target, part, dir_fd=fd)
+                    is_directory = stat.S_ISDIR(file_at(fd, leaf).st_mode)
+                except FileNotFoundError:
+                    is_directory = False
+                if is_directory:
+                    bad.append(rel)
+                    continue
+                os.symlink(target, part, dir_fd=fd)
+                try:
                     os.replace(part, leaf, src_dir_fd=fd, dst_dir_fd=fd)
                 finally:
                     clear_at(fd, part)

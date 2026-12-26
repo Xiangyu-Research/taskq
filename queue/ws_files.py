@@ -72,24 +72,7 @@ def same(a, b):
              and a[1] // P.MTIME_RES == b[1] // P.MTIME_RES))
 
 
-def reservation(path, *, expected=None):
-    """Read exactly one launch identity, from the same private regular file throughout."""
-    before = os.lstat(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        data = os.read(fd, 2 * P.LAUNCH_NONCE + 1)
-        after = os.fstat(fd)
-        if (not stat.S_ISREG(after.st_mode) or after.st_uid != os.geteuid() or after.st_nlink != 1
-                or len(data) != after.st_size or len(data) != 2 * P.LAUNCH_NONCE or not re.fullmatch(rb"[0-9a-f]+", data)
-                or expected is not None and data.decode() != expected
-                or any(not os.path.samestat(st, after) or st.st_ctime_ns != after.st_ctime_ns
-                       for st in (before, os.lstat(path)))):
-            raise OSError(f"invalid completion reservation: {path}")
-    finally:
-        os.close(fd)
-
-
-def complete(root, marker, *, include_pending=False):
+def complete(root, marker):
     """Missing means unfinished. A wrong file type or an IO failure must block scheduling."""
     if os.path.islink(root) or via_link(root, marker):
         raise OSError(f"linked completion directory: {root}/{marker}")
@@ -99,16 +82,45 @@ def complete(root, marker, *, include_pending=False):
         return False
     if not stat.S_ISREG(st.st_mode):
         raise OSError(f"invalid completion marker: {os.path.join(root, marker)}")
-    return include_pending or not C.exists(os.path.join(root, marker) + P.TMP)
+    return True
 
 
 def read_sent(ws):
     """proto.WS_SENT of the workspace dir -> dict, or None when absent."""
     try:
-        with open(os.path.join(ws, P.WS_SENT)) as f:
+        if via_link(ws, P.WS_SENT):
+            raise OSError("linked Store metadata")
+        with open(os.path.join(ws, P.WS_SENT), opener=C.open_log) as f:
             return json.load(f)
     except FileNotFoundError:
         return None
+
+
+def has_history(root):
+    return C.exists(os.path.join(root, P.WS_SENT)) or C.exists(os.path.join(root, P.WS_DONE))
+
+
+def write_sent(root, sent):
+    if via_link(root, P.WS_SENT):
+        raise OSError("linked Store metadata")
+    C.atomic_write(os.path.join(root, P.WS_SENT), json.dumps(sent))
+    C.fsync_paths([os.path.join(root, P.WS_DIR), root])
+
+
+def marker_stamp(root, marker):
+    if complete(root, marker):
+        st = os.lstat(os.path.join(root, marker))
+        return [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino]
+    if C.exists(os.path.join(root, marker) + P.TMP):
+        raise ValueError("pending Store completion marker")
+    return None
+
+
+def commit_step(root, marker):
+    if marker_stamp(root, marker):
+        raise ValueError("unexpected completion marker")
+    C.atomic_write(os.path.join(root, marker), "")
+    C.fsync_paths(dirs_up(root, [marker]))
 
 
 def parents(rel):
@@ -149,6 +161,9 @@ def owner(root, out, *, optional=False):
             if st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o077:
                 raise OSError("unsafe copy record")
             row = json.load(f)
+            after = os.lstat(path)
+            if not os.path.samestat(st, after) or st.st_ctime_ns != after.st_ctime_ns:
+                raise OSError("copy record replaced")
     except FileNotFoundError:
         if optional:
             return None
@@ -159,6 +174,10 @@ def owner(root, out, *, optional=False):
             or not isinstance(row.get("root"), list) or len(row["root"]) != 2
             or not all(type(n) is int for n in row["root"]) or "added" in row and not P.valid_stamp(row["added"])):
         raise OSError(f"invalid copy record: {out}")
+    attempt = set(row) - {"proof", "root", "added"}
+    if attempt and (attempt not in ({"launch"}, {"success"}) or "added" not in row
+                    or not re.fullmatch("[0-9a-f]{64}", str(row[next(iter(attempt))]))):
+        raise OSError("invalid execution evidence")
     return row
 
 
@@ -170,9 +189,41 @@ def bound(root, out, *, added=None, proof=None):
     return row
 
 
-def save_owner(root, out, row):
+def save_owner(root, out, row, **kwargs):
     path = owner_path(root, out)
     if os.path.realpath(path) != os.path.abspath(path):
         raise OSError("linked owner path")
-    C.atomic_write(path, json.dumps(row), mode=0o600)
+    C.atomic_write(path, json.dumps(row), mode=0o600, **kwargs)
     C.fsync_paths([os.path.dirname(path), os.path.join(root, P.ROOT["state"])])
+
+
+def execution(data, out, added=None):
+    data = os.path.realpath(data)
+    root = os.path.dirname(data)
+    if os.path.join(root, P.ROOT["data"]) != data:
+        raise OSError("invalid executor data root")
+    row = bound(root, out, added=added)
+    if "added" not in row:
+        raise OSError("unconfirmed admission")
+    return row
+
+
+def begin(root, out, added, **kwargs):
+    """Under the local queue lock. Keep only the hash of this launch capability."""
+    row = bound(root, out, added=added)
+    if "success" in row:
+        raise OSError("already completed")
+    nonce = os.urandom(P.LAUNCH_NONCE).hex()
+    row["launch"] = P.digest([row["proof"], row["root"], added, nonce])
+    save_owner(root, out, row, **kwargs)
+    return nonce
+
+
+def finish(root, out, added, nonce, success, **kwargs):
+    row = bound(root, out, added=added)
+    launch = P.digest([row["proof"], row["root"], added, nonce])
+    if row.pop("launch", None) != launch:
+        raise OSError("obsolete execution")
+    if success:
+        row["success"] = P.digest(["success", launch])
+    save_owner(root, out, row, **kwargs)

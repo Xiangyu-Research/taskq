@@ -248,7 +248,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq self test` | run every core test (own temp HOME, several at once, result table) |
 | `taskq self layout` | preview links from the account directory to existing files on this machine (`--apply` creates them) |
 | `taskq self clean` | remove generated test logs and reports under the default test directory (`-n` previews) |
-| `taskq self migrate` | check root formats and Hub schema 17. Use `--apply` to snapshot and initialize an empty database. Older databases require offline conversion |
+| `taskq self migrate` | check root formats and Hub schema 17. For format 7, [drain and upgrade offline](queue/README.md#format-cutovers) before enabling workspace writes |
 | `taskq self repath` | after a dir tree on the hub's host moved (OLD/x is now NEW/x), `taskq self repath OLD NEW` rewrites the hub's records and workspace links naming OLD (lists by default, --apply changes; queue/README.md "Moving a dir tree") |
 
 **Low-level commands (workers, programs on executors, the scheduler itself; arguments and exit codes do not change)**

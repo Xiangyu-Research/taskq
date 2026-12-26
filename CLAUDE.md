@@ -81,6 +81,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/relay.py`, `queue/relay_remote.py`, `queue/relay_transfer.py` | `test_relay.py`, `test_copy_removal.py`, `test_relay_pass.py`, `test_pass_order.py`, `test_relay_retire.py`, `test_copy_trust.py`, `test_stage_recovery.py`, `test_take.py`, `test_idle_remove.py`, `test_races.py`, `test_bundle_paths.py` |
 | `queue/relay_store.py`, `queue/site_ops.py`, `queue/mounted.py` | `test_relay_store.py`, `test_workspace_copy.py`, `test_executor_edits.py`, `test_publication.py`, `test_relay.py`, `test_worker_usage.py`, `test_copy_trust.py` |
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
+| `queue/delivery.py` | `test_delivery.py`, `test_workspace_copy.py`, `test_workspace_schedule.py`, `test_stage_recovery.py`, `test_relay.py`, `test_tunnel.py`, `test_publication.py`, `test_cutover.py` |
 | `queue/ws_files.py` | `test_delivery.py`, `test_ws_files.py`, `test_relay.py` |
 | `queue/switches.py`, `queue/consumers/drain.py`, `monitor/hubloop.py` | `test_switches.py`, `test_coordinator.py`, `test_relay.py` |
 | `queue/intents.py` | `test_intents.py`, `test_refill.py`, `test_cancel.py` |
@@ -97,7 +98,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `monitor/hubapi.py`, `sync/web.py`, `sync/ui/` | `test_hubapi.py`, `test_web.py`, `test_ui.sh` (Chromium and WebKit), `test_tunnel.py` |
 | `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py`, `test_hubloop.py` |
 | `monitor/hubloop.py` | `test_hubloop.py`, `test_hubrun.py`, `test_coordinator.py` |
-| frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls, their arguments and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and the previous release’s worker and queue against the current ones; requires the pinned commit when TQTEST_REQUIRE_OLD_CORE=1), `test_cutover.py` (the pinned Hub, Store and a mid-run worker cut over to this code without a drain) |
+| frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls, their arguments and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and the previous release’s worker and queue against the current ones; requires the pinned commit when TQTEST_REQUIRE_OLD_CORE=1), `test_cutover.py` (mixed writer rejection, previous Hub, Store and executor drain, offline upgrade and recovery) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_remote_transport.py`, `test_tunnel_control.py`, `test_transfer_rules.py` (`sync/tunnel.py`), `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |
 | anything crossing modules (send, transfer, finish, fetch in one pass) | `test_e2e.py` (resident, separate store and fake Slurm layouts); for pause, drain, claims and recovery also `test_two_site.py` |
 <!-- /tests -->
@@ -105,9 +106,9 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 ## Changing formats (on-disk layout, queue, marker files, JSON fields, bundles)
 
 - When a format changes, bump `proto.FORMAT` and include the actual migration and its tests in the same commit.
-  For a cutover, stop `taskq hub run`, push the code, switch the affected bundles, run the migration and start
-  the hub again. Preserve existing claims for Hub-only schema changes. The current release checks Hub schema 17 and execution root format 7. Restore older databases offline with the archived previous release.
-  Before cutover check for retired Worker flags, legacy launches, unverified transfers and pending copy removals.
+  For the coordinated format 7 to 8 cutover follow queue/README.md, Format cutovers. Finish old transfers, placements and
+  workers with their original writers. Stop all writers before changing stamps. The Hub schema stays at 17.
+  Exercise both pinned revisions in CI. Keep same-format worker handoff coverage independent of offline migrations.
 - New code writes hub state before `migrate --apply` (bundle switches, the first passes' refusals): a write never deletes rows by what
   records name; such sweeps run in the upkeep pass, which waits for the format check (a renamed field once emptied the input file lists).
 - Changes that go live without a cutover do not change:

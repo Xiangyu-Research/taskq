@@ -4,8 +4,10 @@
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/testdata/fixture.sh"
-T=$(mktemp -d)
-trap 'rm -rf "${T:?}"' EXIT
+base=$(mktemp -d)
+trap 'rm -rf "${base:?}"' EXIT
+T=$base/data
+mkdir "$T"
 export TASKQ_DATA=$T TASK_JOBTAG=test-1
 unset TASK_PART
 unset CUDA_VISIBLE_DEVICES SLURM_JOB_ID
@@ -180,9 +182,9 @@ st = [dict(command="pwd > where.txt && rm gone.txt && echo {data} > made.txt", e
 print(json.dumps(pipeline.execution_spec("/nowhere/wsx", dict(steps=st, mounted=dict(virtual=False, mounts=[])), 1)))' "$HERE" "$T")
 W=$T/$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["out"])' "$SPW")
 mkdir -p "$W" && touch "$W/gone.txt"
-$R --spec "$SPW" > /dev/null; rc=$?
-check "workspace step: runs its commands in its copy (TASK_OUT), not the repo; the done marker in the copy" \
-  "(( rc == 0 )) && [[ \$(cat $W/where.txt) == $W && ! -e $W/gone.txt && -e $W/.taskq/done/1 && \$(cat $W/made.txt) == '{data}' ]]"
+python3 "$HERE/testdata/launch.py" "$SPW" "$HERE/run_task.sh" > /dev/null; rc=$?
+check "workspace step: runs its commands in its copy (TASK_OUT), not the repo; no completion marker in the copy" \
+  "(( rc == 0 )) && [[ \$(cat $W/where.txt) == $W && ! -e $W/gone.txt && ! -e $W/.taskq/done/1 && \$(cat $W/made.txt) == '{data}' ]]"
 SPW2=$(python3 -c 'import json, sys
 sys.path.insert(0, sys.argv[1])
 import pipeline
@@ -192,15 +194,15 @@ sp["vars"] = {"MINE": "x y", "WHERE": "{data}/w"}
 print(json.dumps(sp))' "$HERE" "$T")
 W=$T/$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["out"])' "$SPW2")
 mkdir -p "$W"
-env -u DEMO_ACTIVE_VENV DEMO_JOB=job TASKQ_MACHINE=site-res $R --spec "$SPW2" > /dev/null; rc=$?
+env -u DEMO_ACTIVE_VENV DEMO_JOB=job TASKQ_MACHINE=site-res python3 "$HERE/testdata/launch.py" "$SPW2" "$HERE/run_task.sh" > /dev/null; rc=$?
 check "workspace step inherits job variables, expands its own vars and activates nothing without an env" \
   "(( rc == 0 )) && [[ \$(cat $W/seen.txt) == 'job/none/x y/$T/w' ]]"
 SPW3=$(python3 -c 'import json, sys
 s = json.loads(sys.argv[1])
 s.update(cmd="echo \"$TASK_CMD:$ACT:$RUN_DIR\" > seen.txt; exit 7", vars={"TASK_CMD":"true", "ACT":"false", "RUN_DIR":"/"})
 print(json.dumps(s))' "$SPW2")
-rm "$W/.taskq/done/1"
-$R --spec "$SPW3" > /dev/null; rc=$?
+owner="$base/state/copies/${W##*/}"
+python3 "$HERE/testdata/launch.py" "$SPW3" "$HERE/run_task.sh" > /dev/null; rc=$?
 check "command variables cannot replace launcher parameters" \
   "(( rc == 1 )) && [[ \$(cat $W/seen.txt) == true:false:/ && ! -e $W/.taskq/done/1 ]]"
 # A new process group in the same training session survives group kills. Simulate
@@ -210,24 +212,24 @@ linger=$(python3 -c 'import json, sys
 s = json.loads(sys.argv[1])
 s["cmd"] = "set -m; sleep 15 & echo $! > held"
 print(json.dumps(s))' "$SPW2")
-RUN_TASK_STOP_WAIT=0 PATH=$T/spy:$PATH $R --spec "$linger" > /dev/null; rc=$?
+RUN_TASK_STOP_WAIT=0 PATH=$T/spy:$PATH python3 "$HERE/testdata/launch.py" "$linger" "$HERE/run_task.sh" > /dev/null; rc=$?
 held=$(cat "$W/held")
 check "training still live after the force kill leaves completion pending" \
-  "(( rc == 5 )) && kill -0 $held && [[ ! -e $W/.taskq/done/1 && -f $W/.taskq/done/1.tmp ]]"
+  "(( rc == 5 )) && kill -0 $held && [[ ! -e $W/.taskq/done/1 ]] && grep -q launch "$owner""
 kill -KILL "$held" 2> /dev/null
 rm -f "$W/held"
 linger=$(python3 -c 'import json, sys
 s = json.loads(sys.argv[1])
 s["cmd"] = "set -m; (sleep 15 & echo $! > held); trap \"\" TERM; sleep 30 & wait"
 print(json.dumps(s))' "$SPW2")
-RUN_TASK_STOP_WAIT=0 PATH=$T/spy:$PATH $R --spec "$linger" > /dev/null & rp=$!
+RUN_TASK_STOP_WAIT=0 PATH=$T/spy:$PATH python3 "$HERE/testdata/launch.py" "$linger" "$HERE/run_task.sh" > /dev/null & rp=$!
 for _ in $(seq 100); do [[ -s $W/held ]] && break; sleep 0.1; done
 held=$(cat "$W/held")
 kill -TERM $rp; wait $rp; rc=$?
 check "a stop whose training survives the force kill leaves completion pending, not failed" \
-  "(( rc == 5 )) && kill -0 $held && [[ ! -e $W/.taskq/done/1 && -s $W/.taskq/done/1.tmp ]] && grep -q 'cannot confirm' $T/logs/tasks/*part1.log"
+  "(( rc == 5 )) && kill -0 $held && [[ ! -e $W/.taskq/done/1 ]] && grep -q launch "$owner" && grep -q 'cannot confirm' $T/logs/tasks/*part1.log"
 kill -KILL "$held" 2> /dev/null
 echo 'def session_state(sid): return None' >> "$T/core/queue/common.py"
-bash "$T/core/queue/run_task.sh" --spec "$SPW2" > /dev/null; rc=$?
-check "unknown session state leaves completion pending" "(( rc == 5 )) && [[ ! -e $W/.taskq/done/1 && -f $W/.taskq/done/1.tmp ]]"
+python3 "$HERE/testdata/launch.py" "$SPW2" "$T/core/queue/run_task.sh" > /dev/null; rc=$?
+check "unknown session state leaves completion pending" "(( rc == 5 )) && [[ ! -e $W/.taskq/done/1 ]] && grep -q launch "$owner""
 (( ok )) && echo "all pass" || { echo "failed"; exit 1; }

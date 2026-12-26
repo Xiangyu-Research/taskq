@@ -580,7 +580,10 @@ wide = Path(T, "wide")
 user_files = {"first": 1, "second": 2, "third": 3, "last.tunnelpart": 4, "d/a.tunnelpart": 5, "e/last": 6}
 user_files.update({tunnel.part_path("first", "owner"): 7, "d/alias.123.tmp": 1})
 make(wide, user_files)
-ok("listing retains user .tunnelpart files while excluding staging", tunnel.scan(wide)[1].keys() == user_files.keys())
+ok("listing retains regular and internal-looking user filenames", tunnel.scan(wide)[1].keys() == user_files.keys())
+with open(Path(wide) / tunnel.part_path("first", "owner")) as active:
+    tunnel.fcntl.flock(active, tunnel.fcntl.LOCK_SH)
+    assert tunnel.part_path("first", "owner") not in tunnel.scan(wide)[1]
 namespace = {}
 exec(tunnel.remote_source(tunnel.walk_files), namespace)
 found = list(namespace["walk_files"](wide))
@@ -588,7 +591,14 @@ ok("remote scan visits every entry exactly once", len(found) == len(user_files) 
 live, archive = Path(T, "live"), Path(HOME, "archive")
 sent = "job/.taskq/sent.json"
 published = {sent: 5, "job/.taskq/logs/out": 4, "job/.fetch-user/data": 3, "job/.taskq/tmp/results": 2}
-make(live, {**published, "job/.taskq/.fetch-private/mounted/part": 1})
+published["job/.taskq/.fetch-private/mounted/part"] = 1
+make(live, published)
+inbox = live / "job/.taskq/private"
+inbox.mkdir(mode=0o700)
+st = inbox.stat()
+inbox = inbox.rename(inbox.with_name(f".fetch-{st.st_dev}-{st.st_ino}-" + "f"*64))
+(inbox / "half").write_bytes(b"incomplete")
+assert set(tunnel.scan(live)[1]) == published.keys()
 ok("remote scan skips only the private fetch inbox", dict(namespace["walk_files"](live)).keys() == published.keys())
 put = tunnel.Stream.put
 versions = []

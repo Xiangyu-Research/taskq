@@ -136,7 +136,8 @@ def aliases(entry):
 def link_existing(pairs, apply=False):
     """Preflight all conflicts. Never replace a file, even if someone creates it after preflight."""
     base = Path(P.BASE_DIR).expanduser()
-    if (base.parent / P.WS_SENT).exists() or (base.parent / P.WS_DONE).is_dir():
+    import ws_files
+    if ws_files.has_history(base.parent):
         raise ValueError(f"{base} contains workspace metadata")
     pending = []
     for rel, source in pairs:
