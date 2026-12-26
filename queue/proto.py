@@ -1314,8 +1314,8 @@ API_SUMMARY = ("version", "now", "checked", "schedule", "hub", "labels", "queue_
                "window", "done", "failed", "finish", "running", "recent", "completions", "expires")
 # series: hour, day, week, month, year -> [epoch, cumulative completions, cumulative GPU seconds]
 # at each boundary. incomplete counts completions with missing or partial runtime evidence.
-# samples: same windows -> machines (CPU and GPU means and bin values in %, null if absent)
-# and routes (bytes per bin by source/destination). since: start of resource and traffic monitoring.
+# samples: same windows -> machines and utilization (per-machine and overall CPU and GPU means
+# and bin values in %, null if absent), and routes (bytes per bin by source/destination). since: start of resource and traffic monitoring.
 # cancelled: the latest HISTORY_CANCELLED submissions removed with taskq rm, newest first, each API_CANCELLED; latest: no later
 # submission of the key is known. cancelled_counts: series window -> every cancellation since its first boundary.
 API_HISTORY = ("version", "now", "labels", "series", "incomplete", "samples", "since", "cancelled", "cancelled_counts")

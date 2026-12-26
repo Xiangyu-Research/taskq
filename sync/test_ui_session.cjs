@@ -301,7 +301,7 @@ function seed(f) {
   const meters = e => typeof e === "string" ? 0 : (e.className === "meter" ? 1 : 0) + e.children.reduce((n,c) => n + meters(c),0);
   const row = (progress, extra, d, opts) => f.transferRow({...job,progress,...extra},d || doc,opts);
   const live = name => cells(cases[name]);
-  assert.deepEqual(live("copying").slice(1),["核对 40 / 40 项","50 B / 200 B · 25%","1 B/s","10 分钟"]);
+  assert.deepEqual(live("copying").slice(1),["核对 40 / 40 项","50 B / 200 B · 25%","1 B/s","2 分钟"]);
   assert.equal(inner(row(cases.copying).children[0]),f.when(NOW-600,NOW),"the first column is the start");
   assert.equal(meters(row(cases.copying)),1);
   assert.match(live("copying")[0],/Store → First/);
@@ -313,6 +313,8 @@ function seed(f) {
   assert.deepEqual(live("idle").slice(2,4),["500 B / 2 KiB · 25%","0 B/s"]);
   assert.equal(live("late")[3],"— 上次更新 90 秒前");
   assert.match(live("retry")[0],/第 1 次重试/);
+  for (const name of ["retry","waiting","queued","late","growing","idle"]) assert.equal(live(name).at(-1),"—",name);
+  assert.equal(live("handoff").at(-1),"不到 1 分钟");
   assert.equal(live("retry")[2],"8 B / 10 B · 80%");
   assert.equal(live("handoff")[2],"500 B / 3.9 KiB · 12%","the newer stream is the reading");
   assert.match(live("waiting")[0],/排队中，等待 Slurm 分配传输节点/);
@@ -335,7 +337,7 @@ function seed(f) {
   assert.deepEqual(live("reported").slice(1,4),["等待上报","等待上报","—"]);
   assert.deepEqual(live("legacy").slice(1,4),["等待上报","等待上报","—"],"an old sample has no progress reading");
   assert.deepEqual(cells(null).slice(1,3),["等待上报","等待上报"],"an active job without a sample is not yet reported");
-  assert.deepEqual(cells(cases.copying,{},{...doc,now:NOW+9}).slice(3),["—","10 分钟"],"a sample older than 8 s gives no speed");
+  assert.deepEqual(cells(cases.copying,{},{...doc,now:NOW+9}).slice(3),["—","—"],"a sample older than 8 s gives no speed or estimate");
   assert.deepEqual(cells(cases.copying,{},{...doc,now:NOW-5}).slice(3,4),["—"],"a sample from the future gives no speed");
   assert.equal(meters(row(cases.copying,{},{...doc,stale:true})),0);
   assert.equal(cells(cases.copying,{},{...doc,stale:true})[3],"—");

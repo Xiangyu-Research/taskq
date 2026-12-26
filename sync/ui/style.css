@@ -31,22 +31,23 @@ header { border-bottom:1px solid var(--edge) }
 .tabs { min-height:46px; justify-content:space-between; align-items:stretch }
 .tabs a { justify-content:center; border-bottom:2px solid transparent }
 .tabs a[aria-current] { font-weight:600; border-color:var(--ink) }
-.tabs a:hover,.headings button:hover,summary:hover,a.metric:hover .metric-name { text-decoration:underline }
+.tabs a:hover,.headings button:hover,summary:hover { text-decoration:underline }
 .secondary,select,.search,.more,.banner button { border:1px solid var(--edge); padding:6px 10px; font-size:13px }
-.icon-btn { width:34px; height:34px; justify-content:center }
-.icon-btn:hover,.secondary:hover,.more:hover,select:hover,a.metric:hover { background:var(--wash) }
+.icon-btn { width:34px; height:34px; justify-content:center; flex:none; background:transparent }
+.text-action { display:inline-flex; align-items:center; gap:5px; font-size:13px; color:var(--muted) }
+.text-action:hover { text-decoration:underline }
+.icon-btn:hover,.secondary:hover,.more:hover,select:hover { background:var(--wash) }
 #view { padding:10px 0 48px }
 .notice,.banner { background:var(--wash); border-left:3px solid var(--ink); padding:9px 12px; display:flex; align-items:center; gap:10px; margin-bottom:10px; overflow-wrap:anywhere }
 .banner { margin:14px 0 0 }
+.notices .notice { flex-wrap:nowrap; padding:3px 5px 3px 12px }
+.notices .notice > div { padding-block:6px; flex:1 }
+.notices .icon-btn:hover { background:var(--bg) }
+.chart-controls .notice-actions:empty { display:none }
 .banner button,.notice .jump { margin-left:auto; flex:none }
 .notice a,.jump,.facts a:not(.identity),.caution a { text-decoration:underline; text-underline-offset:3px }
 summary { padding:6px 0 12px }
 .panel { min-width:0 }
-.metrics { display:grid; grid-template-columns:repeat(4,1fr) 1.6fr; margin-bottom:20px }
-.metric { padding:2px 16px; min-width:0; overflow-wrap:anywhere }
-.metric + .metric { border-left:1px solid var(--line) }
-.metric-name { font-weight:500 }
-.metric strong { display:block; line-height:1.3; font-size:24px; margin:2px 0 }
 .stack { display:grid; grid-template-columns:minmax(0,1fr); gap:20px; min-width:0 }
 .section-title { min-height:38px; padding-bottom:8px; flex-wrap:wrap; overflow-wrap:anywhere }
 .section-title > .jump,.section-title > button,.route small,.section-title > small { margin-left:auto }
@@ -139,7 +140,6 @@ pre { font:13px/1.5 ui-monospace,monospace }
 @media (max-width:1100px) {
   .wrap { width:calc(100% - 36px) }
   .task-row { gap:10px }
-  .metric { padding-inline:12px }
 }
 @media (max-width:960px) {
   .filters { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) auto }
@@ -148,12 +148,6 @@ pre { font:13px/1.5 ui-monospace,monospace }
 @media (max-width:760px) {
   .wrap { width:calc(100% - 24px) }
   #view { padding-top:12px }
-  .metrics { grid-template-columns:1fr 1fr; margin-bottom:14px }
-  .metrics .metric { padding:8px; border-left:0 }
-  .metric:nth-child(even) { border-left:1px solid var(--line) }
-  .metric:nth-child(n+3) { border-top:1px solid var(--line) }
-  .metric:last-child { grid-column:1/-1 }
-  .metric strong { font-size:20px }
   .section-title { min-height:34px }
   .task-row { padding:10px 4px; gap:5px 10px; grid-template-columns:minmax(0,1fr) auto }
   .task-table { display:block }
@@ -203,9 +197,6 @@ code { font:12px/1.5 ui-monospace,monospace }
 .timeline li>div { min-width:0 }
 .timeline li>div:last-child { display:block }
 .timeline p { font-size:13px }
-@media(max-width:1020px) {
-  .metrics .metric { padding-inline:10px }
-}
 @media(max-width:760px) {
   .page-heading { gap:6px; margin-bottom:12px }
   .page-heading h1 { font-size:21px }
@@ -229,8 +220,9 @@ code { font:12px/1.5 ui-monospace,monospace }
 .chart-controls button[aria-pressed=true] { color:var(--ink); border-color:currentColor; font-weight:600 }
 .chart-values { margin:10px 0 0; gap:4px 12px }
 .chart-values strong { font-size:17px }
-.gain { color:var(--accent); font-size:13px }
+.gain { position:absolute; right:0; transform:translateY(calc(-100% - 6px)); color:var(--accent); font-size:13px; pointer-events:none }
 .plot:not(:empty) { padding:20px 8px 30px 72px }
+.completions .plot { padding-top:32px }
 .chart-area { position:relative; height:146px; cursor:crosshair; touch-action:pan-y; font-size:12px; color:var(--muted) }
 .chart-rule,.chart-area svg { position:absolute; width:100%; left:0 }
 .chart-rule { border-top:1px solid var(--line) }
@@ -383,9 +375,10 @@ nav.presets { margin-bottom:16px }
 @media(max-width:760px) {
   .facts.compact { grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 20px }
   .facts.compact > div { gap:8px }
-  .grid-table.pipeline > .stint { display:flex; gap:12px; padding-left:20px }
+  .grid-table.pipeline > .stint { padding-left:20px }
+  .pipeline .stint > span { white-space:normal }
   .pipeline .stint .lead { padding-left:0; font-weight:400; order:0 }
-  .pipeline .stint span:empty { display:none }
+  .pipeline .stint > span:empty:not(:nth-child(2)) { display:none }
 }
 
 /* All overview charts use the same time window. */

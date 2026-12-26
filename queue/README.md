@@ -1521,7 +1521,10 @@ slots those rows tie up (`refill.held_slots`: claimed and busy rows, and finishe
 the same rows the GPU figures and the worker list count as busy). It is null when the worker jobs or the queue were not read,
 or while the executor's queue refuses claims; `refusing` then names that refusal, which `taskq status` and the console show
 in place of a count.
-The machine table and utilization history average only GPUs running tasks, counting each device once. Machine details retain the
+The machine table and per-machine history average only GPUs running tasks, counting each device once.
+The overview averages all enabled GPUs reporting utilization and weights CPU readings by core count.
+A zero is a reading. Missing devices contribute no weight. Older buckets use the available machine readings.
+Machine details retain the
 physical inventory and mark each device's eligibility. Slurm aggregates cover running allocations.
 
 The finish forecast (`summary.forecast`) uses historical stage runtimes, observed transfer durations, and for each pending task

@@ -27,8 +27,12 @@ const staged = [
 const flow = {name:"sun",kind:"Experiment",key:running[0].key,total:2,authors:["tester"],counts:{running:1,planned:1},current:["train"],machines:["one"]};
 const pipeline = {...flow,nodes:[
   {...running[0],step:"training",own:true,known:true,scope:"source",deps:[],requires:[],origin:"submitted",actor:"tester",
-    changes:[{at:now-9000,word:"pending",site:null},{at:now-8000,word:"running",site:"two"},{at:now-5000,word:"pending",site:null},
-      {at:now-4000,word:"running",site:"one"}]},
+    changes:[{at:now-140000,word:"pending",site:null},{at:now-130000,word:"sending",site:"two"},
+      {at:now-129100,word:"ready",site:"two"},{at:now-17500,word:"pending",site:null},
+      {at:now-17000,word:"sending",site:"one"},{at:now-16400,word:"running",site:"one"},
+      {at:now-10000,word:"overdue",site:"one"},{at:now-9200,word:"back",site:"one"},
+      {at:now-8900,word:"pending",site:null},{at:now-5000,word:"sending",site:"one"},
+      {at:now-3600,word:"running",site:"one"}],ran:7200,ran_since:now-3600},
   {key:"eval/small",title:"评估",word:"planned",step:"evaluation",own:true,known:true,scope:"each",root:flow.key,deps:[flow.key],requires:[flow.key]},
   {key:"workspace/jobs/suite/report@1",title:"汇总结果",word:"pending",own:false,known:true,deps:["eval/small"]},
 ]};
@@ -92,7 +96,8 @@ async function test(browser) {
       const samples = Object.fromEntries(Object.entries(series).map(([key,rows])=>{
         const n=rows.length-1;
         const cpu = {mean:20,values:Array(n).fill(20)}, gpu={mean:50,values:Array.from({length:n},(_,i)=>i%3===0?null:50)};
-        return [key,{machines:[{name:"one",cpu,gpu},{name:"two",cpu,gpu:{mean:null,values:Array(n).fill(null)}}],
+        const utilization = key === "hour" ? {cpu:{mean:35,values:Array(n).fill(35)},gpu} : undefined;
+        return [key,{utilization,machines:[{name:"one",cpu,gpu},{name:"two",cpu:{mean:40,values:Array(n).fill(40)},gpu:{mean:null,values:Array(n).fill(null)}}],
           routes:[{source:"one",destination:"two",bytes:Array(n).fill(3600000)},
             {source:"two",destination:"one",bytes:Array(n).fill(1800000)}]}];
       }));
@@ -210,16 +215,19 @@ async function test(browser) {
   assert.equal(await p.locator(".overview .machine-table,.overview .transfer-table").count(),0);
   assert.doesNotMatch(await text(".overview"), /Progress by step/);
   assert.doesNotMatch(await text(".overview"),/即将完成|未完成/);
-  assert.match(await text(".completions .chart-values"),/本期 24 个任务[\s\S]*每小时平均 1 个任务[\s\S]*累计 204 个任务/);
-  assert.match(await text(".panel.cancelled"),/本期已取消 60 个任务[\s\S]*最近 2 条[\s\S]*train\/cancelled/);
-  assert.doesNotMatch(await text(".panel.cancelled"),/train\/older/);
-  assert.equal(await p.locator('.panel.cancelled a[href="#task?key=train%2Fcancelled"]').count(),1);
-  assert.equal(await p.locator('.panel.cancelled a[href="#task?key=train%2Fagain"]').count(),0);
-  assert.match(await text(".panel.cancelled"),/train\/again[\s\S]*已重新提交/);
-  assert.match(await text(".machine-plots"),/First[\s\S]*CPU 平均 20%[\s\S]*GPU 平均 50%[\s\S]*Second[\s\S]*GPU 平均 —/);
-  assert.equal(await p.locator(".machine-plots polyline.cpu").count(),2);
+  assert.equal(await text(".completions .gain"),"+24");
+  assert.equal(await p.locator(".completions .chart-values,.panel.cancelled,.metrics").count(),0);
+  assert.doesNotMatch(await text(".overview"),/上次有效调度|本期已取消|每小时平均/);
+  assert.deepEqual(await p.locator(".machine-plots strong").allInnerTexts(),["GPU","CPU"]);
+  assert.deepEqual(await p.locator(".machine-plots .chart-values span").allInnerTexts(),["平均 50%","平均 30%"]);
+  assert.equal(await p.locator(".machine-plots polyline.cpu").count(),1);
+  assert.match(await p.locator(".traffic-chart .chart-cursor").getAttribute("aria-valuetext"),/123.6 MiB/);
   assert.match(await text(".traffic-list"),/平均带宽[\s\S]*123.6 MiB[\s\S]*1.5 KiB\/s[\s\S]*First → Second[\s\S]*82.4 MiB[\s\S]*1,000 B\/s/);
   await p.click('.traffic-list button[aria-label="Second → First"]');
+  assert.match(await p.locator(".traffic-chart .chart-cursor").getAttribute("aria-valuetext"),/41.2 MiB/);
+  await p.locator(".traffic-chart .chart-cursor").press("Home");
+  assert.match(await p.locator(".traffic-chart .chart-cursor").getAttribute("aria-valuetext"),/0 B$/);
+  await p.locator(".traffic-chart .chart-cursor").press("ArrowRight");
   assert.match(await p.locator(".traffic-chart .chart-cursor").getAttribute("aria-valuetext"),/1.7 MiB/);
   await p.click('.chart-controls button:text("GPU 小时")');
   const ranges = {hour:"1 小时",day:"1 天",week:"1 周",month:"1 月",year:"1 年"};
@@ -227,9 +235,10 @@ async function test(browser) {
   for (const [key,n] of Object.entries({hour:60,day:24,year:12,month:31,week:7})) {
     await p.click(`[aria-label="时间范围"] button:text-is("${ranges[key]}")`);
     assert.equal(await p.locator(".completions .chart-area polyline").evaluate(e=>e.points.length),n+1);
-    assert.equal(await text(".completions .chart-values strong"),"本期 "+n+" GPU 小时");
-    assert.match(await text(".gain"),/平均 1 GPU 小时/);
-    assert.equal(await p.locator(".traffic-chart polyline").evaluate(e=>e.points.length),n);
+    assert.equal(await text(".completions .gain"),"+"+n);
+    assert.equal(await text(".machine-plots .cpu-key"),key === "hour" ? "平均 35%" : "平均 30%");
+    assert.match(await p.locator(".traffic-chart .chart-cursor").getAttribute("aria-valuetext"),
+      new RegExp(Math.round(n*1800000/2**20*10)/10+" MiB"));
     assert.equal(await p.locator(".machine-plots polyline.cpu").first().evaluate(e=>e.points.length),n);
   }
   await p.locator(".completions .chart-cursor").press("Home");
@@ -238,10 +247,6 @@ async function test(browser) {
   assert.equal(await p.locator(".overview .section-title a, .overview .disclosure").count(),0);
   assert.equal(await p.locator(".overview h1").count(),0);
   assert.equal(await p.locator(".history,.job-log").count(),0);
-  assert.deepEqual(await p.locator(".metric").allTextContents(),["运行2","等待2","传输0","受阻0","可估算部分预计完成3 分钟"]);
-  assert.match(await p.locator(".metric").filter({hasText:/^等待/}).getAttribute("href"),/word=all&main=waiting$/);
-  assert.match(await p.locator(".metric").filter({hasText:/^受阻/}).getAttribute("href"),/word=missing%2Cbad/);
-  assert.equal(await p.locator(".metrics").evaluate(e => getComputedStyle(e).borderBottomWidth),"0px");
   assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
   assert.equal(await p.locator(".backup-status").count(),0);
   assert.equal(await p.locator("html").getAttribute("lang"),"zh-CN");
@@ -259,21 +264,57 @@ async function test(browser) {
   await ready();
   assert.equal(await p.locator("#banner").isVisible(),false);
   overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:3,count:{pending:3}}],mains:{...summary.mains,waiting:5}};
-  await p.locator(".metric").filter({hasText:/^等待/}).locator("strong").filter({hasText:"5"}).waitFor({timeout:9000});
+  await p.waitForResponse(r=>r.url().endsWith("/summary") && r.status()===200,{timeout:9000});
+  await ready();
   assert.equal(await p.locator(".overview .notice").count(),0,"historical failures alone need no action");
   assert.doesNotMatch(await text(".overview"),/完成趋势|等待分布|看事件|查看全部|全部运行中任务/);
-  overview = {...summary,failed:2,steps:[...summary.steps,{step:"new",total:1,count:{failed:1}}]};
+  const failures = n => ({...summary,steps:[...summary.steps,{step:"new",total:n,count:{failed:n}}]});
+  const notices = p.locator(".overview .notice"), restore = p.getByRole("button",{name:"恢复已隐藏的提醒"});
+  const dismiss = p.getByRole("button",{name:"关闭提醒"});
+  overview = failures(1);
   await refresh();
-  await p.locator(".overview .notice").filter({hasText:"失败 1 个"}).waitFor();
+  await notices.filter({hasText:"失败 1 个"}).waitFor();
+  assert.match(await dismiss.evaluate(b=>document.getElementById(b.getAttribute("aria-describedby")).textContent),/失败 1 个/);
+  await dismiss.press("Enter");
+  assert.equal(await notices.count(),0);
+  assert.equal(await restore.evaluate(el=>el===document.activeElement),true);
+  await p.reload();
+  await restore.waitFor();
+  assert.equal(await notices.count(),0,"a dismissal survives reload");
+  await restore.click();
+  assert.equal(await notices.count(),1);
+  await dismiss.click();
+  overview = failures(2);
+  await refresh();
+  await notices.filter({hasText:"失败 2 个"}).waitFor();
+  assert.equal(await restore.count(),0,"a changed warning resurfaces");
+  await dismiss.click();
   overview = summary;
   await refresh();
-  await p.waitForSelector(".overview .notice",{state:"detached"});
-  assert.equal(await p.locator(".overview .notice").count(),0);
+  await restore.waitFor({state:"detached"});
+  overview = {...failures(2),attention:[{id:"one",text:"First warning"},{id:"two",text:"Second warning"}]};
+  await refresh();
+  await notices.filter({hasText:"First warning"}).waitFor();
+  await fits(320);
+  await notices.filter({hasText:"First warning"}).getByRole("button").click();
+  assert.equal(await notices.count(),2);
+  assert.match(await notices.last().innerText(),/失败 2 个/,"a resolved and recurring warning is visible");
+  await refresh();
+  await ready();
+  assert.equal(await notices.count(),2,"only the dismissed alert stays hidden");
+  await restore.click();
+  await p.locator(".alerts summary").click();
+  assert.equal(await notices.last().isVisible(),true);
+  overview = summary;
+  await refresh();
+  await notices.first().waitFor({state:"detached"});
+  assert.equal(await notices.count(),0);
   for (const w of [320,390,768,1024,1440]) await fits(w);
 
   // A task opens over the page it was clicked on, with everything at once.
   assert.equal(await text('[aria-label="时间范围"] [aria-pressed="true"]'),"1 周");
-  await p.locator(".metric").filter({hasText:/^运行\d/}).click();
+  await p.click('[data-view="tasks"]');
+  await p.click('.presets button[aria-label="运行"]');
   await p.locator(".task-row .identity").filter({hasText:"Verification"}).click();
   await dialog.locator("pre").waitFor();
   assert.match(p.url(),/#tasks/);
@@ -407,6 +448,18 @@ async function test(browser) {
   assert.match(pipe,/汇总结果/);
   assert.equal(await dialog.locator('[title*="workspace/jobs/"]').count(),0);
   assert.match(pipe,/步骤[\s\S]*状态[\s\S]*机器[\s\S]*用时[\s\S]*传输[\s\S]*小样本训练[\s\S]*2 台[\s\S]*Second[\s\S]*等待重新分配[\s\S]*First[\s\S]*评估/);
+  const stints = dialog.locator(".pipeline .stint");
+  assert.equal(await stints.count(),5);
+  const step = dialog.locator(".pipeline .grid-row.current");
+  assert.equal(await step.locator("time").first().getAttribute("datetime"),new Date((now-130000)*1000).toISOString());
+  assert.match(await step.innerText(),/3 小时[\s\S]*53 分钟/);
+  assert.match(await text("dialog .task-summary"),/总用时\s*3 小时[\s\S]*传输\s*53 分钟/);
+  assert.match(await stints.first().innerText(),/等待 31 小时[\s\S]*0 分钟[\s\S]*15 分钟/);
+  assert.match(await stints.nth(2).innerText(),/2 小时[\s\S]*15 分钟/);
+  assert.match(await stints.last().innerText(),/1 小时[\s\S]*23 分钟/);
+  await fits(320);
+  assert.match(await stints.first().innerText(),/用时\s*0 分钟[\s\S]*传输\s*15 分钟/);
+  await p.setViewportSize({width:1280,height:830});
   assert.doesNotMatch(await text("dialog"),/第 1 步|下游|上游/);
   await dialog.locator('.pipeline a').filter({hasText:"评估"}).click();
   await p.waitForFunction(() => /评估|eval\/small/.test(document.querySelector("dialog .dialog-bar strong")?.textContent || ""));
@@ -458,10 +511,10 @@ async function test(browser) {
   await ready();
   await p.waitForFunction(() => /已结束/.test(document.querySelector(".transfers")?.innerText || ""));
   assert.equal(await liveCount(),4);
-  assert.deepEqual(await p.locator(".transfer-table:not(.ended-table) .headings span").allInnerTexts(),["开始","路线与任务","文件","传输","实时速度","总用时"]);
+  assert.deepEqual(await p.locator(".transfer-table:not(.ended-table) .headings span").allInnerTexts(),["开始","路线与任务","文件","传输","实时速度","剩余时间"]);
   const table = await text(".transfer-table:not(.ended-table)");
   assert.match(await text(".transfers"),/^进行中/);
-  assert.match(table,/store → First[\s\S]*核对 40 \/ 40 项[\s\S]*50 B \/ 200 B · 25%[\s\S]*1 B\/s[\s\S]*10 分钟/);
+  assert.match(table,/store → First[\s\S]*核对 40 \/ 40 项[\s\S]*50 B \/ 200 B · 25%[\s\S]*1 B\/s[\s\S]*2 分钟/);
   assert.match(table,/训练 · 精调 · 折 3[\s\S]*正在等待传输通道 · First[\s\S]*待开始[\s\S]*待开始/);
   assert.match(table,/Second → store[\s\S]*500 B \/ 3.9 KiB · 12%[\s\S]*250 B\/s/);
   assert.match(table,/最终样本[\s\S]*最终校验 42 \/ 58 项 · 72%[\s\S]*100 B \/ 100 B/);
@@ -481,7 +534,7 @@ async function test(browser) {
   assert.match(await text(".transfer-table:not(.ended-table)"),/store → First[\s\S]*传输[\s\S]*50 B \/ 200 B · 25%[\s\S]*实时速度[\s\S]*1 B\/s/);
   assert.equal(await p.locator(".transfer-table .lead .note").first().isVisible(),true,"wait reasons stay visible on a phone");
   await p.setViewportSize({width:1280,height:830});
-  await agePage("transfers",".transfer-table", /10 分钟/, 4);
+  await agePage("transfers",".transfer-table", /2 分钟/, 4);
   await agePage("transfers",".transfer-table", /—/, 9);
   await agePage("transfers",".transfer-table", /—/);
   await rowsOf(".transfer-table").first().focus();
@@ -540,7 +593,7 @@ async function test(browser) {
   overview = {...summary, running:[], steps:[], machines:[], soon:[], finish:{tasks:0,state:"done",partial:false}, checked:null};
   await p.click("#banner-act");
   await p.waitForSelector("#banner",{state:"hidden"});
-  assert.match(await text(".metrics"),/已完成/);
+  assert.equal(await p.locator(".metrics,.overview .notice").count(),0);
   assert.doesNotMatch(await text(".overview"),/NaN|undefined/);
   overview = {...summary,checked:now-3600};
   await refresh();

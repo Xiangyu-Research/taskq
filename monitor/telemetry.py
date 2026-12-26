@@ -15,12 +15,17 @@ CURSOR = P.TRAFFIC_CURSOR
 MINUTE, HOUR = "telemetry:m:", "telemetry:h:"
 
 
-def mean(pairs):
+def weighted(pairs):
     total = weight = 0
     for value, n in pairs:
-        if type(value) in (int, float) and math.isfinite(value) and value >= 0 and type(n) in (int, float) and n > 0:
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0 and type(n) in (int, float) and 0 < n < math.inf:
             total += min(value, 100) * n
             weight += n
+    return total, weight
+
+
+def mean(pairs):
+    total, weight = weighted(pairs)
     return round(total / weight, 2) if weight else None
 
 
@@ -77,7 +82,7 @@ def gpu_summary(samples):
                 used=sum(u for u, _ in memory) if memory else None, total=sum(t for _, t in memory) if memory else None)
 
 
-def usage(name, site, enabled):
+def readings(name, site, enabled):
     """One set of readings for the machine table, details and historical samples."""
     reports = worker_reports(site)
     tasks = site.get("tasks")
@@ -92,8 +97,8 @@ def usage(name, site, enabled):
         devices = {card: w["id"] for w in enabled if w["kind"] == "gpu" for card in str(w["gpu"]).split(",")}
         cards = resident_cards(name, reports, devices, inventory)
         # Count each busy device once, even when several tasks share its worker.
-        figures = gpu_summary([dict(g, active=devices[str(g["index"])] in busy) for g in cards if g["enabled"]])
-        return mean([(r.get("cpu"), 1)]), figures, cards
+        gpu = [dict(g, active=devices[str(g["index"])] in busy) for g in cards if g["enabled"]]
+        return [(r.get("cpu"), r.get("cpus") or 1)], gpu, cards
     jobs = site.get("job_usage") if isinstance(site.get("job_usage"), dict) else {}
     active = {str(j[0]) for j in site["squeue"] if j[2] == "RUNNING"} if site.get("squeue") is not None else reports.keys()
     cpu, gpu = [], []
@@ -103,7 +108,12 @@ def usage(name, site, enabled):
         cpu.append((sample.get("cpu"), sample.get("cpus") or 1))
         gpu.append(dict(active=job in busy, util=w.get("gpu_util"), used=w.get("gpu_used"), total=w.get("gpu_total"),
                         weight=len(str(w.get("gpus") or "").split(","))))
-    return mean(cpu), gpu_summary(gpu), None
+    return cpu, gpu, None
+
+
+def usage(name, site, enabled):
+    cpu, gpu, cards = readings(name, site, enabled)
+    return mean(cpu), gpu_summary(gpu), cards
 
 
 def traffic(job, sample, seen):
@@ -145,10 +155,14 @@ def _record(db, now, sites, hub_jobs, samples):
         if not M.is_exec(name) or at <= cursor["sites"].get(name, 0) or abs(now - at) >= P.SITE_FRESH:
             continue
         enabled = enabled_workers(name, controls, at) if M.resident(name) else []
-        cpu, figures, _ = usage(name, site, enabled)
-        gpu = figures["util"]
-        if cpu is not None or gpu is not None:
-            updates[at].append(("usage", name, cpu, gpu))
+        cpu, gpu, _ = readings(name, site, enabled)
+        # Preserve per-machine busy GPU history. The overview includes every
+        # enabled card with a reading, even at 0%, and weights CPUs by cores.
+        cores = weighted(cpu)
+        cards = weighted((g.get("util"), g.get("weight", 1)) for g in gpu)
+        if cores[1] or cards[1]:
+            updates[at].append(("usage", name, mean(cpu), gpu_summary(gpu)["util"]))
+            updates[at].append(("devices", name, cores, cards))
         cursor["sites"][name] = at
     missing = {}
     for identity, (j, sample) in samples.items():
@@ -185,6 +199,10 @@ def _record(db, now, sites, hub_jobs, samples):
                     dest, size = first, second
                     routes = b["traffic"].setdefault(name, {})
                     routes[dest] = routes.get(dest, 0) + size
+                elif kind == "devices":
+                    totals = b.setdefault("devices", {}).setdefault(name, [0, 0, 0, 0])
+                    for i, v in enumerate(first + second):
+                        totals[i] += v
                 else:
                     totals = b["usage"].setdefault(name, [0, 0, 0, 0])
                     for i, v in ((0, first), (2, second)):
@@ -200,6 +218,7 @@ def _record(db, now, sites, hub_jobs, samples):
 def aggregate(rows, boundaries):
     """Per-bin values and sample-weighted means. A reading at a boundary ends that bin."""
     length = len(boundaries) - 1
+    devices = [[0, 0, 0, 0] for _ in range(length)]
     machines = {n: [[0, 0, 0, 0] for _ in range(length)] for n in M.executors()}
     routes = defaultdict(lambda: [0] * length)
     for at, bucket in rows:
@@ -210,6 +229,9 @@ def aggregate(rows, boundaries):
             if name in machines:
                 for j, v in enumerate(values):
                     machines[name][i][j] += v
+                # Older buckets only have machine observations.
+                for j, v in enumerate(bucket.get("devices", {}).get(name, values)):
+                    devices[i][j] += v
         for source, targets in bucket["traffic"].items():
             for dest, size in targets.items():
                 routes[source, dest][i] += size
@@ -220,7 +242,8 @@ def aggregate(rows, boundaries):
         return dict(values=[average(v[i], v[i+1]) for v in values],
                     mean=average(sum(v[i] for v in values), sum(v[i+1] for v in values)))
 
-    return dict(machines=[dict(name=n, cpu=metric(values, 0), gpu=metric(values, 2)) for n, values in machines.items()],
+    return dict(utilization=dict(cpu=metric(devices, 0), gpu=metric(devices, 2)),
+                machines=[dict(name=n, cpu=metric(values, 0), gpu=metric(values, 2)) for n, values in machines.items()],
                 routes=[dict(source=s, destination=d, bytes=v) for (s, d), v in sorted(routes.items())])
 
 

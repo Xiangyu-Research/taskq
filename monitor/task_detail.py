@@ -107,17 +107,29 @@ def actors(db):
 
 
 def progress(db, key, added):
-    """One line per transition. Never show a previous task's runs after key reuse."""
+    """All transitions for this submission, including its first placement after many retries."""
     if not db or added is None:
         return []
     import events
     rows = db.execute(f"""
-        SELECT t, site, word FROM (
-          SELECT t, site, word, lag(word) OVER (ORDER BY t) AS prev, lag(site) OVER (ORDER BY t) AS old_site
-          FROM (SELECT t,site,{events.WORD} AS word FROM progress
-                WHERE key=? AND added=? AND {events.SAMPLE}))
-        WHERE word IS NOT prev OR site IS NOT old_site ORDER BY t DESC LIMIT 32""", (key, added))
-    return [dict(at=int(t), site=site, word=word) for t, site, word in rows]
+        SELECT t, site, word, last, closed_at FROM (
+          SELECT t, site, word, lag(word) OVER w AS prev, lag(site) OVER w AS old_site,
+                 max(t) OVER () AS last, CASE WHEN closed THEN lag(t) OVER w END AS closed_at
+          FROM (SELECT t,site,{events.WORD} AS word,json_extract(data,'$.closed') AS closed FROM progress
+                WHERE key=? AND added=? AND {events.SAMPLE})
+          WINDOW w AS (ORDER BY t))
+        WHERE word IS NOT prev OR site IS NOT old_site ORDER BY t DESC""", (key, added))
+    result = []
+    until = None
+    for t, site, word, last, closed_at in rows:
+        change = dict(at=int(t), site=site, word=word)
+        if not result:
+            change["observed"] = int(last)
+        if until is not None:  # Removal closes a run at its last observation, as in events.runtimes.
+            change["until"] = int(until)
+        result.append(change)
+        until = closed_at
+    return result
 
 
 def changes(db, key, added):

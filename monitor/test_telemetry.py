@@ -158,6 +158,22 @@ T.record(db, at, {}, [finished], directory)
 assert sum(sum(r["bytes"]) for r in hubapi.history(now)["samples"]["hour"]["routes"]) == 1150
 assert T.D.get_meta(db, T.CURSOR)["jobs"][identity] == [1150, True]
 ok("truncated bins and invalid samples never close a cursor", True)
+# Two enabled resident GPUs (one idle), one Slurm GPU and different CPU core counts.
+sites = read(-60)
+sites["site-res"]["resources"].update(cpus=8, gpus=[dict(util=0), dict(util=80), dict(util=99)])
+sites["site-res"]["tasks"] = {}
+T.record(db, at+60, sites, [], directory)
+sites = read(-120)
+with patch.object(T, "enabled_workers", return_value=[]):
+    T.record(db, at+120, sites, [], directory)
+fleet = hubapi.history(now+timedelta(minutes=2))["samples"]["hour"]["utilization"]
+ok("overview averages enabled cards, including 0%, and excludes a machine with no open GPU",
+   fleet["gpu"]["values"][-3:] == [46.67, 40, 40], fleet)
+ok("overview weights CPUs by cores and retains a CPU-only machine",
+   fleet["cpu"]["values"][-2:] == [21.67, 24], fleet)
+old = T.aggregate([(60, dict(usage={"site-res":[0,1,0,0], "site-slurm":[50,1,80,1]}, traffic={}))], [0,60,120])
+ok("old machine readings keep missing devices and missing intervals distinct from idle ones",
+   old["utilization"]["gpu"]["values"] == [80, None] and old["utilization"]["cpu"]["values"] == [25, None])
 T.record(db, at+2*86400, read(-2*86400), [], directory)
 ok("minute history expires independently of hour history",
    D.get_meta(db,T.bucket_key(T.MINUTE,at)) is None and D.get_meta(db,T.bucket_key(T.HOUR,at)) is not None)

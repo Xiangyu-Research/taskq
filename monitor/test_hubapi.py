@@ -916,7 +916,14 @@ with D.tx(c):
          (500, "claimed", "site-b", "running"), (530, "claimed", "site-b", "running")]])
 spent = events.runtimes(c, ["spent"])["spent"]
 ok("time used counts running only and says since when it still runs", spent[0] + 560 - spent[1] == 120, spent)
-c.close()
+with D.tx(c):
+    c.executemany("INSERT INTO progress(key,added,t,state,site,data) VALUES('retries',1,?,'claimed','site-a',?)",
+                  [(t, json.dumps(dict(word="sending" if t % 2 else "running"))) for t in range(1, 41)])
+    c.execute("""INSERT INTO progress(key,added,t,data) VALUES('retries',1,100,'{"word":"done","closed":true}')""")
+changes = WF.changes(c, "retries", 1)
+ok("many retries retain the first transfer and removal does not extend the final run",
+   len(changes) == 41 and changes[0]["at"] == 1 and changes[-2]["until"] == 40
+   and WF.changes(c, "spent", 1)[-1]["observed"] == 530)
 c.close()
 
 preview = HA.task(NOW, "work/demo@2", d)
