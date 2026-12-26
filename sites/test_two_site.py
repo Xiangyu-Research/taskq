@@ -29,6 +29,9 @@ start = json.load(open(ck[-1]))["round"] if ck else 0
 stop = []
 signal.signal(signal.SIGTERM, lambda *a: stop.append(time.time()))
 me = os.path.basename(out)
+if me in ("out_H", "out_L") and os.path.exists(os.path.join(ctl, "finish_out_F")):
+    with open(os.path.join(ctl, "starts_after_F"), "a") as starts:
+        starts.write(me + "\n")
 open(os.path.join(ctl, f"pid_{me}_{os.getpid()}"), "w").write(os.environ.get("TASKQ_MACHINE", ""))
 r = start
 while r < rounds and not os.path.exists(os.path.join(ctl, f"finish_{me}")):
@@ -615,16 +618,13 @@ def main():
     wait_pass(lambda: H in rtasks(TWO) and L in rtasks(TWO), 120, "H and L queued on site-two behind F")
     ok("site-two's GPU is still busy with F, so neither has started there", not writers("out_H") and not writers("out_L"))
     open(os.path.join(CTL, "finish_out_F"), "w").close()
-    first = {}
-
-    def h_first():
-        for k, n in ((H, "out_H"), (L, "out_L")):
-            if writers(n) and k not in first:
-                first[k] = time.time()
-        return hub(H)["state"] == "done"
-    wait_pass(h_first, 180, "H done on site-two", every=0.3)
+    # A resumed H can finish between two Hub observations. Read the actual
+    # launch order after F frees site-two's only GPU, even if both are gone.
+    wait_pass(lambda: hub(H)["state"] == "done", 180, "H done on site-two", every=0.3)
     wait_pass(lambda: hub(L)["state"] == "done", 120, "L done")
-    ok("on site-two H started before L", H in first and first[H] < first.get(L, float("inf")), first)
+    with open(os.path.join(CTL, "starts_after_F")) as f:
+        starts = f.read().splitlines()
+    ok("on site-two H started before L", starts == ["out_H", "out_L"], starts)
     res = json.load(open(os.path.join(SD, "two", "out_H", "result.json")))
     ok("site-two resumed H from the round the lab's writer reached", res == dict(start=last, rounds=60), (res, last))
     ok("L never started before the pause, so it came back without a fetch",

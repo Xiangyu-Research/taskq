@@ -547,7 +547,8 @@ async function test(browser) {
   await p.waitForSelector(".notice");
   assert.match(await text(".notice"), /已过期/);
   await p.goto("https://test.invalid/ui/#task?key=unknown");
-  await p.waitForSelector("dialog .empty");
+  // The loading placeholder uses .empty too. Wait for the missing-task response.
+  await p.locator("dialog .empty").filter({hasText:/No such task|未找到/}).waitFor();
   assert.match(await text("dialog"),/No such task|未找到/);
   await p.goto("https://test.invalid/ui/#tasks");
   await ready();
