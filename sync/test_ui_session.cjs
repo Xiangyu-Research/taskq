@@ -333,7 +333,7 @@ function seed(f) {
   assert.deepEqual(cells({...cases.waiting,state:"reported"}).slice(1,3).includes("待开始"),false,"the hub's state alone says it waits");
   assert.match(cells({...cases.copying,state:"waiting"})[0],/等待中/);
   assert.deepEqual(live("reported").slice(1,4),["等待上报","等待上报","—"]);
-  assert.deepEqual(live("legacy").slice(1,4),["已核对 30 项","已传 50 B","5 B/s"],"an old sample keeps only its reliable counts");
+  assert.deepEqual(live("legacy").slice(1,4),["等待上报","等待上报","—"],"an old sample has no progress reading");
   assert.deepEqual(cells(null).slice(1,3),["等待上报","等待上报"],"an active job without a sample is not yet reported");
   assert.deepEqual(cells(cases.copying,{},{...doc,now:NOW+9}).slice(3),["—","10 分钟"],"a sample older than 8 s gives no speed");
   assert.deepEqual(cells(cases.copying,{},{...doc,now:NOW-5}).slice(3,4),["—"],"a sample from the future gives no speed");
@@ -342,7 +342,7 @@ function seed(f) {
   const ended = (progress, extra) => cells(progress,{ended:NOW-10,...extra},doc,"ended");
   assert.deepEqual(ended(cases.published,{state:"done",step:"relay_fetch"}).filter((_,i) => i !== 1),["已发布","核对 60 / 60 项","已确认 2.9 KiB","10 分钟"]);
   const amount = name => ended(cases[name],{state:"done"})[3];
-  assert.equal(amount("old_done"),"已确认 7.7 GiB","an old sample whose last reading has no stream keeps its job total");
+  assert.equal(amount("old_done"),"未记录","an old sample cannot prove an amount");
   assert.equal(amount("retry"),"累计流量 18 B","traffic with retries is not shown as delivered bytes");
   assert.equal(amount("relayed"),"累计流量 1.8 KiB（2 个方向）","a relay's two legs are a total, not a delivered amount");
   assert.equal(amount("skipped"),"无需传输");
@@ -358,7 +358,7 @@ function seed(f) {
   }
   assert.equal(ended(null,{state:"done"})[3],"未记录");
   assert.equal(ended({...cases.reported,sent:null},{state:"done"})[3],"无字节记录");
-  assert.equal(cells(cases.old_done)[2],"已确认 7.7 GiB","a live job without a current reading shows its job total with its meaning");
+  assert.equal(cells(cases.old_done)[2],"等待上报","an old sample has no live reading");
   assert.equal(ended(cases.partial,{state:"done"})[0],"部分回收");
   assert.equal(ended(cases.copying,{state:"done"})[0],"正常结束");
   assert.equal(ended(cases.copying,{state:"failed",rc:3})[0],"已失败（退出码 3）");

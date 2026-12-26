@@ -33,7 +33,6 @@ import signal
 import stat
 import subprocess
 import sys
-import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -80,11 +79,10 @@ def _count(v):
 
 def _files(old, event, at, mono):
     op = event.get("op")
-    legacy = op is None
-    if legacy:
-        op = dict(scanning="scan", checking="check", finalizing="verify")[event["phase"]]
-    field = P.XFER_OPS.get(op)
-    n, batch = event.get(field) if field else None, event.get("batch")
+    field = P.XFER_OPS.get(op) if isinstance(op, str) else None
+    if not field or event.get("phase") != P.XFER_FILE_PHASE[field]:
+        return None
+    n, batch = event.get(field), event.get("batch")
     if (type(n) is not int or n < 0 or not all(_count(event.get(k)) for k in P.XFER_COUNTS)
             or batch is not None and type(batch) not in (int, float)):
         return None
@@ -97,8 +95,6 @@ def _files(old, event, at, mono):
     if same and n < old["n"]:
         return None
     total = event.get(P.XFER_TOTALS.get(field, ""))
-    if legacy and op != "verify":
-        total = None
     if total is None and same:
         total = old.get("total")
     if total is not None and n > total:
@@ -141,9 +137,9 @@ def merge(old, event, at, mono):
             return dict(old, wait=None, last=at)
         return None
     new = dict(old, last=at)
-    if phase in ("scanning", "checking", "finalizing"):
+    if phase in P.XFER_FILE_PHASE.values():
         if (label := event.get("batch")) is not None:
-            if type(label) not in (int, float):
+            if not _number(label):
                 return None
             seen = list(old.get("batches") or ())
             if label not in seen:
@@ -175,8 +171,8 @@ def merge(old, event, at, mono):
     key = str(started)
     streams, durations = dict(old.get("streams") or {}), dict(old.get("stream_seconds") or {})
     previous, number, closed, accepted = streams.get(key, (0, 0, False, 0))
-    done = row["confirmed"] or 0
-    if closed or row["traffic"] < previous or row["round"] < number or type(done) is not int or done < accepted:
+    done = row["confirmed"] if row["confirmed"] is not None else 0
+    if not event["channel"] or closed or row["traffic"] < previous or row["round"] < number or type(done) is not int or done < accepted:
         return None
     elapsed = row["active_seconds"]
     if elapsed is not None:
@@ -216,25 +212,88 @@ def merge(old, event, at, mono):
     return new
 
 
-_sample_lock = threading.Lock()
+def _number(value):
+    return type(value) in (int, float) and 0 <= value < float("inf")
+
+
+def covered(sample):
+    """Only a complete append-only prefix is usable with a cumulative byte cursor."""
+    bins = sample.get("traffic_bins")
+    sent = sample.get("sent")
+    return (type(sent) is int and sent >= 0 and isinstance(bins, list)
+            and all(isinstance(b, list) and len(b) == 4 and type(b[0]) is int and 0 <= b[0] < 1e11
+                    and isinstance(b[1], str) and b[1] and type(b[2]) is bool and type(b[3]) is int and b[3] > 0 for b in bins)
+            and sum(b[3] for b in bins) == sent)
+
+
+def valid_sample(s, started):
+    """Check the wire document once, before using any optional readings or totals."""
+    if (not isinstance(s, dict) or type(s.get("model")) is not int or s["model"] != P.XFER_MODEL
+            or not P.valid_stamp(started) or not P.valid_stamp(s.get("started")) or s["started"] != started
+            or not P.valid_stamp(s.get("last")) or s["last"] >= 1e11
+            or any(s.get(k) is not None and s[k] not in legal for k, legal in (("body", P.XFER_BODIES), ("outcome", P.XFER_OUTCOMES)))
+            or any(not _count(s.get(k)) for k in ("confirmed", "average"))
+            or s.get("active_seconds") is not None and not _number(s["active_seconds"])):
+        return False
+    f, b, w = s.get("files"), s.get("bytes"), s.get("wait")
+    if any(part is not None and (not isinstance(part, dict) or not P.valid_stamp(part.get("at")) or part["at"] >= 1e11
+                                 or not isinstance(part.get("channel"), str)) for part in (f, b, w)):
+        return False
+    if w and (w.get("why") not in P.XFER_WAIT_REASONS or "receiving" in w and type(w["receiving"]) is not bool):
+        return False
+    if f and (not isinstance(f.get("op"), str) or f["op"] not in P.XFER_OPS or type(f.get("n")) is not int or f["n"] < 0
+              or not all(_count(f.get(k)) for k in ("total", "scanned", "found", "reused", "batch"))
+              or f.get("total") is not None and f["n"] > f["total"]
+              or f.get("rate") is not None and not _number(f["rate"])):
+        return False
+    if f:
+        marks = f.get("marks", [])
+        if (not isinstance(marks, list) or any(not isinstance(m, list) or len(m) != 2 or not _number(m[0])
+                                               or type(m[1]) is not int or not 0 <= m[1] <= f["n"] for m in marks)):
+            return False
+    if "sent" in s or "traffic_bins" in s or b:
+        if not covered(s) or s["sent"] and (not b or s.get("body")):
+            return False
+    if b:
+        streams = s.get("streams")
+        durations = s.get("stream_seconds", {})
+        if (not isinstance(streams, dict) or not isinstance(durations, dict)
+                or any(k not in streams or not _number(v) for k, v in durations.items()) or not P.valid_stamp(b.get("stream")) or not b["channel"]
+                or not all(type(b.get(k)) is bool for k in ("receiving", "closed", "bad"))
+                or not all(type(b.get(k)) is int and b[k] >= 0 for k in ("moved", "traffic", "round", "confirmed"))
+                or b["moved"] > b["traffic"] or not _count(b.get("total")) or not _count(b.get("speed"))
+                or any(not isinstance(v, (list, tuple)) or len(v) != 4 or type(v[2]) is not bool
+                       or not all(type(v[i]) is int and v[i] >= 0 for i in (0, 1, 3)) for v in streams.values())
+                or str(b["stream"]) not in streams
+                or list(streams[str(b["stream"])]) != [b["traffic"], b["round"], b["closed"], b["confirmed"]]
+                or sum(v[0] for v in streams.values()) != s["sent"] or sum(v[3] for v in streams.values()) != s.get("confirmed")):
+            return False
+    return True
+
+
+def sample_for(d, job):
+    s = read_json(path(d, job["id"], "xfer"))
+    return s if valid_sample(s, job["started"]) else {}
 
 
 def transfer_update(event):
-    """Merge one event into the running Hub job's snapshot. Serialized across the job's concurrent readers."""
+    """Atomic across threads and processes. Never overwrite a different generation or discard an unreadable prefix."""
     target = os.environ.get("TASKQ_XFER")
     if not target:
         return
-    with _sample_lock:
-        try:
-            filename, started = json.loads(target)
-            old = read_json(filename) or {}
-            if old.get("started") != started or old.get("model") != P.XFER_MODEL:
-                old = dict(started=started, model=P.XFER_MODEL)
+    try:
+        filename, started = json.loads(target)
+        with Lock(os.path.dirname(filename)):
+            old = read_json(filename, strict=True)
+            if old is None:
+                old = dict(started=started, model=P.XFER_MODEL, sent=0, traffic_bins=[])
+            elif not valid_sample(old, started):
+                return
             new = merge(old, event, time.time(), time.monotonic())
-            if new is not None:
+            if new is not None and valid_sample(new, started):
                 write_json(filename, new)
-        except (OSError, TypeError, ValueError, KeyError, AttributeError):
-            pass  # progress reporting cannot interrupt the command or its diagnostics
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, OverflowError):
+        pass  # progress reporting cannot interrupt the command or its diagnostics
 
 
 def ticks(pid, *, strict=False):
@@ -651,11 +710,30 @@ def prune(d, now=None):
     js = jobs(d, now)
     newest = {j["name"]: j["id"] for j in js}
     keep = retry_records(js)
+    cursors = None
     for j in js:
         if j["rc"] is None or now - (j["ended"] or j["started"]) <= P.JOB_KEEP:
             continue
         if j["id"] in keep or (j.get("step") not in P.TASK_TRANSFER_STEPS and j["state"] == "failed" and newest[j["name"]] == j["id"]):
             continue
+        # Never destroy an unaccounted tail. Missing, old or truncated samples
+        # with a file on disk need inspection, even when retry protection expires.
+        if os.path.lexists(path(d, j["id"], "xfer")):
+            if cursors is None:
+                import cfg
+                import db
+                import sqlite3
+                cursors = {}
+                if os.path.realpath(d) == os.path.realpath(cfg.state(P.JOBS)):
+                    try:
+                        with db.reader() as conn:
+                            cursors = db.get_meta(conn, P.TRAFFIC_CURSOR, {}).get("jobs", {})
+                    except (OSError, ValueError, sqlite3.Error, AttributeError):
+                        return
+            sample = sample_for(d, j)
+            identity = f'{j["id"]}:{j["started"]}'
+            if not covered(sample) or not isinstance(cursors, dict) or cursors.get(identity) != [sample["sent"], True]:
+                continue
         remove(d, j["id"], expected=j, now=now)
 
 

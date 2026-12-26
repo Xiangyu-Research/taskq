@@ -9,10 +9,9 @@ import db as D
 import jobs
 import proto as P
 import switches
-from relay_flow import FETCH
 
 M = cfg.mtab()
-CURSOR = "telemetry:cursor"
+CURSOR = P.TRAFFIC_CURSOR
 MINUTE, HOUR = "telemetry:m:", "telemetry:h:"
 
 
@@ -108,15 +107,12 @@ def usage(name, site, enabled):
 
 
 def traffic(job, sample, seen):
-    """Return the unrecorded suffix of a job's cumulative transfer counters."""
+    """Read an exact suffix. A missing or truncated prefix leaves the cursor open."""
+    if (sample.get("model") != P.XFER_MODEL or sample.get("started") != job.get("started")
+            or not jobs.covered(sample) or type(seen) is not int or not 0 <= seen <= sample["sent"]):
+        return
     host = M.backup_host()
-    bins = sample.get("traffic_bins") or []
-    # An older job only has a final byte counter. Use its last observed time and direction.
-    prior = (sample.get("sent") or 0) - sum(b[3] for b in bins)
-    if prior > 0 and sample.get("last"):
-        receiving = sample.get("receiving")
-        bins = [[sample["last"], sample.get("channel") or job.get("to"),
-                 job.get("step") == FETCH.step if receiving is None else receiving, prior], *bins]
+    bins = sample["traffic_bins"]
     for at, channel, receiving, size in bins:
         new = size - min(seen, size)
         seen -= size - new
@@ -132,6 +128,13 @@ def bucket_key(prefix, at):
 
 def record(db, now, sites, hub_jobs, directory):
     """One writer. Save the counters and their cursors together, including short jobs between passes."""
+    samples = {(j["id"], j["started"]): jobs.sample_for(directory, j) for j in hub_jobs or ()
+               if j.get("step") != P.ENV_BUILD and j.get("started") and j.get("id")}
+    with D.tx(db):
+        _record(db, now, sites, hub_jobs, samples)
+
+
+def _record(db, now, sites, hub_jobs, samples):
     previous = D.get_meta(db, CURSOR, {})
     cursor = dict(sites=dict(previous.get("sites", {})), jobs={}, since=previous.get("since", now))
     updates = defaultdict(list)
@@ -146,48 +149,56 @@ def record(db, now, sites, hub_jobs, directory):
         if cpu is not None or gpu is not None:
             updates[at].append(("usage", name, cpu, gpu))
         cursor["sites"][name] = at
+    missing = {}
     for j in hub_jobs or ():
-        if j.get("step") == P.ENV_BUILD or not j.get("started") or not j.get("id"):
+        if (j.get("id"), j.get("started")) not in samples:
             continue
         identity = f'{j["id"]}:{j["started"]}'
+        if identity in cursor["jobs"]:
+            continue
         seen, ended = previous.get("jobs", {}).get(identity, (0, False))
+        sample = samples[j["id"], j["started"]]
         if not ended:
-            sample = jobs.read_json(jobs.path(directory, j["id"], "xfer"))
-            if isinstance(sample, dict) and sample.get("started") == j["started"] and (sample.get("sent") or 0) > seen:
+            if (jobs.covered(sample) and type(seen) is int and 0 <= seen <= sample["sent"]
+                    and all(b[0] <= now+60 for b in sample["traffic_bins"])):
                 for at, source, dest, size in traffic(j, sample, seen):
                     updates[at].append(("traffic", source, dest, size))
                 seen = sample["sent"]
-            ended = j.get("state") != "running"
+                ended = type(j.get("rc")) is int
+            elif j.get("state") != "running" or seen:
+                missing[identity] = "cannot verify transfer counters or complete bins"
         cursor["jobs"][identity] = [seen, ended]
     if hub_jobs is None:
         cursor["jobs"] = previous.get("jobs", {})
+        missing = previous.get("unknown", {})
+    if missing:
+        cursor["unknown"] = missing
     if cursor == previous:
         return
-    with D.tx(db):
-        for prefix, keep in ((MINUTE, 26 * 3600), (HOUR, 368 * 86400)):
-            buckets = {}
-            for at, records in updates.items():
-                if not now - keep <= at <= now + 60:
-                    continue
-                key = bucket_key(prefix, at)
-                if key not in buckets:
-                    buckets[key] = D.get_meta(db, key, {"usage": {}, "traffic": {}})
-                b = buckets[key]
-                for kind, name, first, second in records:
-                    if kind == "traffic":
-                        dest, size = first, second
-                        routes = b["traffic"].setdefault(name, {})
-                        routes[dest] = routes.get(dest, 0) + size
-                    else:
-                        totals = b["usage"].setdefault(name, [0, 0, 0, 0])
-                        for i, v in ((0, first), (2, second)):
-                            if v is not None:
-                                totals[i] += v
-                                totals[i+1] += 1
-            for key, b in buckets.items():
-                D.set_meta(db, key, b)
-            db.execute("DELETE FROM meta WHERE k>=? AND k<?", (prefix, bucket_key(prefix, now - keep)))
-        D.set_meta(db, CURSOR, cursor)
+    for prefix, keep in ((MINUTE, 26 * 3600), (HOUR, 368 * 86400)):
+        buckets = {}
+        for at, records in updates.items():
+            if not now - keep <= at <= now + 60:
+                continue
+            key = bucket_key(prefix, at)
+            if key not in buckets:
+                buckets[key] = D.get_meta(db, key, {"usage": {}, "traffic": {}})
+            b = buckets[key]
+            for kind, name, first, second in records:
+                if kind == "traffic":
+                    dest, size = first, second
+                    routes = b["traffic"].setdefault(name, {})
+                    routes[dest] = routes.get(dest, 0) + size
+                else:
+                    totals = b["usage"].setdefault(name, [0, 0, 0, 0])
+                    for i, v in ((0, first), (2, second)):
+                        if v is not None:
+                            totals[i] += v
+                            totals[i+1] += 1
+        for key, b in buckets.items():
+            D.set_meta(db, key, b)
+        db.execute("DELETE FROM meta WHERE k>=? AND k<?", (prefix, bucket_key(prefix, now - keep)))
+    D.set_meta(db, CURSOR, cursor)
 
 
 def aggregate(rows, boundaries):

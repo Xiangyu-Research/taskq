@@ -411,7 +411,7 @@ def update(jid, row, at=None):
 
 
 def view(jid):
-    return HA.progress(J.read_json(J.path(JD, jid, "xfer")))
+    return HA.progress(J.sample_for(JD, dict(id=jid, started=1_800_000_000.0)))
 
 
 def frame(channel, began, receiving=False, total=2_000_000_000, **changes):
@@ -430,7 +430,7 @@ update(14, dict(phase="waiting", channel="site-slurm", last=1_800_000_001, waiti
 for start, n, seconds in [(600, 1000, 2), (1300, 4000, 3)]:
     for phase in ("copying", "verifying", "finished", "finished"):
         update(14, frame("site-slurm", 1_800_000_000 + start, phase=phase, traffic=n, moved=n, active_seconds=seconds))
-update(14, dict(phase="finalizing", channel="site-slurm", last=1_800_002_000, verified=2, verify_total=2))
+update(14, dict(phase="finalizing", op="verify", channel="site-slurm", last=1_800_002_000, verified=2, verify_total=2))
 timed = J.read_json(J.path(JD, 14, "xfer"))
 ok("publication preserves the traffic-weighted rate across streams without queue and verification time",
    (timed["sent"], timed["active_seconds"], timed["average"]) == (5000, 5, 1000), timed)
@@ -459,8 +459,7 @@ files(20, "check", 1_800_000_005, checked=40, scanned=50, check_total=50)
 files(20, "check", 1_800_000_006, checked=60, check_total=50)
 ok("file counts never go back within one operation and never exceed their total", view(20)["files"]["at"] == 1_800_000_004)
 update(21, dict(phase="checking", channel="site-slurm", last=1_800_000_000, scanned=10, checked=10, check_total=10))
-ok("an older producer's check total is not trusted: it may still grow",
-   view(21)["files"] == dict(op="check", n=10, at=1_800_000_000, rate=None, scanned=10), view(21))
+ok("a check with no operation never advances files", view(21) is None)
 
 update(22, frame("site-slurm", 1_800_000_000, total=None, moved=20, traffic=20, speed=5))
 seen = files(22, "scan", 1_800_000_001, scanned=30)
@@ -540,10 +539,12 @@ J.write_json(J.path(JD, 27, "xfer"), dict(started=1_800_000_000.0, phase="finish
                                          stream_started=1_799_999_990, moved=1000, total=None, traffic=1000, round=0,
                                          speed=None, last=1_800_000_020, sent=1000, checked=40, check_total=40, scanned=40,
                                          reused=0, verified=None, verify_total=None))
-old = view(27)
-ok("an older snapshot: only its reliable counts, no invented totals",
-   old["model"] == 1 and old["files"]["op"] == "check" and "total" not in old["files"]
-   and "total" not in old["bytes"] and old["bytes"]["closed"], old)
+ok("old traffic and file fields have no progress reading", view(27) is None)
+for invalid in (dict(started=2), dict(model=3), dict(model=True), dict(sent=True), dict(traffic_bins=[]),
+                dict(files={"op": "unknown"}), dict(wait=[]), dict(bytes=None), dict(confirmed=-1), dict(average=False)):
+    J.write_json(J.path(JD, 27, "xfer"), dict(timed, **invalid))
+    assert view(27) is None, invalid
+ok("wrong generation, malformed fields and future progress are unknown", True)
 
 before_rollback = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc).timestamp()
 with patch.object(tunnel, "XFER_STREAM", io.StringIO()) as stream, patch.object(
@@ -615,15 +616,14 @@ ok("show a task waiting for a backup on the same machine", waiting["transfers"][
 ok("progress state: the hub says whether a transfer waits or has reported; one with no report has no progress",
    [r["progress"] and (r["progress"]["state"], r["progress"]["exempt"]) for r in waiting["transfers"]]
    == [("reported", None), ("reported", None), None, ("waiting", None)], waiting["transfers"])
-def _v(**kw):
-    return HA.progress(dict(dict(model=P.XFER_MODEL, files=None, bytes=None, wait=None, body="links", sent=0), **kw))
-
-
-
-ok("exempt: why no body bytes moved, only when none were sent and no byte total is known",
-   [(x["state"], x["exempt"]) for x in (_v(), _v(sent=5), _v(bytes=dict(total=3, at=1)), _v(body="other"), _v(body=None),
-                                        _v(wait=dict(why="transfer", at=1)))]
-   == [("reported", "links"), ("reported", None), ("reported", None), ("reported", None), ("reported", None), ("waiting", "links")])
+update(61, dict(body="links"), at=1_800_000_001)
+update(62, dict(body="links"), at=1_800_000_001)
+update(62, frame("site-res", 1_800_000_002, total=3))
+update(63, dict(body="links"), at=1_800_000_001)
+update(63, dict(phase="waiting", channel="site-res", waiting="transfer"), at=1_800_000_002)
+ok("exempt requires an explicit no-body outcome without a sized byte stream",
+   [(view(i)["state"], view(i)["exempt"]) for i in (61, 62, 63)] ==
+   [("reported", "links"), ("reported", None), ("waiting", "links")])
 fake_job(7, "relay_stage", "site-res", "failed <file>\n", rc=1)
 fake_job(8, P.ENV_BUILD, "site-res", "building\n", rc=0)
 fake_job(9, P.BACKUP, "site-res", "stopped\n", rc=143)
@@ -646,6 +646,13 @@ ok("ended: the ended jobs that move data, newest end first, with state, end, exi
    and json.loads(json.dumps(done)) == done, done)
 with patch.object(P, "XFER_ENDED", 1):
     ok("ended: at most XFER_ENDED jobs", [r["id"] for r in HA.ended(NOW, JD)["ended"]] == [4])
+for i in (2090, 2095, 2102):
+    fake_job(i, P.TRANSFER_STEPS["stage"], "synthetic/failed", rc=1)
+    J.write_json(J.path(JD, i, "xfer"), dict(started=1_800_000_000.0, phase="scanning", scanned=123))
+before = [j["id"] for j in J.jobs(JD) if j["id"] >= 2000]
+legacy = [j for j in HA.ended(NOW, JD)["ended"] if j["id"] >= 2000]
+ok("old scans without sent keep failure status and retry order, never a progress reading",
+   before == [2090, 2095, 2102] and len(legacy) == 3 and all(j["state"] == "failed" and j["progress"] is None for j in legacy))
 valid_id = next(r["record"] for r in history if r["id"] == 7)
 log = HA.job_page(NOW, "7", valid_id, JD)
 ok("the selected job's recent log", tuple(log) == P.API_JOB_PAGE and log["job"]["id"] == 7 and log["log"] == "failed <file>")

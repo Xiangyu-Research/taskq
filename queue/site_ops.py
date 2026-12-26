@@ -54,10 +54,8 @@ def lock(R):
 # ---------------- inputs ----------------
 class FileCount:
     """Report completed file operations on the existing stderr channel."""
-    def __init__(self, total=None, *, cache=None, final=False):
-        self.count, self.total = 0, total
-        self.cache = cache
-        self.final = final
+    def __init__(self, op, total=None, *, cache=None):
+        self.op, self.count, self.total, self.cache = op, 0, total, cache
         self.report()
 
     def step(self):
@@ -67,12 +65,11 @@ class FileCount:
 
     def report(self):
         self.next = time.monotonic() + proto.XFER_SAMPLE
-        if self.final:
-            row = dict(phase="finalizing", verified=self.count, verify_total=self.total)
-        elif self.total is None:
-            row = dict(phase="scanning", scanned=self.count)
-        else:
-            row = dict(phase="checking", checked=self.count, check_total=self.total)
+        field = proto.XFER_OPS[self.op]
+        row = dict(op=self.op, phase=proto.XFER_FILE_PHASE[field])
+        row[field] = self.count
+        if self.total is not None:
+            row[proto.XFER_TOTALS[field]] = self.total
         if self.cache is not None:
             row["reused"] = self.cache.reused
         if __name__ == "__main__":
@@ -133,11 +130,13 @@ def check_files(items, cache, count=None):
     return [rel for _, rel in sorted(missing)]
 
 
-def absent(data, files, *, cache=None):
+def absent(data, files, *, cache=None, check="precheck"):
     """Coarse disk timestamps are sufficient only inside a versioned shared cache."""
     import mounted
     cache = cache or mounted.Verified()
-    count = FileCount(len(files), cache=cache)
+    if check not in ("precheck", "recheck"):
+        raise Bad("invalid copy check")
+    count = FileCount(check, len(files), cache=cache)
     items = ((rel, os.path.join(data, rel_ok(rel)), expected) for rel, *expected in files)
     missing = check_files(items, cache, count)
     count.report()
@@ -246,7 +245,7 @@ def op_prepare_copy(a):
                     inspect(r)
         cache = mounted.Verified(R, out)
         cache.load()
-        missing = absent(data, payload, cache=cache)
+        missing = absent(data, payload, cache=cache, check=a.get("check", "precheck"))
         free = shutil.disk_usage(data).free
         if existing and (busy := busy_copies(a, missing)):
             return dict(busy=busy)
@@ -285,7 +284,7 @@ def op_list(A):
     try:
         cache = mounted.Verified(root(), out)
         cache.load()
-        count = FileCount(cache=cache)
+        count = FileCount("scan", cache=cache)
         batch = []
         def flush():
             if batch:
@@ -736,7 +735,7 @@ def op_inventory(A):
     try:
         cache = mounted.Verified(root(), A["spec"]["ws"])
         cache.load()
-        count = FileCount(cache=cache)
+        count = FileCount("scan", cache=cache)
         result = mounted.export(A["spec"], store_dir(A), progress=count.step, cache=cache)
         count.report()
         cache.save()

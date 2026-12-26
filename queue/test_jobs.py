@@ -294,6 +294,41 @@ else: raise AssertionError
         self.assertIs(phase, Phase.STUCK)
         self.assertEqual((job["state"], job["ended"]), ("stopped", started + 10))
 
+    def test_concurrent_clocks(self):
+        filename = J.path(self.d, 7, "xfer")
+        env = dict(os.environ, TASKQ_XFER=json.dumps([filename, 1]))
+        script = f"""import sys
+sys.path.insert(0, {HERE!r})
+import jobs
+for n in range(1, 21):
+    jobs.transfer_update(dict(channel="m", phase="copying", stream_started=int(sys.argv[1]),
+                              receiving=sys.argv[1]=="1", round=0, moved=n, traffic=n))
+"""
+        writers = [subprocess.Popen([sys.executable, "-c", script, str(i)], env=env) for i in (1, 2)]
+        for writer in writers:
+            self.assertEqual(writer.wait(timeout=10), 0)
+        sample = J.sample_for(self.d, dict(id=7, started=1))
+        self.assertEqual(sample["sent"], 40)
+        for direction in (True, False):
+            self.assertEqual(sum(b[3] for b in sample["traffic_bins"] if b[2] == direction), 20)
+        with patch.dict(os.environ, TASKQ_XFER=json.dumps([filename, 2])):
+            J.transfer_update(dict(body="links"))
+        self.assertEqual(J.read_json(filename), sample)
+
+    def test_unmetered_history(self):
+        from relay_flow import STAGE, retry_records
+        for i in (2090, 2095, 2102):
+            J.write_json(J.path(self.d, i, "meta"), dict(id=i, step=STAGE.step, key="x", name="relay_stage:x",
+                                                         to="site", started=i, claim_token="fixture"))
+            J.write_json(J.path(self.d, i, "rc"), dict(rc=1, ended=i+1))
+            J.write_json(J.path(self.d, i, "xfer"), dict(started=i, phase="scanning", scanned=12))
+        before = J.jobs(self.d)
+        self.assertEqual(retry_records(before), {2090, 2095, 2102})
+        with patch("relay_flow.retry_records", return_value=set()):
+            J.prune(self.d)
+        self.assertEqual(before, J.jobs(self.d))
+        self.assertTrue(all(not J.sample_for(self.d, j) for j in before))
+
     def test_prune(self):
         ids = []
         # A job must finish before the next one of the same name can start.
@@ -496,7 +531,8 @@ class Merge(unittest.TestCase):
         self.assertEqual((new["sent"], new["bytes"]["moved"], new["bytes"]["at"]), (5, 5, 10.0))
         for bad in (dict(row, moved=6), dict(row, traffic=4), dict(row, receiving=None), dict(row, phase="moving"),
                     dict(channel="m", phase="checking", op="check", checked=-1), dict(channel="m", phase="waiting", waiting="x"),
-                    dict(outcome="done")):
+                    dict(channel="m", phase="checking", checked=7), dict(channel="m", phase="checking", op="unknown", checked=7),
+                    dict(channel="m", phase="checking", op="scan", scanned=7), dict(outcome="done")):
             self.assertIsNone(J.merge(new, bad, 11.0, 2.0), bad)
         self.assertEqual(J.merge(new, row, 12.0, 3.0)["sent"], 5)
 

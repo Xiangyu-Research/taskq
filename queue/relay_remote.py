@@ -168,6 +168,8 @@ def op(name, what, data=None, timeout=600, say=None, on_items=None, check="prech
     cmd = f"{prefix(name, guard)} python3 {sh} {what}"
     import transfer_job
     release = transfer_job.on_received(data["frm"], data.get("transfer_session")) if what == "publish" else None
+    if what == "prepare_copy":
+        data = dict(data, check=check)
     batch = time.time()
 
     def forward(line):
@@ -190,9 +192,10 @@ def op(name, what, data=None, timeout=600, say=None, on_items=None, check="prech
                     return
             if what in ("inventory", "list", "prepare_copy", "publish") and files:
                 channel = data["frm"] if what == "publish" else "" if what == "inventory" else name
-                count = (check if what == "prepare_copy" else "scan" if event["phase"] == "scanning"
-                         else "verify" if event["phase"] == "finalizing" else "compare")
-                event.update(channel=channel, receiving=what in ("list", "publish"), op=count, batch=batch, last=time.time())
+                if event.get("op") not in {"prepare_copy": (check,), "inventory": ("scan",), "list": ("scan",),
+                                           "publish": ("compare", "verify")}[what]:
+                    return
+                event.update(channel=channel, receiving=what in ("list", "publish"), batch=batch, last=time.time())
             jobs.transfer_update(event)
         elif say:
             say(line)

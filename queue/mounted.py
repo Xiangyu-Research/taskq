@@ -531,7 +531,7 @@ def publish(a, data, sp, tunnel, ops):
 
     def confirm():
         """Verify the published tree, including deletions, links, empty directories and both log copies."""
-        count = ops.FileCount(len(want) + len(logs), cache=cache, final=True)
+        count = ops.FileCount("verify", len(want) + len(logs), cache=cache)
         writable = {t: tree(src, cache=cache, progress=count.step) for t, src in rw.items()}
         final = flatten(out, writable)
         if final.keys() != wanted.keys() or any(not matches(v, wanted[r]) for r, v in final.items()):
@@ -604,7 +604,7 @@ def publish(a, data, sp, tunnel, ops):
     evidence = a.get("evidence", {}) if a.get("prefetch") else {}
     if not retry:
         cache.previous.update(evidence.get("existing", {}))
-    count = ops.FileCount(len(want), cache=cache)
+    count = ops.FileCount("compare", len(want), cache=cache)
     current, incoming = {}, {}
 
     def select(emit):

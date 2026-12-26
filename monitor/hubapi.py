@@ -436,51 +436,9 @@ def recent_log(data):
     return "\n".join([P.log_line(ln) for ln in lines if not ln.startswith("@@taskq-transfer-clock ")][-50:])
 
 
-def transfer_sample(d, job):
-    import jobs
-    sample = jobs.read_json(jobs.path(d, job["id"], "xfer"))
-    if (not isinstance(sample, dict) or sample.get("started") != job["started"]
-            or sample.get("model") != P.XFER_MODEL and sample.get("phase") not in P.XFER_PHASES):
-        return {}
-    return sample
-
-
-def _legacy_progress(sample):
-    """A model 1 snapshot keeps only its reliable counts: no totals a later stream or a growing scan could have changed."""
-    at, phase = sample.get("last"), sample.get("phase")
-    out = dict(model=1, wait=None, files=None, bytes=None, body=None, outcome=None, lanes=_lanes(sample),
-               **{k: sample.get(k) for k in ("sent", "confirmed", "active_seconds", "average")})
-    if phase == "waiting" and sample.get("waiting"):
-        out["wait"] = dict(why="transfer" if sample["waiting"] == "foreground" else sample["waiting"], at=at)
-    if sample.get("verify_total") is not None and sample.get("verified") is not None:
-        out["files"] = dict(op="verify", n=sample["verified"], total=sample["verify_total"])
-    elif sample.get("checked") is not None:
-        out["files"] = dict(op="check", n=sample["checked"])
-    elif sample.get("scanned") is not None:
-        out["files"] = dict(op="scan", n=sample["scanned"])
-    if out["files"]:
-        out["files"].update(at=at, rate=sample.get("check_speed"))
-        out["files"].update((k, sample[k]) for k in ("scanned", "reused", "found") if sample.get(k) is not None)
-    if sample.get("stream_started") is not None and type(sample.get("moved")) is int:
-        closed = phase in ("finished", "failed")
-        out["bytes"] = dict(round=sample.get("round") or 0, moved=sample["moved"], traffic=sample.get("traffic"),
-                            confirmed=sample.get("confirmed") or 0, speed=sample.get("speed") if phase == "copying" else None,
-                            at=sample.get("copied") or at, closed=closed, bad=phase == "failed")
-        if sample.get("total") is not None and sample.get("reused") is None:
-            out["bytes"]["total"] = sample["total"]
-    return out
-
-
 def _lanes(sample):
     """How many directions carried traffic: with one, confirmed bytes are the job's delivered bytes; with more, only a total."""
     return len({(b[1], b[2]) for b in sample.get("traffic_bins") or () if isinstance(b, list) and len(b) == 4})
-
-
-def progress(sample):
-    """The one reading of a snapshot, old or new, that pages and tasks show."""
-    if not sample:
-        return None
-    return _reading_state(_legacy_progress(sample) if sample.get("model") != P.XFER_MODEL else _progress(sample))
 
 
 def _reading_state(view):
@@ -490,25 +448,27 @@ def _reading_state(view):
     return dict(view, state="waiting" if view.get("wait") else "reported", exempt=exempt)
 
 
-def _progress(sample):
+def progress(sample, *, started=None):
+    """The only public reading. A file read must match the displayed job's generation."""
+    import jobs
+    if not isinstance(sample, dict) or not jobs.valid_sample(sample, started if started is not None else sample.get("started")):
+        return None
     files, reading, wait = sample.get("files"), sample.get("bytes"), sample.get("wait")
     out = dict(model=P.XFER_MODEL, wait=wait and dict(why=wait["why"], at=wait["at"]), body=sample.get("body"),
                outcome=sample.get("outcome"), lanes=_lanes(sample),
                **{k: sample.get(k) for k in ("sent", "confirmed", "active_seconds", "average")})
-    out["files"] = {k: v for k, v in files.items() if k not in ("marks", "channel", "batch")} if files else None
-    out["bytes"] = {k: v for k, v in reading.items() if k not in ("stream", "channel", "receiving")} if reading else None
-    return out
+    out["files"] = {k: files[k] for k in ("op", "n", "at", "rate", "total", "scanned", "found", "reused") if k in files} if files else None
+    fields = ("round", "moved", "traffic", "confirmed", "speed", "at", "closed", "bad", "total")
+    out["bytes"] = {k: reading[k] for k in fields if k in reading} if reading else None
+    return _reading_state(out)
 
 
 def route(sample, j):
     """The direction shown with a reading: the selected byte stream's own, else the awaited channel's, else the job's."""
-    if sample.get("model") == P.XFER_MODEL:
-        for part in (sample.get("bytes"), sample.get("wait"), sample.get("files")):
-            if part and part.get("channel"):
-                receiving = part.get("receiving")
-                return part["channel"], j.get("step") == FETCH.step if receiving is None else receiving
-    channel, receiving = sample.get("channel") or j.get("to"), sample.get("receiving")
-    return channel, j.get("step") == FETCH.step if receiving is None else receiving
+    for part in (sample.get("bytes"), sample.get("wait"), sample.get("files")):
+        if part and part.get("channel"):
+            return part["channel"], part.get("receiving", j.get("step") == FETCH.step)
+    return j.get("to"), j.get("step") == FETCH.step
 
 
 _WIRE = ("traffic", "receiving", "channel", "stream_started")
@@ -518,10 +478,6 @@ def _projected(sample, view):
     """Older pages read these fields. They are derived from the progress reading and never feed back into it."""
     if not sample:
         return {}
-    if view["model"] != P.XFER_MODEL:
-        fields = {k: sample.get(k) for k in P.XFER_FIELDS if k not in _WIRE}
-        fields.update((k, sample.get(k)) for k in ("check_speed", *P.XFER_COUNTS))
-        return fields
     files, reading, wait = view["files"] or {}, view["bytes"] or {}, view["wait"]
     count = P.XFER_OPS.get(files.get("op"))
     if wait:
@@ -600,14 +556,17 @@ def ended(now, d=None):
 def transfer_row(d, j, ref):
     import cfg
     host = cfg.mtab().backup_host()
-    sample = transfer_sample(d, j)
-    view = progress(sample)
+    import jobs
+    sample = jobs.read_json(jobs.path(d, j["id"], "xfer"))
+    view = progress(sample, started=j["started"])
+    if not view:
+        sample = {}
     channel, receiving = route(sample, j)
     source, destination = (channel, host) if receiving else (host, channel)
     fields = dict.fromkeys(k for k in (*P.XFER_FIELDS, "check_speed", *P.XFER_COUNTS) if k not in _WIRE)
     fields.update(_projected(sample, view))
     fields["last"] = epoch(fields["last"])
-    fields.update((k, sample.get(k)) for k in ("sent", "confirmed"))
+    fields.update((k, (view or {}).get(k)) for k in ("sent", "confirmed"))
     return cut(P.API_TRANSFER, dict(job_row(j, ref), **fields, progress=view,
                                          clocked=bool(sample), channel=channel,
                                          source=source, destination=destination))

@@ -997,10 +997,12 @@ XFER_ENDED = 50  # most ended transfer jobs the ended document lists
 XFER_PHASES = ("scanning", "checking", "waiting", "preparing", "copying", "verifying", "finalizing", "finished", "failed")
 XFER_FIELDS = ("phase", "round", "channel", "receiving", "waiting", "moved", "total", "speed", "average", "active_seconds",
                "last", "stream_started", "traffic")
-XFER_MODEL = 2  # .xfer snapshot layout: separate wait, files and bytes readings; snapshots without it are read as model 1
+XFER_MODEL = 2  # .xfer snapshot layout: separate wait, files and bytes readings
+TRAFFIC_CURSOR = "telemetry:cursor"
 # file operation -> its count: scan lists a source, precheck and recheck compare an input list with the target before and after
 # sending, check compares the files a copy sends, compare matches results with the store before publishing, verify is the final check
 XFER_OPS = dict(scan="scanned", precheck="checked", check="checked", recheck="checked", compare="checked", verify="verified")
+XFER_FILE_PHASE = dict(scanned="scanning", checked="checking", verified="finalizing")
 XFER_TOTALS = dict(checked="check_total", verified="verify_total")  # count -> its fixed total, sent only once the list is complete
 XFER_STAGES = ("scanned", "checked", "verified")  # within one batch of file events a later count never yields to an earlier one
 XFER_WAIT_REASONS = ("staging", "transfer", "allocation")

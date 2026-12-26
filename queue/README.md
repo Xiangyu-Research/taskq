@@ -1220,9 +1220,11 @@ The read-only console at `<public address>/ui/` shares its status documents with
   bytes were sent and cleared when they are. A backup mirror's stream ends where it closes, so its reading is closed and
   keeps its receipt. The byte reading, its channel and direction are one record, so the route shown with it
   (`hubapi.route`) is that stream's. `transfers` returns this as `progress`, with `lanes` (the directions that carried
-  traffic: with one, confirmed bytes are the job's delivered bytes); the older fields are derived from it, and samples of
-  the earlier model are converted on read.
-  Missing samples leave the counters unknown. Logs remain available for diagnostics.
+  traffic: with one, confirmed bytes are the job's delivered bytes); v10 projects the older top-level fields only from this reading.
+  Each producer labels its operation. Missing or malformed samples, other models and other job generations leave counters unknown.
+  Traffic is the ordered suffix of complete minute bins, written together with cumulative bytes. The Hub commits both
+  resolutions with the job cursor. A gap keeps the cursor open and retains the sample for inspection.
+  Job exit status and retry eligibility remain independent of progress. Logs remain available for diagnostics.
   Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`), 4 (`not_found`), or 5 (`failed`: the queue could not be read to confirm whether the task exists).

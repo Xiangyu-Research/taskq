@@ -116,8 +116,21 @@ T.record(db, at-180, read(180), [live], directory)
 send(180, 200, 130, True)
 send(60, 200, 150, True)
 send(60, 70, 1000, False)
-T.record(db, at-60, read(180), [dict(live,state="done")], directory)
-T.record(db, at, read(0), [], directory)
+write = T.D.set_meta
+def interrupt(conn, key, value):
+    if key == T.CURSOR:
+        raise OSError("interrupted cursor")
+    write(conn, key, value)
+with patch.object(T.D, "set_meta", interrupt):
+    try:
+        T.record(db, at-60, read(180), [live], directory)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("expected interruption after bucket writes")
+assert list(T.D.get_meta(db, T.CURSOR)["jobs"].values()) == [[120, False]]
+T.record(db, at-60, read(180), [dict(live,state="lost")], directory)
+T.record(db, at, read(0), None, directory)
 doc = hubapi.history(now)
 samples = doc["samples"]["hour"]
 res, slurm = samples["machines"][:2]
@@ -129,8 +142,22 @@ routes = {(r["source"], r["destination"]):r["bytes"] for r in samples["routes"]}
 ok("traffic counts increments across snapshots once per stream and keeps the two directions after job removal",
    routes["site-slurm","hub"][-4:] == [130,0,20,0] and sum(routes["hub","site-slurm"]) == 1000 and
    all(sum(sum(r["bytes"]) for r in s["routes"]) == 1150 for s in doc["samples"].values()), routes)
-ok("old jobs charge their observed byte count once",
-   list(T.traffic(live, dict(sent=200,last=at), 10)) == [(at,"site-slurm","hub",190)])
+ok("a total alone cannot establish a transfer time or direction", not list(T.traffic(live, dict(sent=200,last=at), 10)))
+snap = jobs.read_json(filename)
+identity = f"42:{live['started']}"
+finished = dict(live, state="failed", rc=1)
+for bad in (dict(snap, traffic_bins=snap["traffic_bins"][1:]), dict(snap, sent=None),
+            dict(snap, model=3), dict(started=live["started"], phase="scanning", sent=1)):
+    jobs.write_json(filename, bad)
+    T.record(db, at, {}, [finished], directory)
+    cursor = T.D.get_meta(db, T.CURSOR)
+    assert identity in cursor["unknown"] and not cursor["jobs"][identity][1]
+jobs.write_json(filename, snap)
+T.record(db, at, {}, [finished, finished], directory)
+T.record(db, at, {}, [finished], directory)
+assert sum(sum(r["bytes"]) for r in hubapi.history(now)["samples"]["hour"]["routes"]) == 1150
+assert T.D.get_meta(db, T.CURSOR)["jobs"][identity] == [1150, True]
+ok("truncated bins and invalid samples never close a cursor", True)
 T.record(db, at+2*86400, read(-2*86400), [], directory)
 ok("minute history expires independently of hour history",
    D.get_meta(db,T.bucket_key(T.MINUTE,at)) is None and D.get_meta(db,T.bucket_key(T.HOUR,at)) is not None)

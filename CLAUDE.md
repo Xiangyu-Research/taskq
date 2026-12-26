@@ -67,7 +67,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/proto.py` | `test_protocol.py`, `test_core_clean.py`, then the full suite |
 | any core file (no specific project, machine or path) | `test_core_clean.py` |
 | `queue/cfg.py`, `queue/project.py`, `sites/mtab.py` | `test_cfg.py`, `test_common.py` |
-| `queue/jobs.py` | `test_jobs.py`, `test_relay.py`, `test_backup.py`, `test_envs.py`, `test_adapters.py`, `test_executors.py` |
+| `queue/jobs.py`, `monitor/telemetry.py` | `test_telemetry.py`, `test_hubapi.py`, `test_jobs.py`, `test_relay.py`, `test_backup.py`, `test_envs.py`, `test_adapters.py`, `test_executors.py` |
 | `queue/check.py` | `test_check.py`, `test_example.py` |
 | `example/` | `test_example.py` |
 | `queue/taskq.py`, `queue/qstore.py` | `test_taskq.py`, `test_retry_auth.py`, `test_hubq.py`, `test_take.py`, `test_races.py`, `test_worker.sh`, `test_hubapi.py`, `test_ws.py` |
@@ -82,7 +82,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/relay_store.py`, `queue/site_ops.py`, `queue/mounted.py` | `test_relay_store.py`, `test_workspace_copy.py`, `test_executor_edits.py`, `test_publication.py`, `test_relay.py`, `test_worker_usage.py`, `test_copy_trust.py` |
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
 | `queue/ws_files.py` | `test_ws_files.py`, `test_relay.py` |
-| `queue/switches.py`, `queue/consumers/drain.py` | `test_switches.py` |
+| `queue/switches.py`, `queue/consumers/drain.py`, `monitor/hubloop.py` | `test_switches.py`, `test_coordinator.py`, `test_relay.py` |
 | `queue/intents.py` | `test_intents.py`, `test_refill.py`, `test_cancel.py` |
 | `queue/db.py`, `queue/events.py`, `queue/tasklog.py`, `queue/hubstate.py` | `test_db.py`, `test_history.py`, `test_tasklog.py`, `test_common.py`, `test_relay.py`, `test_cancel.py` |
 | `queue/migrate.py` | `test_migrate.py`, `test_hubq.py` |
@@ -94,10 +94,10 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `sync/web.py`, `sync/ui/` | `test_web.py`, `test_ui.sh` |
 | `monitor/health.py`, `monitor/problems.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
 | `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py` |
-| `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py` |
+| `monitor/hubapi.py`, `sync/web.py`, `sync/ui/` | `test_hubapi.py`, `test_web.py`, `test_ui.sh` (Chromium and WebKit), `test_tunnel.py` |
 | `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py`, `test_hubloop.py` |
 | `monitor/hubloop.py` | `test_hubloop.py`, `test_hubrun.py`, `test_coordinator.py` |
-| frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls, their arguments and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and the previous release’s worker and queue against the current ones; that part is skipped in a shallow clone), `test_cutover.py` (the pinned Hub, Store and a mid-run worker cut over to this code without a drain) |
+| frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls, their arguments and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and the previous release’s worker and queue against the current ones; requires the pinned commit when TQTEST_REQUIRE_OLD_CORE=1), `test_cutover.py` (the pinned Hub, Store and a mid-run worker cut over to this code without a drain) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_remote_transport.py`, `test_tunnel_control.py`, `test_transfer_rules.py` (`sync/tunnel.py`), `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |
 | anything crossing modules (send, transfer, finish, fetch in one pass) | `test_e2e.py` (resident, separate store and fake Slurm layouts); for pause, drain, claims and recovery also `test_two_site.py` |
 <!-- /tests -->
@@ -106,7 +106,8 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 
 - When a format changes, bump `proto.FORMAT` and include the actual migration and its tests in the same commit.
   For a cutover, stop `taskq hub run`, push the code, switch the affected bundles, run the migration and start
-  the hub again. Preserve existing claims for Hub-only schema changes. The current release only checks root formats.
+  the hub again. Preserve existing claims for Hub-only schema changes. The current release checks Hub schema 17 and execution root format 7. Restore older databases offline with the archived previous release.
+  Before cutover check for retired Worker flags, legacy launches, unverified transfers and pending copy removals.
 - New code writes hub state before `migrate --apply` (bundle switches, the first passes' refusals): a write never deletes rows by what
   records name; such sweeps run in the upkeep pass, which waits for the format check (a renamed field once emptied the input file lists).
 - Changes that go live without a cutover do not change:
