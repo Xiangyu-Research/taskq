@@ -139,6 +139,34 @@ def changes(db, key, added):
     return [dict(c, site=c["site"] if c["word"] in placed else None) for c in reversed(progress(db, key, added))]
 
 
+def schedule(db, key, added, transitions):
+    """Current submission only. Controls are context, never transitions or evidence of a stopped run."""
+    import events
+    if db is None or added is None:
+        return []
+    records = events.timeline(events.query(db, key=key, since=added))
+    if not transitions:
+        return records
+    controls = db.execute("""
+        SELECT t, id, kind, site, json_extract(data,'$.name') FROM log
+        WHERE source='switch' AND t>=? AND kind IN ('set','cleared','expired')
+          AND json_valid(data) AND json_extract(data,'$.name') IN ('queue','pause')
+        ORDER BY t,id""", (added,))
+    index = -1
+    for t, number, kind, site, name in controls:
+        while index + 1 < len(transitions) and transitions[index + 1]["at"] <= t:
+            index += 1
+        if index < 0:
+            continue
+        state = transitions[index]
+        if state.get("until") is not None and t >= state["until"]:
+            continue
+        if ((name == "queue" and state["word"] == "pending")
+                or (name == "pause" and site and state["site"] == site and state["word"] not in P.ENDED)):
+            records.append(dict(at=int(t), id=number, source="switch", control=name, kind=kind, site=site))
+    return sorted(records, key=lambda e: (e["at"], e["id"]))
+
+
 def detail(db, key, queue, plan, row_for, *, full):
     nodes, linked = plan
     origins = actors(db) if full and nodes else {}
@@ -153,11 +181,14 @@ def detail(db, key, queue, plan, row_for, *, full):
         row = row_for(k) or {}
         added = queue.get(k, {}).get("added")
         origin, actor = origins.get((k, added), (None, None))
+        transitions = changes(db, k, added) if full and added is not None else None
         result.append(dict({f: row.get(f) for f in NODE_ROW}, key=k, own=n["own"], known=True, step=n["rule"],
                            title=row.get("stage_title") or stage_title(n["spec"]),
                            word=row.get("word") or "planned",
                            device=n["spec"].get("device"), origin=origin, actor=actor, deps=n["deps"],
-                           changes=changes(db, k, added) if full and added is not None else None))
+                           changes=transitions))
+        if full and n["own"]:
+            result[-1]["schedule"] = schedule(db, k, added, transitions)
     return (dict(nodes=result, has_links=linked), selected) if selected else (None, {})
 
 

@@ -606,37 +606,6 @@
       Object.hasOwn(groups,current) ? h("div",{class:"answer stack"},groups[current]()) : null);
   }
 
-  // Events of one machine or task, read in place: the latest page first, earlier pages appended on request.
-  function eventFeed(query, redraw) {
-    const feed = {events:null, next:null, now:0, reading:false, failed:false};
-    feed.read = async (more = false) => {
-      if (feed.reading) return;
-      feed.reading = true;
-      try {
-        const read = await get("activity",more && feed.next ? {...query,cursor:feed.next} : query);
-        feed.now = read.now + read.age;
-        const fresh = read.events || [];
-        if (more) feed.events = [...(feed.events || []),...fresh];
-        else {
-          const known = new Set(fresh.map(e => e.id));
-          const older = (feed.events || []).filter(e => !known.has(e.id) && fresh.length && e.at < fresh.at(-1).at);
-          feed.events = [...fresh,...older];
-        }
-        if (more || feed.next === null) feed.next = read.next || null;
-        feed.failed = false;
-      } catch {
-        feed.failed = feed.events === null;
-      } finally {
-        feed.reading = false;
-      }
-      redraw();
-    };
-    feed.view = title => section(title,feed.events === null ? empty(feed.failed ? "无法读取事件" : "正在读取事件…") :
-      [feed.events.length ? eventList(feed.events,feed.now) : empty("暂无事件"),
-        feed.next ? btn("more",feed.reading ? "正在读取…" : "更早的事件",() => feed.read(true)) : null]);
-    return feed;
-  }
-
   const shownMachine = {name:null, doc:null, timer:null,
     closed() { clearTimeout(this.timer); Object.assign(this,{name:null,doc:null,timer:null}); }};
   function drawMachine() {
@@ -1200,8 +1169,8 @@
   }
 
   // One task's details over the page, everything open: summary, its output, scheduling, pipeline, record and setup.
-  const shownTask = {key:null, doc:null, error:null, timer:null, feed:null,
-    closed() { clearTimeout(this.timer); Object.assign(this,{key:null,doc:null,error:null,timer:null,feed:null}); }};
+  const shownTask = {key:null, doc:null, error:null, timer:null, schedules:new Set(),
+    closed() { clearTimeout(this.timer); this.schedules.clear(); Object.assign(this,{key:null,doc:null,error:null,timer:null}); }};
   function drawTask() {
     const dialog = popupFor(shownTask,"任务详情"), d = shownTask.doc, key = shownTask.key;
     const scroll = dialog.scrollTop;
@@ -1234,7 +1203,6 @@
       pipelinePanel(steps,key,d.now),
       d.jobs===null ? section("传输记录",empty("无法获取传输记录")) :
         d.jobs?.length ? section("传输记录",jobRows([...d.jobs].reverse(),d.now,drawTask)) : null,
-      shownTask.feed?.view(own.length > 1 ? "事件 · 全部阶段" : "事件"),
       logs || isRunning(shown) ? h("div",{class:"task-log"},section("日志",taskOutput(d),
         t?.last ? h("small",null,"最近更新 ",relative(t.last,d.now)) : null)) : null].flat(Infinity).filter(x => x != null && x !== false && x !== ""));
     const log=dialog.querySelector(".task-log pre");
@@ -1249,7 +1217,6 @@
       if (shownTask.key !== key) return;
       shownTask.doc = {...read, now:read.now + read.age};
       shownTask.error = null;
-      shownTask.feed?.read();
     } catch (e) {
       if (shownTask.key !== key) return;
       shownTask.error = e?.kind === "not_found" ? "未找到任务" : shownTask.doc ? null : "无法读取任务详情";
@@ -1259,8 +1226,7 @@
   }
   function openTask(key) {
     const dialog = popupFor(shownTask,"任务详情");
-    if (shownTask.key !== key) Object.assign(shownTask,{key, doc:null, error:null,
-      feed:eventFeed({key,chain:1},() => { if (shownTask.key === key && shownTask.doc) drawTask(); })});
+    if (shownTask.key !== key) Object.assign(shownTask,{key,doc:null,error:null,schedules:new Set()});
     drawTask();
     openPopup(dialog);
     dialog.scrollTop = 0;
@@ -1640,14 +1606,16 @@
   function pipelineSteps(d) {
     const steps = (d.pipeline?.nodes || []).filter(n => n.own || n.known);
     // Completed submissions can outlive their plan. Use only this submission's recorded history.
-    if (!steps.length && d.task) {
+    if (!steps.length && (d.task || d.execution?.schedule?.length)) {
+      const task = d.task || d.why;
       const changes = [...(d.execution?.changes || [])].reverse().map(c => ({...c,site:c.site === d.hub ? null : c.site}));
-      steps.push({...d.task,title:taskName(d.task),own:true,known:true,changes});
+      steps.push({...task,title:taskName(task),own:true,known:true,changes,schedule:d.execution?.schedule});
     }
     return steps.map(n=>{
       const parts = stints(n,n.changes || []);
       const last = parts.at(-1);
-      return {...n,parts,ran:n.ran ?? (parts.length ? parts.reduce((a,p)=>a+p.ran,0) : null),
+      const schedule = n.schedule ?? (n.key === d.task?.key ? d.why.timeline : null);
+      return {...n,parts,schedule,ran:n.ran ?? (parts.length ? parts.reduce((a,p)=>a+p.ran,0) : null),
         ran_since:n.ran == null ? last?.ran_since : n.ran_since,
         moved:parts.reduce((a,p)=>a+p.moved,0),moved_since:last?.moved_since};
     });
@@ -1673,6 +1641,40 @@
       h("span",null,wait),h("span"),h("span"),cell("开始",time(p.start,now)),
       cell("用时",p.waiting ? "—" : usedTime([p],now)),cell("传输",p.waiting ? "—" : transferTime([p],now,true)),h("span"));
   }
+  function scheduleMessage(e,n) {
+    const paused = e.kind === "set";
+    if (e.control === "queue") return paused ? "全局队列暂停分配" : "全局队列恢复分配";
+    if (e.control === "pause") return paused ? "机器开始暂停接单" : "机器恢复接单";
+    // The enclosing step already identifies the task. Keep the action, reason and job number.
+    return taskText(eventText(e,true) || "",{key:n.key,title:"本阶段"});
+  }
+  function stageSchedule(n,now) {
+    const changes = n.changes || [], events = n.schedule || [];
+    if (!changes.length && !events.length) return null;
+    const records = events.map(e => ({at:e.at,site:e.site,message:scheduleMessage(e,n),type:e.control ? "系统" : "调度"}));
+    let runs = 0;
+    for (const [i,c] of changes.entries()) {
+      const previous = changes[i-1], end = c.until ?? changes[i+1]?.at;
+      if (isRunning(c) && (!previous || !isRunning(previous) || previous.site !== c.site)) runs++;
+      const state = {pending:"等待分配",dependencies:"等待依赖",sending:"输入分发",ready:"已就绪待领取",
+        running:"运行",overdue:"运行超过预计时间",back:"回传",unobserved:"待确认",stopping:"停止中"}[c.word] || said(c.word);
+      const active = end == null && (c.word === n.word || isRunning(c) && isRunning(n)) && !settled(n);
+      const duration = active ? clock(h("span"),now,at => span(at-c.at)) : end > c.at ? span(end-c.at) : null;
+      records.push({at:c.at,site:c.site,message:state,duration,type:"状态"});
+    }
+    // Log entries within an interval do not end it. Only state changes delimit durations.
+    records.sort((a,b)=>a.at-b.at);
+    const summary = [runs ? "运行 " + runs + " 段" : null,
+      events.some(e=>e.control==="queue" && e.kind==="set") ? "排队期间全局暂停" : null,
+      changes.some(c=>c.word==="stopped") ? "有停止记录" : null].filter(Boolean);
+    const opened = shownTask.schedules;
+    return h("details",{class:"stage-schedule",open:opened.has(n.key),ontoggle:e=>{
+      if (!e.target.isConnected) return;
+      if (e.target.open) opened.add(n.key); else opened.delete(n.key);
+    }},h("summary",null,"调度记录",h("span",null,summary.join(" · "))),
+      h("ol",null,records.map(r=>h("li",null,time(r.at,now),h("small",null,r.type),
+        h("span",null,label(r.site)),h("span",null,r.message),h("span",null,r.duration)))));
+  }
   function pipelinePanel(steps, key, now) {
     if (!steps.length) return null;
     const own = steps.filter(n => n.own), rows = [];
@@ -1691,6 +1693,7 @@
       row.classList.toggle("linked",!n.own);
       rows.push(row);
       if (parts.length > 1) for (const p of parts) rows.push(stintRow(p,now));
+      if (n.own) rows.push(stageSchedule(n,now));
     }
     return section("流水线",gridTable("pipeline","minmax(0,1fr) repeat(7,max-content)",
       ["步骤","状态","机器","进度","开始","用时","传输","预计剩余"],rows));
@@ -1833,22 +1836,23 @@
         disclosure("activity",groups,[d.next ? jump(link("activity",{...query,cursor:d.next}),"更早的事件 →") : null]));
     }};
   }
-  function eventText({source,kind,message}) {
+  function eventText({source,kind,message},compact=false) {
     if (source === "taskq" && kind === "advanced") return message.replace(/^(.+) queued by advance$/, "$1 已自动入队");
-    if (source === "taskq" && kind === "submitted") return message.replace(/^(.+) queued by (.+)$/, "$2 已将 $1 加入队列");
+    if (source === "taskq" && kind === "submitted") return message.replace(/^(.+) queued by (.+)$/, compact ? "$2 提交任务" : "$2 已将 $1 加入队列");
     if (source === "advance") return message.replace(/^nothing to queue$/, "没有等待入队的任务")
       .replace(/^queued (.+) \(nice (.+)\): step (\d+)\/(\d+)/, "$1 已入队（优先级 $2），第 $3 步，共 $4 步")
       .replace(/^would queue (.+)$/, "预计将 $1 加入队列");
     if (source === "backup") return message.replace(/^started the backup of (.+) to (.+) \((.+) job (\d+)\)$/, "已开始将 $1 备份到 $2（$3 作业 #$4）");
     if (source !== "relay") return message;
-    return (message || "").replace(/^(.+) claimed (.+) \(nice (-?\d+)\)$/, "$1 已领取 $2（优先级 $3）")
-      .replace(/^started staging for (.+) to (.+) \((.+) job (\d+)\)$/, "已开始向 $2 分发 $1 的输入文件（$3 作业 #$4）")
+    return (message || "").replace(/^(.+) claimed (.+) \(nice (-?\d+)\)$/, compact ? "已领取任务（优先级 $3）" : "$1 已领取 $2（优先级 $3）")
+      .replace(/^started staging for (.+) to (.+) \((.+) job (\d+)\)$/, compact ? "开始分发输入文件（$3 作业 #$4）" : "已开始向 $2 分发 $1 的输入文件（$3 作业 #$4）")
       .replace(/^started restage of missing inputs for (.+) to (.+) \((.+) job (\d+)\)$/, "已开始向 $2 补发 $1 缺少的输入文件（$3 作业 #$4）")
-      .replace(/^(.+) is done on (.+); started its fetch \((.+) job (\d+)\)$/, "$1 已在 $2 完成，开始回传结果（$3 作业 #$4）")
+      .replace(/^(.+) is done on (.+); started its fetch \((.+) job (\d+)\)$/, compact ? "开始回传结果（$3 作业 #$4）" : "$1 已在 $2 完成，开始回传结果（$3 作业 #$4）")
       .replace(/^syncing incomplete (.+) from (.+) \((.+) job (\d+)\)$/, "正在从 $2 同步未完成的 $1（$3 作业 #$4）")
       .replace(/^(.+) failed on (.+?) \((\w+)\)/, (_,key,site,reason) => `${key} 在 ${site} 上失败（${said(reason)}）`)
       .replace(/^(.+) retried on (.+): (.+)$/, "$1 已在 $2 上重试，原因是 $3")
-      .replace(/^dropped the task and results for (.+) on (.+)$/, "已从 $2 移除任务 $1 及其结果");
+      .replace(/^(.+) released (.+): done, it is on (.+)$/, compact ? "结果已送达 $3" : "$1 已交还 $2，结果已送达 $3")
+      .replace(/^dropped the task and results for (.+) on (.+)$/, compact ? "已清理执行端的任务和结果副本" : "已从 $2 移除任务 $1 及其结果");
   }
   function eventList(events,now) {
     return h("ol",{class:"timeline"},events.map(e=>{

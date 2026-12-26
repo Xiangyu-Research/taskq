@@ -64,7 +64,7 @@ const transfer = { id:7, record:"777777777777777777777777", source:"store", dest
 async function test(browser) {
   const p = await browser.newPage();
   p.setDefaultTimeout(4000);
-  const errors = [], requests = [], chained = [];
+  const errors = [], requests = [];
   let extra = [];
   p.on("pageerror", e => errors.push(e.message));
   p.on("console", msg => { if (msg.type() === "error" && !msg.text().includes("Failed to load resource")) errors.push(msg.text()); });
@@ -124,7 +124,6 @@ async function test(browser) {
       if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Could not read log"}}});
       return r.fulfill({headers:{Age:"0"},json:{...base,job,log:job===buildJob?"build succeeded":job.log || "job "+id+"\n<em>finished</em>"}});
     }
-    if (filename === "activity") chained.push([url.searchParams.get("key"),url.searchParams.get("chain")]);
     if (filename === "activity") return r.fulfill({headers:{Age:"0"},json:{...base,problems:[],switches:[],intents:[],automatic:true,
       sources:["relay","taskq"],events:[
         {at:now,site:"one",source:"relay",key:flow.key,stage_title:running[0].stage_title,message:"<test>"},
@@ -136,7 +135,14 @@ async function test(browser) {
     const task = [...tasks,...staged].find(t => t.key === url.searchParams.get("key"));
     if (task?.chain) return r.fulfill({headers:{Age:"0"},json:{...base,task,why:{word:task.word,queued:true,timeline:[]},
       execution:{changes:[],logs:{predict:["case 7"]},added:now-9000},jobs:[],
-      pipeline:{has_links:false,nodes:staged.map(t => ({...t,title:t.stage_title,own:true,known:true}))}}});
+      pipeline:{has_links:false,nodes:staged.map((t,i) => ({...t,title:t.stage_title,own:true,known:true,...[
+        {changes:[{at:now-16500,word:"running",site:"one"},{at:now-9300,word:"done",site:null}],
+          schedule:[{at:now-16501,source:"relay",site:"one",message:"First claimed chain/s1 (nice 67)"}]},
+        {changes:[{at:now-9000,word:"pending"},{at:now-5000,word:"running",site:"two"},
+          {at:now-4400,word:"stopped"},{at:now-3000,word:"running",site:"two"}],
+          schedule:[{at:now-7000,control:"queue",kind:"set"},{at:now-6000,control:"queue",kind:"cleared"}]},
+        {}
+      ][i]}))}}});
     if (task?.word==="dependencies")
       return r.fulfill({headers:{Age:"0"},json:{...base,task,why:{queued:true,state:"free",
         placement:{op:"wait",kind:"workspace",why:{code:"dependencies",items:[{code:"waiting",path:"upstream",done:0,total:1}]}}}}});
@@ -163,7 +169,8 @@ async function test(browser) {
     const single = {nodes:[{key:task.key,title:task.stage_title,own:true,known:true,word:"done",device:"gpu",
       changes:[{at:now-91000,site:"one",word:"running"},{at:now-90000,site:null,word:"done"}]}],has_links:false};
     return r.fulfill({json:{...base,task,pipeline:task.key===flow.key ? pipeline : task===tasks[2] ? single : null,
-      execution:detail?{changes:[{at:now-130,word:"done"},{at:now-250,site:"two",word:"running"}],logs:{train:["latest line"]},added:now-1000}:null,jobs:detail?[]:null,
+      execution:detail?{changes:[{at:now-130,word:"done"},{at:now-250,site:"two",word:"running"}],logs:{train:["latest line"]},added:now-1000,
+        schedule:[{at:now-190,source:"relay",site:"two",message:"<test>"}]}:null,jobs:detail?[]:null,
       why:{action:"log",queued:true,state:"claimed",claim:{assigned:"one",since:now-1000},places:["one","two"],
       timeline:detail?[{at:now-30,source:"relay",message:"<em>Event</em>"},{at:now,source:"health",message:"Last reading"}]:[]}},headers:{Age:"0",ETag:'W/"task"'}});
   });
@@ -320,12 +327,12 @@ async function test(browser) {
   assert.match(p.url(),/#tasks/);
   assert.equal(await title(), running[1].stage_title);
   const taskText = await text("dialog");
-  assert.match(taskText,/Verification[\s\S]*机器[\s\S]*Second[\s\S]*流水线[\s\S]*进度[\s\S]*99%[\s\S]*事件[\s\S]*日志/);
+  assert.match(taskText,/Verification[\s\S]*机器[\s\S]*Second[\s\S]*流水线[\s\S]*进度[\s\S]*99%[\s\S]*调度记录[\s\S]*日志/);
   assert.equal(await text("dialog pre"),"latest line");
   assert.doesNotMatch(taskText,/任务标识|调度详情|执行配置|stdout|\[object |undefined|NaN/);
-  await dialog.locator(".timeline").waitFor();
-  assert.match(await text("dialog .timeline"),/<test>/);
-  assert.equal(await p.locator("dialog .timeline em,dialog pre em").count(),0);
+  await dialog.locator(".stage-schedule summary").click();
+  assert.match(await text("dialog .stage-schedule ol"),/运行[\s\S]*2 分钟[\s\S]*<test>[\s\S]*已完成/);
+  assert.equal(await p.locator("dialog .stage-schedule test,dialog pre em").count(),0);
   await fits(320);
   await p.setViewportSize({width:1280,height:830});
   await p.click('dialog a[href^="#machine?"]');
@@ -435,8 +442,16 @@ async function test(browser) {
   assert.equal(await dialog.locator(".pipeline .grid-row:not(.headings)").count(),3);
   assert.match(await text("dialog .task-summary"),/机器\s*Second[\s\S]*阶段\s*2 \/ 3[\s\S]*总用时\s*3 小时[\s\S]*预计剩余\s*1 小时 30 分钟/);
   assert.match(await text("dialog .pipeline"),/拟合[\s\S]*已完成[\s\S]*2 小时[\s\S]*预测[\s\S]*运行中[\s\S]*1 小时[\s\S]*打分[\s\S]*30 分钟/);
-  assert.match(await text("dialog"),/流水线[\s\S]*事件 · 全部阶段[\s\S]*日志[\s\S]*case 7/);
-  assert.deepEqual(chained.at(-1),["chain/s2","1"]);
+  assert.doesNotMatch(await text("dialog"),/事件 · 全部阶段/);
+  const schedules = dialog.locator(".pipeline .stage-schedule");
+  assert.equal(await schedules.count(),2);
+  await schedules.first().locator("summary").click();
+  assert.match(await schedules.first().innerText(),/运行 1 段[\s\S]*已领取任务[\s\S]*2 小时[\s\S]*已完成/);
+  assert.doesNotMatch(await schedules.first().innerText(),/全局暂停|停止|chain\/s1/);
+  await schedules.last().locator("summary").click();
+  assert.match(await schedules.last().innerText(),/运行 2 段[\s\S]*等待分配[\s\S]*1 小时 7 分钟[\s\S]*全局队列暂停分配[\s\S]*全局队列恢复分配[\s\S]*10 分钟[\s\S]*已停止[\s\S]*运行/);
+  await fits(320);
+  await p.setViewportSize({width:1280,height:830});
   await closeDialog();
   extra = [];
 

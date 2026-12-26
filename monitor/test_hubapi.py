@@ -814,6 +814,10 @@ ok("scoped cursor preserves same-time events and excludes previous submissions a
    and [x["message"] for x in first["events"] + second["events"]] == list(map(str, reversed(range(13)))))
 ok("activity events filter on task and source", any(e["key"] == K[0] and e["kind"] == "submitted"
                                                   for e in HA.activity(NOW, source="taskq", key=K[0])["events"]))
+history = HA.task(NOW, K[0], detail="1")["pipeline"]["nodes"]
+ok("stage history includes all retained events in order, scoped to this submission and step",
+   [e["message"] for n in history if n["key"] == K[0] for e in n["schedule"] if e["source"] == "demo"]
+   == list(map(str, range(13))) and not any(n.get("schedule") for n in history if n["key"] != K[0]))
 c = D.connect(create=True)
 with D.tx(c):
     said = dict(claimed="running", done="done", free="ready", failed="failed", stopped="stopped")
@@ -883,6 +887,16 @@ ok("each own pipeline step lists its changes oldest first, with a machine only w
    [(x["at"], x["site"], x["word"]) for x in staged["nodes"][3]["changes"]]
    == [(1, None, "pending"), (2, "site-a", "running"), (3, None, "pending"), (4, "site-b", "running"), (5, None, "done")]
    and staged["nodes"][0]["changes"] is None)
+with D.tx(c):
+    for t, name, site, kind in [(101, "queue", None, "set"), (102, "queue", None, "cleared"),
+                               (104, "pause", "site-b", "set"), (105, "pause", "site-a", "set"),
+                               (106, "queue", None, "set"), (108, "pause", "site-a", "cleared")]:
+        events.add("switch", "control", db=c, kind=kind, t=t, site=site, data=dict(name=name))
+controls = WF.schedule(c, "scope@1", 100, [dict(at=100, word="pending", site=None),
+                                          dict(at=103, word="running", site="site-a"), dict(at=107, word="done", site=None)])
+ok("stage context shows queue controls during the wait and only its own machine's pause during execution",
+   [(r["at"], r["control"], r["kind"]) for r in controls] ==
+   [(101, "queue", "set"), (102, "queue", "cleared"), (105, "pause", "set")], controls)
 ok("a pipeline that only follows another one continues its chain", [(n["key"], n["own"]) for n in staged["nodes"]]
    == [(f"work/parent@{i}", True) for i in (1, 2, 3)] + [(f"work/demo@{i}", True) for i in (1, 2)], staged["nodes"])
 back = WF.detail(c, "work/demo@1", {"work/demo@1": dict(added=7)}, WF.pipeline(WF.plans(c), "work/demo@1", True), lambda k: dict(word="back", cause="partial"), full=False)[0]

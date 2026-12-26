@@ -373,10 +373,13 @@ def task(now, key, d=None, *, detail=None):
             if transfer:
                 transfer["stage_title"] = selected["stage_title"]
         pipeline, node = task_detail.detail(db, key, queue, plan, lambda k: row(rows[k]) if k in rows else None, full=bool(detail))
+        gone = events.last_submission(db, key) if db is not None and queue_ok and key not in queue else None
         if detail:
             execution = task_detail.execution(current, node, d, now)
-            execution["changes"] = task_detail.progress(db, key, current.get("added"))
-        gone = events.last_submission(db, key) if db is not None and queue_ok and key not in queue else None
+            added = gone["added"] if gone and not pipeline else current.get("added")
+            execution["changes"] = task_detail.progress(db, key, added)
+            if not pipeline:
+                execution["schedule"] = task_detail.schedule(db, key, added, list(reversed(execution["changes"])))
     o = show.gather(key, queue.values(), rows, detail=bool(detail))
     if not o and gone:
         o = show.gone(key, gone)
