@@ -171,7 +171,7 @@ def _zero_traffic_v7(job, sample, position):
     # even a zero-length stream left additional fields, never just file progress.
     if not sample or sample.keys() - {"started", "model", "last", "wait", "files", "batches", "outcome", "body"}:
         return False
-    if (job["state"] != "done" or job.get("step") != proto.TRANSFER_STEPS["stage"]
+    if (job["state"] != "done"
             or job["attempt"] != _legacy_attempt(job, 7)
             or position != [0, True] or type(position[0]) is not int or position[1] is not True):
         return False
@@ -180,8 +180,16 @@ def _zero_traffic_v7(job, sample, position):
     if (not start <= end <= time.time() + proto.XFER_SAMPLE or not start <= last <= end + proto.XFER_SAMPLE
             or sample.get("wait") is not None or not start <= (sample.get("files") or {}).get("at", last) <= last):
         return False
-    return (sample.get("outcome") == "deferred" and "body" not in sample
-            or sample.get("outcome") == "delivered" and sample.get("body") in ("none", "empty"))
+    # v7 could finish before opening the tunnel (including verification
+    # and acknowledgement recovery), or explicitly report no payload.
+    if "body" in sample and sample["body"] not in ("none", "empty"):
+        return False
+    outcome = sample.get("outcome")
+    if job.get("step") == proto.TRANSFER_STEPS["fetch"]:
+        return outcome in ("published", "partial")
+    if job.get("step") == proto.TRANSFER_STEPS["stage"]:
+        return outcome in ("deferred", "cancelled", "refused", "delivered") or outcome == "checked" and "body" not in sample
+    return False
 
 
 def offline(root, apply, *, inventories=(), quarantine=()):
@@ -280,7 +288,8 @@ def offline(root, apply, *, inventories=(), quarantine=()):
             rows, bad = store.read_tasks()
             blockers["queue"] = [t["key"] for t in rows] + [n for n, _ in bad]
             blockers["claims"] = entries(Path(store.path(proto.QUEUE["claims"])))
-            data = home / proto.ROOT["data"]
+            import ws_files
+            data = Path(ws_files.data_dir(home))
             shared, unknown = [], []
             for name in entries(data / proto.WS_COPIES):
                 path = data / proto.WS_COPIES / name

@@ -274,10 +274,13 @@ def offline_hub(version):
         jobs.write_json(jobs.path(directory, 1, "xfer"), jobs.merge(dict(model=proto.XFER_MODEL, started=10), update, 12, 12))
         positions = {old: [500, True]}
         zeros = {}
-        for jid, end in enumerate((dict(outcome="deferred"), dict(body="none", outcome="delivered"),
-                                   dict(body="empty", outcome="delivered")), 2):
-            write(jobs.path(directory, jid, "meta"), json.dumps(dict(id=jid, started=10, step="relay_stage",
-                  name=f"relay_stage:k{jid}", key=f"k{jid}", to="site-res", claim_token="fixture")))
+        stage = [dict(outcome=o) for o in ("deferred", "cancelled", "checked", "refused", "delivered")]
+        stage.extend(dict(body=b, outcome="delivered") for b in ("none", "empty"))
+        fetch = [dict(outcome=o, body="none") for o in ("published", "partial")]
+        for jid, end in enumerate(stage + fetch, 2):
+            step = "relay_stage" if jid < 2 + len(stage) else "relay_fetch"
+            write(jobs.path(directory, jid, "meta"), json.dumps(dict(id=jid, started=10, step=step,
+                  name=f"{step}:k{jid}", key=f"k{jid}", to="site-res", claim_token="fixture")))
             jobs.write_json(jobs.path(directory, jid, "rc"), dict(rc=0, ended=15))
             key = jobs.get(directory, jid)["ref"] if version == 9 else f"{jid}:10"
             positions[key] = [0, True]
@@ -334,7 +337,9 @@ def offline_hub(version):
                 refuse(zeros[path], positions | {key: value})
             for invalid in (dict(started=9), dict(model=1), dict(last=9), dict(last=120), dict(outcome=None),
                             dict(sent=0), dict(traffic_bins=[]), dict(bytes={}), dict(streams={"11": [1, 0, True, 1]}),
-                            dict(confirmed=1), dict(body="shared", outcome="delivered")):
+                            dict(confirmed=1), dict(body="shared", outcome="delivered"),
+                            dict(outcome="published", body="none"), dict(outcome="checked", body="none"),
+                            dict(outcome="cancelled", body=None)):
                 refuse(zeros[path] | invalid, positions)
             terminal = jobs.path(directory, 2, "rc")
             os.unlink(terminal)

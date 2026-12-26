@@ -537,7 +537,7 @@ def op_gc(A):
         free = initial = shutil.disk_usage(data).free
         import delivery
         # Hub serializes GC with sends. An open transport can finish only in isolation.
-        receivers = sub(R, "inbox")
+        receivers = delivery.receivers(R)
         if os.path.isdir(receivers) and not os.path.islink(receivers):
             for name in os.listdir(receivers):
                 if proto.copy_root(proto.WS_COPIES + "/" + name, shared=False):
@@ -545,7 +545,7 @@ def op_gc(A):
                         delivery.revoke(os.path.join(receivers, name))
                     except (OSError, ValueError) as e:
                         print(f"gc: preserving receiver {name}: {e}", file=sys.stderr)
-        refs = delivery.references(data) if free < soft else {}
+        refs = delivery.references(R) if free < soft else {}
         for rel in A["cold"]:
             if rel in refs:
                 continue

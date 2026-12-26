@@ -65,7 +65,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 34  # 34: distinguish user paths from reserved delivery roots, hub API 10
+SERVER_VERSION = 35  # 35: reserve delivery addresses on the configured data volume, hub API 10
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -257,18 +257,17 @@ def reservation(root, rel):
     """Resolve a copy target. The standalone peer must recognize the reserved namespace without queue imports."""
     path = os.path.abspath(root)
     root = os.path.realpath(path)
-    # A user path may contain data/.receive. Only a per-copy area is
-    # reserved, including when a caller splits the address across root and rel.
-    area = r"/data/\.receive/[0-9a-f]{64}/"
-    address = re.search(area + r"([0-9]+)-([0-9]+)-[0-9a-f]{64}/inbox\Z", path)
+    # A digest alone is a valid user directory. Reserve the whole issued
+    # address, even if the sender split it across root and rel.
+    area = r"/data/\.receive/[0-9a-f]{64}/([0-9]+)-([0-9]+)-[0-9a-f]{64}"
+    address = re.search(area + r"/inbox\Z", path)
     if not address:
-        if (re.search(area, os.path.join(root, rel))
-                or root != path and re.search(area, os.path.join(path, rel))):
+        if any(re.search(area + r"(?:/|$)", os.path.join(p, rel)) for p in {root, path}):
             raise OSError("invalid delivery address")
         return root, None
-    # Resolve the configured site alias, never an alias inside its reserved tree.
-    base = path[:address.start()] or "/"
-    if not rel.isascii() or not rel.isdecimal() or root != os.path.realpath(base).rstrip("/") + address[0]:
+    # The configured data volume can be a symlink. Nothing below it may be.
+    base = address.start() + len("/data")
+    if not rel.isascii() or not rel.isdecimal() or root != os.path.realpath(path[:base]).rstrip("/") + path[base:]:
         raise OSError("invalid delivery address")
     return root, tuple(map(int, address.groups()))
 

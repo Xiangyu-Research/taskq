@@ -25,8 +25,12 @@ def rename(src, dst, *, exchange=False):
         raise OSError(code, os.strerror(code), dst)
 
 
+def receivers(root):
+    return os.path.join(W.data_dir(root), os.path.basename(P.ROOT["inbox"]))
+
+
 def area(root, out):
-    return os.path.join(root, P.ROOT["inbox"], os.path.basename(out))
+    return os.path.join(receivers(root), os.path.basename(out))
 
 
 def check_area(path):
@@ -84,10 +88,15 @@ def reserve(root, out, a):
     return name
 
 
-def inbox(root, out, name):
+def address(name):
     if not isinstance(name, str) or not re.fullmatch("[0-9]+-[0-9]+-[0-9a-f]{64}", name):
         raise ValueError("invalid receiving address")
-    return os.path.join(area(root, out), name, "inbox")
+    return name
+
+
+def inbox(root, out, name):
+    """The sender builds a remote path. Only the receiver can resolve its data volume."""
+    return os.path.join(root, P.ROOT["inbox"], os.path.basename(out), address(name), "inbox")
 
 
 @contextmanager
@@ -153,7 +162,7 @@ def assemble(inv, base, diff, cache, ops):
 
 def old_copy(root, inv, a):
     row = W.owner(root, inv.out, optional=True)
-    path = os.path.join(root, P.ROOT["data"], inv.out)
+    path = os.path.join(W.data_dir(root), inv.out)
     if "repair" in a or "stopped" in a:
         added = a["repair"]["added"] if "repair" in a else a["stopped"]
         return W.bound(root, inv.out, added=added)
@@ -168,7 +177,7 @@ def old_copy(root, inv, a):
 
 def retire(root, inv, old, base):
     """An unaccepted private tree can only move aside under the original inode witness."""
-    path = os.path.join(root, P.ROOT["data"], inv.out)
+    path = os.path.join(W.data_dir(root), inv.out)
     if W.identity(path) != old["root"]:
         raise OSError("copy replaced")
     rename(path, os.path.join(base, "previous"))
@@ -176,7 +185,7 @@ def retire(root, inv, old, base):
 
 
 def quarantine(root, path):
-    dest = os.path.join(root, P.ROOT["quarantine"])
+    dest = os.path.join(W.data_dir(root), os.path.basename(P.ROOT["quarantine"]))
     if os.path.realpath(dest) != dest:
         raise ValueError("linked quarantine")
     os.makedirs(dest, mode=0o700, exist_ok=True)
@@ -226,7 +235,7 @@ def collect(root, rel, ops):
     """Under the placement lock, detach an unreferenced root and delete only a complete copy."""
     import mounted
     receipt = shared_path(root, rel)
-    path = os.path.join(root, P.ROOT["data"], rel)
+    path = os.path.join(W.data_dir(root), rel)
     if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
         raise ValueError(f"linked cache parent: {rel}")
     if os.path.lexists(path):
@@ -248,7 +257,7 @@ def collect(root, rel, ops):
 
 
 def install(root, inv, a, old, diff, tree):
-    data = os.path.join(root, P.ROOT["data"])
+    data = W.data_dir(root)
     top = os.path.join(data, P.WS_COPIES)
     os.makedirs(top, exist_ok=True)
     W.identity(top)
@@ -297,9 +306,10 @@ def release_area(path):
         shutil.rmtree(path)
 
 
-def references(data):
+def references(root):
     """Check live executor rows too. A delayed cold list cannot override a later queue admission."""
     import taskq
+    data = W.data_dir(root)
     refs = {}
     known = {}
     for row in taskq.read_tasks():
@@ -311,7 +321,6 @@ def references(data):
                 if os.path.islink(p):
                     dest = os.path.relpath(os.path.realpath(p), data)
                     refs.setdefault(dest, set()).add(row["key"])
-    root = os.path.dirname(data)
     top = os.path.join(data, P.WS_COPIES)
     if os.path.isdir(top):
         W.identity(top)
@@ -436,7 +445,7 @@ def prepare(a, ops):
     import ws
     import mounted
     R = ops.root()
-    data = ops.sub(R, "data")
+    data = W.data_dir(R)
     if a["out"] != ws.mounted_copy(a["key"]):
         raise ops.Bad("invalid workspace root")
     inv = mounted.Inventory(a)
@@ -479,7 +488,7 @@ def prepare(a, ops):
             missing = [r for r, *_ in inv.files if r in paths]
             return dict(missing=missing, changed=sorted(diff), free=shutil.disk_usage(data).free,
                         inbox=reserve(R, inv.out, a))
-        base = os.path.dirname(inbox(R, inv.out, a["inbox"]))
+        base = os.path.join(area(R, inv.out), address(a["inbox"]))
         seal(base, a)
     with exclusive(base):
         try:
@@ -499,7 +508,7 @@ def commit(R, data, inv, a, old, diff, tree, scopes, cache, ops):
         if busy := authorize(a, inv, diff, data, ops):
             return dict(busy=busy)
         if changed := set(inv.shared).intersection(diff):
-            refs = references(data)
+            refs = references(R)
             for b in changed:
                 permitted = set(a.get("repair", {}).get("users", {}).get(b, ())) | {a["key"], inv.out}
                 if other := refs.get(b, set()) - permitted:

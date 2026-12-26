@@ -140,6 +140,11 @@ def dirs_up(ws, rels):
     return sorted(out)
 
 
+def data_dir(root):
+    """Resolve the configured volume only. Children still require a link-free path."""
+    return os.path.realpath(os.path.join(root, P.ROOT["data"]))
+
+
 def identity(path):
     st = os.lstat(path)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or os.path.realpath(path) != os.path.abspath(path):
@@ -186,7 +191,7 @@ def owner(root, out, *, optional=False):
 
 def bound(root, out, *, added=None, proof=None):
     row = owner(root, out)
-    if (identity(os.path.join(root, P.ROOT["data"], out)) != row["root"]
+    if (identity(os.path.join(data_dir(root), out)) != row["root"]
             or proof is not None and row["proof"] != proof or added is not None and not P.same_submission(row, added)):
         raise OSError(f"execution copy changed: {out}")
     return row
@@ -201,9 +206,10 @@ def save_owner(root, out, row, **kwargs):
 
 
 def execution(data, out, added=None):
-    data = os.path.realpath(data)
-    root = os.path.dirname(data)
-    if os.path.join(root, P.ROOT["data"]) != data:
+    # Receipts stay on the site even when data is on another volume.
+    root, name = os.path.split(os.path.abspath(data))
+    root = os.path.realpath(root)
+    if name != P.ROOT["data"]:
         raise OSError("invalid executor data root")
     row = bound(root, out, added=added)
     if "added" not in row:

@@ -364,7 +364,7 @@ class Delivery(TestCase):
     def test_result_paths_through_tunnel(self):
         import tunnel
         for rel in ("data/normal/result.txt", "data/.receive/result.txt", ".receive/result.txt",
-                    "dataset/.receive/result.txt", "data/.receive"):
+                    "dataset/.receive/result.txt", "data/.receive", f"data/.receive/{'a'*64}/result.txt"):
             with self.subTest(rel=rel):
                 self.setUp()
                 self.deliver()
@@ -376,6 +376,42 @@ class Delivery(TestCase):
                     M.publish(dict(listing, frm="site", token="test", partial=None), str(self.store), self.sp, tunnel, O)
                 self.assertEqual((self.rw / rel).read_bytes(), b"result")
                 self.assertTrue((self.home / self.sp["done"][0]).is_file())
+
+    def link_data_volume(self):
+        physical = self.root.parent / "scratch" / "data"
+        physical.parent.mkdir()
+        self.data.rename(physical)
+        self.data.symlink_to(physical)
+
+    def test_linked_data_volume(self):
+        import delivery
+        import tunnel
+        import ws_files as W
+        self.link_data_volume()
+        check = O.op_prepare_copy(self.req)
+        dst = delivery.inbox(str(self.root), self.ex.out, check["inbox"])
+        with tunnel.owned_parent(dst, "1", create=True):
+            pass
+        self.deliver()
+        with self.assertRaises(OSError), tunnel.owned_parent(dst, "1", create=True):
+            pass
+        row = W.bound(str(self.root), self.ex.out)
+        W.save_owner(str(self.root), self.ex.out, dict(row, added=1))
+        fixture.succeeded(self.root, self.ex.out)
+        listing = O.op_list(dict(key="job", out=self.ex.out, added=1, rw_targets=["out"]))
+        self.assertIn("success", listing)
+        self.assertTrue(O.op_drop(dict(key="job", added=1)))
+        for rel in self.ex.shared:
+            delivery.collect(str(self.root), rel, O)
+            self.assertFalse((self.data / rel).exists())
+        # The configured volume is the last permitted link.
+        receivers = self.data / ".receive"
+        receivers.rename(self.data / "detour")
+        receivers.symlink_to("detour")
+        with self.assertRaises(ValueError):
+            O.op_prepare_copy(self.req)
+        with self.assertRaises(OSError):
+            tunnel.reservation(dst, "1")
 
     def test_receiver_revoke(self):
         import delivery
@@ -520,6 +556,7 @@ class Delivery(TestCase):
     def test_migrated_gc(self):
         import migrate
         import json
+        self.link_data_volume()
         shared, = self.ex.shared
         target = self.data / shared
         shutil.copytree(self.ro, target)
