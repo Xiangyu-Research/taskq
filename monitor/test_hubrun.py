@@ -411,7 +411,7 @@ def refusal(text):
 
 ok("successful fake help cannot mask a missing actual Hub entry", refusal("missing entry point: hubrun"))
 with open(os.path.join(candidate, "monitor/hubrun.py"), "w") as f:
-    f.write("def main(argv): raise AssertionError('must not start a service')\n")
+    f.write(fixture.hub_sources()["monitor/hubrun.py"])
 HR.HL.project.preflight(candidate, hub=True)
 ok("strict preflight validates imports and role without calling either entry point", True)
 with open(os.path.join(candidate, "queue/relay.py"), "w") as f:
@@ -426,7 +426,7 @@ ok("unreadable existing database blocks publication through a read-only check",
    refusal("cannot read the Hub database") and open(fake_db, "rb").read() == b"existing")
 with open(os.path.join(candidate, "sites/mtab.py"), "w") as f:
     f.write("def whoami(): return 'executor'\ndef hub(): return 'hub'\n")
-ok("strict preflight rejects a candidate configured as an executor", refusal("does not identify this machine as the hub"))
+ok("strict preflight rejects a candidate configured as an executor", refusal("runs on the hub"))
 
 os.environ["TUNNEL_BIND"] = "127.0.0.1:1"
 try:

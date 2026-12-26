@@ -83,9 +83,15 @@ def hub_sources():
         "queue/cfg.py": "def use_config(): pass\ndef settings(): return {}\n",
         "sites/mtab.py": "def whoami(): return 'hub'\ndef hub(): return 'hub'\n",
     })
+    sources["monitor/hubrun.py"] += """
+def validate_startup(live_repo):
+    import mtab
+    if mtab.whoami() != mtab.hub():
+        raise LookupError("runs on the hub")
+"""
     sources["queue/db.py"] = """import os
 def path(): return os.path.join(os.path.dirname(__file__), 'dummy.db')
-def connect(*, ro): assert ro
+def connect(*, ro, p): assert ro
 """
     return sources
 

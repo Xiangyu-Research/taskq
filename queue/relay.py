@@ -1756,6 +1756,7 @@ def run_all(s, dry=False, times=None):
         t0 = t
 
     decision = s["decision"] = {"reason": "Hub queue or probe unavailable"}
+    unknown = s.setdefault("unknown", set())
     s["sources"] = {}
     controls = s["controls"] = switches.Controls.read()
     s["unread"] = [n for n in M.executors() if not controls.contact(n)]
@@ -1771,6 +1772,9 @@ def run_all(s, dry=False, times=None):
     if ready:
         try:
             s, ctxs = prepare_pass(s, dry, stuck, lap)
+            # A completed plan with rs=None checks for loss of contact. A missing
+            # plan means that check itself failed and cannot retire the old alert.
+            unknown.update(("contact", n) for n in s["unread"] if n not in ctxs)
         except Exception as e:  # noqa: BLE001
             ready = False
             decision["reason"] = "Hub snapshot failed"

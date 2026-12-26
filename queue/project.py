@@ -269,6 +269,7 @@ def prepare(root, tries=1, *, isolated=False, target=None):
 
 _CHECK_HUB_IMPORTS = r"""
 import importlib
+import json
 import os
 import sys
 
@@ -277,10 +278,6 @@ for subdir in ('queue', 'sites', 'monitor', 'sync'):
     sys.path.insert(0, os.path.join(core, subdir))
 import cfg
 cfg.use_config()
-cfg.settings()
-import mtab
-if mtab.whoami() is None or mtab.whoami() != mtab.hub():
-    raise SystemExit('the selected configuration does not identify this machine as the hub')
 # Include pass actions and services that startup imports only on first use.
 for directory, entries in {
     'monitor': ('hubrun.main', 'health.main', 'hubapi.main', 'summary.read_local', 'overview.build'),
@@ -296,13 +293,23 @@ for directory, entries in {
             raise SystemExit('missing entry point: ' + entry)
         if getattr(mod, 'LOAD_ERROR', None) is not None:
             raise SystemExit('startup imports failed for ' + name)
+import hubrun
 import db
+live_repo, expected = json.loads(sys.argv[2])
+hubrun.validate_startup(live_repo)
+path = db.path()
+if expected is not None:
+    storage = cfg.hub_storage(live_repo)
+    if storage != expected:
+        raise SystemExit(f'Hub state or database would change from {expected} to {storage}. Migrate offline first.')
+    # Read the live database even when state is relative to the project.
+    path = storage[1]
 try:
-    size = os.stat(db.path()).st_size
+    size = os.stat(path).st_size
 except FileNotFoundError:
     size = 0  # first installation: the first pass owns creation
 if size:
-    conn = db.connect(ro=True)
+    conn = db.connect(ro=True, p=path)
     if conn is None:
         raise SystemExit('candidate cannot read the Hub database')
     try:
@@ -316,7 +323,7 @@ print('taskq-preflight-ok')
 """
 
 
-def preflight(core, repo=None, *, hub=False):
+def preflight(core, repo=None, *, hub=False, live_repo=None, storage=None):
     """Check installed entry points and the actual Hub role without running services or a pass."""
     core = os.path.realpath(core)
     cmd = [sys.executable, "-B", os.path.join(core, "bin", "taskq")]
@@ -344,7 +351,8 @@ def preflight(core, repo=None, *, hub=False):
                 child_env["TASKQ_STANDALONE"] = "1"
                 if os.environ.get("TASKQ_STANDALONE") == "1" and os.environ.get("TASKQ_CONFIG"):
                     child_env["TASKQ_CONFIG"] = os.environ["TASKQ_CONFIG"]
-            r = subprocess.run([sys.executable, "-B", "-c", _CHECK_HUB_IMPORTS, core], cwd=core, env=child_env,
+            target = json.dumps([live_repo or repo, storage])
+            r = subprocess.run([sys.executable, "-B", "-c", _CHECK_HUB_IMPORTS, core, target], cwd=core, env=child_env,
                                capture_output=True, text=True, timeout=remaining(120), stdin=subprocess.DEVNULL)
             if r.returncode or (r.stdout.strip().splitlines() or [None])[-1] != "taskq-preflight-ok":
                 raise RuntimeError(f"hub entry point preflight failed: {(r.stderr or r.stdout).strip()[-300:]}")

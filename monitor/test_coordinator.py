@@ -78,6 +78,23 @@ with patch.object(L.subprocess, "Popen", side_effect=lambda *a, **kw: SimpleName
     lp.poll(T + 12)
     ok("publication has the next turn once local services drain", lp.commit.is_set())
 
+    for auxiliary in ("eta", "ping", "setup"):
+        lp = loop()
+        lp.ready.set()
+        if auxiliary != "setup":
+            setattr(lp, auxiliary, SimpleNamespace(is_alive=lambda: True))
+        lp.wakes["cmd.submit.one"] = T
+        lp.poll(T, local_busy=auxiliary == "setup")
+        ok(f"waiting for {auxiliary} leaves the current checkout available", lp.proc and lp.proc["mode"] == "schedule")
+        lp.eta = lp.ping = None
+        lp.wakes["cmd.submit.two"] = T+1
+        lp.poll(T+1)
+        ok("publication waits for the old writer", not lp.commit.is_set())
+        finish(lp, T+2)
+        lp.poll(T+3)
+        ok("publication has priority over new submissions when safe",
+           lp.commit.is_set() and not lp.proc and "cmd.submit.two" in lp.wakes)
+
     lp = loop("progress")
     lp.running, lp.last_start, lp.last_end, lp.timers["progress"] = 1, T, T + 12, T
     hints.reset_mock()
@@ -140,6 +157,20 @@ with patch.object(L.subprocess, "Popen", side_effect=lambda *a, **kw: SimpleName
     finish(lp, T+1)
     ok("ordinary wakes have no receipt files", not L.receipt(ordinary) and not list(Path(L.cfg.state(P.RECEIPTS)).iterdir()))
 
+    for reason in ("Hub jobs unavailable", "assignment failed", "wrong round", "missing result"):
+        lp = loop()
+        name = L.HS.poke("poke", "wait")
+        lp.poll(T)
+        if reason == "missing result":
+            lp.proc["p"].poll = lambda: 0
+            lp.check_pass(T+1)
+        else:
+            finish(lp, T+1, complete=False, reason=reason, wrong=reason == "wrong round")
+        with patch.object(L.cfg, "hub_run", return_value=42), patch.object(L.HS, "poke", return_value=name), \
+                patch.object(L.cfg, "hub_run_state", return_value=lp.beat):
+            rc, out, _ = fixture.capture(L.main, ["--wait"])
+            ok(f"wait and supervisor agree on {reason}", rc == 1 and lp.failure in out and not lp.last_success)
+
 with patch.object(L.PU, "push") as send, patch.object(L.PU, "logged"), patch.object(L.PU, "quiet", return_value=False), \
         patch.object(H.C, "format_problem", side_effect=["wrong", None, "wrong"]), patch.object(H.PR.D, "behind", return_value=None):
     ok("a real format recovery rearms the same fault",
@@ -148,6 +179,28 @@ with patch.object(L.PU, "push") as send, patch.object(L.PU, "logged"), patch.obj
 ok("unreadable pause controls cannot retire the previous site observations",
    ("disk", None) in H.coverage(dict(controls=SimpleNamespace(error="read failed"))))
 hub = H.M.hub()
+site = "site-res"
+old = P.alert_id("site", site, "down")
+other = P.alert_id("site", "site-slurm", "down")
+db = H.PR.open_db()
+with patch.object(H, "push"), patch.object(H, "logged"):
+    H.update({key: H.problem("contact lost") for key in (old, other)}, datetime.now(), db)
+    for _ in range(2):
+        s = dict(taskq={hub: dict(enabled=True, tasks=[dict(key="task", assigned=site, state="claimed")])},
+                 ok={hub: True}, jobs={hub: []})
+        with patch.object(relay.M, "executors", return_value=[site]), patch.object(relay.EV, "ws_of", return_value={}), \
+                patch.object(relay, "prepare", side_effect=RuntimeError("fixture read error")), \
+                patch.object(relay, "enforce_drains", return_value=([], {})), patch.object(relay, "pass_blocking", return_value={}), \
+                patch.object(relay, "wind_down", return_value=(None, {})), patch.object(relay, "assign", return_value=({}, {})):
+            _, issues = relay.run_all(s, dry=True)
+        ok("single site failure is isolated", not s["decision"]["reason"] and ("contact", site) in H.coverage(s))
+        H.update({k: H.from_step(v) for k, v in issues.items()}, datetime.now(), db, unseen=H.coverage(s))
+    remaining = H.PR.problems(db)[0]
+    ok("unknown contact freezes only that site's prior alarm", old in remaining and other not in remaining)
+    for _ in range(2):
+        H.update({}, datetime.now(), db)
+    ok("confirmed recovery still clears the alarm", old not in H.PR.problems(db)[0])
+db.close()
 for enabled in (True, False):
     s = dict(now=datetime.now(), taskq={hub: dict(enabled=enabled, tasks=[])}, ok={hub: True}, jobs={hub: []})
     with patch.object(relay, "prepare_pass", return_value=(s, {})), patch.object(relay, "enforce_drains", return_value=([], {})), \

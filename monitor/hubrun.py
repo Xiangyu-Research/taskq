@@ -272,7 +272,8 @@ def check():
     return 0
 
 
-def run():
+def validate_startup(live_repo=None):
+    """Check the selected machine and final checkout without acquiring locks or starting services."""
     import mtab as M
     me = M.whoami()
     try:
@@ -280,14 +281,22 @@ def run():
     except LookupError:
         hub = None
     if me is None or me != hub:
-        print(f"taskq hub run: runs on the hub ({hub}); this is {me}", file=sys.stderr)
-        return P.EXIT["no_queue"]
+        raise LookupError(f"runs on the hub ({hub}); this is {me}")
     cfg.settings()  # validate global settings even with explicit state and no clock
     repo = M.machine(me).get("repo")
-    if repo and not cfg.standalone() and os.path.realpath(os.path.expanduser(repo)) != os.path.realpath(cfg.REPO):
-        print(f"taskq hub run: runs with the project {cfg.REPO}, but {me}'s repo in the machine table is {repo} (the clone its "
-              f"timed commands use and keep up to date): run it with --project {repo}", file=sys.stderr)
-        return 1
+    root = live_repo or cfg.REPO
+    if repo and not cfg.standalone() and os.path.realpath(os.path.expanduser(repo)) != os.path.realpath(root):
+        raise ValueError(f"runs with the project {root}, but {me}'s repo in the machine table is {repo} (the clone its "
+                         f"timed commands use and keep up to date): run it with --project {repo}")
+    return me
+
+
+def run():
+    try:
+        me = validate_startup()
+    except (LookupError, ValueError) as error:
+        print(f"taskq hub run: {error}", file=sys.stderr)
+        return P.EXIT["no_queue"] if isinstance(error, LookupError) else 1
     account = _run_lock(cfg.account_lock_path())
     try:
         try:

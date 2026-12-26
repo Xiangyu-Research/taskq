@@ -282,7 +282,8 @@ by every pass until `taskq problems clear <name>`, listed from `--at` on, and no
 `taskq hub run` (`monitor/hubrun.py`, see "Agents" for its services) runs the hub loop (`monitor/hubloop.py`): it starts a scheduling
 pass (`taskq internal pass`, `monitor/health.py`, a child process in its own process group) for a wake file and every `PASS_EVERY`,
 one at a time, and one at its start. Nothing else starts a pass: `taskq plan` prints what one would do now and changes nothing, and
-`taskq hub poke` asks for one now (`--wait`: wait until it has run, then print how it ended). A pass holds the pass lock
+`taskq hub poke` asks for one now. With `--wait`, exit 0 requires a confirmed scheduling decision for that request.
+An incomplete or missing result prints the reason and exits 1. A pass holds the pass lock
 (`proto.PASS`, in the health state dir), as does `taskq self migrate --apply`; a pass that finds it taken exits 76 and the loop tries
 again.
 
@@ -340,10 +341,12 @@ The loop's own timers (last runs in `<state>/hub-run.json`, carried across resta
   share one projection of the whole queue. Otherwise only assigned tasks need a projection.
 - **git** fetches pinned revisions every `GIT_EVERY` and checks candidates in temporary worktrees while passes continue.
   Preparation has a total `GIT_WAIT` budget. Standalone mode checks only the core. Preflight imports deferred modules
-  and reads the database schema. A bad candidate leaves the running revision in use. Publication waits for in-flight
-  writers, setup, service replacement, ETA and heartbeat. It takes the pass lock, core update lock and any project
+  and reads the database schema. It checks the same machine and repository rules as startup at the final installation
+  path. Changes to the effective state directory or database require an offline migration. A bad candidate leaves the
+  running revision in use. While setup, service replacement, ETA or heartbeat finish, the old revision can still run
+  passes. Once they finish and the current writer exits, publication takes priority. It takes the pass lock, core update lock and any project
   update lock in order, rechecks identity, clean revisions and database, then journals the targets before moving either
-  checkout. Recovery uses those pinned local commits even offline. The journal fences scheduling, clock launches
+  checkout. Recovery verifies the recorded storage paths and uses those pinned local commits even offline. The journal fences scheduling, clock launches
   and health confirmation until both live checkouts pass verification. The Hub then restarts in place.
   A changed core also runs `skills/link.sh`. A failed link is logged separately.
   Local changes, divergent history or commits ahead of the remote block the update and are reported. Each step's start, end and error go into `hub-run.json` (`git`). Checks that keep failing are reported after `GIT_ALERT`

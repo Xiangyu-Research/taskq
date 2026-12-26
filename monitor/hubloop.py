@@ -111,6 +111,7 @@ def sync_publication_dir():
 def write_publication(core, app):
     entry = {label: dict(root=os.path.realpath(change.root), before=change.before, target=change.target)
              for label, change in (("core", core), ("project", app)) if change}
+    entry["core"]["storage"] = cfg.hub_storage()
     C.write_json(publication_path(), entry, mode=0o600)
     sync_publication_dir()
     return entry
@@ -123,6 +124,8 @@ def read_publication(repo):
         roots = publication_roots(repo)
         if not isinstance(data, dict) or set(data) != set(roots):
             raise ValueError("wrong checkouts for recorded update")
+        if data["core"]["storage"] != cfg.hub_storage():
+            raise ValueError("Hub state or database changed during publication")
         for label, root in roots.items():
             row = data[label]
             if not root or row["root"] != os.path.realpath(root):
@@ -166,7 +169,7 @@ def confirm(repo, entry):
 def clear_publication(repo, entry):
     """Still under the same pass and checkout locks as the live moves."""
     confirm(repo, entry)
-    project.preflight(CORE, repo, hub=True)
+    project.preflight(CORE, repo, hub=True, storage=entry["core"]["storage"])
     confirm(repo, entry)
     os.unlink(publication_path())
     sync_publication_dir()
@@ -206,7 +209,8 @@ def git_sync(repo=None, *, cancelling=lambda: False, authorize=lambda: None):
                 return changed
             preview = app.preview if app else (core.preview if repo and os.path.samefile(repo, CORE) else repo)
             database = database_identity()
-            project.preflight(core.preview, preview, hub=True)
+            storage = cfg.hub_storage()
+            project.preflight(core.preview, preview, hub=True, live_repo=repo, storage=storage)
         authorize()
         with publication_locks(repo), project.budget(P.GIT_WAIT):
             if read_publication(repo) != entry or publication_roots(repo) != roots:
@@ -220,7 +224,7 @@ def git_sync(repo=None, *, cancelling=lambda: False, authorize=lambda: None):
                 if project._git(c.root, "status", "--porcelain"):
                     raise RuntimeError(f"{c.root} has local changes, refusing to update")
             # Migration and replacement invalidate the preview. Normal scheduling writes do not.
-            if database_identity() != database:
+            if cfg.hub_storage() != storage or database_identity() != database:
                 raise BlockingIOError("Hub database changed during staging")
             if cancelling():
                 raise RuntimeError("Hub stopped before publishing checkout updates")
@@ -328,6 +332,15 @@ def reason(name):
 def receipt(name):
     if re.fullmatch(r"poke\.wait\.[a-f0-9]+", name):
         return cfg.state(P.RECEIPTS, name)
+
+
+def decision_error(rc, result):
+    """The supervisor and the waiter must agree even when the child exited normally."""
+    if not isinstance(result, dict):
+        result = {}
+    if rc == 0 and result.get("complete") is True:
+        return None
+    return result.get("reason") or (f"pass exited {rc}" if rc else "missing or incomplete scheduling result")
 
 
 def result_of(pr):
@@ -584,8 +597,8 @@ class Loop:
             self.running = result["running"]
         elif mode == "progress" and rc == 0 and self.running is None:
             self.checked_unknown = True
-        complete = rc == 0 and result.get("complete") is True
-        if rc == 0 and (mode != "schedule" or complete):
+        error = decision_error(rc, result) if mode == "schedule" else None
+        if rc == 0 and not error:
             self.clear(timeout_key, now)
             if mode == "schedule":
                 self.fails, self.retry_at, self.failure = 0, 0.0, None
@@ -608,7 +621,7 @@ class Loop:
         else:
             if mode == "schedule":
                 self.fails += 1
-                self.failure = result.get("reason") or (f"pass exited {rc}" if rc else "missing scheduling result")
+                self.failure = error
                 wait = pass_delay(self.fails) if rc else P.PASS_EVERY
                 self.retry_at = now + wait if rc else 0
                 if rc:
@@ -630,19 +643,21 @@ class Loop:
                         C.write_json(path, dict(lp, names=[name]), mode=0o600)
                     except OSError as e:
                         self.log(f"could not save poke receipt: {e}")
-        self.log(f"pass ({mode}) done in {took:.0f} s" + ("" if rc == 0 else f", exit {rc}"))
+        outcome = error or ("done" if rc == 0 else f"exit {rc}")
+        self.log(f"pass ({mode}) {outcome} in {took:.0f} s")
         self.publish(now)
 
     def select(self, now, local_busy=False):
         last = self.beat.get("last_pass") or {}
         gap = now - self.last_end
         publication = None
+        draining = local_busy or any(t and t.is_alive() for t in (self.eta, self.ping))
         if self.blocked():
-            publication = "recover" if self.sync_pending and self.git is None and self.due_timer("git", P.GIT_EVERY, now) else "wait"
-        elif self.ready.is_set():
+            recover = not draining and self.sync_pending and self.git is None and self.due_timer("git", P.GIT_EVERY, now)
+            publication = "recover" if recover else "wait"
+        elif self.ready.is_set() and not draining:
+            # Until the auxiliary jobs drain, the live checkout is still safe for passes.
             publication = "publish"
-        if publication and (local_busy or any(t and t.is_alive() for t in (self.eta, self.ping))):
-            publication = "wait"
         due = []
         if self.due_timer("housekeep", P.HOUSEKEEP_EVERY, now):
             due.append("housekeep")
@@ -735,7 +750,7 @@ class Loop:
             if self.commit.is_set() and self.sync_pending and not pending_publication():
                 # Out-of-band changes and pre-journal releases require local verification even offline.
                 with publication_locks(repo), project.budget(P.GIT_WAIT):
-                    project.preflight(CORE, repo, hub=True)
+                    project.preflight(CORE, repo, hub=True, storage=cfg.hub_storage())
                 self.git_result = dict(core=False, project=False)
             else:
                 self.git_result = git_sync(repo, cancelling=lambda: self.git_cancelled, authorize=self.authorize)
@@ -839,8 +854,9 @@ def main(argv):
                 print("taskq hub poke: another pass holds the lock; waiting for it", file=sys.stderr)
             held = True
         elif name in (lp.get("names") or []):
-            print(f"pass ({lp['mode']}) for {lp['why']}: {'done' if lp['rc'] == 0 else 'ended with ' + str(lp['rc'])} in {lp['took']} s")
-            return 0 if lp["rc"] == 0 else 1
+            error = decision_error(lp["rc"], lp.get("result"))
+            print(f"pass ({lp['mode']}) for {lp['why']}: {error or 'done'} in {lp['took']} s")
+            return 1 if error else 0
         if cfg.hub_run() is None:
             print("taskq hub poke: taskq hub run stopped before the pass ran", file=sys.stderr)
             return 1

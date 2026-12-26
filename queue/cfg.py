@@ -209,14 +209,14 @@ def use_config():
     return d
 
 
-def _state_home(*, local=False):
+def _state_home(*, local=False, project_root=None):
     """Honor explicit project state for both hub and local services. Keep distinct account defaults."""
     path = setting("state")
     if local and "state" not in (project_conf() or {}):
         return P.path("state", expand=False)
     if path.startswith("~") or os.path.isabs(path):
         return path
-    fixed = os.path.abspath(os.path.join(project_dir(), path))
+    fixed = os.path.abspath(os.path.join(project_root or project_dir(), path))
     old = os.path.abspath(path)
     if (not os.environ.get("TASKQ_DB") and os.path.realpath(old) != os.path.realpath(fixed)
             and os.path.lexists(os.path.join(old, P.DB))):
@@ -232,7 +232,7 @@ def local_state(*parts, expand=True):
     return os.path.expanduser(p) if expand else p
 
 
-def state(*parts, expand=True):
+def state(*parts, expand=True, project_root=None):
     """A path in the state dir (see the state dir note above)."""
     rel = "/".join(parts)
     base, root = os.environ.get("TASKQ_STATE"), os.environ.get("TASKQ_ROOT")
@@ -241,12 +241,17 @@ def state(*parts, expand=True):
         p = next((f"{r}/{v}{rel[len(k):]}" for k, v in P.STATE_IN_ROOT.items() if rel == k or rel.startswith(k + "/")),
                  f"{r}/{P.ROOT['state']}/{rel}")
     else:
-        p = (base or _state_home()).rstrip("/") + "/" + rel
+        p = (base or _state_home(project_root=project_root)).rstrip("/") + "/" + rel
     return os.path.expanduser(p) if expand else p
 
 
-def db_path():
-    return os.environ.get("TASKQ_DB") or state(P.DB)
+def db_path(*, project_root=None):
+    return os.environ.get("TASKQ_DB") or state(P.DB, project_root=project_root)
+
+
+def hub_storage(project_root=None):
+    """Resolve candidate settings at the eventual installation, never at a staging worktree."""
+    return [os.path.realpath(state(project_root=project_root)), os.path.realpath(db_path(project_root=project_root))]
 
 
 def refuse_in_task(cmd, path):

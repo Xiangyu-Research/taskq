@@ -172,9 +172,10 @@ with patch.object(gate, "start") as start:
     ok("a 240s remote check never fences local services or scheduling", start.call_count == 2 and not gate.blocked())
     gate.ready.set()
     gate.poll(t + 241, local_busy=True)
-    ok("a ready candidate waits for setup or service replacement", not gate.commit.is_set())
+    ok("a ready candidate waits for setup or service replacement while commands run",
+       start.call_count == 3 and not gate.commit.is_set())
     gate.poll(t + 242)
-    ok("only actual publication occupies the writer slot", start.call_count == 2 and gate.commit.is_set() and gate.blocked())
+    ok("only actual publication occupies the writer slot", start.call_count == 3 and gate.commit.is_set() and gate.blocked())
 
 
 # A filesystem cleanup issue does not create a second manual intent or lose the first one.
@@ -508,7 +509,9 @@ os.makedirs(os.path.join(CLONE, "bin"))
 with open(os.path.join(CLONE, "bin", "taskq"), "w") as f:
     f.write("import os, sys\nif '--project' in sys.argv and os.path.exists(os.path.join(sys.argv[sys.argv.index('--project')+1], 'INVALID')): sys.exit(1)\n")
 # A minimal valid pair for actual import-and-role preflight without a real service.
-for rel, body in {**fixture.hub_sources(), ".taskq.toml": 'name = "fixture-project"\n'}.items():
+sources = fixture.hub_sources()
+sources["queue/cfg.py"] += f"def hub_storage(root): return {HL.cfg.hub_storage()!r}\n"
+for rel, body in {**sources, ".taskq.toml": 'name = "fixture-project"\n'}.items():
     dest = os.path.join(CLONE, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with open(dest, "w") as f:
@@ -752,6 +755,12 @@ L.git_sync(repo or None)
     rc = subprocess.run([sys.executable, "-B", "-c", crash, HERE, HL.CORE, repo or "", boundary], timeout=30).returncode
     assert rc == -signal.SIGKILL and HL.pending_publication(), (rc, boundary)
     recorded = HL.read_publication(repo)
+    with patch.dict(os.environ, TASKQ_STATE=os.path.join(HOME, "different-state")):
+        try:
+            HL.git_sync(repo)
+            raise AssertionError("recovery accepted a different state directory")
+        except HL.project.PublicationError as error:
+            ok("recovery retains the journal when storage changes", "database changed" in str(error) and HL.pending_publication())
     with patch.object(HL.project, "_git", wraps=HL.project._git) as commands:
         HL.git_sync(repo)
     ok(f"offline recovery after SIGKILL at {boundary} verifies the recorded targets",

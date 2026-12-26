@@ -667,25 +667,60 @@ class Self(unittest.TestCase):
         import db
         import project
         path = Path(T, "preview.db")
+        live = os.path.join(HOME, "auto", "demo")
         with mock.patch.dict(os.environ, dict(ENV, TASKQ_DB=str(path)), clear=True):
-            project.preflight(CORE, PROJ, hub=True)
+            project.preflight(CORE, PROJ, hub=True, live_repo=live)
             self.assertFalse(path.exists())
             conn = sqlite3.connect(path)
             try:
                 conn.executescript(db.SCHEMA)
                 conn.execute(f"PRAGMA user_version={db.VERSION}")
                 before = path.read_bytes()
-                project.preflight(CORE, PROJ, hub=True)
+                project.preflight(CORE, PROJ, hub=True, live_repo=live)
                 self.assertEqual(path.read_bytes(), before)
                 conn.execute(f"PRAGMA user_version={db.VERSION + 1}")
                 with self.assertRaisesRegex(RuntimeError, "schema does not match"):
-                    project.preflight(CORE, PROJ, hub=True)
+                    project.preflight(CORE, PROJ, hub=True, live_repo=live)
                 conn.execute(f"PRAGMA user_version={db.VERSION}")
                 conn.execute("DROP TABLE claim")
                 with self.assertRaisesRegex(RuntimeError, "no such table: claim"):
-                    project.preflight(CORE, PROJ, hub=True)
+                    project.preflight(CORE, PROJ, hub=True, live_repo=live)
             finally:
                 conn.close()
+
+    def test_candidate_must_keep_live_project_and_storage(self):
+        import project
+        preview = Path(T, "preview-project")
+        preview.mkdir()
+        live = Path(HOME, "auto", "demo")
+        live.mkdir(parents=True, exist_ok=True)
+        link = Path(T, "live-link")
+        link.symlink_to(live)
+        state = live / "state-a"
+        storage = [str(state), str(state / "taskq.db")]
+        def check(root=live):
+            project.preflight(CORE, str(preview), hub=True, live_repo=str(root), storage=storage)
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            conf = preview / ".taskq.toml"
+            conf.write_text(f'config = "{fixture.CONFIG}"\nstate = "state-a"\n')
+            check(link)
+            with self.assertRaisesRegex(RuntimeError, "repo in the machine table"):
+                check(preview)
+            conf.write_text(conf.read_text().replace("state-a", "state-b"))
+            for override in ({}, {"TASKQ_DB": storage[1]}):
+                with mock.patch.dict(os.environ, override), self.assertRaisesRegex(RuntimeError, "Migrate offline"):
+                    check()
+            self.assertFalse((live / "state-b").exists())
+            other = live / "state-b" / "taskq.db"
+            other.parent.mkdir()
+            import db
+            db.connect(create=True, p=str(other)).close()
+            with self.assertRaisesRegex(RuntimeError, "Migrate offline"):
+                check()
+            with mock.patch.dict(os.environ, TASKQ_STATE=str(state)):
+                check()
+                with mock.patch.dict(os.environ, TASKQ_DB=str(other)), self.assertRaisesRegex(RuntimeError, "Migrate offline"):
+                    check()
 
     def test_cancel_after_preflight(self):
         import project
