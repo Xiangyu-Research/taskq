@@ -85,7 +85,7 @@ export SLURM_JOB_ID=999001
 export TASKQ_ROOT=$T/root
 export TASKQ_GPU_PAD_BASE=$T/padsig
 mkdir -p "$T/conf"
-printf 'MACHINES = {"m": dict(label="m", hostname=r".*", ssh=None, scheduler="slurm", gpu_pad=(5000, 8000, 9000))}\n' > "$T/conf/machines.py"
+printf 'MACHINES = {"m": dict(label="m", hostname=r".*", ssh=None, scheduler="slurm", gpu_fill=(5000, 8000, 9000))}\n' > "$T/conf/machines.py"
 export TASKQ_CONFIG=$T/conf
 PADLOG=$TASKQ_DATA/logs/workers/gpu_pad_999001.log
 

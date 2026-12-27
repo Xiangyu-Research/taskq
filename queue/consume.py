@@ -29,7 +29,7 @@ import cfg  # noqa: E402
 import common as C  # noqa: E402
 from common import session_state  # noqa: E402
 import proto  # noqa: E402
-from consumers import drain, gpu_pad, gpu_share, resident, slurm  # noqa: E402
+from consumers import drain, gpu_busy, gpu_pad, gpu_share, resident, slurm  # noqa: E402
 import spec  # noqa: E402
 
 CORE = cfg.CORE
@@ -300,6 +300,7 @@ class Worker:
         cards = C.gpu_ids(os.environ.get("CUDA_VISIBLE_DEVICES", ""))
         self.nvsel = ["-i", ",".join(cards)] if cards else []
         self.tag_each = False
+        self.gpu_fill = False
         self.term_rc, self.term_why = 0, "its job was stopped"
         self.pad_base = gpu_pad.pad_base() if self.device == "gpu" else None
         self.gpu_wait, self.gpu_quiet, self.gpu_samples, self.gpu_mem = None, None, (), None
@@ -327,6 +328,7 @@ class Worker:
         self.logdir = os.path.join(self.data, proto.WORKER_LOGS)
         os.makedirs(self.logdir, exist_ok=True)
         self.gpucsv = os.path.join(self.logdir, proto.WORKER_GPU_LOG.format(self.W))
+        self.gpu_busy = gpu_busy.Manager(self, os.environ.get("TASKQ_GPU_BUSY_SCRIPT") or os.path.join(HERE, "gpu_busy.py"))
         self.commit = os.path.basename(os.path.realpath(self.repo))
         self.idle_since = 0
         if self.bundle_cur():
@@ -359,6 +361,7 @@ class Worker:
         """Read one resident worker or Slurm jobs entry and its machine's environments."""
         m = cfg.mtab()
         name = m.whoami()
+        self.gpu_fill = bool(m.machine(name).get("gpu_fill"))
         self.envs = os.environ.get("TASKQ_ENVS") or ",".join(m.machine(name)["envs"])
         for row in m.workers(name):
             if pick(row):
@@ -399,6 +402,11 @@ class Worker:
 
     def say(self, msg):
         say(msg)
+
+    def busy(self):
+        if getattr(self, "gpu_busy", None) is None:
+            self.gpu_busy = gpu_busy.Manager(self, os.environ.get("TASKQ_GPU_BUSY_SCRIPT") or os.path.join(HERE, "gpu_busy.py"))
+        return self.gpu_busy
 
     def occupancy(self):
         """The one reading of what this worker holds. Every Run keeps its slot until its session is verified clear, a session left
@@ -645,6 +653,7 @@ class Worker:
         return sorted(self.runs.values(), key=lambda r: r.detached)
 
     def finish(self):
+        self.busy().stop()
         self.mon_stop.set()
         try:
             os.unlink(self.usage_file())
@@ -806,6 +815,7 @@ class Worker:
             for s in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(s, signal.SIG_IGN)
             say(msg)
+            self.busy().stop()
             self.stop_all()
         except Exception as e:  # noqa: BLE001
             say(f"!! stopping failed ({type(e).__name__}: {e}); tasks not released yet can be taken once their claim expires")
@@ -931,6 +941,7 @@ class Worker:
 
     def start(self, r):
         """Start the exact frozen task of a claimed Run. Every way out before a launch settles the Run through close_run."""
+        self.busy().stop()
         key, tok = r.key, r.token
         ready = not self.termination_pending and self.make_room()
         if not ready or self.termination_pending:
@@ -1184,6 +1195,7 @@ class Worker:
             say(f"switching to new code {name} and continuing" + (f" ({n} running handed to the new code)" if n else ""))
             sys.stdout.flush()
             try:
+                self.busy().stop()
                 os.execvpe("bash", ["bash", launcher, "--prepared"], env)
             except OSError as e:
                 self.hold(target, f"!! cannot switch to new code {name} ({e})")
@@ -1385,6 +1397,7 @@ class Worker:
                     self.note_refused(rc, err)
                     if rc == X["next_ok"]:
                         err_since, why = 0, None
+                        self.busy().stop()
                         if r is None or not self.start(r):
                             break
                         continue
@@ -1411,6 +1424,7 @@ class Worker:
             self.said_cleaning = occ.cleaning
             if occ.held:
                 self.idle_since = 0
+                self.busy().update(False)
                 self.nap()
             else:
                 self.idle_since = self.idle_since or int(now)
@@ -1418,7 +1432,12 @@ class Worker:
                 if d is None and occ.settling:
                     d = self.STOP_POLL
                 if d is None:
+                    self.busy().update(False)
                     break
+                busy = gpu_busy.eligible(self) and why == "nothing" and gate is None and not self.termination_pending
+                self.busy().update(busy)
+                if busy and self.busy().running():
+                    d = min(d, self.STOP_POLL)
                 self.nap(d)
         self.retry_exits(final=True)
         self.finish()

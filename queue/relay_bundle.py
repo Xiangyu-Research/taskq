@@ -78,9 +78,9 @@ CORE_REF = "HEAD"  # core files come from this commit of the core repo (the inst
 # the status op's scheduler read, the jobs resident workers run as); machine-level pieces (clock setup, GPU usage log and summary);
 # bin/taskq (if present) and the taskq log it uses over there; the rest (hub planning, staging, passes, sync) does not go in.
 RUNTIME = (
-    "queue/worker_start.sh", "queue/run_task.sh", "queue/gpu_pad_start.sh", "queue/gpu_pad.py",
+    "queue/worker_start.sh", "queue/run_task.sh", "queue/gpu_pad_start.sh", "queue/gpu_pad.py", "queue/gpu_busy.py",
     "queue/consume.py", "queue/consumers/__init__.py", "queue/consumers/slurm.py", "queue/consumers/resident.py",
-    "queue/consumers/gpu_pad.py", "queue/consumers/gpu_share.py", "queue/consumers/gpu_idle.py",
+    "queue/consumers/gpu_pad.py", "queue/consumers/gpu_share.py", "queue/consumers/gpu_idle.py", "queue/consumers/gpu_busy.py",
     "queue/consumers/drain.py",
     "queue/taskq.py", "queue/qstore.py", "queue/frozen.py", "queue/spec.py", "queue/common.py", "queue/cfg.py", "queue/taskq_api.py",
     "queue/site_ops.py", "queue/transfer_job.py", "queue/schema.py", "queue/worker.sbatch",

@@ -137,8 +137,8 @@ def check_machines(r):
                 r.bad(g, f"{where}: ready must be 0 or more, got {m['ready']}")
         elif m.get("ready") is not None:
             r.bad(g, f"{where}: ready is for executors")
-        if m.get("gpu_pad") and not m.get("worker_env"):
-            r.bad(g, f"{where}: gpu_pad needs worker_env (the pad runs in that env and needs torch)")
+        if m.get("gpu_fill") and not m.get("worker_env"):
+            r.bad(g, f"{where}: gpu_fill needs worker_env (the pad and idle matrix multiplication run in that env and need torch)")
         if m.get("transfer") and "transfer" not in bad:
             url, bind = m["transfer"]
             try:

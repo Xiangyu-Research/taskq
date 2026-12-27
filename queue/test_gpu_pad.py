@@ -344,7 +344,7 @@ def rejected(**env):
         return False
 
 
-ok("no three thresholds (machine table gpu_pad or env vars): argument error", rejected())
+ok("no three thresholds (machine table gpu_fill or env vars): argument error", rejected())
 os.environ.update(TASKQ_GPU_PAD_FLOOR_MIB="42000", TASKQ_GPU_PAD_TARGET_MIB="55000", TASKQ_GPU_PAD_HIGH_MIB="62000")
 a = G.parse_args([])
 ok("thresholds from env vars; settle 120 s, start_hold 900 s, 10 s rounds, below 2000MiB counts as no training",

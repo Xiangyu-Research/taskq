@@ -18,9 +18,9 @@ for c in bash sh python3 dirname mkdir date nohup nice sleep cat tr env wc; do
 done
 printf '#!/bin/bash\nexit 0\n' > "$T/bin/nvidia-smi"
 chmod +x "$T/bin/nvidia-smi"
-printf 'MACHINES = {"m": dict(label="m", hostname=r".*", ssh=None, scheduler="slurm", gpu_pad=(1, 2, 3))}\n' > "$T/machines_pad.py"
+printf 'MACHINES = {"m": dict(label="m", hostname=r".*", ssh=None, scheduler="slurm", gpu_fill=(1, 2, 3))}\n' > "$T/machines_pad.py"
 mkdir -p "$T/conf_pad" "$T/conf_nopad"; mv "$T/machines_pad.py" "$T/conf_pad/machines.py"
-sed 's/, gpu_pad=(1, 2, 3)//' "$T/conf_pad/machines.py" > "$T/conf_nopad/machines.py"
+sed 's/, gpu_fill=(1, 2, 3)//' "$T/conf_pad/machines.py" > "$T/conf_nopad/machines.py"
 cat > "$T/fake_pad.py" <<'EOF'
 import os
 import sys
@@ -94,10 +94,10 @@ reset; source_it "$T/bin" SLURM_JOB_ID=1004 CUDA_VISIBLE_DEVICES=0 SLURM_STEP_ID
 sleep 0.3; check "srun step: does not start" test "$(lines)" -eq 0
 reset; source_it "$T/bin" SLURM_JOB_ID=1014 CUDA_VISIBLE_DEVICES=0 TASKQ_CONFIG=$T/conf_nopad \
     TASKQ_GPU_PAD_FLOOR_MIB=1 TASKQ_GPU_PAD_TARGET_MIB=2 TASKQ_GPU_PAD_HIGH_MIB=3
-sleep 0.3; check "no gpu_pad in the machine table: does not start (thresholds in the environment are not read)" test "$(lines)" -eq 0
+sleep 0.3; check "no gpu_fill in the machine table: does not start (thresholds in the environment are not read)" test "$(lines)" -eq 0
 reset; source_it "$T/bin" SLURM_JOB_ID=1015 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD_FLOOR_MIB=9 FAKE_PAD_ENV=1
 waitfor 20 '(( $(lines) >= 1 ))'; sleep 0.3
-check "thresholds from the machine table gpu_pad: starts with them" bash -c "test $(lines) -eq 1 && grep -q 'floor=1 target=2 high=3' '$T/args'"
+check "thresholds from the machine table gpu_fill: starts with them" bash -c "test $(lines) -eq 1 && grep -q 'floor=1 target=2 high=3' '$T/args'"
 reset; source_it "$T/nobin" SLURM_JOB_ID=1009 CUDA_VISIBLE_DEVICES=0
 sleep 0.3; check "no nvidia-smi: does not start" test "$(lines)" -eq 0
 reset; source_it "$T/bin" SLURM_JOB_ID=1013 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD_SCRIPT=$T/nope.py > "$T/wlog" 2>&1

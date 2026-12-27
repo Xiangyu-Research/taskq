@@ -298,8 +298,8 @@ class Pad:
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="GPU pad for a Slurm GPU job (holds GPU memory only, does not train); the three thresholds come from "
-                                            "TASKQ_GPU_PAD_FLOOR_MIB / TARGET_MIB / HIGH_MIB (the machine table's gpu_pad)")
+    p = argparse.ArgumentParser(description="GPU fill's memory pad for a Slurm GPU job (holds GPU memory only, does not train); the three thresholds come from "
+                                            "TASKQ_GPU_PAD_FLOOR_MIB / TARGET_MIB / HIGH_MIB (the machine table's gpu_fill)")
     p.add_argument("--chunk-mib", type=int, default=Config.chunk_mib)
     p.add_argument("--interval", type=float, default=Config.interval)
     p.add_argument("--settle", type=float, default=Config.settle)
@@ -319,7 +319,7 @@ def parse_args(argv=None):
         p.error("empty GPU pad handshake path")
     a.floor_mib, a.target_mib, a.high_mib = (env_int(k) for k in ("TASKQ_GPU_PAD_FLOOR_MIB", "TASKQ_GPU_PAD_TARGET_MIB", "TASKQ_GPU_PAD_HIGH_MIB"))
     if None in (a.floor_mib, a.target_mib, a.high_mib):
-        p.error("set TASKQ_GPU_PAD_FLOOR_MIB, TARGET_MIB and HIGH_MIB (the machine table's gpu_pad)")
+        p.error("set TASKQ_GPU_PAD_FLOOR_MIB, TARGET_MIB and HIGH_MIB (the machine table's gpu_fill)")
     if not 0 < a.floor_mib <= a.target_mib <= a.high_mib:
         p.error("require 0 < floor <= target <= high")
     if a.chunk_mib <= 0 or a.interval < 0:

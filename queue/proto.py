@@ -215,6 +215,7 @@ STALL_WHY = "stalled: no output for {quiet} min (limit {limit} min)"  # how a st
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
 GPU_LOG_FILE = "gpu_%Y-%m.csv"   # one per month (strftime)
 GPU_SAMPLE_GAP = 90             # allow jitter in one-minute idle samples, never bridge a missed minute
+GPU_BUSY_SIZE = 8192            # matrix dimension of the idle GPU busy work (gpu_fill)
 GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_log.sh, locked (flock) while it runs, so a second start exits
 # ---------------- pushes to the phone (monitor/push.py; the hub's deployment sets TASKQ_PUSH_URL, TASKQ_PUSH_DETAIL) ----------------
 PUSH_URL = "https://ntfy.sh"
@@ -320,6 +321,8 @@ BEAT = 5 * 60          # worker heartbeat interval
 MIN_LEFT = 3600        # claim only with more than this many seconds remaining in the allocation
 STOP_POLL = 5          # a worker looks for stop requests (taskq stop) of its running tasks this often
 STOP_WAIT = 20         # then it gives the stopped training this long to exit before SIGKILL, and releases the task
+GPU_BUSY_STOP = 5      # how long the idle GPU busy work gets to exit after SIGTERM before SIGKILL
+GPU_BUSY_RETRY = 60    # wait before retrying the idle GPU busy work after an unexpected exit
 UNREADABLE_WAIT = 10 * 60  # a task whose data disk could not be read is released and not claimed by that worker again for this long
 # old bundle cleanup (relay.deploy cleans the root's code/, relay_bundle.prune cleans bundles built on the hub)
 CODE_KEEP = 3                # keep the most recent bundles besides the one in use
@@ -882,6 +885,7 @@ ENV = dict(
     TASKQ_MACHINE=("run", "which machine in the machine table this is (set by resident worker commands, Slurm job submission, relay_remote.prefix and clock entries); when unset the unique hostname match"),
     TASKQ_GPU_PAD_SCRIPT=("test", "replaces gpu_pad.py"),
     TASKQ_GPU_PAD_BASE=("test", "replaces the GPU pad handshake prefix (gpu_pad_base: <GPU_PAD_DIR><uid>/<job>)"),
+    TASKQ_GPU_BUSY_SCRIPT=("test", "replaces queue/gpu_busy.py (idle matrix multiplication under gpu_fill)"),
     TASKQ_LAST=("test", "replaces the state dir's last"),
     TASKQ_LOCK_WAIT=("test", "retry interval while waiting for a lock (seconds, default 0.5)"),
     TASKQ_LOCK_KEEP=("test", "how often a held queue lock is touched (seconds, default 30)"),
@@ -932,7 +936,7 @@ HUB_ONLY_ENV = ("TASKQ_XFER", "TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TA
 ENV["TASKQ_TEST_SETUP_BUNDLE"] = ("test", "the command taskq site setup <name> runs instead of relay.py bundle, given the name (tests that cannot push a bundle)")
 ENV["TASKQ_FORMAT_ANY"] = ("test", "1 = skip the on-disk format stamp check (tests that build state by hand; testdata/fixture.py and fixture.sh set it)")
 for _k in ("FLOOR_MIB", "TARGET_MIB", "HIGH_MIB"):
-    ENV["TASKQ_GPU_PAD_" + _k] = ("run", "GPU pad threshold from the machine table's gpu_pad (gpu_pad_start.sh sets it, gpu_pad.py reads it)")
+    ENV["TASKQ_GPU_PAD_" + _k] = ("run", "GPU pad memory threshold from the machine table's gpu_fill (gpu_pad_start.sh sets it, gpu_pad.py reads it)")
 for _k in ("RETRY_DELAY", "MAX_FAILS", "RESET_AFTER"):
     ENV["TASKQ_GPU_PAD_" + _k] = ("test", "gpu_pad_start.sh restart setting, default in it")
 # env vars the core reads under names without TASKQ_ (test_protocol.py checks every name the core reads is in ENV, RUN_ENV or SHELL_VARS)

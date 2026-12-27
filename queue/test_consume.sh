@@ -109,6 +109,61 @@ TASK_JOBTAG=x TASK_KEY=t/r CUDA_VISIBLE_DEVICES=1 PATH=$T/bini:$PATH \
 check "run_task.sh does not check the GPU itself (the worker did before claiming)" '[[ $rc == 0 ]] && ! grep -q "GPU 1 busy" $T/rt.out && grep -q "^end .* t/r" $T/train.log'
 fi
 
+# fill. GPU fill idle matrix multiplication: starts only while no task is claimable, stops before a training starts and on worker exit
+if want fill; then
+reset
+cfg=$(mktemp -d "$T/fillcfg.XXXXXX"); cp -r "$(slots_cfg 1)/." "$cfg/"
+printf '\nMACHINES["site-slurm"]["gpu_fill"] = (5000, 8000, 9000)\n' >> "$cfg/machines.py"
+table < /dev/null
+mkdir -p "$T/binfill"
+printf '#!/bin/bash\ncase "$*" in\n    *compute-apps*) ;;\n    *timestamp*) echo "t, 0, 0, 81920, 0 %%, GPU-a" ;;\n    *utilization.gpu*) echo "0, GPU-a, 0, 81920, 0" ;;\n    *memory.used*) echo "0, GPU-a, 0, 81920" ;;\nesac\nexit 0\n' > "$T/binfill/nvidia-smi"
+chmod +x "$T/binfill/nvidia-smi"
+cat > "$T/fake_busy.py" <<'EOT'
+import os, signal, sys, time
+log, stop = os.environ["FAKE_LOG"], False
+with open(log, "a") as f:
+    f.write(f"busy-start {os.getpid()} {' '.join(sys.argv[1:])}\n")
+def term(*_):
+    global stop
+    stop = True
+    with open(log, "a") as f:
+        f.write(f"busy-term {os.getpid()}\n")
+signal.signal(signal.SIGTERM, term)
+while not stop:
+    time.sleep(0.03)
+EOT
+(TASKQ_CONFIG=$cfg TASKQ_MACHINE=site-slurm SLURM_JOB_ID=900500 SLURM_MEM_PER_NODE=65536 TASKQ_GPU_PAD_BASE=$T/nopad \
+  TASKQ_GPU_PAD_SCRIPT=$T/no-pad.py TASKQ_GPU_BUSY_SCRIPT=$T/fake_busy.py TASKQ_POLL=0.2 TASKQ_IDLE_MAX=30 \
+  CUDA_VISIBLE_DEVICES=0 PATH=$T/binfill:$PATH exec bash "$HERE/worker_start.sh") > "$T/wfill.out" 2>&1 &
+wpid=$!
+waitfor 20 'grep -q "^busy-start " $T/train.log && grep -q "GPU idle work: multiplying matrices on GPU 0 while no task is claimable" $T/wfill.out'
+check "GPU fill: matrix multiplication starts on an idle Slurm GPU worker with no claimable task" 'grep -q "^busy-start .*--parent-pid [0-9]*" $T/train.log'
+table 't/f base'
+waitfor 20 'grep -q "^end .* t/f$" $T/train.log'
+waitfor 20 '[[ $(grep -c "^busy-start " $T/train.log) -ge 2 ]]'
+python3 - "$T/train.log" <<'PY'
+import sys
+lines = open(sys.argv[1]).read().splitlines()
+starts = [i for i, l in enumerate(lines) if l.startswith("start ") and l.split()[2] == "t/f"]
+ends = [i for i, l in enumerate(lines) if l.startswith("end ") and l.split()[2] == "t/f"]
+bstart = [i for i, l in enumerate(lines) if l.startswith("busy-start ")]
+bterm = [i for i, l in enumerate(lines) if l.startswith("busy-term ")]
+assert starts and ends and len(bstart) >= 2, lines
+assert bstart[0] < starts[0], lines
+assert any(bstart[0] < i < starts[0] for i in bterm), lines
+assert ends[0] < bstart[1], lines
+sys.exit(0)
+PY
+pyrc=$?
+check "GPU fill: matrix multiplication stops before the ready task starts and restarts after it ends" '[[ $pyrc == 0 ]]'
+kill -TERM $wpid
+wait $wpid; rc=$?
+nstart=$(grep -c "^busy-start " $T/train.log); nterm=$(grep -c "^busy-term " $T/train.log)
+alive=
+for p in $(awk '/^busy-start / {print $2}' "$T/train.log"); do kill -0 "$p" 2> /dev/null && alive="$p"; done
+check "GPU fill: worker shutdown stops the idle matrix multiplication" '[[ $rc == 143 && $nstart == $nterm && -z $alive ]]'
+fi
+
 # slurm. Slurm job: the job id is the name, 1 slot when its jobs entry sets none, an unknown time limit checked again later
 if want slurm; then
 reset

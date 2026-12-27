@@ -618,7 +618,7 @@ Keep secrets out of program output. Original logs remain on the executor for pro
 Fetching results still copies full part logs to the store.
 
 A worker is `queue/consume.py` (`queue/worker_start.sh` activates the machine table's `worker_env` the same way as a task's env, and
-starts it; without one it runs on `python3` from PATH, and a GPU pad needs `worker_env`): it claims tasks from this
+starts it; without one it runs on `python3` from PATH, and GPU fill needs `worker_env`): it claims tasks from this
 machine's queue, starts `queue/run_task.sh`, collects exit codes, sends heartbeats, stops and releases. `run_task.sh` activates the env
 from the spec, sets env vars and runs the command in its private workspace copy, writing output to the part log.
 The command must resume from its checkpoint after a release. A spec may hold tokens in `vars`, so it
@@ -663,7 +663,7 @@ variables `spec.py shell` prints for `run_task.sh` (`TASK_CMD`, `TASK_OUT`, ...)
 The agent runs commands from the hub on the executor. On a Slurm login node it submits and inspects jobs.
 Each allocated job starts one worker on a compute node. A resident machine starts workers directly.
 Each worker claims from its local queue and can run several tasks, up to its slot limit.
-Each task gets one runner and a separate training session. A GPU pad is an optional helper process in a Slurm job.
+Each task gets one runner and a separate training session. GPU fill adds a memory pad helper and idle matrix multiplication in a Slurm job.
 
 The worker renews adopted leases before probing resources. It checks for exits and stops, retries outstanding
 settlements and only then fills free slots. A launch veto ends that round of claiming. Queue operations have
@@ -713,7 +713,7 @@ A worker started with a handoff it cannot read adopts nothing, claims nothing an
 |---|---|
 | `slurm` | in a Slurm job: job id as the worker name, concurrency from the jobs entry's `slots` (read when the job starts, default 1), CPU and memory limited by the allocation, job time limit, exit after an idle period or after tasks fail shortly after start |
 | `resident` | resident worker (a job named by its worker id): worker id as the name, cores and concurrency from the machine table's worker, exit after an idle period (exit 0, a pass starts it again when there is work for it) |
-| `gpu_pad` | with a GPU pad: request room before training and credit the pad once on single-GPU allocations |
+| `gpu_fill` | with GPU fill: request room before training and credit the memory pad once on single-GPU allocations; while nothing runs and the queue has no claimable task, run matrix multiplication on the selected GPUs and stop it before starting a task or shutting down |
 | `drain` | `taskq drain` (the hub writes `ROOT["overrides"]` over there): while this worker or its whole machine is drained, claim nothing; `on`: stop and release current tasks and exit 0; `soft`: exit once nothing runs, except under an automatic drain, where the worker's idle rule decides (a Slurm job waits up to `TASKQ_IDLE_MAX` for it to clear); an entry past its end time no longer counts |
 | `gpu_idle` | claim only when, on every GPU in `CUDA_VISIBLE_DEVICES` (by index or UUID), others (all memory in use except this account's compute processes) hold at most `GPU_OTHERS_MB` (1024) MiB and utilisation is at most `GPU_OTHERS_UTIL` (10) %, both for `GPU_QUIET` (900) seconds in a row. At startup the worker counts continuous idle samples from the machine’s `gpu_log` up to the current live check. Historical samples count all used memory. Only complete rounds for the selected cards since boot count, with gaps of at most `GPU_SAMPLE_GAP` (90) seconds. Without usable history the worker observes the full interval itself. It skips the wait right after its own training ends and checks only memory while one runs. A missing or unreadable live probe blocks claims |
 | `gpu_share` | count all sessions still holding a slot. Allow sharing only with fresh samples from each GPU since the last start, low utilisation and at least half of memory free |
@@ -1308,17 +1308,20 @@ Who gets in:
 - Executor bundles do not carry the console. A file server started from a bundle copy (a store operation found none running)
   serves transfers and agents only; the next step of `taskq hub run` sees its lower level and restarts it with the console.
 
-### GPU pad
+### GPU fill
 
-Inside a Slurm job, when the machine table has `gpu_pad=(floor, target, high)` (MiB), `queue/gpu_pad_start.sh` starts `queue/gpu_pad.py` in
+Inside a Slurm job, when the machine table has `gpu_fill=(floor, target, high)` (MiB), `queue/gpu_pad_start.sh` starts `queue/gpu_pad.py` in
 the job: hold floor while nothing trains; grow to target once training memory is stable; yield when total usage exceeds high. The worker
 requests room before training and waits for the pad to acknowledge that request or report zero usage.
+The same switch enables idle matrix multiplication (`queue/gpu_busy.py`): while the worker runs no task and the queue has nothing
+claimable, it multiplies matrices on its visible GPUs; it stops the matrix multiplication before claiming a task, before any other gate,
+and on shutdown. It uses the worker's environment (which needs torch).
 If the pad cannot publish its memory usage, it releases the allocation and exits so the supervisor can retry.
 The pad runs silently and creates no log file. A manual `--dry-run` prints proposed allocations and leaves the live handshake files untouched.
 The pad and the worker talk through files in this account's private dir on the node (`proto.gpu_pad_base`: `/tmp/taskq_gpu_pad_<uid>/<job>.mib`,
 `.ready`, `.start`; the pad does not run when that dir is a link or another account's), read and written only as regular files of this
 account, never through a link.
-The thresholds come only from the machine table's `gpu_pad` (`gpu_pad_start.sh` passes them as `TASKQ_GPU_PAD_FLOOR_MIB` / `TARGET_MIB` /
+The thresholds come only from the machine table's `gpu_fill` (`gpu_pad_start.sh` passes them as `TASKQ_GPU_PAD_FLOOR_MIB` / `TARGET_MIB` /
 `HIGH_MIB`); gpu_pad.py's other settings (chunk size, intervals) are its command-line options, with the defaults in its `Config`.
 
 ### Envs

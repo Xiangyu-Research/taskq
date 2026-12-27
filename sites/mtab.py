@@ -18,7 +18,7 @@ Commands:
   mtab.py names [role|scheduler] machine names, one per line (names resident, names exec, names hub, names backup)
   mtab.py activate <env> [name|.] shell statements that activate the env (eval "$(...)"); exit 4 when the machine or
                                  env is unknown
-  mtab.py worker-activate [name|.] shell statements that activate the env the worker and GPU pad run in (worker_env);
+  mtab.py worker-activate [name|.] shell statements that activate the env the worker and its GPU fill helpers run in (worker_env);
                                  exit 4 when the machine is unknown or has no worker_env
   mtab.py fields [table...]      the config field tables (schema.TABLES names, default all)
   (taskq machines show [name...]: values computed from the table by the core, one JSON line, in queue/cli_json.py)
@@ -377,7 +377,7 @@ def pinned_activation(name, primary, pins):
 
 
 def worker_activate(name):
-    """Shell statements that activate the env the worker (and the GPU pad) runs in: worker_env, activated the same way as
+    """Shell statements that activate the env the worker and its GPU fill helpers run in: worker_env, activated the same way as
     for tasks; none → None."""
     w = machine(name).get("worker_env")
     return activate(name, w) if w else None

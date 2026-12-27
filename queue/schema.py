@@ -41,10 +41,10 @@ MACHINE_FIELDS = {
     "workers": ("workers", (), "resident executor: this machine's workers, each see WORKER_FIELDS"),
     "jobs": ("jobs", {}, "slurm executor: {gpu: sbatch options dict(partition, gres (default gpu:1), cpus, mem), plus two that are not sbatch options: slots, how many trainings one job runs at once (default 1), and qos, {QOS: (time limit per job, jobs left for others)}; without qos it submits no jobs}"),
     "ready": ("int", 1, "executor: how many unclaimed tasks to keep ready there (per worker kind)"),
-    "gpu_pad": ("triple?", None, "slurm: (floor, target, high) MiB for the worker job's own GPU pad"),
+    "gpu_fill": ("triple?", None, "slurm: (floor, target, high) MiB: hold GPU memory (the pad) and keep the visible GPUs busy with matrix multiplication while no task is claimable"),
     "job_names": ("str?", None, "slurm: job name style (STYLES in sites/slurm.py); None = pair"),
     "envs": ("envs", {}, "{env name: 'spec' | ('spec', variant) | ('venv', dir)}: 'spec' envs are built from <config dir>/specs/<name>.yml; ('venv', dir) is a venv made by hand, activated by <dir>/bin/activate"),
-    "worker_env": ("str?", None, "executor: env in envs the worker and its GPU pad run in (the pad needs torch); None = python3 from PATH, no GPU pad"),
+    "worker_env": ("str?", None, "executor: env in envs the worker and its GPU fill helpers run in (the pad and idle matrix multiplication need torch); None = python3 from PATH, no GPU pad"),
     "budget": ("pair", (100, 50), "(start cleaning when the disk has less than this many GB free, keep at least this many GB free after a transfer)"),
     "volume": ("str?", None, "executor: name of the filesystem its root is on; executors naming the same volume share one free-space budget (None: executors share one when they have the same ssh name and report the same device)"),
 }
