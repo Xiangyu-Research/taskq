@@ -214,6 +214,7 @@ STALL_WHY = "stalled: no output for {quiet} min (limit {limit} min)"  # how a st
 # ---------------- GPU usage records (monitor/gpu_log.sh writes; the pass reads) ----------------
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
 GPU_LOG_FILE = "gpu_%Y-%m.csv"   # one per month (strftime)
+GPU_SAMPLE_GAP = 90             # allow jitter in one-minute idle samples, never bridge a missed minute
 GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_log.sh, locked (flock) while it runs, so a second start exits
 # ---------------- pushes to the phone (monitor/push.py; the hub's deployment sets TASKQ_PUSH_URL, TASKQ_PUSH_DETAIL) ----------------
 PUSH_URL = "https://ntfy.sh"

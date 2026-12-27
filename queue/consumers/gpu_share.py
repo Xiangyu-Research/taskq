@@ -12,10 +12,11 @@ def admit(w, *, resident):
     timeout = min(2, (w.next_beat - time.monotonic()) / 2) if w.runs else 2
     if timeout <= 0:
         return "heartbeat due"
-    memory = C.gpu_memory(w.nvsel, timeout=timeout)
+    activity = {} if resident and w.nvsel and not w.runs and w.idle_since and w.GPU_QUIET else None
+    memory = C.gpu_memory(w.nvsel, timeout=timeout, activity=activity)
     w.gpu_gb = C.gpu_gb(min(total for _, total in memory.values())) if memory else None
     if resident and w.nvsel:
-        if why := gpu_idle.admit(w, memory, timeout):
+        if why := gpu_idle.admit(w, memory, timeout, activity):
             return why
     if not w.runs:  # a detached training still owns its slot and GPU memory
         return None

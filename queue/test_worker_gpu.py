@@ -11,6 +11,7 @@ from testdata import fixture
 
 fixture.use()
 import common as C  # noqa: E402
+import proto  # noqa: E402
 from consume import Worker  # noqa: E402
 from consumers import gpu_idle, gpu_share  # noqa: E402
 
@@ -52,7 +53,7 @@ worker.nvsel, worker.GPU_QUIET = one, 900
 def at(t, util, card=desktop, apps=()):
     worker.gpu_samples = (*worker.gpu_samples[-9:], (t - 1, {"GPU-aaa": util}))
     with patch.object(gpu_idle.time, "time", return_value=t):
-        return admit([card], apps)
+        return admit([card + ["0"] if worker.idle_since else card], apps)
 
 
 apps = [["GPU-aaa", "1", "513"]]
@@ -70,12 +71,57 @@ ok("someone's memory starts the wait again", all(at(t0 + n, 0) for n in range(66
 worker.gpu_quiet = None
 at(t0 + 5000, 0)
 with patch.object(gpu_idle.time, "time", return_value=t0 + 6000):
-    ok("without fresh samples the card is not known idle", admit([desktop]) is not None)
+    ok("a long gap in live probes breaks the idle period", admit([desktop + ["0"]]) is not None)
 t0 += 10000
 worker.gpu_quiet, worker.idle_since = None, 0
 ok("no wait right after our own training, whose samples do not count", at(t0, 99) is None)
 worker.idle_since = t0
 ok("nor when nothing was claimable then", at(t0 + 60, 0) is None)
+
+# Both cards are logged once per minute even while their workers are off.
+logs = Path(fixture.tmpdir())
+now = time.mktime(time.strptime("2026-02-01 00:05:00", "%Y-%m-%d %H:%M:%S"))
+
+
+def history(change=None):
+    for path in logs.glob("*.csv"):
+        path.unlink()
+    for age in range(960, 0, -60):
+        tm = time.localtime(now - age)
+        path = logs / time.strftime(proto.GPU_LOG_FILE, tm)
+        with path.open("a") as f:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", tm)
+            for row in (change or {}).get(age, ["0,10,1024,81920", "1,0,20,16384"]):
+                print(f"{stamp},{row},,,,", file=f)
+    worker.gpu_quiet, worker.gpu_wait, worker.gpu_samples = None, None, ()
+
+
+def claim(sec=0, rows=None, uptime=3600):
+    with (patch.dict(os.environ, GPU_LOG_DIR=str(logs)), patch.object(time, "time", return_value=now + sec),
+          patch.object(time, "clock_gettime", return_value=uptime)):
+        return admit(rows or [a + ["0"]])
+
+
+history({60: ["0,0,20,81920", "0,0,20,81920", "1,99,2048,16384"]})
+worker.nvsel = ["-i", "GPU-a"]
+ok("first claim uses the selected UUID's index across months, ignoring other cards and repeated process rows", claim() is None)
+worker.nvsel = sel
+worker.gpu_quiet = None
+ok("all selected cards need a full idle history", claim(rows=[a + ["0"], ["1", "GPU-bbb", "20", "16384", "0"]]) is not None)
+worker.nvsel = one
+for bad in ([], ["1,0,20,16384"], ["0,11,20,81920"], ["0,0,1025,81920"], ["0,N/A,20,81920"], ["0,0,20,4096"]):
+    history({420: bad})
+    assert claim() and worker.gpu_quiet[0] == now - 360, bad
+ok("a gap, absent card, busy, malformed or mismatched sample leaves only the continuous idle suffix",
+   all(claim(sec) for sec in range(60, 540, 60)) and claim(540) is None)
+history()
+ok("history before boot cannot count", claim(uptime=310) and worker.gpu_quiet[0] == now - 300)
+for row in (a + ["11"], a + ["N/A"], ["0", "GPU-aaa", "1025", "81920", "0"]):
+    history()
+    assert claim(rows=[row]) and claim(60) and worker.gpu_quiet[0] == now + 60
+fixture.passed("a live busy or unknown reading overrides clean history and cannot be undone by rereading it")
+history({60: []})
+ok("stale log cannot advance the start", claim() and worker.gpu_quiet[0] == now)
 worker.nvsel, worker.GPU_QUIET, worker.gpu_quiet, worker.gpu_samples, worker.idle_since = sel, 0, None, (), 1
 for bad in (None, [["GPU-aaa", "", "20"]], [mine, mine], [["GPU-ccc", pid, "0"]], [["", "5"]]):
     assert "cannot be checked" in admit(cards, bad)

@@ -516,17 +516,20 @@ def gpu_ids(cvd):
     return [g.strip() for g in cvd.split(",") if g.strip()]
 
 
-def gpu_memory(nvsel, *, timeout=2):
-    """Allocated GPUs → {UUID: (used, total) MiB}. Require an unambiguous reading for every device."""
+def gpu_memory(nvsel, *, timeout=2, activity=None):
+    """Allocated GPUs → {UUID: (used, total) MiB}. Optionally collect {index: (util %, total MiB)} in the same probe."""
     ids = gpu_ids(nvsel[1]) if nvsel else []
-    rows = gpu_query(*nvsel, "--query-gpu=index,uuid,memory.used,memory.total", "--format=csv,noheader,nounits", timeout=timeout)
+    fields = "--query-gpu=index,uuid,memory.used,memory.total"
+    if activity is not None:
+        fields += ",utilization.gpu"
+    rows = gpu_query(*nvsel, fields, "--format=csv,noheader,nounits", timeout=timeout)
     if not rows or len(rows) != (len(ids) or 1):
         return {}
     out, indices = {}, set()
     for row in rows:
-        if len(row) != 4:
+        if len(row) != (4 if activity is None else 5):
             return {}
-        idx, uuid, used, total = row
+        idx, uuid, used, total = row[:4]
         if not (idx.isdecimal() and used.isdecimal() and total.isdecimal()):
             return {}
         used, total = int(used), int(total)
@@ -539,6 +542,10 @@ def gpu_memory(nvsel, *, timeout=2):
             ids.remove(match[0])
         indices.add(idx)
         out[uuid] = used, total
+        if activity is not None:
+            if not row[4].isdecimal() or int(row[4]) > 100:
+                return {}
+            activity[idx] = int(row[4]), total
     return out
 
 
