@@ -25,7 +25,6 @@ class Manager:
         self.proc = None
         self.unavailable = False
         self.next_try = 0.0
-        self.failed = None
 
     def running(self):
         return self.proc is not None and self.proc.poll() is None
@@ -35,7 +34,8 @@ class Manager:
             return
         cmd = [sys.executable or "python3", self.script, "--parent-pid", str(os.getpid())]
         try:
-            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         text=True, errors="replace")
         except OSError as e:
             self.unavailable = True
             self.w.say(f"GPU idle work unavailable: cannot start it ({type(e).__name__}: {e})")
@@ -60,10 +60,10 @@ class Manager:
             self.w.say(f"GPU idle work ended (exit code {p.returncode}{': ' + msg if msg else ''}); retrying later")
 
     def stop(self):
+        """Only let the worker launch or switch bundles once the helper has exited."""
         p = self.proc
         if p is None:
-            return
-        self.proc = None
+            return True
         was_running = p.poll() is None
         if was_running:
             try:
@@ -80,13 +80,18 @@ class Manager:
             try:
                 out, err = p.communicate(timeout=proto.GPU_BUSY_STOP)
             except subprocess.TimeoutExpired:
+                if p.poll() is None:
+                    self.w.say("GPU idle work is still running after SIGKILL; waiting for it to exit")
+                    return False
                 out, err = "", ""
+        self.proc = None
         if was_running:
             self.w.say("GPU idle work stopped")
         elif p.returncode == 2:
             msg = _text(out, err)
             self.unavailable = True
             self.w.say(f"GPU idle work unavailable{': ' + msg if msg else ''}")
+        return True
 
     def update(self, active):
         self.check()

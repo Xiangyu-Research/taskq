@@ -328,7 +328,6 @@ class Worker:
         self.logdir = os.path.join(self.data, proto.WORKER_LOGS)
         os.makedirs(self.logdir, exist_ok=True)
         self.gpucsv = os.path.join(self.logdir, proto.WORKER_GPU_LOG.format(self.W))
-        self.gpu_busy = gpu_busy.Manager(self, os.environ.get("TASKQ_GPU_BUSY_SCRIPT") or os.path.join(HERE, "gpu_busy.py"))
         self.commit = os.path.basename(os.path.realpath(self.repo))
         self.idle_since = 0
         if self.bundle_cur():
@@ -941,9 +940,8 @@ class Worker:
 
     def start(self, r):
         """Start the exact frozen task of a claimed Run. Every way out before a launch settles the Run through close_run."""
-        self.busy().stop()
         key, tok = r.key, r.token
-        ready = not self.termination_pending and self.make_room()
+        ready = self.busy().stop() and not self.termination_pending and self.make_room()
         if not ready or self.termination_pending:
             self.later[key] = time.time() + self.POLL
             self.close_run(r, time.time())
@@ -1182,7 +1180,7 @@ class Worker:
             self.hold(target, f"new bundle {name} cannot take over the running tasks ({(verdict or {}).get('error') or 'no verdict'})")
             return False
         with self.defer_shutdown():
-            if self.termination_pending or self.bundle_cur() != target:
+            if not self.busy().stop() or self.termination_pending or self.bundle_cur() != target:
                 return False
             for r in self.runs.values():
                 self.ended(r)
@@ -1195,7 +1193,6 @@ class Worker:
             say(f"switching to new code {name} and continuing" + (f" ({n} running handed to the new code)" if n else ""))
             sys.stdout.flush()
             try:
-                self.busy().stop()
                 os.execvpe("bash", ["bash", launcher, "--prepared"], env)
             except OSError as e:
                 self.hold(target, f"!! cannot switch to new code {name} ({e})")
@@ -1397,7 +1394,6 @@ class Worker:
                     self.note_refused(rc, err)
                     if rc == X["next_ok"]:
                         err_since, why = 0, None
-                        self.busy().stop()
                         if r is None or not self.start(r):
                             break
                         continue

@@ -2,6 +2,7 @@
 """Frozen task metadata, cancellation and the private start permit."""
 import json
 import os
+import subprocess
 from contextlib import contextmanager
 from tempfile import TemporaryFile
 from unittest.mock import Mock, patch
@@ -66,6 +67,21 @@ with patch.object(C.subprocess, "Popen", side_effect=launch) as spawn:
                and "SECRET" not in str(w.fail.call_args.args[:3]) and 4242 in w.runs and len(w.runs) == 1)
     fixture.ok("a truncated next reply makes no Run: it never launches or releases without a token",
                run(claim().rsplit("lease", 1)[0]) is None and len(w.runs) == 1 and not spawn.called and not w.record_exit.called)
+
+    helper = Mock()
+    helper.poll.return_value = None
+    helper.communicate.side_effect = subprocess.TimeoutExpired("gpu_busy", 5)
+    w.busy().proc = helper
+    w.make_room.reset_mock()
+    fixture.ok("unconfirmed GPU helper exit after SIGKILL releases the lease without launching training",
+               not w.start(run()) and helper.kill.called and w.busy().proc is helper
+               and not w.make_room.called and not spawn.called and w.record_exit.call_args.args == ("release", "a/b")
+               and w.record_exit.call_args.kwargs["token"] == "lease")
+    helper.poll.return_value = helper.returncode = -9
+    helper.communicate.side_effect = None
+    helper.communicate.return_value = ("", "")
+    fixture.ok("the worker can proceed once the helper exits", w.busy().stop() and w.busy().proc is None)
+    w.record_exit.reset_mock()
 
     def stop_during_prepare():
         w.termination_pending = True

@@ -1314,8 +1314,9 @@ Inside a Slurm job, when the machine table has `gpu_fill=(floor, target, high)` 
 the job: hold floor while nothing trains; grow to target once training memory is stable; yield when total usage exceeds high. The worker
 requests room before training and waits for the pad to acknowledge that request or report zero usage.
 The same switch enables idle matrix multiplication (`queue/gpu_busy.py`): while the worker runs no task and the queue has nothing
-claimable, it multiplies matrices on its visible GPUs; it stops the matrix multiplication before claiming a task, before any other gate,
-and on shutdown. It uses the worker's environment (which needs torch).
+claimable, it multiplies matrices on its visible GPUs. After claiming a task, the worker confirms that the helper has exited before
+starting training. If it cannot confirm the exit, it releases the claim. It also stops the helper when claims are blocked, on bundle
+switches and on shutdown. The helper uses the worker's environment (which needs torch).
 If the pad cannot publish its memory usage, it releases the allocation and exits so the supervisor can retry.
 The pad runs silently and creates no log file. A manual `--dry-run` prints proposed allocations and leaves the live handshake files untouched.
 The pad and the worker talk through files in this account's private dir on the node (`proto.gpu_pad_base`: `/tmp/taskq_gpu_pad_<uid>/<job>.mib`,

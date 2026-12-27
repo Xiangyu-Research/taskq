@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 from testdata import fixture
 
 fixture.use()
+from gpu_busy import make_matrices  # noqa: E402
 from consumers import gpu_busy  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -93,6 +95,27 @@ def until(fn, timeout=8):
 
 
 log = root / "torch.log"
+
+
+class LimitedMemory:
+    float32 = "float32"
+
+    def randn(self, shape, **kwargs):
+        if shape[0] == 512:
+            if hasattr(self, "large"):
+                raise RuntimeError("out of memory")
+            tensor = Mock()
+            self.large = weakref.ref(tensor)
+            return tensor
+        assert self.large() is None
+        return shape
+
+    empty = randn
+
+
+ok("an OOM releases partially allocated matrices before retrying at half size",
+   make_matrices(LimitedMemory(), 0, 512) == ((256, 256),) * 3)
+
 p = subprocess.run([sys.executable, SCRIPT, "--parent-pid", str(os.getpid())], env=env_for(path=bad), capture_output=True, text=True, timeout=10)
 ok("without torch the helper exits 2 and says why", p.returncode == 2 and "unavailable" in p.stderr and "torch" in p.stderr, p.stderr)
 
@@ -117,8 +140,8 @@ ok("SIGTERM stops the matrix multiplication loop promptly", rc == 0)
 log.unlink(missing_ok=True)
 proc = subprocess.Popen([sys.executable, SCRIPT, "--parent-pid", str(fixture.dead_pid()), "--size", "512"],
                         env=env_for({"FAKE_TORCH_LOG": str(log)}), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-ok("the helper exits when its parent is gone",
-   until(lambda: log.exists() and "randn 0 512" in log.read_text()) and proc.wait(timeout=15) == 0)
+ok("the helper exits without allocating GPU memory if its parent is already gone",
+   proc.wait(timeout=15) == 0 and not log.exists())
 
 log.unlink(missing_ok=True)
 holder = root / "holder.py"
