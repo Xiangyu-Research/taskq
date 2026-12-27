@@ -38,7 +38,7 @@ _MESSAGES = {
     "wait_site": "its copy waits for {site} to accept work again ({detail}); the hub continues it by itself",
     "stale_plan": "no current assignment decision (the last one was made at {at})",
     "direct_idle": "moves from {frm} to {site}: {site} can start it sooner (a free {device} worker there)",
-    "direct_first": "moves from {frm} to {site}: {site} can start it sooner (nothing more urgent waits there)",
+    "direct_first": "moves from {frm} to {site}: {site} has a compatible GPU running a lower priority task",
     "workspace": "waiting for {owner} to release the workspace {path}",
     "mount": "waiting for {owner} to release mount {path}",
     "held": "held: {detail}",

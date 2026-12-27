@@ -92,8 +92,8 @@ def settle(w, activity, now):
     return "free" if now - start >= w.GPU_QUIET else "quiet"
 
 
-def probe(nvsel, memory, timeout=2, limit=1024):
-    """One bounded process query for all cards, matched by the UUIDs from this round's memory query."""
+def probe(nvsel, memory, timeout=2, limit=1024, *, releasing=None, pad=0):
+    """One bounded query for all cards. For a replacement only the departing session frees memory."""
     if not memory:
         return "unknown", f"nvidia-smi failed for GPU {nvsel[1]}"
     apps = C.gpu_query(*nvsel, "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits", timeout=timeout)
@@ -109,8 +109,10 @@ def probe(nvsel, memory, timeout=2, limit=1024):
             return "unknown", "invalid GPU process record"
         seen.add((uuid, pid))
         try:
-            if os.stat(f"/proc/{pid}").st_uid == os.getuid():
+            if os.stat(f"/proc/{pid}").st_uid == os.getuid() and (releasing is None or os.getsid(int(pid)) == releasing):
                 used[uuid] -= int(size)
         except OSError:
             pass  # cannot be identified: its memory counts as someone else's
+    if releasing is not None:
+        return ("busy", "") if any(used[k] - pad > total - total // 2 for k, (_, total) in memory.items()) else ("free", "")
     return ("busy", "") if max(used.values()) > limit else ("free", "")

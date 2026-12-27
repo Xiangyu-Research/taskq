@@ -165,11 +165,13 @@ QUEUE = dict(
 # verified clear was requested (null: none, or an older worker); held_since: when a failed check of the new bundle began holding
 # it off new claims (null: not held, or an older worker); claiming: whether the worker takes new work now, claiming_why: its gate
 # when not (consume.claiming; null: before its first claim round, or an older worker)
+# can_replace: accepts a Hub pair. replace_refused: run id whose release would not free enough memory.
+# replacing: renewing both claims while the outgoing session exits.
 # taskq worker next's reply on stdout (spec.claim_reply / spec.read_claim): one JSON line, read only by the worker of the same bundle
 CLAIM_REPLY = ("key", "token", "spec")
 WORKER_USAGE = ("worker", "host", "gpus", "tasks", "sampled", "ends", "gpu_util", "gpu_used", "gpu_total", "cpu", "cpus",
                 "mem_used", "mem_limit", "refused", "idle_since", "stopping_since", "cleaning", "gate", "scanned",
-                "held_since", "claiming", "claiming_why")
+                "held_since", "claiming", "claiming_why", "can_replace", "replace_refused", "replacing")
 # why a worker template cannot claim a task of its device, in the words "<n> staged tasks <words> <worker>": the Hub's match
 # (refill.demand) and the worker's claim scan (taskq next) use the same codes
 MISFIT = dict(limits="need more memory than one slot of", unproven="need memory not yet proven on", env="need an environment missing on",
@@ -280,6 +282,18 @@ def digest(fields):
     import json
     encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+PREPARED_RECEIPT = "prepared.json"
+
+
+def preparation(key, token):
+    return digest(["prepared", key, token])
+
+
+def replacement_path(queue, worker):
+    """Ephemeral Hub instruction. Only the named live lease may consume it."""
+    return os.path.join(queue, QUEUE["usage"], digest([worker]) + ".replace")
 
 
 def safe(key):
@@ -851,6 +865,7 @@ def alert(msg, after=0, level=None, **data):
 
 # ---------------- env vars (TASKQ_*, and a few other names below): who sets them, what they mean; kind = run (set in production) / test (tests only; thresholds keep their defaults in production) ----------------
 ENV = dict(
+    TASKQ_REPLACE=("run", "digest of the Hub replacement request to revalidate under the executor queue lock during worker next"),
     TASKQ_AGENT_STALE=("test", "seconds without a call from a machine's agent before xssh treats it as unreachable (default AGENT_STALE; sync/agent_box.py)"),
     TASKQ_AGENT_GONE=("test", "seconds a caller's .alive may go stale before the agent stops its command (default 30)"),
     TASKQ_AGENT_CLAIM=("test", "seconds a command may wait for the agent to pick it up (default 60)"),
@@ -1241,7 +1256,7 @@ EV_JOB_END = "job_end"  # event kind: a worker job of an executor ended (site: t
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", "by")  # taskq intents --json rows
 INTENT_KEEP = 24 * 3600  # rm and move give up after this long (a stop they made is undone); a directed move, this long after it was recorded
-ADD_FEATURES = ("first",)  # optional fields of an add request this bundle acts on, reported in site_ops status (accepts); relay sends a directed move only to an executor that reports "first"
+ADD_FEATURES = ("first", "prepare")  # optional fields of an add request this bundle acts on, reported in site_ops status (accepts); relay sends a directed move only to an executor that reports "first"
 RETRY_WORKER = "worker:"  # key prefix of a resident worker's retry events (then its id)
 PROGRESS_TOP = ("version", "rows")  # taskq progress --json
 PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data", "added")  # a row whenever state, progress or machine changes

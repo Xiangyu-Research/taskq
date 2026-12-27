@@ -45,8 +45,7 @@ class Disk:
 
     def blocked(self, *keys):
         """A copy on this disk whose writes cannot be ruled out (a running input transfer, or an assignment whose copy is not
-        proven absent) keeps every other new transfer here waiting; the reason names it and the missing evidence. keys: the
-        task's own copy, and the copy it would displace."""
+        proven absent) keeps every other new transfer here waiting; the reason names it and the missing evidence. keys: the task's own copy."""
         for w in self.writers:
             if w["key"] not in keys:
                 return dict(w)

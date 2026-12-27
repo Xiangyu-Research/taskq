@@ -500,6 +500,7 @@ def executing_bundle():
 def op_status(A):
     """A: sched (the executor type), env_root, envs and optional resource flags."""
     R = root()
+    import delivery
     st = local_status()
     sp = [{k: t["spec"].get(k) for k in proto.COLLECT_FIELDS} for t in st["tasks"] if t.get("spec")]
     import spec
@@ -519,7 +520,7 @@ def op_status(A):
     free = shutil.disk_usage(data).free
     clipped = set()
     tails = live_logs(data, st["tasks"], clipped)
-    return dict(taskq=st, tasks=col.get("tasks"), tails=tails, tail_clipped=sorted(clipped),
+    return dict(taskq=st, prepared=delivery.preparations(R), tasks=col.get("tasks"), tails=tails, tail_clipped=sorted(clipped),
                 seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(data).st_dev,
                 overrides_digest=C.observed_controls(os.path.join(R, proto.ROOT["overrides"])),
                 envs_st=envs_st, now=int(time.time()), out_by_task=outputs_used(data, sp),
@@ -537,12 +538,17 @@ def op_gc(A):
         free = initial = shutil.disk_usage(data).free
         import delivery
         # Hub serializes GC with sends. An open transport can finish only in isolation.
+        prepared = delivery.preparations(R)
+        active = {row["address"] for row in prepared.values() if not row["expired"]}
         receivers = delivery.receivers(R)
         if os.path.isdir(receivers) and not os.path.islink(receivers):
             for name in os.listdir(receivers):
                 if proto.copy_root(proto.WS_COPIES + "/" + name, shared=False):
                     try:
-                        delivery.revoke(os.path.join(receivers, name))
+                        parent = os.path.join(receivers, name)
+                        if os.path.realpath(parent) == parent:
+                            for address in set(os.listdir(parent)) - active:
+                                delivery.revoke(parent, address=address)
                     except (OSError, ValueError) as e:
                         print(f"gc: preserving receiver {name}: {e}", file=sys.stderr)
         refs = delivery.references(R) if free < soft else {}

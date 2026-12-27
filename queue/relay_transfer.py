@@ -114,10 +114,26 @@ def check_stopped(name, request, ex):
     expected = flatten(out, ex.writable)
     if result.get("success") or actual.keys() != expected.keys() or not all(matches(v, expected[r]) for r, v in actual.items()):
         raise RelayError(f"{key}: stopped executor results differ from the Store; keeping the copy")
+    return result
+
+
+def unchanged(name, key, token, added):
+    """An inherited checkpoint is not evidence that this executor made progress."""
+    try:
+        row = ST.keys_of(ST.load_state("keys", site=name, key=key), name)[key]
+        if not proto.same_claim(row, token) or not proto.same_stamp(row.get("remote_added"), added):
+            return False
+        real = ST.fetchable(key, row).spec()
+        ex = Inventory(meta_op(None, "inventory", dict(spec=real), None), pipeline_mounts(real)["mounts"])
+        confirm_sent(name, real, token, ex, verify=True)
+        result = check_stopped(name, dict(key=key, out=real["out"], stopped=added), ex)
+        return all(C.under(r, real["out"]) for r, *_ in result["items"])
+    except (OSError, RuntimeError, ValueError, KeyError, RelayError):
+        return False
 
 
 @transfer_job.retry_timeouts
-def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=False, idle=None, first=False):
+def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=False, idle=None, first=False, prepare_from=None):
     """Only initial admission may create a copy. Verification, repair and resumption retain existing work. first: the copy goes
     ahead of the executor's queue order (a directed move)."""
     if not token:
@@ -125,13 +141,15 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
     if verify:
         return resend(name, say, only=key, token=token)
     real = lookup(key)
+    if prepare_from and (idle is not None or prepare_from == name):
+        raise RelayError("invalid preparation source")
 
     def cancelled():
-        check_claim(name, key, token, transfer=True)
+        check_claim(prepare_from or name, key, token, transfer=True)
         if why := taskq.assignment_block(name, real):
             say(f"{key}: staging paused before queueing: {why}")
             return True
-        return unwanted(name, key, say)
+        return unwanted(prepare_from or name, key, say)
 
     if cancelled():
         return outcome("cancelled")
@@ -149,6 +167,8 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
     private, shared = ex.out, ex.shared
     roots = [private, *shared]
     request = dict(key=key, **ex.wire)
+    if prepare_from:
+        request["prepare"] = proto.preparation(key, token)
     inventory = proto.digest(ex.wire)
     request["proof"] = proto.delivery_proof(name, key, token, inventory)
 
@@ -159,6 +179,8 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             return outcome("deferred")
         staged = ST.keys_of(ST.load_state("keys", site=name), name)
         old = staged.get(key)
+        if prepare_from and old is not None:
+            raise RelayError(f"{key}: preparation target already has a placement")
         if old is not None:
             current = ST.record(key, old)
             if current is None or current.dropping:
@@ -222,7 +244,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             request["users"] = {p: [r for r, k in staged.items() if r != key and p in ST.inputs_of(k)] for p in shared}
         prepared = meta_op(name, "prepare_copy", request, len(ex.files))
         if users := prepared.get("busy"):
-            if key not in users:
+            if not prepare_from and key not in users:
                 hold(name, key, users, say)
             return outcome("deferred")
         kept = False
@@ -238,6 +260,12 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
                         say(f"{key}: receiver cleanup pending: {exc}")
             if not reply:
                 return
+            if prepare_from:
+                if reply.get("prepared") is not True:
+                    raise RelayError(f"{key}: preparation was not confirmed")
+                kept = True
+                outcome("checked")
+                return key
             staged_at = time.time()
             def record(st):
                 rows = st.setdefault("keys", {}).setdefault(name, {})
@@ -251,7 +279,7 @@ def stage(name, key, nice=None, *, say=print, token=None, env_pins=None, verify=
             ST.update_state(record, "keys", "in_use", "cold", site=name)
             kept = True
         finally:
-            if not kept:
+            if not kept and not prepare_from:
                 ST.update_state(lambda st: ST.chill(st, name, set(shared)), "keys", "cold", site=name)
         if idle is None:
             confirm_sent(name, real, token, ex, previous=previous_sent)
@@ -781,7 +809,7 @@ def abandon(name, key, placement, *, note=None, validate=None):
         _edit_copy(name, key, copy, note, retire)
 
 
-def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, held_stop=None, retry_of=None, synced=None, attempt=None, note=None, validate=None):
+def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, held_stop=None, retry_of=None, synced=None, attempt=None, note=None, validate=None, unchanged=False, keep=None):
     """Remove this executor row, then its private files. Failed cleanup retains the placement. synced: the partial-return
     receipt the placement must hold first."""
     with target_lock(name, wait=False) as held:
@@ -806,6 +834,7 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
         if retry:
             idle = list(removal.idle) if removal.idle else None
             held_stop = removal.held
+            keep, unchanged = removal.keep, removal.unchanged
             attempt = rec.get("drop_attempt")
             synced = rec.get("drop_sync")
         if held_stop is not None and rec.get("synced_failure") != partial_return(None, held_stop):
@@ -854,6 +883,10 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
                     row["drop_sync"] = synced
                 if idle is not None:
                     row["drop_if_idle"] = idle
+                    if unchanged:
+                        row["drop_if_unchanged"] = unchanged
+                    if keep:
+                        row["drop_if_keep"] = keep
                 if held_stop is not None:
                     row["drop_if_held"] = held_stop
             else:
@@ -866,6 +899,10 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
                 reply = RM.edit(name, "remove-held", key, added=added, stopped=held_stop)
             else:
                 guard = dict(idle=idle) if idle is not None else dict(added=added)
+                if unchanged:
+                    guard["unchanged"] = unchanged
+                if keep:
+                    guard["keep"] = keep
                 if attempt is not None:
                     guard["failure"] = dict(job=attempt[1], occurred=attempt[2])
                 reply = RM.edit(name, "remove", key, **guard)
@@ -874,7 +911,7 @@ def drop_remote(name, key, gone=False, *, expected=None, idle=None, added=None, 
             confirmed = reply.status == "ok" or reply.status == "absent" and (idle is None or retry)
 
             def acknowledge(row, lease):
-                for field in ("drop_pending", "drop_if_idle", "drop_if_held", "drop_attempt", "drop_sync"):
+                for field in ("drop_pending", "drop_if_idle", "drop_if_held", "drop_if_keep", "drop_if_unchanged", "drop_attempt", "drop_sync"):
                     row.pop(field, None)
                 if confirmed:
                     row["dropped"] = time.time()

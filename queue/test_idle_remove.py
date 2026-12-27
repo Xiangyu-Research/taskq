@@ -98,6 +98,17 @@ with patch.object(RT.RM, "op", return_value=True) as paths:
     paths.assert_not_called()
     (out / "DONE").unlink()
 
+    witness = taskq.public_status()["tasks"][0]["unstarted"]
+    assert witness
+    with patch.object(RT.RM, "edit", return_value=RT.RM.Edit("unknown")), TestCase().assertRaises(RT.Unconfirmed):
+        RT.drop_remote(site, key, expected=expected, idle=idle, unchanged=witness)
+    taskq._mark_released(key, "worker", "back")
+    with patch.object(RT.RM, "edit", remote):
+        assert RT.drop_remote(site, key, gone=True, expected=expected)
+    assert taskq.find_task(key)
+    paths.assert_not_called()
+    fixture.passed("a later release invalidates an unchanged-copy withdrawal even after a lost request")
+
     def lost_reply(*args, **kw):
         assert remote(*args, **kw).status == "ok"
         return RT.RM.Edit("unknown")

@@ -48,6 +48,18 @@ ok("memory of a process we cannot identify counts as someone else's",
    admit(cards, [mine, ["GPU-aaa", "99999999", "5"]]) is None and admit(cards, [["GPU-bbb", "99999999", "2000"]]) == "GPU busy")
 one, desktop = ["-i", "0"], ["0", "GPU-aaa", "734", "81920"]
 worker.nvsel, worker.GPU_QUIET = one, 900
+worker.runs, worker.changed, worker.next_beat = {1: None, 2: None}, time.time(), time.monotonic() + 60
+with patch.object(C, "gpu_memory", return_value={"GPU-aaa": (60000, 81920)}), patch.object(
+        C, "gpu_query", return_value=[["GPU-aaa", pid, "30000"]]):
+    assert gpu_share.admit(worker, resident=False, releasing=os.getsid(0)) is None
+    assert gpu_share.admit(worker, resident=False, releasing=-1)
+    assert gpu_share.admit(worker, resident=False, replacing=True)
+worker.runs.pop(1)
+with patch.object(C, "gpu_memory", return_value={"GPU-aaa": (30000, 81920)}):
+    assert gpu_share.admit(worker, resident=False)
+    assert gpu_share.admit(worker, resident=False, replacing=True) is None
+worker.runs, worker.changed = {}, 0
+ok("a replacement checks live memory before stopping and after exit without a second utilization cooldown", True)
 
 
 def at(t, util, card=desktop, apps=()):

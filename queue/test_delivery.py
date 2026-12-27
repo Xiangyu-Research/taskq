@@ -214,6 +214,44 @@ class Delivery(TestCase):
             P.result_receipt("test", "site", self.sp, [], [], [], success=True)
         self.assertNotEqual(*(P.result_receipt("test", "site", self.sp, [], [], [], success=s*64) for s in "ab"))
 
+    def test_return_unchanged_baseline(self):
+        import relay_transfer as RT
+        self.deliver()
+        fixture.delivered(self.root, self.ex.out, 1)
+        row = dict(claim_token="test", remote_added=1)
+        def remote(name, op, args, _):
+            if op == "inventory":
+                return O.op_inventory(dict(args, data=str(self.store)))
+            self.assertEqual(op, "list")
+            return O.op_list(args)
+        with (patch.object(RT.ST, "load_state", return_value=dict(keys=dict(site=dict(job=row)))),
+              patch.object(RT.ST, "fetchable", return_value=SimpleNamespace(spec=lambda: self.sp)),
+              patch.object(RT.S, "check_pipeline"), patch.object(RT, "meta_op", side_effect=remote),
+              patch.object(RT.RM, "store_op", side_effect=lambda op, args: O.op_baseline(args))):
+            self.assertFalse(RT.unchanged("site", "job", "other", 1))
+            self.assertTrue(RT.unchanged("site", "job", "test", 1))
+            (self.private / "out/new").write_text("unsynced")
+            self.assertFalse(RT.unchanged("site", "job", "test", 1))
+
+    def test_prepared_receiver(self):
+        req = dict(self.req, prepare=P.preparation("job", "old"))
+        check = O.op_prepare_copy(req)
+        fixture.receive(self.root, dict(check, files=check["missing"]), self.ex.wire, self.sp)
+        self.assertTrue(O.op_prepare_copy(dict(req, inbox=check["inbox"]))["prepared"])
+        self.assertFalse(self.private.exists())
+        import delivery
+        report = delivery.preparations(str(self.root))["job"]
+        self.assertEqual(report["id"], req["prepare"])
+        self.assertGreater(report["private"], 0)
+        self.assertEqual(report["shared"], self.ex.shared)
+        O.op_gc(dict(soft_gb=0, cold=[]))
+        self.req["proof"] = P.digest("new assignment")
+        admission = O.op_prepare_copy(self.req)
+        self.assertEqual(admission["missing"], [])
+        self.assertFalse(self.private.exists())
+        self.assertIn("proof", O.op_prepare_copy(dict(self.req, inbox=admission["inbox"])))
+        self.assertEqual((self.private / "out/first").read_text(), "abcdef")
+
     def test_receiver_in_use(self):
         import delivery
         import fcntl

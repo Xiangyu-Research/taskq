@@ -134,6 +134,49 @@ def stop_file(key):
 said = []
 
 
+def replace_training(w):
+    old, new = "t/low", "t/high"
+    token = lease(old)
+    running, _ = launch(w, old, token, "run")
+    sample.enqueue(new, nice=1, device="cpu")
+    w.envs = "base"
+    def identity(k):
+        t = taskq.find_task(k)
+        return {field: t[field] for field in ("key", "nice", "added")}
+    plan = dict(old=identity(old), new=identity(new), run=C.proto.digest(token), worker=W)
+    def issue(pair):
+        return taskq.executor_edits("replace", {old: dict(added=plan["old"]["added"], plan=pair)})[old]["status"]
+    assert issue(dict(plan, run="stale")) == "refused"
+    assert issue(plan) == "ok"
+    with taskq.Lock():
+        taskq.write_stop(new, "user")
+    w.replace()
+    assert not w.successor and running.stop_mono is None
+    with taskq.Lock():
+        taskq.clear_mark("stopped", new)
+    assert issue(plan) == "ok"
+    assert taskq.ST().claim_new(new, dict(worker="other", token="other", beat=time.time()))
+    w.replace()
+    assert not w.successor and running.stop_mono is None
+    taskq.ST().claim_drop(new)
+    assert issue(plan) == "ok"
+    w.replace()
+    assert w.successor and claimed(new)["worker"] == W and running.stop_mono is not None, said[-5:]
+    _, reserved = w.successor
+    assert issue(plan) == "refused"
+    w.beat(time.time())
+    with patch.object(w, "start") as start:
+        w.finish_replacement()
+        start.assert_not_called()
+        assert drive(w, lambda: not claimed(old), 10)
+        w.finish_replacement()
+        start.assert_called_once_with(reserved)
+    assert claimed(new) and not failed(old) and not taskq.stopped_info(old)
+    w.close_run(reserved, time.time())
+    assert not claimed(new) and not claimed(old)
+    ok("Hub replacement claims the exact successor before stopping and requeues without a failure or persistent stop", True)
+
+
 def stop_is_a_request(w):
     a_tok, b_tok = lease("t/stubborn"), lease("t/neighbour")
     a, a_out = launch(w, "t/stubborn", a_tok, "stubborn")
@@ -146,13 +189,15 @@ def stop_is_a_request(w):
     w.next_beat = time.monotonic()
     beats = 0
     end = time.monotonic() + 10
-    while "t/stubborn" in {r.key for r in w.runs.values()} and time.monotonic() < end:
+    # Release can defer to a neighbour's heartbeat. Drive the same retry path as Worker.loop.
+    while ("t/stubborn" in {r.key for r in w.runs.values()} or "t/stubborn" in w.pending_exits) and time.monotonic() < end:
         if time.monotonic() >= w.next_beat:
             w.beat(time.time())
             w.next_beat = time.monotonic() + 0.5
             beats += 1
         w.supervise()
         w.reap(time.time())
+        w.retry_exits()
         time.sleep(0.1)
     ok("while one run is being forced, the other's lease is renewed on time", beats >= 2 and b.lease_seen > before, (beats, b.lease_seen, before))
     ok("the stubborn run is forced after its own deadline, released once, no failure",
@@ -330,7 +375,7 @@ def adopted_user_stop(w):
     w2.runs.clear()
 
 
-for case in (stop_is_a_request, failure_before_stop, wrapper_left_writer, wrapper_unconfirmed, pid_reuse, settle_once, replay_generation, lost_lease,
+for case in (replace_training, stop_is_a_request, failure_before_stop, wrapper_left_writer, wrapper_unconfirmed, pid_reuse, settle_once, replay_generation, lost_lease,
              error_before_launch, term_before_launch, shutdown_unverified, shutdown_state_error, adopted_user_stop):
     with taskq.Lock():
         taskq.write_tasks([t for t in taskq.read_tasks() if claimed(t["key"])])

@@ -185,7 +185,7 @@ def hub_row(key):
 left = hub_row(kdir)
 ok("direct: recorded after the copy was withdrawn or held, no stop written; only() pins it to the target",
    I.direct(left, "site-slurm2", "site-slurm", "moves") and not taskq.stopped_info(kdir)
-   and moves() == {kdir: dict(to="site-slurm", restart=False, direct=True)})
+   and moves() == {kdir: dict(to="site-slurm", restart=False, direct=True, prepared=proto.preparation(kdir, left["claim_token"]))})
 I.run()
 ok("direct: waits while the old claim is still held (progress coming back), its deadline counted from when it was recorded",
    it_of(kdir, "direct")["state"] == I.ACTIVE and it_of(kdir, "direct")["deadline"] <= time.time() + proto.INTENT_KEEP)

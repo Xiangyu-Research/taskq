@@ -32,7 +32,7 @@ import spec as S  # noqa: E402
 import frozen  # noqa: E402
 import proto  # noqa: E402
 import qstore  # noqa: E402
-from common import format_problem, tail_lines  # noqa: E402
+from common import atomic_write, format_problem, tail_lines  # noqa: E402
 
 TQ = os.path.expanduser(os.environ.get("TASKQ_DIR", cfg.state("taskq", expand=False)))  # TASKQ_DIR: tests and relay sites (relay.py)
 Q = proto.QUEUE  # names inside the queue dir
@@ -674,6 +674,33 @@ def claim_state(key, age, ci=_OBSERVE_CLAIM):
 
 
 # ---------------- on an executor: claim, heartbeat, release ----------------
+def replacement(worker, expected=None):
+    try:
+        with open(proto.replacement_path(TQ, worker)) as f:
+            plan = json.load(f)
+        if (expected and proto.digest(plan) == expected and plan["worker"] == worker
+                and 0 <= time.time() - plan["issued"] <= proto.WORKER_USAGE_EVERY):
+            return plan
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+
+
+def matches_replacement(plan, tasks):
+    """Both submissions, priorities and the exact old run must still match. Queue lock held."""
+    old, new = plan["old"], plan["new"]
+    rows = {t["key"]: t for t in tasks}
+    for expected in (old, new):
+        t = rows.get(expected["key"])
+        if (not proto.same_submission(t, expected["added"]) or t["nice"] != expected["nice"]
+                or stopped_info(t["key"], strict=True)):
+            return False
+    ci = claim_info(old["key"]) or {}
+    return (old["nice"] > new["nice"] and ci.get("worker") == plan["worker"] and ci.get("token")
+            and proto.digest(ci["token"]) == plan["run"] and proto.known_local_claim(ci)
+            and proto.claim_alive(ci, None, time.time(), stale=STALE_BEAT, fresh=FRESH_LOG)
+            and ST().no_claim(new["key"]))
+
+
 def _claim(a, pick):
     """Claim the first free / stale task in order for which pick(t) is not None -> (exit code, pick result)."""
     if not have_queue():
@@ -700,6 +727,14 @@ def _claim(a, pick):
             return _err(f"cannot read executor controls: {e}", PAUSED), None
         tasks = [t for t in read_tasks() if t["key"] in F]  # a task added meanwhile has no facts yet: claimed next time
         M = Seen()
+        swap = None
+        if request := os.environ.get("TASKQ_REPLACE"):
+            swap = replacement(a.worker, request)
+            if not swap or not matches_replacement(swap, tasks):
+                return NOTHING, None
+            old = swap["old"]["key"]
+            if checked[old] != find_task(old) or state(checked[old], F[old], m=M[old])[0] != proto.S_CLAIMED:
+                return NOTHING, None
         for t in sorted(tasks, key=lambda t: proto.rank(t["nice"], has_progress(t, F[t["key"]], M[t["key"]]), t["order"]) + (t["key"],)):
             if t["key"] in a.exclude or checked[t["key"]] != t:
                 continue  # a removed key may have been queued again after we checked the files
@@ -717,6 +752,17 @@ def _claim(a, pick):
                 continue
             if busy_ahead >= a.free_slots and time.time() < a.patience_until:
                 return WAIT, None  # keep the slot for an earlier task; wait until its log is older than 15 minutes
+            if swap:
+                if t["key"] != swap["new"]["key"] and t["nice"] >= swap["new"]["nice"]:
+                    continue
+                if t["key"] != swap["new"]["key"] or st != proto.S_FREE:
+                    return NOTHING, None
+                sp = spec_of(t)
+                if proto.copy_root(sp.get("out"), shared=False):
+                    import ws_files as W
+                    W.execution(cfg.data_dir(), sp["out"], t["added"])
+                    if S.prepare_inputs(sp, cfg.data_dir()):
+                        return NOTHING, None
             with _commit(t["key"], claim_info(t["key"])):
                 if st == "stale" and (claim_state(t["key"], F[t["key"]]["log_age"]) or ("",))[0] != "stale":
                     continue
@@ -1593,10 +1639,20 @@ def executor_edits(action, requests):
             rows.setdefault(k, dict(status="spec_refused", message=error))
         return rows
     (key, args), = requests.items()
+    if action == "replace":
+        plan = args["plan"]
+        with Lock():
+            if (plan["old"]["key"] != key or not proto.same_submission(plan["old"], args["added"])
+                    or not matches_replacement(plan, read_tasks())):
+                return {key: dict(status="refused", message="replacement no longer current")}
+            path = proto.replacement_path(TQ, plan["worker"])
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            atomic_write(path, json.dumps(dict(plan, issued=time.time())), mode=0o600, guard=queue_publish_fence)
+        return {key: dict(status="ok", added=args["added"])}
     return {key: _executor_edit(action, key, **args)}
 
 
-def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=None, stopped=None, input_since=None):
+def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=None, stopped=None, input_since=None, unchanged=False, keep=None):
     if idle is not None:
         if action not in ("remove", "hold") or len(idle) != 2 or idle[1] not in proto.RESTING:
             raise ValueError("invalid idle check")
@@ -1606,7 +1662,7 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
     if action in ("remove", "remove-held"):
         if action == "remove-held" and not proto.ready_held(stopped):
             raise ValueError("missing capacity stop")
-        rc = remove_keys([key], idle=idle, added=added, held_stop=stopped if action == "remove-held" else None, failure=failure)
+        rc = remove_keys([key], idle=idle, added=added, held_stop=stopped if action == "remove-held" else None, failure=failure, unchanged=unchanged, keep=keep)
         return dict(status={0: "ok", GONE: "absent", REFUSED: "refused"}[rc], added=added,
                     message="task not removed" if rc == REFUSED else "")
     if action == "hold":
@@ -1634,7 +1690,7 @@ def _executor_edit(action, key, *, added=None, idle=None, nice=None, failure=Non
             task["nice"] = nice
             write_tasks(tasks)
         elif action == "hold":
-            if task != previous or _idle_lease(key) != lease or state(task, observed)[0] != idle[1]:
+            if not still_waiting(keep, tasks) or task != previous or _idle_lease(key) != lease or state(task, observed)[0] != idle[1]:
                 return dict(status="refused", message="task no longer idle")
             with queue_publish_fence():
                 write_stop(key, proto.READY_HOLD, source=proto.STOP_HOLD)
@@ -1705,7 +1761,19 @@ class _NotRecorded(Exception):
     pass
 
 
-def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None, added=None, held_stop=None, cancel=False, failure=None):
+def still_waiting(keep, tasks):
+    """An excess return requires the retained copies to be claimable under this same lock."""
+    if not keep:
+        return True
+    rows = {t["key"]: t for t in tasks}
+    for k, added in keep:
+        if (not proto.same_submission(rows.get(k), added) or claim_state(k, None) is not None
+                or any(ST().get(mark, k, strict=True) is not None for mark in ("inputs", "stopped", "failtail"))):
+            return False
+    return True
+
+
+def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=None, added=None, held_stop=None, cancel=False, failure=None, unchanged=False, keep=None):
     """Check files outside the lock and revalidate the whole selection and ownership before deleting. On the Hub each removed
     submission gets its end in the same transaction, or nothing is removed: done when its results are there, cancelled when
     cancel (a user's taskq rm) removes an unfinished one."""
@@ -1725,16 +1793,19 @@ def remove_keys(requested, *, selected=None, guard=None, on_removed=None, idle=N
     if idle is not None and by:
         # Match the executor progress reported to relay, including completed epochs without a checkpoint.
         run = S.one_task(by[key]["spec"], cfg.data_dir()) if key in F else None
-        if run and (run["final"] or S.progress_of(run)["epochs"]):
+        if unchanged and (lease[0] is not None or proto.digest([lease[1]]) != unchanged
+                          or not F.get(key) or F[key].get("ran") is not False):
+            return _err(f"not removed: {key} may have run", REFUSED)
+        if run and (run["final"] or not unchanged and S.progress_of(run)["epochs"]):
             return _err(f"not removed: {key} has progress", REFUSED)
     try:
         return _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease if idle is not None and by else None,
-                              cancel, failure)
+                              cancel, failure, unchanged, keep)
     except _NotRecorded as e:
         return _err(f"not removed: cannot record its end ({e})", REFUSED)
 
 
-def _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease, cancel, failure):
+def _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, lease, cancel, failure, unchanged=False, keep=None):
     with Lock():
         if added is not None and not have_queue():
             raise DiskError("executor queue unavailable")
@@ -1763,7 +1834,8 @@ def _remove_locked(requested, by, F, guard, on_removed, idle, held_stop, added, 
                 if (ci and (not cs or cs[0] != "stale") or state(t, f, ci, m)[0] != "stopped" or m.stop != held_stop):
                     bad.append(f"{k}: capacity stop changed")
             elif idle is not None:
-                if (_idle_lease(k) != lease or state(t, f, ci, m)[0] != idle[1] or has_progress(t, f, m)):
+                if (not still_waiting(keep, tasks) or _idle_lease(k) != lease or state(t, f, ci, m)[0] != idle[1]
+                        or (not unchanged and has_progress(t, f, m))):
                     bad.append(f"{k}: no longer idle")
             elif f and state(t, f, ci, m)[0] == "busy":
                 bad.append(f"{k}: busy, someone is working on it")
@@ -1971,6 +2043,16 @@ def status_rows(tasks, full=(), snapshot=None, seen=None):
         out.append(row)
         if full is not None and t["key"] not in full:
             continue
+        if st == proto.S_FREE and not _DB and f and not ci:
+            # Even a claim released without launching changes this witness.
+            row["unstarted"] = False
+            if f.get("ran") is False:
+                try:
+                    row["unstarted"] = proto.digest([_idle_lease(t["key"])[1]])
+                except (OSError, ValueError):
+                    pass
+        if st == proto.S_CLAIMED and not ci.get("assigned") and ci.get("token"):
+            row["run_id"] = proto.digest(ci["token"])
         ft = failures.get(t["key"])
         row.update(input_since=(m.input or (None,))[0], log_age=f["log_age"] if f else None,
                    task_log_age=(f["tag_age"].get(str(ci.get("log") or ci.get("worker") or ci.get("assigned"))) if f and ci else None),

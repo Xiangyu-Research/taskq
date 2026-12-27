@@ -1086,10 +1086,10 @@ def test_assign():
         ok("reservations follow an unfinished Hub claim until executor acceptance or cancellation; a partial record is not ready")
         full = [mtask(K), mtask(K5), mtask(K0, "free", None, nice=-100, order=5)] + [dict(t, nice=t["nice"] + 3) for t in cands]
         out, _, _ = run(full, {NAME: (RS(rtask(K, "free"), rtask(K5, "free")), st2)})
-        assert out == {NAME: [("withdraw", K)]}, out
+        assert out == {NAME: [("take", K0)]}, out
         out, _, _ = run([mtask(K), mtask(K0, "free", None, nice=-100, order=5)] + cands[:1], {NAME: (RS(rtask(K, "free")), st)})
-        assert out == {NAME: [("take", K0), ("withdraw", K)]}, out
-        ok("a more urgent task never exceeds the limit: it takes a free slot, or displaces one less urgent waiting copy and waits")
+        assert out == {NAME: [("take", K0), ("take", K2)]}, out
+        ok("one replacement can stage alongside the ordinary refill without withdrawing the old task")
 
         late = [mtask(K2, "free", None, nice=6), mtask(K3, "free", None, nice=7)]
         resume = dict(rs=RS(rtask(K, "stopped"), rtask(K5, "free")), st=st2, acts=[relay.Candidate(NAME, None, op="rresume", key=K)])
@@ -1115,10 +1115,10 @@ def test_assign():
         assert run(occupied, {NAME: (filled, keymap(*four))})[0][NAME] == [("withdraw", K5), ("withdraw", K3)]
         staging = S0(occupied[:3], [hjob("relay_stage", K3, "running")])
         placed = dict(rs=RS(rtask(K, "free"), rtask(K2, "free")), st=keymap(K, K2))
-        assert ops(assign(staging, {NAME: placed})[0][NAME]) == [("withdraw", K2)]
+        assert ops(assign(staging, {NAME: placed})[0][NAME]) == []
         ok("four ready copies shrink to two without new candidates and an in-flight stage reserves its slot")
         with mpatch(NAME, ready=1):
-            assert schedule_ready(one, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
+            assert schedule_ready(one, *free) == {NAME: [("withdraw", K5)]}
             assert schedule_ready([], *free, tasks={K5: dict(runs=[dict(epochs_done=1)])}) == {NAME: [("rhold", K5)]}
             assert schedule_ready([], *free, tasks={k: dict(runs=[dict(epochs_done=1)]) for k in (K, K5)}) == {NAME: [("rhold", K5)]}
             assert schedule_ready([], rtask(K, "claimed", "9"), free[1]) == {NAME: []}
@@ -1132,18 +1132,17 @@ def test_assign():
             assert ops(out[NAME]) == [("rresume", K5)] and all(isinstance(a, relay.Candidate) for a in site["acts"])
             site = dict(rs=RS(free[0], rtask(K5, "stopped")), st=st2, acts=[relay.Candidate(NAME, None, op="rresume", key=K5)])
             out, _ = assign(S0([mtask(K, nice=60), mtask(K5, nice=39)]), {NAME: site})
-            assert ops(out[NAME]) == [("withdraw", K)], out
+            assert ops(out[NAME]) == [("rresume", K5)], out
         with mpatch(NAME, ready=0):
             assert schedule_ready(one, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
         ok("a lower ready limit reclaims excess idle copies in priority order, protects progress and gates resumes")
-        assert schedule_ready(one, *free) == {NAME: [("withdraw", K5)]}
+        assert schedule_ready(one, *free) == {NAME: [("take", K2)]}
         assert schedule_ready(one, rtask(K, "claimed", "1"), free[1]) == {NAME: [("take", K2)]}
         for f in (dict(runs=[dict(epochs_done=300)]), dict(runs=[dict(epochs_done=1)], final=False)):  # half-done: hit the time limit and the worker released it
             site = dict(rs=RS(*free, tasks={K5: f}), st=st2)
             out, _ = assign(S0([mtask(K), mtask(K5, nice=6)] + one), {NAME: site})
-            assert out[NAME] == [dict(op="rhold", key=K5, why=f"{K2} (nice 3) takes its gpu ready slot on {M.label(NAME)}",
-                                      by=dict(key=K2, added=None, nice=3, plan_id="plan", move=None), token="tok")], (f, out)
-        assert schedule_ready(cands, *free) == {NAME: [("withdraw", K5), ("withdraw", K)]}
+            assert ops(out[NAME]) == [("take", K2)], (f, out)
+        assert schedule_ready(cands, *free) == {NAME: [("take", K2)]}
         paused = dict(rs=RS(rtask(K, "stopped"), rtask(K5, "stopped")), st=st2,
                       acts=[relay.Candidate(NAME, None, op="rresume", key=k) for k in (K, K5)])
         out, _ = assign(S0([mtask(K), mtask(K5)] + cands), {NAME: paused})
@@ -1158,10 +1157,7 @@ def test_assign():
             moving = [hjob("relay_stage", K3, "running")]
             shown = {}
             out, _ = assign(S0([mtask(K3, nice=6), mtask(K2, "free", None, nice=3)], moving), {NAME: dict(rs=RS(), st={})}, placed=shown)
-            assert out[NAME] == [dict(op="withdraw", key=K3, why=f"{K2} (nice 3) takes its gpu ready slot on {M.label(NAME)}",
-                                      transfer=(7, None), unstaged=True, by=relay.taskq.take_plan(mtask(K2, "free", None, nice=3)),
-                                      token="tok")], (out, shown)
-            assert shown["tasks"][K2]["kind"] == "displacing" and f"displacing {K3} on {NAME}" in relay.placement_summary(shown["tasks"][K2])
+            assert out[NAME] == [] and shown["tasks"][K2]["op"] == "wait", (out, shown)
             out, _ = assign(S0([mtask(K3, nice=3), mtask(K2, "free", None, nice=3)], moving), {NAME: dict(rs=RS(), st={})})
             assert out[NAME] == [], out
             out, _ = assign(S0([mtask(K3, nice=6, claim_token=None), mtask(K2, "free", None, nice=3)], moving), {NAME: dict(rs=RS(), st={})})
@@ -1169,8 +1165,7 @@ def test_assign():
             for n in range(1, 4):
                 out, _ = assign(S0([mtask(K2, nice=3), mtask(K3, "free", None, nice=6)]), {NAME: dict(rs=RS(rtask(K2, "free")), st=keymap(K2))})
                 assert out[NAME] == [], (n, out)
-        ok("an input transfer to a full executor is stopped and its claim withdrawn for a strictly more urgent task, which waits for"
-           " the freed slot; equal nice displaces nothing, and once the urgent task holds the slot the displaced one cannot take it back")
+        ok("a full executor finishes its transfer without churn or premature withdrawal")
         def from_store(store_view, collect=None):
             s_ = S0([mtask(K, nice=3), mtask(K3, "free", None, nice=3, order=1), mtask(K2, "free", None, nice=3, order=2)])
             s_["src"]["store"] = dict(tasks={K2: store_view})
@@ -3419,6 +3414,10 @@ def test_mount_order():
     ok("a writer that cannot go to any executor takes no exclusive use: the next one is sent")
 
 
+def prepared(keys):
+    return {k: dict(id=proto.preparation(k, "tok"), private=0, shared=[]) for k in keys}
+
+
 def test_one_yield_one_source():
     """Case 5: one replaceable copy on a full target is one opportunity: at most one task is directed out for it, the target's
     next candidate does not get it either, and nothing is withdrawn from the target before the source is back. One more real
@@ -3429,13 +3428,17 @@ def test_one_yield_one_source():
     waiting = [mtask(k1, nice=2), mtask(k2, nice=3, order=2), mtask(k3, assigned=Y, nice=9)]
     r1, r2, r3, r5 = [dict(rtask(k, "free"), nice=n, order=n) for k, n in ((k1, 2), (k2, 3), (k3, 9), (k5, 9))]
 
-    def run(rows, y_rows, ready=1, jobs=("101",), moves=None):
+    def run(rows, y_rows, ready=1, jobs=("101",), moves=None, token="tok"):
         ctx = {NAME: dict(rs=RS(r1, r2, squeue=[]), st=keymap(k1, k2)),
                Y: dict(rs=RS(*y_rows, squeue=[job(j) for j in jobs]), st=keymap(*(r["key"] for r in y_rows), name=Y))}
         placed = {}
         with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=ready):
+            ctx[Y]["rs"]["prepared"] = prepared([k1, k2])
+            ctx[Y]["rs"]["prepared"][k1]["id"] = proto.preparation(k1, token)
             out, _ = assign(dict(S0(rows), moves=moves or {}), ctx, {}, placed)
         return [a["key"] for a in out[NAME] if a.get("direct") == Y], [(a["op"], a["key"]) for a in out[Y]], placed["tasks"]
+    directed, at_y, _ = run(waiting, [r3], token="expired-claim")
+    assert not directed and at_y == [("stage", k1)], (directed, at_y)
     directed, at_y, _ = run(waiting, [r3])
     assert directed == [k1] and at_y == [], (directed, at_y)
     directed, at_y, shown = run(waiting + [mtask(k4, "free", None, nice=4)], [r3])
@@ -3447,8 +3450,8 @@ def test_one_yield_one_source():
     assert directed == [k1] and at_y == [] and shown.get(k2, {}).get("op") != "direct", (directed, at_y, shown.get(k2))
     ok("two replaceable copies but one free worker on the target: one task goes; the second does not move on the same free worker")
     directed, at_y, _ = run(two, [r3, r5], ready=2, jobs=("101", "102"))
-    assert sorted(directed) == [k1, k2] and at_y == [], (directed, at_y)
-    ok("two replaceable copies and two free workers on the target let two tasks go")
+    assert directed == [k1] and at_y == [], (directed, at_y)
+    ok("even with two available workers a full target admits one replacement at a time")
     k6 = "D6_p/tr/0"
     for spec, expect, label in ((dict(env="base"), [], "a valid reservation for a task back at the Hub uses that worker too"),
                                 (dict(env="missing"), [k1], "an expired reservation (its target can no longer run it) uses none")):
@@ -3473,9 +3476,9 @@ def test_direct_heterogeneous_cards():
         ctx = {NAME: dict(rs=RS(r1, r2, squeue=[]), st=keymap(k1, k2)),
                Y: dict(rs=RS(r3, r4, jobs=[], cards=cards), st=keymap(k3, k4, name=Y))}
         with sites_as({}), patch("mounted.export", return_value=(10e9, {})), \
-                mpatch(Y, ready=2, workers=[dict(gpu="1"), dict(gpu="0")]):
+                mpatch(Y, ready=4, workers=[dict(gpu="1"), dict(gpu="0")]):
             out, _ = assign(S0(rows), ctx, {}, {})
-        return sorted(a["key"] for a in out[NAME] if a.get("direct") == Y)
+        return sorted(a["key"] for a in out[Y] if a.get("prepare_from") == NAME)
     assert run(True) == [k1, k2] and run(False) == [k1, k2], (run(True), run(False))
     ok("heterogeneous cards: a 40 GB and a 16 GB task each move to the free card that fits them, in either order")
     assert run(True, small=False) == [k1], run(True, small=False)
@@ -3502,6 +3505,7 @@ def test_promise_across_passes():
                Y: dict(rs=RS(r3, squeue=[job("101")]), st=keymap(k3, name=Y))}
         placed = {}
         with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=1):
+            ctx[Y]["rs"]["prepared"] = prepared([k1])
             out, _ = assign(S0(rows), ctx, {}, placed)
         raw[:] = [a for v in out.values() for a in v]
         return {n: [(a["op"], a["key"], a.get("direct")) for a in v] for n, v in out.items() if v}
@@ -3515,7 +3519,7 @@ def test_promise_across_passes():
             out = run(rows, slow)
             assert not any(d == Y for v in out.values() for _, _, d in v) and Y not in out, (how, out)
         out = run(back, [r2])
-        assert out.get(Y) == [("withdraw", k3, None)] and NAME not in out, (how, out)
+        assert out.get(Y) == [("take", k1, None)] and NAME not in out, (how, out)
     ok("case 5 across passes: a directed move's promised copy stays its own until it is back, then it displaces it")
 
 
@@ -3609,7 +3613,7 @@ def test_promise_disk_across_passes():
             assert intents.direct(mtask(k1, nice=2, added=1.0), NAME, Y, "test")
         ctx = {NAME: dict(rs=RS(squeue=[]), st={}),
                Y: dict(rs=RS(r3, squeue=[job("101")], free=room), st=keymap(k3, name=Y)),
-               Z: dict(rs=RS(free=room), st={})}
+               Z: dict(rs=RS(jobs=[], free=room), st={})}
         placed = {}
         with sites_as({}), patch("mounted.export", return_value=(20e9, {})), mpatch(NAME, ready=0), \
                 mpatch(Y, ready=ready, volume="shared", budget=(15, 15)), mpatch(Z, ready=1, volume="shared", budget=(15, 15)):
@@ -3625,7 +3629,7 @@ def test_promise_disk_across_passes():
        " other executor waits")
     landed = [mtask(k1, "free", None, nice=2, added=1.0)] + on_way[1:]
     out, d = run(landed)
-    assert out.get(Y) == [("withdraw", k3)] and Z not in out, (out, d.get(k4))
+    assert out.get(Y) == [("take", k1)] and Z not in out, (out, d.get(k4))
     for rows in (on_way, landed):
         out, d = run(rows, room=90e9)
         assert out.get(Z) == [("take", k4)], (out, d.get(k4))
@@ -3659,7 +3663,7 @@ def test_direct_deadline_on_way():
         with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=ready), mpatch(NAME, ready=1):
             out, _ = assign(S0(rows), ctx, {}, placed)
         return {n: [(a["op"], a["key"]) for a in v] for n, v in out.items() if v}
-    for ready, held, freed in ((1, None, [("withdraw", k3)]), (2, [("withdraw", k3)], [("take", k4)])):
+    for ready, held, freed in ((1, None, [("take", k4)]), (2, [("take", k4)], [("take", k4)])):
         with HDB.tx(db):
             db.execute("DELETE FROM intent")
         assert intents.direct(rows[0], NAME, Y, "test")
@@ -3728,8 +3732,9 @@ def test_yield_identity():
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=1), \
             patch.object(relay.refill, "static_options", lambda sp, *a, **kw: ({Y: [w["name"] for w in M.workers(Y)]}, {})):
         out, _ = assign(S0(rows), ctx)
-    act = next(a for a in out[Y] if a["key"] == L)
-    assert act["op"] == "withdraw" and act["by"] == relay.taskq.take_plan(rows[0]) and act["token"] == "tok", act
+    assert ops(out[Y]) == [("take", U)]
+    # Earlier plans with a displacement guard remain safe across a code switch.
+    act = dict(op="withdraw", key=L, by=relay.taskq.take_plan(rows[0]), token="tok", why="earlier plan")
     released = []
 
     def run(action, live):
@@ -3762,8 +3767,8 @@ def test_yield_identity():
                 acts=[relay.Candidate(Y, None, op="rresume", key=R)])
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})), mpatch(Y, ready=1):
         out, _ = assign(S0(crows), {Y: site})
-    act = next(a for a in out[Y] if a["key"] == L)
-    assert act["by"]["key"] == R and act["by"]["token"] == "ctok", act
+    assert ops(out[Y]) == [("rresume", R)]
+    act = dict(act, by=dict(relay.taskq.take_plan(crows[1]), token="ctok"))
     live = {L: crows[0], R: crows[1], ("claim", R): dict(assigned=Y, token="ctok")}
     msgs = run(act, live)
     assert released == [L], msgs
@@ -4098,6 +4103,34 @@ def test_bundle_since():
         finally:
             ST.update_state(lambda x: (x.clear(), x.update(saved)))
     ok("the bundle cache follows external machines.py and env locks, and ignores files not carried by the bundle")
+
+
+def test_prepared_stage(sp):
+    """Exercise the actual sender and receiver on two successive Hub assignments."""
+    key, source = sp["key"], "site-slurm"
+    store = relay.taskq.ST()
+    assert store.claim_new(key, dict(assigned=source, token="source"))
+    sends, send = [], RM.store_op
+    def count(what, data, **kw):
+        if what == "send":
+            sends.append(data["files"])
+        return send(what, data, **kw)
+    try:
+        with patched(RT, lookup=lambda k: sp), patched(RM, store_op=count):
+            assert RT.stage(NAME, key, nice=5, token="source", prepare_from=source) == key
+            assert len(sends) == 1 and sends[0]
+            assert key not in ST.keys_of(ST.load_state("keys"), NAME)
+            assert relay.taskq.claim_info(key)["assigned"] == source
+            store.claim_put(key, dict(assigned=NAME, token="target"))
+            assert RT.stage(NAME, key, nice=5, first=True, token="target") == key
+            assert len(sends) == 1
+            rec = ST.keys_of(ST.load_state("keys"), NAME)[key]
+            assert rec["accepted"] and rec["claim_token"] == "target"
+    finally:
+        store.claim_drop(key)
+        RT.drop_remote(NAME, key)
+        relay.cleanup(NAME, dict(free=0))
+    ok("cross-site preparation sends once, leaves ownership at the source and reuses inputs on final admission")
 
 
 def test_parallel_same_target(sp):
@@ -4558,6 +4591,59 @@ def test_displace_transfer():
     ok("a withdrawal whose claim was cancelled or replaced before it ran stops nothing")
 
 
+def test_replace_training():
+    old, first, second, new = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0", "D4_w/tr/0"
+    job = lambda jid: [jid, "late-plover", "RUNNING", "1:00", "long", "node"]  # noqa: E731
+    report = dict(worker="201", sampled=100, tasks=[old], can_replace=True, claiming=False)
+    def run(state, extra=False, drained=False, shared=None):
+        rows = [mtask(k, nice=50, order=i) for i, k in enumerate((old, first, second))]
+        rows.append(mtask(new, nice=30) if state else mtask(new, "free", None, nice=30))
+        remote = [dict(rtask(k, "free"), nice=50) for k in (first, second)]
+        if shared:
+            rows[1]["nice"] = shared
+            remote[0] = dict(rtask(first, "claimed", "201"), nice=shared, run_id="other")
+        remote.append(dict(rtask(old, "claimed", "201"), nice=50, run_id="live"))
+        if state:
+            remote.append(dict(rtask(new, state, "202" if state == "claimed" else None), nice=30))
+        for a in remote:
+            a["spec"].update(device="gpu", env="base")
+        rs = RS(*remote, now=101, worker_usage=[report], squeue=[job("201")] + ([job("202")] if extra else []))
+        ctx = {NAME: dict(rs=rs, st=keymap(*(r["key"] for r in remote)))}
+        s = S0(rows)
+        if drained:
+            s = drained_s(s, {NAME: dict(why="closed")})
+        return assign(s, ctx)[0][NAME]
+    with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
+        assert ops(run(None)) == [("take", new)]
+        swap, = run("free")
+        assert swap["op"] == "replace" and swap["key"] == old and swap["plan"]["new"]["key"] == new, swap
+        planned = [mtask(old, nice=50, added=100), mtask(new, nice=30, added=200)]
+        current = {r["key"]: dict(r) for r in planned}
+        action = dict(swap, added=900.0)
+        with (holding(), patched(ST, load_state=lambda *a, **kw: keymap(old, new)),
+              patched(relay.taskq, find_task=current.get, stopped_info=lambda *a, **kw: None, assignment_block=lambda *a: None),
+              patch.object(RM, "edit", return_value=RM.Edit("ok")) as edit):
+            msgs = relay.execute(NAME, [action], S0(planned))
+            assert edit.call_count == 1, msgs
+            edit.assert_called_with(NAME, "replace", old, added=900.0, plan=swap["plan"])
+            current[new]["nice"] = 60
+            relay.execute(NAME, [action], S0(planned))
+            assert edit.call_count == 1
+        assert run("claimed") == []
+        report["replacing"] = True
+        assert run("free") == []
+        del report["replacing"]
+        for args in (dict(extra=True), dict(drained=True)):
+            assert not any(a["op"] == "replace" for a in run("free", **args))
+        report.update(tasks=[old, first], replace_refused="live")
+        workers = M.workers
+        with patch.object(M, "workers", side_effect=lambda *a, **kw: [dict(w, slots=2) for w in workers(*a, **kw)]):
+            for nice in (50, 49):
+                swap, = run("free", shared=nice)
+                assert swap["plan"]["run"] == "other", swap
+    ok("Hub interrupts one exact run only after verified delivery and only without another compatible opening")
+
+
 def test_directed_move():
     """A ready copy that cannot start where it is moves to an executor that can start it sooner (relay.movers, refill.choose)."""
     A, B, C, L = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0", "D4_w/tr/0"
@@ -4576,7 +4662,12 @@ def test_directed_move():
     with sites_as({}), patch("mounted.export", return_value=(10e9, {})):
         shown = {}
         out, _ = run(hub, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (idle_y(), {})}, shown)
-        assert out[NAME] == [("withdraw", A, Y)] and out[Y] == [], out
+        assert out == {NAME: [], Y: [("stage", A)]}, out
+        ready = (idle_y(prepared=prepared([A])), {})
+        out, _ = run(hub, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: ready})
+        assert out == {NAME: [("withdraw", A, Y)], Y: []}, out
+        out, _ = run(hub, {NAME: (busy_x(rtask(A, "claimed", "201")), keymap(A, B)), Y: ready})
+        assert out == {NAME: [], Y: []}, out
         d = shown["tasks"][A]
         assert d["op"] == "direct" and d["why"]["code"] == "direct_idle" and d["frm"] == NAME, d
         assert relay.reason_text(d["why"]) == f"moves from {NAME} to {Y}: {Y} can start it sooner (a free gpu worker there)"
@@ -4600,7 +4691,7 @@ def test_directed_move():
         behind = hub + [mtask(U, nice=1)]
         x_behind = (busy_x(rtask(U, "free"), dict(rtask(A, "free"), order=2)), keymap(A, B, U))
         out, _ = run(behind + lower, {NAME: x_behind, Y: (RS(rtask(L, "free")), keymap(L, name=Y))}, shown)
-        assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["why"]["code"] == "direct_first", (out, shown["tasks"].get(A))
+        assert out == {NAME: [], Y: []}, out
         out, _ = run(hub + lower, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (RS(rtask(L, "free")), keymap(L, name=Y))})
         assert out == {NAME: [], Y: []}, out
         real_of, stuck = relay.EX.of, {}
@@ -4617,18 +4708,17 @@ def test_directed_move():
         ok("no directed move past equal-nice copies that arrived earlier on the other executor, even with a free ready slot there")
         lower2 = lower + [mtask(C, assigned=Y, nice=9, order=2)]
         out, _ = run(behind + lower2, {NAME: x_behind, Y: (RS(rtask(L, "free"), dict(rtask(C, "free"), order=2)), keymap(L, C, name=Y))}, shown)
-        assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["op"] == "direct", (out, shown["tasks"].get(A))
-        ok("directed move to an executor whose queue holds only less urgent work; a full one gives up nothing until the task is"
-           " back at the Hub")
-        out, _ = run(hub, {NAME: (busy_x(rtask(A, "free"), tasks={A: dict(runs=[dict(epochs_done=1)])}), keymap(A, B)), Y: (idle_y(), {})})
+        assert out == {NAME: [], Y: []}, out
+        ok("being first in a queue without an opening no longer triggers a directed move")
+        out, _ = run(hub, {NAME: (busy_x(rtask(A, "free"), tasks={A: dict(runs=[dict(epochs_done=1)])}), keymap(A, B)), Y: ready})
         assert out == {NAME: [("rhold", A, Y)], Y: []}, out
         ok("directed move of a copy with progress on its executor: held there first, so the progress comes back to the Store")
         stage = [relay.Candidate(NAME, "all", op=relay.STAGE.op, key=A, nice=2)]
         out, _ = run(hub, {NAME: (busy_x(), keymap(B), dict(acts=stage)), Y: (idle_y(), {})}, shown)
         assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["op"] == "direct", (out, shown["tasks"].get(A))
         out, _ = run(hub, {NAME: (busy_x(), keymap(B)), Y: (idle_y(), {})}, shown, s=S0(hub, [hjob("relay_stage", A, "running")]))
-        assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["op"] == "direct", (out, shown["tasks"].get(A))
-        ok("a never-sent claim and one whose input transfer runs move the same way (the transfer is stopped first)")
+        assert out == {NAME: [], Y: []}, out
+        ok("a never-sent assignment may move, a live input transfer keeps its destination")
         pin = {A: dict(to=Y, restart=False, direct=True)}
         free_a = [mtask(A, "free", None, nice=2), mtask(B, "busy")]
         s = relay.index_queue(dict(S0(free_a), moves=pin))
@@ -4644,7 +4734,7 @@ def test_directed_move():
         urgent_y = [mtask(C, assigned=Y, nice=1), mtask(L, assigned=Y, nice=1)]
         assert pinned(free_a + urgent_y, RS(rtask(C, "free"), rtask(L, "free")), keymap(C, L, name=Y)) == {NAME: [], Y: []}
         lower_y = [mtask(C, assigned=Y, nice=1), mtask(L, assigned=Y, nice=9)]
-        assert pinned(free_a + lower_y, RS(rtask(C, "free"), rtask(L, "free")), keymap(C, L, name=Y)) == {NAME: [], Y: [("withdraw", L)]}
+        assert pinned(free_a + lower_y, RS(rtask(C, "free"), rtask(L, "free")), keymap(C, L, name=Y)) == {NAME: [], Y: [("take", A)]}
         ok("a directed task is taken only by its target, first in that executor's order; a full target makes it wait there, or"
            " gives up a less urgent copy for it, and it never competes elsewhere while the pin lasts")
         N = "D6_n/tr/0"
@@ -4801,6 +4891,7 @@ if __name__ == "__main__":
     test_place_lock()
     test_logs_exact()
     with mpatch(NAME, budget=(0, 0)), patch.object(proto, "OUT_GB", .01):
+        test_prepared_stage(psp)
         test_parallel_same_target(psp)
         test_stage_limits(psp)
     test_job_fate()
@@ -4812,6 +4903,7 @@ if __name__ == "__main__":
     test_machine_free_from_pass()
     test_unmatched_rows()
     test_displace_transfer()
+    test_replace_training()
     test_directed_move()
     test_directed_progress()
     test_publication_agrees()

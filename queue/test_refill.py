@@ -31,6 +31,7 @@ def tq(key, nice, order, state="free", worker=None, skipped_by=()):
 # ---------------- sending tasks: choose ----------------
 def site(name, room, idle=None, staging=False, **kw):
     """room: free ready slots per kind; idle: copies already waiting there that the executor could hand back."""
+    kw.setdefault("accepts", R.proto.ADD_FEATURES)
     kw.setdefault("envs", ("base", "stats"))
     kw.setdefault("root", ((name, "cap"), 1000.0))
     idle = idle or {}
@@ -161,19 +162,21 @@ idle = {"gpu": [dict(key="old/1", nice=100, out=10.0), dict(key="old/2", nice=10
 got, res = pick([ctq("free")], [site("site-res", dict(gpu=0), idle=idle), site("site-slurm", dict(gpu=1))])
 ok("a free slot wins over a full site",
    res["free"] == dict(op="take", site="site-slurm", targets=res["free"]["targets"]) and "site-res" in res["free"]["targets"], res)
+legacy = site("site-res", dict(gpu=0), idle=idle, accepts=("first",))
+got, res = pick([ctq("legacy", nice=10)], [legacy])
+ok("a previous bundle can only take normal free slots", not got and not legacy.slots["gpu"].excess)
 sp_ = site("site-res", dict(gpu=0), idle=idle)
 got, res = pick([ctq("w/3", nice=80), ctq("w/1", nice=50), ctq("w/2", nice=50, order=2)], [sp_])
-ok("more urgent tasks displace less urgent waiting copies, one each, newest first, and wait for the freed slot",
-   not got and [(t["key"], t["by"]) for t in sp_.slots["gpu"].excess] == [("old/2", "w/1"), ("old/1", "w/2")]
-   and res["w/1"]["kind"] == "displacing" and "displacing old/2 on site-res" in summary(res["w/1"])
-   and "site-res: full" in summary(res["w/3"]), res)
+ok("admit one more urgent delivery, leaving both old copies claimable",
+   got == {"w/1": "site-res"} and sp_.slots["gpu"].used == 3 and not sp_.slots["gpu"].excess
+   and sp_.slots["gpu"].waiting == ["old/1", "old/2"] and res["w/2"]["op"] == res["w/3"]["op"] == "wait", res)
 sp_ = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="same/1", nice=50)]})
 got, res = pick([ctq("same/2", nice=50)], [sp_])
 ok("equal nice never displaces", not got and not sp_.slots["gpu"].excess and "site-res: full" in summary(res["same/2"]))
 sp_ = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/1", nice=90)]})
 got, res = pick([ctq("hi/1", nice=10), ctq("hi/2", nice=20, order=2)], [sp_, site("site-slurm", dict(gpu=1))])
-ok("a free slot elsewhere is taken before displacing anything", got == {"hi/1": "site-slurm"}
-   and [t["by"] for t in sp_.slots["gpu"].excess] == ["hi/2"])
+ok("a free slot elsewhere is taken before displacing anything", got == {"hi/1": "site-slurm", "hi/2": "site-res"}
+   and not sp_.slots["gpu"].excess)
 sp_ = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/2", nice=90)]})
 with patch("mounted.export", return_value=(10e9, {})):
     got, res = pick([ctq("hi/3", nice=10, plan_id="p")], [site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/2", nice=90)]},
@@ -197,15 +200,15 @@ with patch("mounted.export", return_value=(20e9, {})):
     free = site("site-slurm", dict(gpu=1), root=shared, keep=15)
     got, res = pick([ctq("d/1", nice=10, plan_id="p", to="site-res"), ctq("d/2", nice=20, order=2, plan_id="p")], [full, free])
     ok("two executors on one disk: a displacing task keeps its share of the disk, so a less urgent one on the other executor"
-       " does not take it", not got and res["d/1"]["kind"] == "displacing" and res["d/2"]["op"] == "wait"
+       " does not take it", got == {"d/1": "site-res"} and res["d/2"]["op"] == "wait"
        and "no room" in summary(res["d/2"]), res)
-    full = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/9", nice=90, out=0)]}, root=shared, keep=15, accepts=("first",))
+    full = site("site-res", dict(gpu=0), idle={"gpu": [dict(key="low/9", nice=90, out=0)]}, root=shared, keep=15, accepts=("first", "prepare"))
     free = site("site-slurm", dict(gpu=1), root=shared, keep=15)
     frm = site("site-slurm2", dict(gpu=0))
     tasks = [ctq("m/1", nice=10, plan_id="p"), ctq("d/3", nice=20, order=2, plan_id="p")]
     res = R.choose(tasks, {x.name: x for x in (full, free, frm)},
                    movers={"m/1": dict(frm="site-slurm2", ahead={"busy/1"}, free=0, progress=None, entry=None)},
-                   starts=lambda n, task, progress: (1, 0) if n == "site-res" else (0, 1))
+                   opportunity=lambda n, task: 0 if n == "site-res" else 3)
     ok("two executors on one disk: a directed move promised a copy keeps its share of the disk the same way",
        res["m/1"]["op"] == "direct" and res["m/1"]["victim"] == "low/9" and res["d/3"]["op"] == "wait"
        and [x["by"] for x in full.slots["gpu"].promised] == ["m/1"], res)
@@ -218,15 +221,13 @@ for cap in range(5):
         evicted = [t["key"] for t in gpu.slots["gpu"].excess]
         kept = [t["nice"] for t in existing if t["key"] not in evicted]
         admitted = [t["nice"] for t in waiting if res[t["key"]]["op"] in ("take", "admit")]
-        assert sorted(admitted) == sorted(t["nice"] for t in waiting)[:max(0, cap-count)]
-        pool = sorted(sorted(t["nice"] for t in existing)[:cap], reverse=True)
-        for w in sorted(t["nice"] for t in waiting)[max(0, cap-count):]:
-            if pool and pool[0] > w:
-                pool.pop(0)
-        assert sorted(kept) == sorted(pool), (cap, count, kept, pool)
-        assert len(admitted) + len(gpu.slots["gpu"].waiting) - len(evicted) <= max(cap, count)
-ok("across 25 mixtures of idle, returning and new tasks: a shrink keeps the most urgent copies, more urgent waiting tasks displace"
-   " the least urgent ones, and free slots are never double counted", True)
+        expected = sorted(t["nice"] for t in waiting)
+        normal = max(0, cap-count)
+        extra = count and count <= cap and normal < len(expected) and max(kept) > expected[normal]
+        assert sorted(admitted) == expected[:normal + int(extra)], (admitted, cap, count)
+        assert sorted(kept) == sorted(t["nice"] for t in existing)[:cap]
+        assert len(admitted) + len(kept) <= cap + 1
+ok("25 mixtures of waiting, returning and new tasks keep old work until delivery and bound overflow", True)
 _, res = pick([ctq("resume", env="stats")], [site("site-res", dict(gpu=1), envs=("base",)), site("site-slurm", dict(gpu=1))],
               admissions={"resume": "site-res"})
 ok("a resume can neither bypass a missing environment nor move an existing copy", res["resume"]["op"] == "wait")
@@ -241,7 +242,7 @@ for name in ("site-res", "site-slurm"):
     later = ctq("swap/independent", nice=20, device="cpu" if name == "site-res" else "gpu", out_gb=20, to=name)
     got, res = pick([candidate, later], sites)
     ok("an occupied ready slot keeps its disk reservation on every executor",
-       not got and "no room" in summary(res["swap/independent"]), (got, res))
+       got == {"swap/new": "site-res"} and "no room" in summary(res["swap/independent"]), (got, res))
 # Pending input bytes are not in free space yet; wait on the whole shared disk, never on a distinct disk.
 shared, independent = (("fixture", "staging"), 100.0), (("fixture", "independent"), 100.0)
 new = [ctq("swap/shared-wait", to="site-slurm", out_gb=10),

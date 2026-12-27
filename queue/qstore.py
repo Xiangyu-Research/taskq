@@ -103,7 +103,9 @@ def moves(store, hub, *, resuming=False, bad=None):
         return {}
     key = next(iter(hub)) if hub and len(hub) == 1 else None
     moves = [it for it in intent_rows(store.conn(), key=key, bad=bad) if it["kind"] in ("move", "direct")]
-    return {it["key"]: dict(to=it["args"]["to"], restart=bool(it["args"].get("restart")), direct=it["kind"] == "direct")
+    return {it["key"]: dict(to=it["args"]["to"], restart=bool(it["args"].get("restart")), direct=it["kind"] == "direct",
+                            **({"prepared": proto.preparation(it["key"], it["args"]["left"])}
+                               if it["kind"] == "direct" and it["args"].get("left") else {}))
             for it in moves if intent_current(store, it, hub, resuming=resuming)}
 
 

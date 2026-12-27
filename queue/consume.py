@@ -283,6 +283,9 @@ def claiming(gate, full, busy):
 class Worker:
     deferring = termination_pending = False
     claim_state = (None, None)
+    can_replace = False
+    replace_refused = None
+    successor = None
 
     def __init__(self):
         self.t0 = int(time.time())
@@ -654,10 +657,11 @@ class Worker:
     def finish(self):
         self.busy().stop()
         self.mon_stop.set()
-        try:
-            os.unlink(self.usage_file())
-        except OSError:
-            pass
+        for path in (self.usage_file(), proto.replacement_path(self.qdir, self.W)):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
     def note_refused(self, rc, err):
         """The claim scan's result for the usage report: its most common refusal (said when it changes) and its time; unknown when
@@ -726,6 +730,7 @@ class Worker:
                       gpu_used=self.gpu_mem[0] if self.gpu_mem else None, gpu_total=self.gpu_mem[1] if self.gpu_mem else None,
                       cpu=cpu, cpus=self.ncpu, mem_used=None if rss is None else rss // 2**20, mem_limit=C.memory_limit_mb(self.mem_alloc) or None,
                       refused=self.refused, idle_since=None if occ.held else self.idle_since or None, held_since=self.held_since,
+                      can_replace=self.can_replace, replace_refused=self.replace_refused, replacing=bool(self.successor),
                       claiming=self.claim_state[0], claiming_why=self.claim_state[1],
                       stopping_since=min((r.stop_requested_at for r in self.runs.values() if r.stop_mono is not None and r.stop_requested_at),
                                          default=None))
@@ -913,7 +918,7 @@ class Worker:
         ok, gate = self.can_add()
         return gate, None if ok else "full" if gate.startswith(self.held_text()) else "admit"
 
-    def can_add(self):
+    def can_add(self, *, replacing=False):
         """→ (whether another task can be claimed, what blocks it)."""
         if any(r.lease_unknown for r in self.runs.values()):
             why = "waiting for confirmation of an existing lease"
@@ -923,7 +928,7 @@ class Worker:
             try:
                 why = self.setup_error or drain.admit(self)
                 if not why and self.device == "gpu":
-                    why = gpu_share.admit(self, resident=self.backend is resident)
+                    why = gpu_share.admit(self, resident=self.backend is resident, replacing=replacing)
             except Exception as e:  # noqa: BLE001
                 return False, f"cannot check worker eligibility ({e})"
         return not why, why
@@ -1012,7 +1017,7 @@ class Worker:
         self.runs[("claim", r.key)] = r
         return rc, r, err
 
-    def claim(self, jt):
+    def claim(self, jt, *, replace=None):
         for child in getattr(self, "_queue_children", ()):
             if child.poll() is None:
                 return X["paused"], None, ""
@@ -1024,6 +1029,10 @@ class Worker:
         # Pass the deadline privately, leaving worker-next arguments compatible with an older queue.
         env = dict(os.environ, **({"TASKQ_ALLOC_END": str(int(self.end))} if getattr(self, "get_end", None) else {}),
                    **({"TASKQ_CONTROL_WORKER": control} if (control := getattr(self, "control_worker_id", None)) else {}))
+        if replace:
+            env["TASKQ_REPLACE"] = proto.digest(replace)
+        else:
+            env.pop("TASKQ_REPLACE", None)
         cmd = [PY, TASKQ, "next", "--worker", self.W, *(["--log-tag", jt] if self.tag_each else []), "--envs", self.envs,
                "--device", self.device, *res, "--free-slots", "1", "--patience-until", str(self.t0 + self.PATIENCE),
                "--exclude", *self.excl, *self.later, *getattr(self, "pending_exits", {})]
@@ -1201,6 +1210,8 @@ class Worker:
     # ---------- main loop ----------
     def reap(self, now):
         for r in self.all_runs():
+            if self.successor and r is self.successor[1]:
+                continue
             live = self.state(r)
             if live is False:
                 self.close_run(r, now)
@@ -1287,7 +1298,7 @@ class Worker:
         ttl = num("TASKQ_STALE_BEAT", proto.STALE_BEAT)
         self.next_beat = time.monotonic() + min(getattr(self, "BEAT", proto.BEAT), ttl / 4)
         reserve = min(ttl / 2, self.TERM_WAIT + self.POLL + 5)
-        runs = [r for r in self.all_runs() if not r.lost and r.pid is not None]
+        runs = [r for r in self.all_runs() if not r.lost and (r.pid is not None or self.successor and r is self.successor[1])]
         for r in sorted(runs, key=lambda r: r.lease_seen):
             # A bounded probe may not wait beyond the lease's stop margin.
             now_mono = time.monotonic()
@@ -1330,6 +1341,59 @@ class Worker:
             self.shutdown(f"!! worker error ({type(e).__name__}: {e}); stopping training and releasing tasks", 1)
             raise  # only when already shutting down (shutdown exits)
 
+    def replace(self):
+        """Execute only the Hub's pair. next checks both under the queue lock before claiming the successor."""
+        try:
+            with open(proto.replacement_path(self.qdir, self.W)) as f:
+                plan = json.load(f)
+            old = next((r for r in self.runs.values() if r.key == plan["old"]["key"] and r.token
+                        and proto.digest(r.token) == plan["run"]), None)
+            if not old or not 0 <= time.time() - plan["issued"] <= proto.WORKER_USAGE_EVERY:
+                return
+        except (OSError, KeyError, ValueError, TypeError):
+            return
+        if old.detached or old.stop_mono is not None or self.ended(old) or drain.admit(self):
+            return
+        if self.device == "gpu":
+            try:
+                if not self.sid_of(old) or gpu_share.admit(self, resident=self.backend is resident, releasing=old.sid):
+                    if self.replace_refused != plan["run"]:
+                        self.replace_refused, self.usage_due = plan["run"], 0
+                    return
+                self.replace_refused = None
+            except (OSError, ValueError):
+                return
+        jt = f"{self.W}-{time.strftime('%Y%m%d%H%M%S')}" if self.tag_each else self.W
+        with self.defer_shutdown():
+            _, new, _ = self.claim(jt, replace=plan)
+            if new is None:
+                return
+            if (new.key != plan["new"]["key"] or self.termination_pending or self.ended(old)
+                    or time.monotonic() >= self.next_beat or drain.admit(self)):
+                self.close_run(new, time.time())
+                return
+            self.successor = old, new
+            self.can_replace, self.usage_due = False, 0
+            say(f"Hub replaces {old.key} with {new.key}; successor claimed, stopping training")
+            self.request_stop(old, "stop")
+            self.supervise()
+
+    def finish_replacement(self):
+        """Keep renewing both claims until the outgoing session is gone. Never start over a surviving process."""
+        old, new = self.successor
+        if old in self.runs.values() and not old.detached and not new.lost and not new.lease_unknown:
+            return
+        self.successor = None
+        self.runs.pop(("claim", new.key), None)
+        self.usage_due = 0
+        with self.defer_shutdown():
+            if (old in self.runs.values() or new.lost or new.lease_unknown or self.left() <= self.MIN_LEFT
+                    or not self.can_add(replacing=True)[0]):
+                self.close_run(new, time.time())
+                return
+            self.runs[("claim", new.key)] = new
+            self.start(new)
+
     def loop(self):
         if getattr(self, "handoff_error", None) and not self.runs:
             self.finish()
@@ -1352,6 +1416,12 @@ class Worker:
             drain.tick(self)
             self.retry_exits()
             self.watch_runs(time.time())
+            if self.successor:
+                self.finish_replacement()
+                if self.successor:
+                    self.report_usage()
+                    self.nap()
+                    continue
             self.report_usage()
             if self.get_end and not self.end:
                 self.end = self.end_of()
@@ -1412,6 +1482,13 @@ class Worker:
             self.gate = gate
             occ = self.occupancy()
             self.claim_state = claiming(gate, why == "full", bool(occ.held))
+            ready = bool(self.device == "gpu" and occ.held and why in ("full", "admit") and not changed
+                         and not self.setup_error and not any(r.lease_unknown or r.detached or r.stop_mono is not None
+                                                             for r in self.runs.values()))
+            if self.can_replace != ready:
+                self.can_replace, self.usage_due = ready, 0
+            if ready:
+                self.replace()
             if occ.held and gate and gate != self.said_gate:
                 say(f"not adding more training: {gate}")
             self.said_gate = gate if occ.held else None

@@ -7,7 +7,7 @@ import proto
 from consumers import gpu_idle, gpu_pad
 
 
-def admit(w, *, resident):
+def admit(w, *, resident, replacing=False, releasing=None):
     # At most two nvidia-smi calls, bounded by the next renewal.
     timeout = min(2, (w.next_beat - time.monotonic()) / 2) if w.runs else 2
     if timeout <= 0:
@@ -18,19 +18,26 @@ def admit(w, *, resident):
     if resident and w.nvsel:
         if why := gpu_idle.admit(w, memory, timeout, activity):
             return why
+    if releasing is not None:
+        if len(w.runs) <= 1:
+            return None if memory else "cannot verify GPU memory"
+        pad = 0 if w.nvsel and "," in w.nvsel[1] else gpu_pad.pad_now(w.pad_base)
+        if not memory or gpu_idle.probe(w.nvsel, memory, timeout, releasing=releasing, pad=pad)[0] != "free":
+            return "cannot confirm room after replacement"
+        return None
     if not w.runs:  # a detached training still owns its slot and GPU memory
         return None
     now = time.time()
-    if now - w.changed < w.ADD_AFTER:
+    if not replacing and now - w.changed < w.ADD_AFTER:
         return "just started, waiting a bit"
     if t := os.environ.get(proto.RUN_VARS["test_gpu"]):
         util, cnt, used, total = map(int, t.split())
     else:
         util, cnt = utilization(w.gpu_samples, memory, w.changed, now)
         used, total = max(memory.values(), key=lambda m: m[0] / m[1], default=(0, 0))
-    if cnt < 5 or not total:
+    if not total or not replacing and cnt < 5:
         return "not enough GPU records"
-    if util >= w.UTIL_MAX:
+    if not replacing and util >= w.UTIL_MAX:
         return f"GPU utilization {util}%"
     # The pad reports one aggregate across all devices. Only credit it on a single GPU.
     pad = 0 if w.nvsel and "," in w.nvsel[1] else gpu_pad.pad_now(w.pad_base)

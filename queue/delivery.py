@@ -10,6 +10,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager, suppress
 
 import common as C
@@ -89,7 +90,8 @@ def check_area(path):
 
 
 def request_tag(a, nonce):
-    return P.digest([nonce, a["out"], a["proof"], a.get("repair"), a.get("users"), a["roots"]])[:16]
+    fields = [nonce, a["out"], a["proof"], a.get("repair"), a.get("users"), a["roots"]]
+    return P.digest(fields + ([a["prepare"]] if a.get("prepare") else []))[:16]
 
 
 def revoke(parent, tag="", *, address=None):
@@ -117,9 +119,10 @@ def revoke(parent, tag="", *, address=None):
     C.fsync_paths([parent])
 
 
-def reserve(root, out, a):
+def reserve(root, out, a, inv, missing):
     parent = area(root, out)
-    revoke(parent)
+    if os.path.realpath(parent) != parent:
+        raise ValueError("linked receiving area")
     os.makedirs(parent, mode=0o700, exist_ok=True)
     W.identity(parent)
     temp = tempfile.mkdtemp(dir=parent)
@@ -133,7 +136,32 @@ def reserve(root, out, a):
         with suppress(OSError):
             os.rmdir(temp)
         raise
-    os.mkdir(os.path.join(path, "inbox"), 0o700)
+    incoming = os.path.join(path, "inbox")
+    os.mkdir(incoming, 0o700)
+    # Only isolated, verified files survive a directed move. The ordinary
+    # assembler verifies them again against the final Store inventory.
+    slots = inv.slots()
+    wanted = set(missing)
+    for prev in os.listdir(parent):
+        if prev == name:
+            continue
+        base = os.path.join(parent, prev)
+        ready = os.path.join(base, "prepared")
+        if os.path.isdir(ready):
+            check_area(base)
+            with exclusive(base):
+                W.identity(ready)
+                for row in inv.files:
+                    r = row[0]
+                    if r not in wanted:
+                        continue
+                    try:
+                        rename(os.path.join(ready, P.digest(row)), os.path.join(incoming, slots[r]))
+                        wanted.remove(r)
+                    except FileNotFoundError:
+                        pass
+        revoke(parent, address=prev)
+    missing[:] = [r for r in missing if r in wanted]
     return name
 
 
@@ -167,6 +195,60 @@ def seal(base, a):
     W.identity(incoming)
     with exclusive(incoming):
         rename(incoming, os.path.join(base, "sealed"))
+
+
+def preparations(root):
+    """Only sealed receiver trees count. The sender gets a report, never an execution proof."""
+    import ws
+    result = {}
+    parent = receivers(root)
+    if not os.path.isdir(parent) or os.path.realpath(parent) != parent:
+        return result
+    for area_entry in os.scandir(parent):
+        if not area_entry.is_dir(follow_symlinks=False):
+            continue
+        for item in os.scandir(area_entry.path):
+            try:
+                base = item.path
+                check_area(base)
+                W.identity(os.path.join(base, "prepared"))
+                with open(os.path.join(base, P.PREPARED_RECEIPT), opener=C.open_log) as f:
+                    row = json.load(f)
+                key = row["key"]
+                if (area(root, ws.mounted_copy(key)) == area_entry.path and isinstance(row["id"], str)
+                        and type(row["private"]) is int and row["private"] >= 0
+                        and isinstance(row["shared"], list) and all(P.copy_root(p, shared=True) for p in row["shared"])):
+                    result[key] = dict(row, address=item.name, expired=time.time() - row["at"] >= P.INTENT_KEEP)
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+    return result
+
+
+def prepare_only(inv, base, diff, cache, ops, a):
+    """Keep an unclaimable receiver. Never publish a root, receipt or queue entry here."""
+    wanted = {r for rows in diff.values() for r in rows}
+    slots, sealed = inv.slots(), os.path.join(base, "sealed")
+    W.identity(sealed)
+    files = []
+    for row in inv.files:
+        if row[0] not in wanted:
+            continue
+        src = os.path.join(sealed, slots[row[0]])
+        st = os.lstat(src)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError("invalid prepared member")
+        dst = os.path.join(sealed, P.digest(row))
+        rename(src, dst)
+        files.append((row[0], dst, row[1:]))
+    if ops.check_files(files, cache, ops.FileCount("recheck", len(files), cache=cache)):
+        raise ValueError("prepared copy failed verification")
+    rename(sealed, os.path.join(base, "prepared"))
+    shared = sorted(set(inv.shared).intersection(diff))
+    private = sum(v[0] for b, r, v in inv.members() if b not in inv.shared and r in wanted and isinstance(v, list))
+    row = dict(id=a["prepare"], key=a["key"], private=private, shared=shared, at=time.time())
+    C.atomic_write(os.path.join(base, P.PREPARED_RECEIPT), json.dumps(row), mode=0o600)
+    C.fsync_paths([os.path.join(base, "prepared"), base])
+    return dict(missing=[], prepared=True)
 
 
 def assemble(inv, base, diff, cache, ops):
@@ -498,6 +580,8 @@ def prepare(a, ops):
     inputs = "repair" in a or "stopped" in a
     if not inputs and not re.fullmatch("[a-f0-9]{64}", a.get("proof", "")):
         raise ops.Bad("missing initial delivery proof")
+    if a.get("prepare") and inputs:
+        raise ops.Bad("only new deliveries can be prepared")
     if "cancel" in a:
         with ops.lock(R):
             revoke(area(R, inv.out), address=a["cancel"])
@@ -508,6 +592,8 @@ def prepare(a, ops):
         if os.path.islink(os.path.join(data, P.WS_COPIES)):
             raise ops.Bad("invalid copy directory")
         old = old_copy(R, inv, a)
+        if a.get("prepare") and old is not None:
+            raise ops.Bad("copy already exists at preparation target")
         for b, index in scopes.items():
             path = os.path.join(data, b)
             if b != inv.out and os.path.lexists(path):
@@ -533,10 +619,12 @@ def prepare(a, ops):
             paths = {r for group in diff.values() for r in group}
             missing = [r for r, *_ in inv.files if r in paths]
             return dict(missing=missing, changed=sorted(diff), free=shutil.disk_usage(data).free,
-                        inbox=reserve(R, inv.out, a))
+                        inbox=reserve(R, inv.out, a, inv, missing))
         base = os.path.join(area(R, inv.out), address(a["inbox"]))
         seal(base, a)
     with exclusive(base):
+        if a.get("prepare"):
+            return prepare_only(inv, base, diff, cache, ops, a)
         try:
             tree = assemble(inv, base, diff, cache, ops)
             with ops.lock(R):

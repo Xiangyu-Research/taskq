@@ -81,56 +81,39 @@ resident, slurm; see "Executor types"):
   task then gets its share of the job's cores and memory.
 
 A `~` in local paths such as `root`, `data`, `repo` is expanded on this machine; a leading `~` in a remote command is left for the other
-side to expand. An executor's `ready` (default 1) limits unclaimed tasks per worker kind. Each pass counts the slots of
-one kind in classes that do not overlap: copies waiting there to be claimed, copies whose input transfer is running, assignments
-whose copy is not confirmed yet, and the tasks chosen this pass. A stopped or failed copy holds no slot: its resume or retry
-competes with new tasks. All of them compete in one order: lower `nice` first, then a task with progress, then arrival.
-A full queue has `full: <occupied>/<limit> <kind> ready slots taken` as its reason.
-A task that finds every allowed executor full displaces one strictly less urgent copy that is not running on one of
-them (equal `nice` never displaces): the least urgent first, then the newest. A copy without progress is withdrawn and goes back
-to the Hub queue; one with progress first returns its results (below); an input transfer is stopped, and its claim goes back to the Hub
-queue when no copy was recorded (a recorded one is checked in the next pass like any other). Its reason names the task that
-takes its slot; the waiting task's says `displacing <key> on <executor>`, and it takes the slot only in a pass after the
-withdrawal is confirmed. A running copy keeps its claim and its slot. While it waits, the displacing task keeps its share of the disk, also against
-another executor on the same disk. Every withdrawal and hold (displacement, lowered limit, pause, lasting ineligibility,
-directed move) carries the claim token of the copy, and a displacement also the selection facts of the task it makes room for
-(`by`: key, submission time, nice, plan, move, and its own claim token when it is an existing copy resuming or retried there;
-none for a lowered limit); before acting, the pass that carries it out drops it when the copy's claim changed, or that task
-left, was resubmitted, reniced, claimed (other than by that same claim on that executor), or is no longer strictly more urgent
-than the copy. A hold goes to the executor only for the placement the pass planned it for (claim token and staging time,
-checked in the Hub transaction), and the executor checks the submission's entry time and idle state again.
-When the limit shrinks, the same order picks the waiting copies that yield. Unstarted excess tasks return to the Hub. For
-excess or displaced copies with progress the executor first records a capacity stop. The Hub returns writable outputs and part
-logs to the Store. Only after the Store verifies and acknowledges that stop can the executor remove the matching copy and the Hub
-release the assignment.
-Progress on the Store goes with the task: staging sends the writable outputs as the copy's baseline, so the next run resumes
-from them on whichever executor the task is sent to, and the task ranks as one with progress. Progress on an executor keeps the
-task there unless a directed move (below) takes it elsewhere. A free task waits only while the Store cannot be read this pass
-(`store_unknown`), or when its results there are already complete (`store_done`).
+side to expand. An executor's `ready` (default 1) limits waiting copies per worker kind. The Hub
+orders tasks by lower `nice`, then progress, then arrival. It prefers a free compatible device, then an admitted
+second training on a busy GPU, then a GPU running a less urgent task, then space for waiting work.
+A queued Slurm job provides no GPU until it runs. New work wins ties with automatic moves at the same priority.
 
-A directed move sends a ready copy to an executor that can start it sooner (`relay.movers`, `refill.choose`). A ready copy is
-one that waits unclaimed in its executor's queue, whose input transfer runs, or whose claim was never sent; a running copy never
-moves. It is a candidate when its executor has fewer free worker slots that fit it than copies there claimed before it in that
-executor's own order (lower `nice`, then progress, then arrival), so it cannot start now. Free worker slots come from
-`refill.idle`: each job the executor type's `worker_jobs` gives (a worker that runs, or that its `plan` would start this pass;
-a resident worker: not a failed one still waiting for its restart or out of restarts; a queued job has none), less the tasks it
-holds, on a worker no drain or pause closes now (`refill.openings`): a drained worker whose process still runs has none. Each slot carries the
-allocation end its worker passes to `taskq next` (a Slurm job: its start plus its QOS limit), and counts for a task only when
-that worker would take it (`taskq.allocation_fits`, the worker's own rule). A GPU taken by another account is seen only by the
-worker when it claims, so the hub counts such a slot as free. Another executor that the task may use, and whose bundle reports in its status that it acts on `first` (`accepts`,
-`proto.ADD_FEATURES`; an older bundle gets no directed moves), takes it when it has more such free slots than copies it would have to wait
-behind there (a task already bound there this pass, taken, promised a copy or keeping a reserved slot, first takes a free slot
-that fits it, one this task cannot use when it can, and waits ahead of it when none is left), or when nothing there would go before it while the copy has something before it where it is; idle executors
-first, then machine order; copies of the same `nice` on the target never yield to it. When that executor is full, the move is
-decided only if one of its copies would yield by the displacement rule above; that copy is promised to this one move
-(`refill.Ready.promise`, with the move's share of the disk): no other moving task and no other candidate of that executor gets
-it, and it is withdrawn only once the moving task is back at the Hub and placed there. Each pass renews the promise from the
-active directed move until then (`relay.reserve_pinned`: a free slot if the target has one, else the least urgent copy that
-would yield, and the move's disk quote on the target, the same `Site.trial` quote, charged once per pass: `refill.Site.hold`),
-however many passes the return takes. The withdrawal names the promised copy (`victim`) and is dropped when that
-copy's claim changed or it is no longer less urgent. The copy is withdrawn from its executor (or its input transfer stopped), or, with progress, held
-and returned to the Store as above, and only after that is confirmed is the claim released; the copy's slot there is filled again
-in the normal order (the next pass, as for displacement). The move is recorded as a `direct` intent naming both executors: from
+For a full queue the Hub can stage one extra copy per executor if a strictly less urgent waiting copy can yield.
+Both copies must fit on disk together. The old copy remains claimable while the new one transfers. Transfers and
+unconfirmed assignments reserve capacity for planning. Only confirmed waiting copies count when returning excess.
+
+When the higher priority task is ready on the executor, the Hub can issue one `replace` request naming its submission,
+the worker and the exact running attempt to interrupt. The worker must report support and check live GPU admission.
+It claims the specified successor through `taskq next`, which rechecks both submissions and priorities under the
+executor queue lock. If another worker already took the task, training continues. Otherwise the worker stops the old
+training, renews both claims during cleanup and starts the successor once the old session has exited and admission
+still passes. A preempted task returns to its queue without a persistent stop or a failure. Resumption uses the last
+saved checkpoint. Work since that checkpoint may be lost.
+
+The Hub recounts the waiting copies after the switch. It returns the least urgent excess copies, preferring to keep
+local progress at equal priority. The executor checks that the retained copies still wait under the same queue lock.
+A copy that never ran can be withdrawn directly after checking its writable files against the Store baseline.
+When there are changes or the baseline is uncertain, the executor records a capacity stop and the Hub returns
+writable outputs and part logs to the Store. The executor keeps its copy until the Store verifies and acknowledges
+the return. Future deliveries include the updated baseline.
+
+A directed move (`relay.movers`, `refill.choose`) needs an opening at the destination after higher-ranked claims
+are accounted for, and none at the source. The Hub leaves active transfers in place. For a waiting copy it first
+sends inputs to a private receiver on a target advertising `prepare` and `first`. The source remains claimable.
+The receiver verifies the files and reports a receipt tied to the source assignment. It creates no queue entry.
+After a fresh check the Hub withdraws the idle source or returns its progress as above. A never-sent assignment
+can skip this preparation. The final delivery can reuse verified files and checks the latest Store inventory again.
+Unused preparations expire after `INTENT_KEEP`.
+
+The move is recorded as a `direct` intent naming both executors: from
 then on only the target takes the task (`intents.only`, also checked by the take), and it goes ahead of the target's queue order
 (the executor add's `first`: an order below every queued task, kept when that stage starts in a later pass). While the task is
 back at the Hub, a free ready slot on the target is kept for it across passes (`refill.Ready.reserve`) with its disk quote, which its own placement then does not charge again, ahead of new work,
@@ -808,7 +791,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      covers -> `failtail` (copied into the hub queue, then `EV_FAILED` logged);
    - stopped in the hub queue, stop undone, nice changed -> `rstop`, `rresume`, `rnice`; missing inputs there -> `restage`. These
      follow `taskq stop`, `rm`, `move`, `resume` and `nice`, which change only the hub queue; `rnice` sets only the stored nice of a
-     task queued or running there (a running task keeps running); `taskq nice` changes only the hub queue, so a value set while a
+     task queued or running there (preemption requires a separate `replace`); `taskq nice` changes only the hub queue, so a value set while a
      pass runs reaches that queue at the next pass;
    - stopped in the hub queue before it reached that queue: the staging does not send it (it asks the hub queue before the transfer,
      every `STAGE_POLL` while it waits for the executor's staging lock, and again before placing and adding), and the claim is

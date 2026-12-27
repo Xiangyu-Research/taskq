@@ -65,6 +65,8 @@ class Removal(NamedTuple):
     idle: tuple | None = None
     held: str | None = None
     dropped: float | None = None
+    keep: tuple = ()
+    unchanged: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,8 +106,15 @@ class Copy:
                     return None
             elif "drop_if_held" in rec and (not isinstance(held, str) or not proto.ready_held(held)):
                 return None
-            removal = Removal(tuple(idle) if idle else None, held)
-        elif "drop_if_idle" in rec or "drop_if_held" in rec:
+            keep = rec.get("drop_if_keep", [])
+            if not isinstance(keep, list) or any(not isinstance(v, list) or len(v) != 2 or not isinstance(v[0], str)
+                                                 or not proto.valid_stamp(v[1]) for v in keep):
+                return None
+            unchanged = rec.get("drop_if_unchanged")
+            if "drop_if_unchanged" in rec and (not idle or not isinstance(unchanged, str) or not unchanged):
+                return None
+            removal = Removal(tuple(idle) if idle else None, held, keep=tuple(tuple(v) for v in keep), unchanged=unchanged)
+        elif any(k in rec for k in ("drop_if_idle", "drop_if_held", "drop_if_keep", "drop_if_unchanged")):
             return None
         elif "dropped" in rec:
             if not proto.valid_stamp(rec["dropped"]):
@@ -184,6 +193,7 @@ class Transfer(NamedTuple):
             mode.add_argument("--repair", nargs=2, type=float, metavar=("ADDED", "INPUT_SINCE"))
             parser.add_argument("--env-pins", type=json.loads)
             parser.add_argument("--first", action="store_true")
+            parser.add_argument("--prepare-from")
         if self.verb == "fetch":
             parser.add_argument("--placement")
             parser.add_argument("--partial")
@@ -196,6 +206,8 @@ class Transfer(NamedTuple):
             suffix = f" --repair {float(added)} {float(since)}"
         elif self.op == "stage":
             suffix = " --verify-only" if action.get("verify") else f" --nice {int(action['nice'])}"
+            if action.get("prepare_from"):
+                suffix += " --prepare-from " + shlex.quote(action["prepare_from"])
             if action.get("env_pins"):
                 suffix += " --env-pins " + shlex.quote(json.dumps(action["env_pins"], separators=(",", ":")))
             if action.get("first") and not action.get("verify"):
@@ -220,7 +232,7 @@ class Op(NamedTuple):
     competes: bool = False
 
 
-OPS = dict(forget=Op("forget", True, changes_queue=True, competes=True), rresume=Op("resume", True, changes_queue=True, competes=True),
+OPS = dict(replace=Op("replace", True), forget=Op("forget", True, changes_queue=True, competes=True), rresume=Op("resume", True, changes_queue=True, competes=True),
            rnice=Op("set-nice", True), rstop=Op("stop", changes_queue=True, clears=True),
            drop=Op(yields=True, changes_queue=True, clears=True), abandon=Op(yields=True, clears=True),
            withdraw=Op(yields=True, changes_queue=True), rhold=Op(yields=True, changes_queue=True), fetch=Op(clears=True),
@@ -283,7 +295,7 @@ def _latest(rows, claim=None):
         if claim:
             _, key, site, token, _ = identity
             lease = claim(key) or {}
-            if not token or lease.get("token") != token or lease.get("assigned") != site:
+            if not token or lease.get("token") != token or lease.get("assigned") != (job.get("prepare_from") or site):
                 continue
         group = channel(job)
         generation, attempts = current.setdefault(group, (identity, []))
