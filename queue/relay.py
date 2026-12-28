@@ -1013,8 +1013,11 @@ def movers(s, ctxs, sites, entering, moves, live, match):
             for entry in r.pool:
                 key = entry["key"]
                 t = s["by_key"].get(key)
-                if (not t or not t.get("spec") or key in moves or key in s["moving"] or key in c["editing"]
-                        or key in arrived and not refill.site_progress(c["view"].get(key))):
+                if not t or not t.get("spec") or key in moves or key in s["moving"] or key in c["editing"]:
+                    continue
+                # A GPU opening can disappear during delivery. Reconsider confirmed copies even
+                # before their first run. Both sites are checked again before withdrawal.
+                if kind != "gpu" and key in arrived and not refill.site_progress(c["view"].get(key)):
                     continue
                 if match(n, t)[0] == 3:
                     out[key] = dict(frm=n, entry=entry)

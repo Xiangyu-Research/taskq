@@ -123,9 +123,11 @@ intent is done once the target holds the claim; it ends when another executor ho
 finishes as usual; only the promise and the pin end), or when its target can no longer
 take it (pausing or paused, drained for it, not eligible, its bundle no longer acting on `first`: `relay.reserve_pinned` drops
 it with that reason); then the task competes for every executor again. A user's move keeps its target and waits with the
-reason. A task whose current claim came by a directed move is not moved again until it has run
-there, so a copy never moves back and forth. This is decided each pass from what the pass read: a worker on either executor
-can still claim local work between passes.
+reason. A directed assignment stays at its destination through delivery. If its GPU opening disappears,
+the Hub reconsiders the confirmed waiting copy even before its first run. It can move again only if it
+cannot start locally and another executor has a compatible opening or a strictly lower priority run
+it can replace. The Hub checks both sites again after preparation. A CPU copy stays until it has run
+there. A worker on either executor can still claim local work between passes.
 
 ### Project file
 

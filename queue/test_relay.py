@@ -4644,6 +4644,36 @@ def test_replace_training():
     ok("Hub interrupts one exact run only after verified delivery and only without another compatible opening")
 
 
+def test_arrived_gpu_priority():
+    """An automatic move left a ready copy on a site whose jobs are still queued."""
+    high, running, waiting = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0"
+    target = "site-slurm"
+    job = ["101", "late-plover", "RUNNING", "1:00", "long", "node"]
+    report = dict(worker="101", sampled=100, tasks=[running], can_replace=True, claiming=False)
+
+    def run(nice=36, *, receipt=False, local=False, worker=report):
+        rows = [mtask(high, nice=35), mtask(running, assigned=target, nice=nice), mtask(waiting, assigned=target, nice=38)]
+        src = RS(dict(rtask(high, "free"), nice=35), squeue=[job] if local else [])
+        dst = RS(dict(rtask(running, "claimed", "101"), nice=nice, run_id="live"), dict(rtask(waiting, "free"), nice=38),
+                 now=101, worker_usage=[worker], squeue=[job], prepared=prepared([high]) if receipt else {})
+        ctx = {NAME: dict(rs=src, st=keymap(high)), target: dict(rs=dst, st=keymap(running, waiting, name=target))}
+        placed = {}
+        out, _ = assign(dict(S0(rows), arrived={high}), ctx, placed=placed)
+        return out, placed["tasks"].get(high)
+
+    with sites_as({}), mpatch(target, ready=1), patch("mounted.export", return_value=(10e9, {})):
+        out, choice = run()
+        assert not out[NAME] and ops(out[target]) == [("stage", high)], out
+        assert out[target][0]["prepare_from"] == NAME and choice["why"]["code"] == "direct_first", choice
+        assert choice["victim"] == waiting, choice
+        out, _ = run(receipt=True)
+        assert ops(out[NAME]) == [("withdraw", high)] and out[NAME][0]["direct"] == target and not out[target], out
+        for change in (dict(local=True), dict(nice=35), dict(nice=34), dict(worker=dict(report, can_replace=False))):
+            out, _ = run(receipt=True, **change)
+            assert not any(out.values()), (change, out)
+    ok("an already moved GPU task can preempt lower priority work after preparation and a fresh check of both sites")
+
+
 def test_directed_move():
     """A ready copy that cannot start where it is moves to an executor that can start it sooner (relay.movers, refill.choose)."""
     A, B, C, L = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0", "D4_w/tr/0"
@@ -4683,10 +4713,10 @@ def test_directed_move():
         urgent = [mtask(C, assigned=Y, nice=1)]
         out, _ = run(hub + urgent, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (RS(rtask(C, "free")), keymap(C, name=Y))})
         assert out == {NAME: [], Y: []}, out
+        ok("a running copy or one that can start locally stays put, and a queue without an opening attracts no move")
         out, _ = run(hub, {NAME: (busy_x(rtask(A, "free")), keymap(A, B)), Y: (idle_y(), {})}, s=dict(S0(hub), arrived={A}))
-        assert out == {NAME: [], Y: []}, out
-        ok("no directed move for a running copy, when its executor can start it now, when the other executor has neither an idle"
-           " worker nor only less urgent work, or when it came by a directed move and has not run there")
+        assert out == {NAME: [], Y: [("stage", A)]}, out
+        ok("a GPU copy that arrived by a directed move can still use an idle GPU elsewhere")
         lower, U = [mtask(L, assigned=Y, nice=9)], "D5_u/tr/0"
         behind = hub + [mtask(U, nice=1)]
         x_behind = (busy_x(rtask(U, "free"), dict(rtask(A, "free"), order=2)), keymap(A, B, U))
@@ -4714,6 +4744,9 @@ def test_directed_move():
         assert out == {NAME: [("rhold", A, Y)], Y: []}, out
         ok("directed move of a copy with progress on its executor: held there first, so the progress comes back to the Store")
         stage = [relay.Candidate(NAME, "all", op=relay.STAGE.op, key=A, nice=2)]
+        out, _ = run(hub, {NAME: (busy_x(), keymap(B), dict(acts=stage)), Y: (idle_y(), {})}, s=dict(S0(hub), arrived={A}))
+        assert out == {NAME: [("stage", A)], Y: []}, out
+        ok("a directed assignment stays at its destination until delivered")
         out, _ = run(hub, {NAME: (busy_x(), keymap(B), dict(acts=stage)), Y: (idle_y(), {})}, shown)
         assert out == {NAME: [("withdraw", A, Y)], Y: []} and shown["tasks"][A]["op"] == "direct", (out, shown["tasks"].get(A))
         out, _ = run(hub, {NAME: (busy_x(), keymap(B)), Y: (idle_y(), {})}, shown, s=S0(hub, [hjob("relay_stage", A, "running")]))
@@ -4904,6 +4937,7 @@ if __name__ == "__main__":
     test_unmatched_rows()
     test_displace_transfer()
     test_replace_training()
+    test_arrived_gpu_priority()
     test_directed_move()
     test_directed_progress()
     test_publication_agrees()

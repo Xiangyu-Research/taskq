@@ -200,7 +200,7 @@ ok("... and after the release, still waiting for its target", it_of(kdir, "direc
 ok("no arrival before the target takes it", I.arrivals({kdir: hub_row(kdir)}) == set())
 tq("take", "--worker", "site-slurm", kdir)
 I.run()
-ok("direct: done once its target holds it; that claim counts as an arrival (not moved again while it holds it)",
+ok("direct: done once its target holds it; that claim counts as an arrival for first delivery",
    it_of(kdir, "direct")["state"] == "done" and moves() == {} and I.arrivals({kdir: hub_row(kdir)}) == {kdir})
 tq("release", "--worker", "site-slurm", kdir)
 tq("take", "--worker", "site-slurm", kdir)
