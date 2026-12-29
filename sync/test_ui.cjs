@@ -15,7 +15,7 @@ const running = [
 ];
 const tasks = [...running, ...Array.from({length:205}, (_,i) => ({key:"run/" + i, stage_title:"评分 " + i, step:"score", word:"done"}))];
 Object.assign(tasks.at(-1),{word:"ready",where:"one"});
-Object.assign(tasks.at(-2),{word:"dependencies",stage_title:"下游评估"});
+Object.assign(tasks.at(-2),{word:"dependencies",stage_title:"下游评估",target:"two",last_site:"one"});
 Object.assign(tasks[2],{title:"raw, step 1/1",stage_title:"验证样本 · <demo>",group:"workspace/jobs/batch-a/",finished:now-90000,added:now-92000,last_site:"one"});
 Object.assign(tasks[3],{finished:now-130,ran:120,added:now-300,last_site:"two"});
 Object.assign(tasks[4],{finished:now-260,added:now-1000,last_site:"one"});
@@ -394,8 +394,11 @@ async function test(browser) {
   assert.equal(await text(".task-row .state"),"等待中 · 已就绪待领取");
   await p.click('.presets [aria-label="等待依赖"]');
   assert.equal(await text(".task-row .state"),"等待中 · 等待依赖");
+  assert.equal(await text(".task-row .where a"),"Second");
   await p.locator(".task-row .identity").click();
   await dialog.locator(".explanation").filter({hasText:"upstream"}).waitFor();
+  assert.equal(await text("dialog .task-summary a"),"Second");
+  assert.equal(await text("dialog .pipeline a.jump"),"Second");
   assert.match(await text("dialog"),/等待依赖/);
   assert.doesNotMatch(await text("dialog"),/待分配|日志/);
   await closeDialog();

@@ -93,7 +93,7 @@ ok("rm: the one in use is stopped in the hub queue only (its executor is not con
 ok("rm again: refused politely (already being removed)", cli("rm", K[0]) == 0 and len(I.rows(key=K[0])) == 1)
 import taskstate as TS  # noqa: E402
 ok("the active rm is the task's control overlay (cancelling); other tasks have none",
-   TS.controls(taskq.read_tasks()) == {K[0]: "cancelling"})
+   TS.controls(taskq.read_tasks()) == {K[0]: ("cancelling", None)})
 I.run()
 ok("pass: still claimed, nothing removed", K[0] in keys() and it_of(K[0], "rm")["state"] == I.ACTIVE)
 tq("release", "--worker", "site-res", K[0])
@@ -129,7 +129,7 @@ with contextlib.redirect_stdout(b):
 ok("move: labels resolve to keys before stopping in the hub queue, its executor not contacted", rc == 0 and taskq.stopped_info(k) and not contacted
    and f"{k}: stopped; the hub stops it on site-res at its next pass; sent only to site-slurm once released" in b.getvalue(), b.getvalue())
 ok("move: only() sends it only to the target", moves() == {k: dict(to="site-slurm", restart=False, direct=False)})
-ok("the active move is the task's control overlay (moving)", TS.controls(taskq.read_tasks()).get(k) == "moving")
+ok("the active move names the requested destination", TS.controls(taskq.read_tasks()).get(k) == ("moving", "site-slurm"))
 ok("move while one is under way: refused", cli("move", k, "--to", "site-slurm2") == taskq.REFUSED)
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
 import wait as W  # noqa: E402
@@ -149,7 +149,8 @@ k3 = K[3]
 ok("move of an unclaimed task: nothing stopped, sent only there", cli("move", k3, "--to", "site-slurm2") == 0
    and not taskq.stopped_info(k3) and moves() == {k3: dict(to="site-slurm2", restart=False, direct=False)})
 cli("intents", "--drop", str(it_of(k3, "move")["id"]))
-ok("drop: the intent ends, only() empty", it_of(k3, "move")["state"] == "dropped" and moves() == {})
+ok("drop: the intent ends and the destination clears",
+   it_of(k3, "move")["state"] == "dropped" and moves() == {} and k3 not in TS.controls(taskq.read_tasks()))
 tq("take", "--worker", "site-res", k3)
 cli("move", k3, "--to", "site-slurm")
 cli("intents", "--drop", str(it_of(k3, "move")["id"]))

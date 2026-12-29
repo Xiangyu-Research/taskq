@@ -1388,7 +1388,8 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # unfinished) and note are the hub queue's, null for a task not in it; note is null too for a claimed task (it would only say where)
 API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
             "title", "group", "stage_title", "added", "finished", "last_site", "eta_source", "cause", "observed",
-            "main", "control", "transfer", "ran", "ran_since", "left", "chain", "stage", "stages")
+            "main", "control", "transfer", "ran", "ran_since", "left", "chain", "stage", "stages", "target")
+# target: requested destination while pending or waiting for dependencies, else null. Only where indicates placement.
 # ran: seconds its runs lasted, waiting and transfers excluded, up to ran_since (null: it is not running) or its last run's end; null: none seen.
 # left: how long a task that is not running yet should run, from comparable completed tasks (null: unknown).
 # chain: pipelines that each follow exactly one other are one piece of work in stages. The same chain in several rows (null: not a

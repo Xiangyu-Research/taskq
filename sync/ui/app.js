@@ -223,6 +223,7 @@
   const groups = () => legend.mains.flatMap(m => m === "failed" ? ["blocked",m] : m === "waiting" ? [m,"unobserved"] : [m]);
   const isRunning = t => mainOf(t) === "running";
   const unassigned = ["pending", "dependencies"];
+  const taskMachine = t => unassigned.includes(t.word) ? t.target || null : t.where || t.last_site || null;
   const mainRank = t => (i => i < 0 ? groups().length : i)(groups().indexOf(groupOf(t)));
   const taskWhy = t => t.transfer ? transferText[t.transfer] : t.word === "back" ? backText[t.cause] || wordText.back : wordText[t.word];
   function taskText1(t) {
@@ -960,7 +961,6 @@
     const valid = ({word = [], main = []}) => [word.filter(w => legend.order.includes(w)), main.filter(m => groups().includes(m))];
     const same = (set, list) => set.size === list.length && list.every(x => set.has(x));
     const matches = filter => (([w,m]) => same(words,w) && same(mains,m))(valid(filter));
-    const place = t => t.where || t.last_site || null;
     function preset(filter,sort="",dir="") {
       const [w,m] = valid(filter);
       words.clear(); mains.clear();
@@ -990,7 +990,7 @@
     }
 
     function order(a,b) {
-      const read = t => f.sort === "word" ? mainRank(t) * 100 + legend.order.indexOf(t.word) : f.sort === "where" ? label(place(t)) :
+      const read = t => f.sort === "word" ? mainRank(t) * 100 + legend.order.indexOf(t.word) : f.sort === "where" ? label(taskMachine(t)) :
         f.sort === "frac" ? progressValue(t) : f.sort === "eta" ? aheadAt(t.list,t.stages,doc.now)?.seconds : f.sort === "used" ? usedAt(t.list,doc.now) :
         f.sort === "end" ? t.finished ?? taskEta(t) : f.sort === "key" ? taskName(t) : t[f.sort];
       if (f.sort) {
@@ -1015,7 +1015,7 @@
         heading("where","机器"),heading("frac","进度"),heading("used","用时"),heading("eta","预计剩余"));
       const cell = (name, label, body) => h("span",{class:"cell " + name + (body === "—" ? " none" : "")},h("small",null,label),body);
       body.replaceChildren(headers,...rows.slice(0,limit).map(t=>h("div",{class:layout},
-        cell("nice","优先级",t.nice ?? "—"),taskState(t),identity(t,{stage:stageText(t.stage,t.stages)}),cell("where","机器",machineLink(place(t)) || "—"),
+        cell("nice","优先级",t.nice ?? "—"),taskState(t),identity(t,{stage:stageText(t.stage,t.stages)}),cell("where","机器",machineLink(taskMachine(t)) || "—"),
         cell("progress","进度",taskProgress(t)),
         cell("used","用时",usedTime(t.list,doc.now)),
         cell("eta","预计剩余",chainRemaining(t.list,t.stages,doc.now)))));
@@ -1181,7 +1181,7 @@
     const t=d.task, why=d.why, planned=d.pipeline?.nodes.find(n=>n.key===key);
     const word=t?.word || why.word || planned?.word, name=taskName(t || planned || {key});
     const step=t?.phase || (t?.stage_title ? null : stepName(shortGroup(t?.step || planned?.step)));
-    const machine=t?.where || t?.last_site || planned?.last_site;
+    const machine=taskMachine(t || planned || {word});
     const failure=why.fail_tail, pending=unassigned.includes(word), p=why.placement, shown=t || {word};
     const sites=!why.brief && !p?.why && p?.by_site?.length>1 ? p.by_site : [];
     const reason=pendingReason(why, d.pipeline?.has_links);
@@ -1686,7 +1686,8 @@
       const row = gridRow(taskName(n),[
         ["步骤",[i >= 0 && own.length > 1 ? h("span",{class:"step-number"},i + 1) : null,identity(n,{current:n.key === key,linked:n.known})],"lead"],
         ["状态",taskState(n)],
-        ["机器",places.size > 1 ? places.size + " 台" : machineLink(n.where || n.last_site || parts.find(p => p.site)?.site) || "—"],
+        ["机器",unassigned.includes(n.word) ? machineLink(n.target) || "—" :
+          places.size > 1 ? places.size + " 台" : machineLink(taskMachine(n) || parts.find(p => p.site)?.site) || "—"],
         ["进度",n.word === "done" || !Number.isFinite(n.frac) ? "—" : taskProgress(n)],
         ["开始",begun != null ? time(begun,now) : "—"],["用时",usedTime([n],now)],["传输",transferTime([n],now)],["预计剩余",left]],() => openTask(n.key));
       row.classList.toggle("current",n.key === key);

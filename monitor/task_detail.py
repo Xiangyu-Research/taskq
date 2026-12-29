@@ -7,7 +7,7 @@ import ws
 
 
 NODE_ROW = ("cause", "where", "last_site", "frac", "epochs", "total", "phase", "since", "last", "finished", "eta", "eta_source",
-            "main", "control", "transfer", "ran", "ran_since", "left")
+            "main", "control", "transfer", "ran", "ran_since", "left", "target")
 
 
 def stage_title(sp):

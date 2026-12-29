@@ -122,9 +122,12 @@ ok("a stop not yet in effect is an overlay on the last evidence: running there, 
    _main(_stopping, [], _running_there) == (TS.STOPPING, "running", "stopping", None))
 ok("a stopping task whose executor list is stale has no main",
    _main(_stopping, [], {"site-res": dict(_running_there["site-res"], time=NOW.timestamp() - 7200)})[1:3] == (None, "stopping"))
-ok("taskq rm of a task in use shows cancelling, taskq move moving; neither changes the main",
-   _main(_stopping, [], _running_there, control={RUN: "cancelling"}) == (TS.STOPPING, "running", "cancelling", None)
-   and _main(q(FREE, "free"), [], control={FREE: "moving"}) == (TS.PENDING, "waiting", "moving", None))
+ok("a move keeps its overlay while stopping or fetching the source, then shows the wait reason",
+   _main(_stopping, [], _running_there, control={RUN: ("cancelling", None)}) == (TS.STOPPING, "running", "cancelling", None)
+   and _main(_stopping, [], _running_there, control={RUN: ("moving", "site-slurm")}) == (TS.STOPPING, "running", "moving", None)
+   and _main(_back, [_job(BACK, "relay_fetch")], _done_there, control={BACK: ("moving", "site-slurm")})
+   == (TS.BACK, "transferring", "moving", "fetch")
+   and _main(q(FREE, "free"), [], control={FREE: ("moving", "site-slurm")}) == (TS.PENDING, "waiting", None, None))
 ok("a stopped task is stopped, missing inputs and an unreadable spec are failed (blocked), unobserved has no main",
    [_main(q(FREE, s), [])[1] for s in ("stopped", "input", "bad")] == ["stopped", "failed", "failed"]
    and _main(dict(q(WAIT, "claimed"), claim_confirmed=False), [])[1] is None)

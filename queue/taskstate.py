@@ -133,12 +133,13 @@ def transfer_jobs(queue, hub_jobs):
 
 
 def controls(queue):
-    """Active taskq rm and move operations that still apply to these submissions -> {key: control code}."""
+    """Current submission's operations -> {key: (control code, requested destination)}."""
     import taskq
     if not queue or not taskq.ST().db:
         return {}
     hub = {x["key"]: x for x in queue}
-    return {it["key"]: "cancelling" if it["kind"] == "rm" else "moving" for it in taskq.qstore.intent_rows(keys=list(hub))
+    return {it["key"]: ("cancelling", None) if it["kind"] == "rm" else ("moving", it["args"].get("to"))
+            for it in taskq.qstore.intent_rows(keys=list(hub))
             if it["key"] in hub and taskq.qstore.intent_current(taskq.ST(), it, hub)}
 
 
@@ -160,10 +161,16 @@ def observe(queue, now, sites=None, hub_jobs=...,  *, pending=None, control=None
     return compute(queue, sites, now, pending=pending, placement=placement, hub_jobs=hub_jobs, control=control)
 
 
-def classify(row, job, control):
+def classify(row, job, operation):
     """Main state, control overlay and transfer direction of one projected row (proto.TASK_MAINS)."""
     word = row["word"]
     main = P.TASK_MAIN.get(word)
+    control, target = operation or (None, None)
+    # Once released, a move only limits placement. Keep the actual wait reason
+    # and never count the requested destination as an executor holding the task.
+    row["target"] = target if word in (PENDING, DEPENDENCIES) else None
+    if row["target"]:
+        control = None
     if job and (main == "waiting" or row["cause"] == "publication"):
         main = "transferring"
     row["transfer"] = P.TASK_TRANSFERS[job["step"]] if main == "transferring" else None

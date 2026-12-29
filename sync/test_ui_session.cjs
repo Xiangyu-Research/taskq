@@ -241,8 +241,9 @@ function seed(f) {
   f.learn({words:["ready","pending","dependencies","stopped","done"].map(w=>[w,w])});
   const queue = {now:1,queue_ok:true,tasks:[
     ...Array.from({length:820},(_,i)=>({word:"stopped",key:"held-"+i,rank:i+27})),
-    {word:"pending",key:"wait-later",rank:12},{word:"pending",key:"wait-first",rank:3},
-    {word:"dependencies",key:"downstream",rank:1},
+    {word:"pending",key:"wait-later",rank:12,last_site:"old-machine"},
+    {word:"pending",key:"wait-first",rank:3,target:"destination",last_site:"old-machine"},
+    {word:"dependencies",key:"downstream",rank:1,target:"destination"},
   ]};
   const all = f.Tasks(new URLSearchParams());
   all.paint(queue);
@@ -250,11 +251,12 @@ function seed(f) {
   assert.doesNotMatch(all.root.textContent,/排队第/);
   const pendingOnly = f.Tasks(new URLSearchParams("word=pending&sort=rank"));
   pendingOnly.paint(queue);
-  assert.match(pendingOnly.root.textContent,/wait-first.*wait-later/);
+  assert.match(pendingOnly.root.textContent,/等待中 · 待分配.*wait-first.*机器destination.*wait-later.*机器—/);
+  assert.doesNotMatch(pendingOnly.root.textContent,/移动中|old-machine/);
   assert.doesNotMatch(pendingOnly.root.textContent,/held-0|downstream/);
   const dependenciesOnly = f.Tasks(new URLSearchParams("word=dependencies&sort=rank"));
   dependenciesOnly.paint(queue);
-  assert.match(dependenciesOnly.root.textContent,/等待依赖.*downstream/);
+  assert.match(dependenciesOnly.root.textContent,/等待中 · 等待依赖.*downstream.*机器destination/);
   assert.doesNotMatch(dependenciesOnly.root.textContent,/wait-first|held-0/);
   const custom = f.Tasks(new URLSearchParams("word=stopped"));
   custom.paint(queue);

@@ -144,6 +144,8 @@ with a whole percentage and the amounts on hover, sizes in binary units (KiB, Mi
   missing input or an unreadable definition; 停止中, 取消中 and 移动中 overlay the last known state; 待确认 with its reason means
   the Hub has no trustworthy report. Quick views pick a main state, or one waiting reason.
   **等待依赖** shows tasks waiting for upstream work in the latest scheduling pass. **待分配** lists the other unassigned tasks.
+  For both, the machine column shows the destination requested by a move, or — if none is set.
+  The waiting reason stays visible until assignment. A requested destination does not count toward machine occupancy.
   The time remaining uses live progress first; hover over it to see whether it comes from progress or historical runtimes. A waiting
   stage has an estimate once at least three runs like it have finished. A task's details give its waiting reason or failure, the whole
   pipeline (every stage and the work that follows, with machine, progress, start, running time, transfer time and time remaining), the

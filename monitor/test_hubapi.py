@@ -300,6 +300,17 @@ submitted = taskq.read_tasks()[0]["added"]
 dependency = dict(op="wait", added=submitted, kind="workspace",
                   why=dict(code="dependencies", items=[dict(code="waiting", path="/upstream", done=0, total=1)]))
 fresh = time.time()
+move = dict(id=1, kind="move", key=K[0], note="sent only to site-res", args=dict(added=submitted, to="site-res"))
+for wait, expected in [({}, "pending"), ({K[0]: dependency}, "dependencies")]:
+    with (patch.object(taskq.qstore, "intent_rows", return_value=[move]),
+          patch("hubstate.placement", return_value=dict(t=fresh, tasks=wait))):
+        page = HA.task(NOW, K[0])
+        node = next(n for n in page["pipeline"]["nodes"] if n["key"] == K[0])
+        ok(f"a requested destination leaves {expected} visible without an assignment in list, details and pipeline",
+           all((x["word"], x["control"], x["where"], x["target"]) == (expected, None, None, "site-res")
+               for x in (HA.tasks(NOW)["tasks"][0], page["task"], node)))
+with patch.object(taskq.qstore, "intent_rows", return_value=[dict(move, args=dict(move["args"], added=submitted-1))]):
+    ok("an older submission's destination is ignored", HA.tasks(NOW)["tasks"][0]["target"] is None)
 with patch("hubstate.placement", return_value=dict(t=fresh, tasks={K[0]: dependency})) as placement:
     page = HA.task(NOW, K[0])
     ok("task details explain the dependency using the same decision as the status",

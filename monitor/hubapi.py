@@ -155,7 +155,7 @@ def rower(d, times, ran, stages):
                                     finished=epoch(finished), added=added, last_site=last_site,
                                     eta_source=t.get("eta_source") or ("progress" if t["eta"] else None),
                                     stage_title=name, phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
-                                    word=t["word"], where=t["where"],
+                                    word=t["word"], where=t["where"], target=t.get("target"),
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
                                     rank=t["rank"], note=None if t["state"] == P.S_CLAIMED else x.get("note") or None,
