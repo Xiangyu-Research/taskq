@@ -33,9 +33,10 @@ def enabled_workers(name, controls, at, *, windows=True):
     """Workers accepting new work, including between window changes and the next pass; windows=False: apart from their working
     hours (a window's own drain included), which the caller accounts for itself."""
     import refill
-    opening = refill.openings(name, switches.Controls(controls, now=at).drains(), at, windows=windows)
+    snapshot = switches.Controls(controls, now=at)
+    opening = refill.openings(name, snapshot.drains(), at, windows=windows)
     return [w for w in M.workers(name) if opening[w["name"]] is not None and opening[w["name"]] <= at
-            and (not windows or switches.in_window(w.get("window"), at))]
+            and (not windows or switches.in_window(snapshot.hours(f"{name}/{w['name']}", w.get("window")).at(at), at))]
 
 
 def worker_reports(site):

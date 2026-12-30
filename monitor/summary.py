@@ -121,14 +121,15 @@ BLOCKED = (TS.FAILED, TS.MISSING, TS.STOPPED, TS.BAD)
 
 def slot_end(window, now, start, seconds):
     """Offset after consuming running seconds within recurring local worker hours."""
-    if not window:
-        return start + seconds
+    hours = window if isinstance(window, switches.Hours) else switches.Hours(window)
     at = now + start
-    if not switches.in_window(window, at):
-        at = switches.next_at(window[0], at)
-    while (until := switches.next_at(window[1], at)) < at + seconds:
-        seconds -= until - at
-        at = switches.next_at(window[0], until)
+    while seconds > 0:
+        at = hours.next_open(at)
+        end = hours.boundary(at)
+        if end is None or end >= at + seconds:
+            break
+        seconds -= end - at
+        at = end
     return at + seconds - now
 
 
@@ -185,7 +186,7 @@ def upstream(t, keys, words, now):
     return out
 
 
-def forecast(tasks, queue, speeds, moves, durations, *, capacity, groups=None, now=0, occupied=None, paused=(), hardware=None):
+def forecast(tasks, queue, speeds, moves, durations, *, capacity, groups=None, now=0, occupied=None, paused=(), hardware=None, controls=()):
     """Schedule queued work on the targets the last pass allowed and on credible worker slots only. capacity: {executor:
     {worker: [offsets from now at which a worker job of that template can take work]}}; an executor missing from it has no
     credible capacity (unknown), an empty list is known zero. A running task is estimated to its own end; its slot serves the
@@ -204,7 +205,8 @@ def forecast(tasks, queue, speeds, moves, durations, *, capacity, groups=None, n
     workers = {n: M.workers(n) for n in M.executors()}
     slots = {(n, w): sorted(max(0, o) for o in offsets for _ in range(next(x["slots"] for x in workers[n] if x["name"] == w)))
              for n, by in capacity.items() if n in workers for w, offsets in by.items() if any(x["name"] == w for x in workers[n])}
-    windows = {(n, w["name"]): w.get("window") for n, ws in workers.items() for w in ws}
+    snapshot = switches.Controls(controls or (), now=now)
+    windows = {(n, w["name"]): snapshot.hours(f"{n}/{w['name']}", w.get("window")) for n, ws in workers.items() for w in ws}
     links = defaultdict(TransferCalendar)
     keys = {t["key"] for t in queue}
     words = {k: tasks[k]["word"] for k in keys}
@@ -350,7 +352,7 @@ def display_rows(d, now):
     return estimates(rows, d["queue"]["tasks"], now, runs)[0]
 
 
-def finish(tasks, runs, now, queue, moves, *, capacity, timing=None, paused=(), queue_ok=True, hardware=None):
+def finish(tasks, runs, now, queue, moves, *, capacity, timing=None, paused=(), queue_ok=True, hardware=None, controls=()):
     """Use the same remaining work as the task rows, plus slot and transfer scheduling; an unreadable hub queue (queue_ok false)
     leaves the state unknown."""
     t0 = now.timestamp()
@@ -370,7 +372,7 @@ def finish(tasks, runs, now, queue, moves, *, capacity, timing=None, paused=(), 
                 if by and M.MACHINES[n].get("scheduler") == "slurm"}
     occupied = allocated_slots(runs, tasks, t0, replicas)
     delay, n, work = forecast(tasks, queue, speeds, moves, durations, groups=groups, now=t0, capacity=capacity, occupied=occupied,
-                              paused=paused, hardware=hardware)
+                              paused=paused, hardware=hardware, controls=controls)
     return dict(eta=t0 + delay if delay else None, work=round(work),
                 pace=round(busy * 86400 / P.SUMMARY_PACE), over=P.SUMMARY_PACE, tasks=n, unknown=left - n, stuck=stuck,
                 state="unknown" if left or not queue_ok else "stuck" if stuck else "done", partial=bool(n and (left - n or stuck)))
@@ -584,7 +586,7 @@ def build(d, now, *, tasks=None):
                 controls_until=min((r["until"] for r in controls or () if r["until"]), default=None),
                 tasks=tasks, steps=steps, soon=soon, completed=completed, done=len(completed), failed=len(failed),
                 finish=finish(tasks, d.get("runs") or [], now, (q or {}).get("tasks") or [], d.get("moves") or [], capacity=pools, timing=timing,
-                              paused=set(states), queue_ok=queue_ok, hardware={n: refill.capacity(n, relay.get(n)) for n in pools}))
+                              paused=set(states), queue_ok=queue_ok, controls=controls, hardware={n: refill.capacity(n, relay.get(n)) for n in pools}))
 
 
 @TS.view

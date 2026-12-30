@@ -166,11 +166,12 @@ Config holds what stays; a temporary change is a switch in the hub database (tab
 `queue/switches.py`), set with its command and ended by the same command with `--clear` or by its own end time (`--for 4h`,
 `--until "YYYY-MM-DD HH:MM"` or `--until HH:MM`), never by editing config. Each set, clear and end is one event (source `switch`)
 with who and why; an ended switch stops counting at once and the pass due at its end removes it. `taskq switches` lists those in
-force; `proto.SWITCHES` lists the kinds:
+force. The Hub stores worker hours alongside the controls defined by `proto.SWITCHES`.
 
 | switch | target | what it does |
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent and no task is fetched, stopped, removed or brought back (`relay.plan` plans none of these); running tasks keep running and workers are still started for tasks already there; drains (a pause as a whole-machine hard drain) are still pushed (`relay.push_switches` from `relay.finish` and `relay.enforce_drains`), so a hard drain still stops its resident workers (SIGTERM); alerts `tqoff` with the reason |
+| `window` and `window-override` (`taskq queue window`) | resident machine/worker | Daily hours in Hub local time, either `always` or `HH:MM-HH:MM`. A timed override takes precedence until its deadline. Regular hours fall back to the machine table. |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
 | `pause` (`taskq pause`) | machine | one request, in two states (`proto.PAUSE_STATE`; `taskq switches` and `--json` `state`). **pausing** (value `on`): nothing new starts there (takes, sends, resumes, retries, moves, new workers or jobs, environment builds, backups), its whole machine is hard-drained, and the hub keeps contacting it only to stop its workers and bring each task back; **paused** (value `stopped`): every task is back and the hub makes no regular contact. While a machine or the Store pauses, no assignment reaches it. Unreadable controls count as `unknown`: nothing new starts and the machine is not contacted |
 
@@ -208,9 +209,16 @@ the request is marked complete in the same lock (`switches.settle_pause`: only t
 confirmation never ends a newer request; event `paused`). Pausing a pausing or paused machine again keeps the request. `taskq pause --clear` or the end time
 removes the request: no further take-back starts; returns already begun (a held
 copy, a fetch, a removal) finish by their own conditions, since their records are the placement and hold, not the pause.
-A resident worker with a `window` (`WORKER_FIELDS`) is drained by each pass, before anything is sent, while the hub's clock is outside
-it (`switches.window_drains`): `on`, by `proto.WINDOW_BY`, until the window next starts, so its own end time lifts it; a worker or
-machine with any drain already is left alone, so a drain set by hand is never changed.
+Use `taskq queue window MACHINE/WORKER HH:MM-HH:MM` for recurring hours. Add `--today` (until the next
+Hub midnight), `--for` or `--until` for a temporary replacement. The end of a daily window is exclusive.
+An earlier end crosses midnight. Use `always` for all-day access, `--clear` to remove a temporary override,
+or `--reset` to restore the `WORKER_FIELDS.window` default under any active override.
+`taskq switches --windows` shows the effective and regular hours.
+
+Each change reconciles only the target's generated drain in the same transaction. The Hub wakes for the
+next hours boundary and sends ordinary timed drains to executors. Outside hours a worker stops and releases
+its tasks until the next opening, accounting for override expiry. A manual drain or pause keeps its authority.
+Changing these Hub rows leaves executor bundles unchanged.
 
 ### Plugins
 

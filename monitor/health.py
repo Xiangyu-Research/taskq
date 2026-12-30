@@ -745,6 +745,8 @@ def main(argv=None):
         result = dict(id=a.round, complete=not (rc or a.reason or a.progress or a.housekeep),
                       reason=a.reason or (f"{a.phase} exited {rc}" if rc else None), running=a.running,
                       observed=a.observed, seconds=round(time.monotonic() - start, 3))
+        if getattr(a, "next_window", None) is not None:
+            result["next_window"] = a.next_window
         if getattr(a, "decision_at", None) is not None:
             result["observation_age"] = max(0, time.monotonic() - a.decision_at)
         with os.fdopen(a.result_fd, "w") as f:
@@ -992,6 +994,7 @@ def schedule(a, db):
                 P[pid]["msg"] += f"; {why}"
     lap("revive")
     lines, after, intent_lines, relay_t = dispatch(a, s, stuck, lap, refresh_queue)
+    a.next_window = getattr(s.get("controls"), "next_window", None)
     messages.extend(lines)
     steps.update({f"relay {k}": v for k, v in relay_t.items()})
     queue_problems(s, P)

@@ -84,6 +84,9 @@ ok("no running task gives no GPU utilization", T.usage("site-res", dict(sample_s
 with patch.dict(T.M.MACHINES["site-res"]["workers"][1], window=("21:00","09:00")):
     ok("a worker outside its window is excluded even before the drain is recorded",
        T.enabled_workers("site-res", [], at) == only_one and len(T.enabled_workers("site-res", [], at+12*3600)) == 3)
+    extra = dict(name="window-override", target="site-res/gpu0", value="always", until=at+60)
+    ok("temporary hours affect only the selected card in telemetry",
+       len(T.enabled_workers("site-res", [extra], at)) == 3 and T.enabled_workers("site-res", [extra], at+60) == only_one)
 sample_site["tasks"] = {"x": dict(state="claimed", worker="a")}
 sample_site["squeue"] = [["a", "", "RUNNING"], ["b", "", "PENDING"]]
 sample_site["worker_usage"] = [dict(worker=job, gpu_util=util, gpu_used=100, gpu_total=1000, sampled=at)

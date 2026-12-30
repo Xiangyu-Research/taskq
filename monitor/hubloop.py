@@ -409,6 +409,8 @@ def result_of(pr):
             return {}
     if not isinstance(result, dict) or result.get("id") != pr["id"]:
         return {}
+    if "next_window" in result and not P.valid_stamp(result["next_window"]):
+        return {}
     running = result.get("running")
     if running is not None and (type(running) is not int or running < 0):
         return {}
@@ -448,6 +450,7 @@ class Loop:
         self.wake_cleanup = set(previous.get("wake_cleanup") or ())
         self.cleanup_after = self.prune_after = 0.0
         self.proc = self.git = self.eta = self.ping = self.delivery = None
+        self.next_window = None
         self.last_start = self.last_end = self.retry_at = self.scan_at = 0.0
         self.last_success = self.lock_since = self.failure = None
         self.checked_unknown = False
@@ -494,11 +497,15 @@ class Loop:
         if now - self.last_success >= P.PASS_EVERY + P.PASS_SLOW:
             return "scheduling overdue"
 
+    def next_schedule(self):
+        periodic = self.last_start + P.PASS_EVERY
+        return min(periodic, self.next_window - self.offset) if self.next_window else periodic
+
     def publish(self, now):
         self.beat["timers"] = {k: t + self.offset if t else 0 for k, t in self.timers.items()}
         self.beat["loop"] = dict(state="pass" if self.proc else "idle", since=int((self.proc or {}).get("wall", self.last_end + self.offset)),
                                  dirty=list(dict.fromkeys([*self.retry_reasons, *map(reason, self.wakes)])),
-                                 next=int(self.last_start + P.PASS_EVERY + self.offset),
+                                 next=int(self.next_schedule() + self.offset),
                                  fails=self.fails, retry_at=int(max(self.retry_at, self.spawn_after) + self.offset) if self.retry_at or self.spawn_after else None,
                                  maintenance={mode: dict(fails=fails, retry_at=int(at + self.offset)) for mode, (fails, at) in self.maintenance_retry.items()},
                                  last_success=self.last_valid, blocked=self.blocker(now), running=self.running,
@@ -614,6 +621,7 @@ class Loop:
                          names=names, id=token, output=output, selected=wall, previous=self.retry_reasons)
         self.log(f"pass ({mode}): {why}")
         if mode == "schedule":
+            self.next_window = None
             self.wakes, self.retry_reasons, self.last_start = {}, [], now
         self.clear(P.alert_id("health", "pass-start"), now)
         self.publish(now)
@@ -657,6 +665,7 @@ class Loop:
         if rc == 0 and not error:
             self.clear(timeout_key, now)
             if mode == "schedule":
+                self.next_window = result.get("next_window")
                 self.fails, self.retry_at, self.failure = 0, 0.0, None
                 self.last_success = now - result.get("observation_age", 0)
                 self.last_valid = result.get("observed", now + self.offset)
@@ -735,7 +744,7 @@ class Loop:
                     due.append("progress")
         self.waiting = {mode: self.waiting.get(mode, now) for mode in due}
         kinds = {n.partition(".")[0] for n in self.wakes}
-        schedule = self.last_start + P.PASS_EVERY
+        schedule = self.next_schedule()
         if self.wakes:
             schedule = min(schedule, min(self.wakes.values()) + P.DEBOUNCE)
         if kinds & {"poke", "cmd"}:

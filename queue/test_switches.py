@@ -620,4 +620,64 @@ except ValueError as e:
     ok("window_drains: a bad window raises, naming the worker", "site-res/gpu0" in str(e), str(e))
 wl[1].pop("window")
 
+target = "site-res/gpu0"
+wl[1]["window"] = NIGHT
+import relay_bundle as bundle  # noqa: E402
+before = bundle.bundle_id(bundle.contents(None))
+other = SW.site_doc("site-slurm", {}, now=at(12))
+with patch.object(time, "time", return_value=at(12)):
+    rc, out = cli("queue", "window", target, "18:00-08:00")
+    ok("regular hours immediately set only this worker's timed drain",
+       rc == 0 and drained("site-res", "gpu0")["until"] == at(18) and not drained("site-res", "gpu1"), out)
+    stale = SW.Controls.read()
+    rc, out = cli("queue", "window", target, "always", "--for", "2h", "--why", "extra time")
+    ok("temporary access lifts the automatic stop only, including on the executor",
+       rc == 0 and not drained("site-res", "gpu0") and "18:00-08:00" in out and "extra time" in cli("switches")[1], out)
+    old = SW.Controls([stale.get("window", target)], now=at(12))
+    ok("a racing pass cannot bring back a superseded drain",
+       not SW.window_drains(False, at(12), old) and not drained("site-res", "gpu0"))
+    snap = SW.Controls.read()
+    SW.window_drains(True, at(12), snap)
+    ok("override expiry wakes the Hub even when open all day", snap.next_window == at(14))
+    ok("updating regular hours preserves temporary access",
+       cli("queue", "window", target, "19:00-06:00")[0] == 0 and not drained("site-res", "gpu0"))
+    rc, out = cli("switches", "--windows", "--json")
+    info = next(row for row in json.loads(out) if row["target"] == target)
+    ok("read back both layers with a deadline", info["regular"] == "19:00-06:00" and info["effective"] == "always"
+       and info["until"] == at(14), info)
+    ok("expired access falls back without waiting for prune", not window(at(13, 59))[1] and
+       window(at(14), dry=True)[1][target]["until"] == at(19))
+    ok("temporary access can be revoked early", cli("queue", "window", target, "--clear")[0] == 0 and
+       drained("site-res", "gpu0")["until"] == at(19))
+    ok("a short restrictive override never opens before the regular start",
+       cli("queue", "window", target, "15:00-16:00", "--until", "13:00")[0] == 0 and
+       drained("site-res", "gpu0")["until"] == at(19))
+    ok("reset keeps the override, recomputes the next opening with table hours",
+       cli("queue", "window", target, "--reset")[0] == 0 and drained("site-res", "gpu0")["until"] == at(23))
+    ok("today ends at local midnight", cli("queue", "window", target, "always", "--today")[0] == 0 and
+       SW.get("window-override", target)["until"] == at(0, d=1))
+    ok("an override never edits bundle inputs, other sites or worker defaults",
+       bundle.bundle_id(bundle.contents(None)) == before and wl[1]["window"] == NIGHT and
+       SW.site_doc("site-slurm", {}) == other and not drained("site-res", "gpu1"))
+    with patch.object(SW.events, "record", side_effect=OSError("unavailable")):
+        ok("failed changes preserve the old override", cli("queue", "window", target, "--clear")[0] == 2)
+    ok("control and generated drain roll back together", not drained("site-res", "gpu0") and SW.get("window-override", target))
+    SW.put("drain", target, "soft")
+    cli("queue", "window", target, "--clear")
+    cli("queue", "window", target, "always", "--today")
+    ok("manual worker drain survives both opening and closing", drained("site-res", "gpu0")["value"] == "soft")
+    SW.drop("drain", target)
+    SW.put("pause", "site-res", "on")
+    cli("queue", "window", target, "always", "--for", "1h")
+    ok("a pause cannot be bypassed", drained("site-res", "gpu0")["by"] == proto.PAUSE_BY)
+    SW.drop("pause", "site-res")
+    for args in (("site-res", "always"), ("site-res/gpu9", "always"), ("site-slurm/gpu", "always"),
+                 (target, "09:00-09:00"), (target, "20:60-09:00"), (target, "always", "--for", "0h")):
+        ok(f"reject invalid hours or target {args}", cli("queue", "window", *args)[0] == 2)
+    SW.prune(at(13))
+    ok("expiry restores the underlying schedule and records one end event",
+       not SW.get("window-override", target) and evs()[-1]["kind"] == "expired"
+       and window(at(13))[1][target]["until"] == at(23))
+wl[1].pop("window")
+
 fixture.finish()

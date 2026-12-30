@@ -27,11 +27,11 @@ def loop(*timers):
     return L.Loop({}, lambda: None, lambda msg: None, T, timers=timers)
 
 
-def finish(lp, when, rc=0, *, complete=True, running=1, reason=None, wrong=False):
+def finish(lp, when, rc=0, *, complete=True, running=1, reason=None, wrong=False, **extra):
     pr = lp.proc
     pr["p"].poll = lambda: rc
     pr["output"].write(json.dumps(dict(id="wrong" if wrong else pr["id"], complete=complete, running=running,
-                                      reason=reason, observed=when, seconds=when-pr["start"])).encode())
+                                      reason=reason, observed=when, seconds=when-pr["start"], **extra)).encode())
     lp.check_pass(when)
 
 
@@ -59,6 +59,16 @@ with patch.object(L.subprocess, "Popen", side_effect=lambda *a, **kw: SimpleName
         lp.offset = delta
         ok("wall jumps cannot advance or delay the fallback schedule",
            lp.select(T + P.PASS_EVERY - 1) is None and lp.select(T + P.PASS_EVERY) == "schedule")
+    lp = loop()
+    lp.offset = 1000
+    lp.poll(T)
+    finish(lp, T + 1, next_window=T + 1000 + 75)
+    ok("worker hours wake the Hub on the wall clock before the fallback pass",
+       lp.select(T + 74) is None and lp.select(T + 75) == "schedule")
+    lp.poll(T + 75)
+    finish(lp, T + 76)
+    ok("a consumed hours deadline does not loop", lp.select(T + 100) is None)
+
     lp = loop("git")
     lp.sync_pending = True
     lp.git_result = dict(core=False, project=False)

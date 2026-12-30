@@ -113,6 +113,26 @@ Use `--project DIR` to select a `.taskq.toml` site configuration or `--no-projec
 When neither mode is selected, an account with `runtime/settings.json` takes precedence over implicit project discovery.
 An executor always reads the configuration packaged in its bundle.
 
+### Resident worker hours
+
+Use the Hub clock for daily hours. Set a regular window once or cover it for a limited time.
+For example, if a worker normally runs overnight, open it for the rest of today with the third command.
+
+```bash
+taskq switches --windows
+taskq queue window workstation/gpu0 21:00-09:00
+taskq queue window workstation/gpu0 always --today
+```
+
+Use `--for 4h` or `--until "18:30"` for a different deadline. A temporary window can also be a time range.
+At expiry the current regular hours apply again. Use `taskq queue window workstation/gpu0 --clear` to end the
+temporary override early or `--reset` to remove the regular setting and use the machine table as the default.
+Use `always` without a deadline for permanent all-day access. `taskq switches --windows --json` lists both layers.
+
+When hours close, the Hub stops that worker and releases its tasks on the scheduling pass. Running work can lose progress
+since its last checkpoint. Manual drains, pauses and GPU sharing checks still apply. These commands leave the machine table
+and executor bundles unchanged.
+
 ## Web console
 
 Open `/ui/` on the hub file service. The read-only console uses Simplified Chinese and follows the system light or dark theme.
@@ -220,8 +240,8 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 
 | command | what it does |
 |---|---|
-| `taskq switches` | switches in force: drains, pauses, queue off, with reason and end ([--json]) |
-| `taskq queue` | the hub queue's master switch: off (nothing is assigned or sent, and no task is fetched, stopped, removed or brought back; running tasks keep running, but drains and pauses are still pushed, so a hard drain still stops its resident workers) \| --clear |
+| `taskq switches` | list active switches or use `--windows` to show resident worker hours (optional `--json`) |
+| `taskq queue` | set worker hours with `window MACHINE/WORKER` (see Resident worker hours), or use the master switch off (nothing is assigned or sent, and no task is fetched, stopped, removed or brought back; running tasks keep running, but drains and pauses are still pushed, so a hard drain still stops its resident workers) \| --clear |
 | `taskq drain` | stop a machine's or one worker's tasks now and start none (`machine[/worker]`; --soft: let them finish; --for / --until: ends by itself; --why; --clear) |
 | `taskq pause` | take a machine out: nothing new starts there, its workers stop at once and each of its tasks comes back one by one to run elsewhere, bringing what its `rw` mounts and logs hold on disk (what was only in memory is lost: the command resumes from its own checkpoints); `taskq switches` shows pausing, then paused once all are back and the hub stops contacting it; a failed task comes back still failed and runs again only after `taskq retry` (--for / --until, --why; --clear) |
 

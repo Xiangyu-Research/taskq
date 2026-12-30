@@ -407,6 +407,9 @@ ok("forecast: a failed attempt does not become part of the successful duration",
    SU.finish(mixed,[dict(interrupted[0],failed=True),interrupted[1]],NOW,grouped,[], capacity=OPEN)["work"] == 5*H)
 ok("forecast: time outside the worker window does not consume work",
    SU.slot_end(("10:00","14:00"), t0, 0, 3*H) == 23*H)
+temporary = SU.switches.Hours(("10:00", "14:00"), dict(value="always", until=t0+3*H))
+ok("forecast: work can cross the temporary opening and resume in regular hours",
+   SU.slot_end(temporary, t0, 0, 3*H) == 3*H and SU.slot_end(temporary, t0, 0, 4*H) == 23*H)
 live = {"pending": dict(task("jobs/", TS.RUNNING, frac=.25), where="site-res", since=t0-H, last=t0-5*H)}
 pending = [queued_step("pending","fit-2")]
 live["pending"].update(eta=t0+300)

@@ -1571,6 +1571,7 @@
     relay:"任务中转", health:"健康检查", notify:"通知", advance:"推进阶段", backup:"备份", taskq:"任务队列",
     switch:"调度开关", intent:"操作请求", note:"备注", push:"推送", submitted:"已提交", advanced:"已自动推进",
     retry:"重试", retry_clear:"重置重试次数", job_end:"作业结束", stall:"停滞", dry:"模拟运行",
+    window:"常规开放时间", "window-override":"临时开放时间", always:"全天",
     queue:"队列", pause:"暂停", drain:"停止接收新任务", on:"开启", off:"关闭", set:"已设置", cleared:"已清除",
     soft:"完成当前任务后停止", oom:"内存不足", killed:"进程被终止", error:"错误",
     expired:"已过期", move:"迁移", rm:"移除", remove:"移除", info:"提示", normal:"一般", urgent:"紧急",
