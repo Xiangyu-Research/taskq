@@ -332,7 +332,9 @@ class Worker:
         os.makedirs(self.logdir, exist_ok=True)
         self.gpucsv = os.path.join(self.logdir, proto.WORKER_GPU_LOG.format(self.W))
         self.commit = os.path.basename(os.path.realpath(self.repo))
-        self.idle_since = 0
+        # Start the idle clock only on cold start. A handoff may restore zero
+        # when the last run ended just before the switch, before the next claim.
+        self.idle_since = self.t0
         if self.bundle_cur():
             self.touch_repo()
         self.adopt()
@@ -1099,7 +1101,9 @@ class Worker:
     def take(self, d):
         self.t0, self.changed, self.excl, self.later, self.fail_at = d["t0"], d["changed"], d["excl"], d["later"], d["fail_at"]
         s = d["idle_since"]
-        if self.t0 <= s <= time.time():
+        if s == 0:
+            self.idle_since = 0
+        elif self.t0 <= s <= time.time():
             self.idle_since = s
             say(f"idle time carried over: idle for {int(time.time()) - s} s")
         for t in d["tasks"]:
@@ -1403,7 +1407,6 @@ class Worker:
         self.next_beat = float("-inf")  # renew adopted leases before any slow probes
         first = True
         err_since = 0
-        self.idle_since = self.idle_since or int(time.time())
         while True:
             now = time.time()
             if time.monotonic() >= self.next_beat:

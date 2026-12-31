@@ -138,3 +138,34 @@ assert (w2, g2, r2, s2, c2) == ("admit", "drained (maintenance)", dict(code="env
 assert (w3, g3, r3, s3, c3) == ("error", "cannot read the task queue", None, s1, 2), passes
 fixture.passed("each pass reports its own gate: a scan that found nothing shows its refusal and time, a drain on the next pass"
                " shows the drain (the earlier scan kept as a scan), and a queue error makes the scan unknown")
+
+
+def first_gpu_claim(handoff="", used=734):
+    def probe(*args, **kwargs):
+        if "query-compute-apps" in args[2]:
+            return []
+        return [["1", "GPU-test", str(used), "32768"] + (["0"] if "utilization.gpu" in args[2] else [])]
+
+    with (patch.dict(os.environ, WORKER_DEVICE="gpu", WORKER_ID="site-res-gpu1", CUDA_VISIBLE_DEVICES="1",
+                     TASKQ_HANDOFF=handoff), patch.object(C.C, "gpu_query", probe),
+          patch.object(C.signal, "signal"), patch.object(C.Worker, "report_usage"),
+          patch.object(C.threading.Thread, "start"), patch.object(C.Worker, "idle_wait", return_value=None),
+          patch.object(C.Worker, "claim", return_value=(C.X["nothing"], None, "")) as claim):
+        gpu = C.Worker()
+        assert gpu.loop() == 0
+        return claim.called, gpu.gate
+
+
+# The old loop reaped the last run and exec'd the new bundle before its first idle poll.
+with patch.dict(os.environ, WORKER_DEVICE="gpu", WORKER_ID="site-res-gpu1", CUDA_VISIBLE_DEVICES="1"):
+    previous = C.Worker()
+previous.idle_since = 0
+just_finished = C.json.dumps(previous.handoff())
+assert first_gpu_claim(just_finished) == (True, None)
+assert first_gpu_claim(just_finished, used=2048) == (False, "GPU busy")
+previous.idle_since = previous.t0
+for start in ("", C.json.dumps(previous.handoff())):
+    claimed, gate = first_gpu_claim(start)
+    assert not claimed and gate.startswith("GPU idle for"), gate
+fixture.passed("a bundle switch right after training keeps immediate admission and checks others' memory,"
+               " while cold and already idle workers still wait")
